@@ -20,11 +20,12 @@ use crate::schema::Doc;
 /// }
 /// ```
 ///
-/// It is not an argument: the generated TypeScript, the args struct (`ctx.run_mutation::<leave>(channel)`,
-/// `ctx.scheduler.run_after::<leave>(..)`) and `TestApp` calls leave it out. The check runs before the arguments are
-/// decoded. A function with no signed-in caller fails with a `UserError` with code `"unauthenticated"`: an anonymous
-/// client, an admin session, and a scheduled job or cron (they run with no identity). Like `require_user`, a query
-/// that takes it is cached per user.
+/// It is not an argument: the generated TypeScript, the args struct and its tuples leave it out, so clients,
+/// `ctx.run_mutation::<leave>(channel)` and `TestApp` calls pass only `channel`. The check runs before the arguments
+/// are decoded. A call with no signed-in caller fails with a `UserError` with code `"unauthenticated"`: an anonymous
+/// client, an admin session, and a scheduled job, cron or workflow step (they run with no identity; pass the user as
+/// an argument there). Like `require_user`, a query that takes it is cached per user. Lint attributes
+/// (`#[allow(..)]`) are kept on it; others are an error.
 ///
 /// The macros recognize the parameter by how its type is written: `SignedIn`, or `rxferrix::auth::SignedIn`. An app
 /// type of the same name stays an ordinary argument when written with another path (`models::SignedIn`). A workflow
@@ -37,7 +38,7 @@ use crate::schema::Doc;
 /// # fn main() {}
 /// ```
 ///
-/// and it takes no attributes, since it isn't an argument:
+/// and it takes no attributes but lints, since it isn't an argument:
 ///
 /// ```compile_fail
 /// use rxferrix::prelude::*;

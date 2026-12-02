@@ -781,3 +781,14 @@ fn workflow_errors() {
     );
     assert!(no_ctx.contains("`ctx: &WorkflowCtx`"), "{no_ctx}");
 }
+
+#[test]
+fn function_signed_in_parameter() {
+    insta::assert_snapshot!(func(
+        FnKind::Query,
+        false,
+        quote! {
+            pub async fn mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32, #[allow(unused)] _again: rxferrix::auth::SignedIn) -> Result<Vec<u32>> { BODY }
+        }
+    ));
+}

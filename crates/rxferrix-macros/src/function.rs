@@ -109,7 +109,6 @@ fn ctx_type_name(ty: &syn::Type) -> Option<&syn::Ident> {
     }
 }
 
-/// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
 /// Whether a parameter is filled from the context (`rxferrix::__private::FromCtx`) rather than the client's
 /// arguments: the type `SignedIn` written bare, or `rxferrix::auth::SignedIn`, with no generics. Any other path
 /// (`models::SignedIn`, `crate::auth::SignedIn`) is an app type, so an ordinary argument.
@@ -133,6 +132,22 @@ fn is_injected_type(ty: &syn::Type) -> bool {
     }
 }
 
+/// A type written with `SignedIn` as its last segment that [`is_injected_type`] doesn't take (`auth::SignedIn`): an
+/// argument, checked with a hint about the spellings in case it is rxferrix's own.
+fn is_other_signed_in(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Group(g) => is_other_signed_in(&g.elem),
+        syn::Type::Paren(p) => is_other_signed_in(&p.elem),
+        syn::Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| seg.ident == "SignedIn"),
+        _ => false,
+    }
+}
+
+/// Lint attributes, which a `SignedIn` parameter keeps (`#[allow(unused_variables)]`).
+fn is_lint_attr(a: &syn::Attribute) -> bool {
+    ["allow", "expect", "warn", "deny"].iter().any(|lint| a.path().is_ident(lint))
+}
+
 /// One parameter after the context, in signature order.
 enum Param {
     /// From the client's arguments: the args struct field of this name.
@@ -141,6 +156,7 @@ enum Param {
     Injected(syn::Type),
 }
 
+/// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
 fn is_moved_param_attr(a: &syn::Attribute) -> bool {
     a.path().is_ident("serde") || a.path().is_ident("ts") || a.path().is_ident("doc")
 }
@@ -297,8 +313,8 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     for pt in inputs {
         if is_injected_type(&pt.ty) {
             // Not an argument: any pattern (`SignedIn(user)`), and no attributes to move to an args field.
-            for a in &pt.attrs {
-                errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes");
+            for a in pt.attrs.iter().filter(|a| !is_lint_attr(a)) {
+                errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes except lints");
             }
             params.push(Param::Injected((*pt.ty).clone()));
             continue;
@@ -343,7 +359,11 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         .iter()
         .map(|a| {
             let ty = &a.ty;
-            quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg::<#ty>();)
+            if is_other_signed_in(ty) {
+                quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg_named_signed_in::<#ty>();)
+            } else {
+                quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg::<#ty>();)
+            }
         })
         .chain(std::iter::once({
             let ty = &output;

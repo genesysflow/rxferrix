@@ -86,7 +86,7 @@ pub async fn remove(ctx: &MutationCtx, SignedIn(owner): SignedIn, id: Id<Note>) 
 }
 ```
 
-A `SignedIn` parameter is the signed-in user's `Id<User>`. It is not an argument: clients, `ctx.run_mutation::<add>(text)` and `TestApp` calls pass only `text`, and the generated TypeScript leaves it out. A signed-out caller gets `unauthenticated` before the function runs, before its arguments are even read. It is the same check as `let owner = ctx.auth.require_user()?;` at the top of the function, which still works, and which you need where signing in is optional (`ctx.auth.user_id()` returns an `Option`). The list selects that user's rows; deletion checks ownership explicitly. Knowing an ID never grants access by itself.
+A `SignedIn` parameter is the signed-in user's `Id<User>`. It is not an argument: clients, `ctx.run_mutation::<add>(text)` and `TestApp` calls pass only `text`, and the generated TypeScript leaves it out. A signed-out caller gets `unauthenticated` before the function runs, before its arguments are even read. It is the same check as `let owner = ctx.auth.require_user()?;` at the top of the function, which still works. Where signing in is optional, read `ctx.auth.user_id()`, an `Option`, instead. Write the type `SignedIn` or `rxferrix::auth::SignedIn`: the macros recognize it by those spellings. The list selects that user's rows; deletion checks ownership explicitly. Knowing an ID never grants access by itself.
 
 Scheduled jobs and crons run with no identity, so a function taking `SignedIn` fails there; pass the user as an argument instead (see [scheduler](/guide/scheduler)). A `#[workflow]` can't take one.
 

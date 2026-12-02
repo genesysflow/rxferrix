@@ -91,6 +91,17 @@ pub trait WireArg {}
 impl<T: DeserializeOwned + ts_rs::TS> WireArg for T {}
 pub const fn assert_wire_arg<T: WireArg>() {}
 
+/// [`WireArg`] for an argument whose type is called `SignedIn` but isn't written in a way the macros read as the
+/// signed-in user (`auth::SignedIn`): when it is rxferrix's own, this says how to write it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is taken as a client argument here, and it can't be one",
+    label = "write `SignedIn` or `rxferrix::auth::SignedIn`",
+    note = "the macros read a parameter as the signed-in user only when its type is written `SignedIn` or `rxferrix::auth::SignedIn`"
+)]
+pub trait WireArgNamedSignedIn {}
+impl<T: DeserializeOwned + ts_rs::TS> WireArgNamedSignedIn for T {}
+pub const fn assert_wire_arg_named_signed_in<T: WireArgNamedSignedIn>() {}
+
 /// Types a function may return: serialized to JSON and declared in TypeScript (see [`WireArg`]).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be returned by a rxferrix function: it must serialize to JSON and have a TS type",

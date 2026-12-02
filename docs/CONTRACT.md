@@ -81,7 +81,7 @@ Function declaration rules:
 - A parameter of type `SignedIn` (`rxferrix::auth::SignedIn`, in the prelude; recognized by how the type is written:
   `SignedIn` or `rxferrix::auth::SignedIn`, no generics; through a `macro_rules!` `$ty` too) is the signed-in user, filled from `ctx.auth.require_user()` before the args are decoded: a signed-out
   caller (anonymous, an admin session, a scheduled job or cron) gets the `UserError` `"unauthenticated"`. It may sit
-  anywhere after the context, takes any pattern (`SignedIn(user): SignedIn`) and no attributes, and is not an arg:
+  anywhere after the context, takes any pattern (`SignedIn(user): SignedIn`) and no attributes but lints (`allow`, `expect`, `warn`, `deny`), and is not an arg:
   it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
   error). Any other path (`models::SignedIn`, `crate::auth::SignedIn`) names an app type: an ordinary argument.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
@@ -2200,7 +2200,9 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
 - A `SignedIn` parameter (`pub async fn mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32)`) is left out of
   the args struct and its `From` impls; the handler resolves it first and passes it in signature order:
   `let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<QueryCtx>>::from_ctx(&ctx)?;` then
-  `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. An attribute on it is a compile error.
+  `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
+  An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
+  of `assert_wire_arg`, whose hint names the two spellings.
 - Compile errors (with spans) for: a non-async fn, a missing ctx param, a ctx type that doesn't match the macro kind
   (match on the last path segment: `QueryCtx` / `MutationCtx` / `ActionCtx`), `self` params, non-identifier
   patterns (except on a `SignedIn` parameter), generics, and a missing return type.

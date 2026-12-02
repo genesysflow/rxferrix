@@ -33,7 +33,7 @@ carry the *JSON* name (`created_by` → `"createdBy"`).
 ```rust
 use rxferrix::prelude::*;
 // prelude = Id, Doc, Field, Index, Order, QueryCtx, MutationCtx, ActionCtx, Result, Error, UserError, OrUserError,
-//           bail_user!, ensure_user!, Bytes,
+//           bail_user!, ensure_user!, Bytes, patch!, Patch,
 //           PaginationOpts, PaginationResult, SearchIndex, VectorIndex, VectorFilter, VectorSearchOpts, Aggregate, DocChange,
 //           table, object, query, mutation, action, internal_query, internal_mutation, internal_action, migration,
 //           workflow, WorkflowCtx, json!, RxFerrix
@@ -159,8 +159,16 @@ pub struct VectorIndexDef {
 }
 
 /// Typed handle for a field (JSON name). V is the Rust value type.
-pub struct Field<T, V> { /* name: &'static str, PhantomData<fn() -> (T, V)> */ }
-impl<T, V> Field<T, V> { pub const fn new(name: &'static str) -> Self; pub fn name(&self) -> &'static str; }
+pub struct Field<T, V> { /* name: &'static str, serializer: Option<FieldSerializer<V>>, PhantomData<fn() -> (T, V)> */ }
+pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
+impl<T, V> Field<T, V> {
+    pub const fn new(name: &'static str) -> Self;
+    pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self; // #[table] uses it for #[serde(with | serialize_with)] fields
+    pub const fn unstored(name: &'static str, attr: &'static str) -> Self;  // #[table] uses it for flatten / skip / skip_serializing fields
+    pub fn unstored_attr(&self) -> Option<&'static str>;
+    pub fn name(&self) -> &'static str;
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> where V: Serialize; // as the table stores it
+}
 // Copy + Clone regardless of T, V (implement manually).
 
 /// Typed handle for an index.
@@ -249,7 +257,7 @@ impl QueryDb {
 impl MutationDb {   // MutationDb: Deref<Target = QueryDb>, so reads work identically and see the mutation's own writes
     pub async fn insert<T: Table>(&self, value: T) -> Result<Id<T>>;
     pub async fn replace<T: Table>(&self, id: Id<T>, value: T) -> Result<()>;
-    pub async fn patch<T: Table>(&self, id: Id<T>, patch: serde_json::Value) -> Result<()>; // shallow merge of an object; null value = set to null
+    pub async fn patch<T: Table>(&self, id: Id<T>, patch: impl IntoPatch<T>) -> Result<()>; // shallow merge; null value = set to null
     pub async fn delete<T: Table>(&self, id: Id<T>) -> Result<()>;
 }
 // Every write is validated before anything is written: the complete new document (system fields included) must
@@ -260,6 +268,17 @@ impl MutationDb {   // MutationDb: Deref<Target = QueryDb>, so reads work identi
 // serde would ignore any other key, so the write would succeed without changing the field meant. Failure: "`<key>`
 // is not a field of table `<name>` (its fields: ...); nothing was written". Tables whose shape is open (a
 // `#[serde(flatten)]` map) accept any key; keys starting with `_` get the system-field error.
+//
+// IntoPatch<T> is implemented by serde_json::Value (an object), serde_json::Map, and Patch<T>, the typed patch:
+//   patch!(Todo { done, completed_at: None })   // = Patch::<Todo>::new().set(Todo::done, done).set(Todo::completed_at, None)
+//   impl<T> Patch<T> { pub fn new() -> Self; pub fn set<V: Serialize>(self, field: Field<T, V>, value: impl PatchValue<V>) -> Self; }
+//   PatchValue<V>: V itself, V for Option<V> (Some implied), &str for String and Option<String>. Narrower than Into
+//   so that an integer literal takes the field's type (`patch!(Counter { n: 0 })` on a u32 field).
+// Field names resolve to the table's field handles (`Todo::done`), so an unknown field, a value of another type, or
+// a patch of another table is a compile error. Each value is serialized as the struct serializes that field (a field
+// with #[serde(with = "m")] / serialize_with goes through it) under its JSON name. A field not stored under its own
+// key (#[serde(flatten)], skip, skip_serializing) can't be patched: the patch fails with
+// "the patch could not be serialized (field `<name>` has #[serde(flatten)], ...); nothing was written".
 impl<'a, T: Table> Query<'a, T> {
     pub fn with_index(self, index: Index<T>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self; // default: by_creation_time, full range
     pub fn order(self, order: Order) -> Self;                                   // default Asc
@@ -805,7 +824,7 @@ pub async fn generate_upload_url(ctx: &MutationCtx) -> Result<String> { ctx.stor
 
 #[mutation]
 pub async fn attach(ctx: &MutationCtx, doc: Id<Note>, file: Id<StoredFile>) -> Result<()> {
-    ctx.db.patch(doc, json!({ "file": file })).await
+    ctx.db.patch(doc, patch!(Note { file })).await
 }
 
 #[query]
@@ -2011,6 +2030,9 @@ impl Todo {
     pub const text: ::rxferrix::Field<Todo, String> = ::rxferrix::Field::new("text");
     pub const done: ::rxferrix::Field<Todo, bool> = ::rxferrix::Field::new("done");
     pub const created_by: ::rxferrix::Field<Todo, Option<String>> = ::rxferrix::Field::new("createdBy");
+    // A field with #[serde(with = "m")] (or serialize_with = "m::serialize") keeps its serializer, for patch!:
+    //   pub const f: Field<Todo, T> = Field::with_serializer("f", |value: &T| m::serialize(value, serde_json::value::Serializer));
+    // A field with #[serde(flatten)] (or skip, skip_serializing): pub const f: Field<Todo, T> = Field::unstored("f", "flatten");
     pub const _id: ::rxferrix::Field<Todo, ::rxferrix::Id<Todo>> = ::rxferrix::Field::new("_id");
     pub const _creation_time: ::rxferrix::Field<Todo, f64> = ::rxferrix::Field::new("_creationTime");
     pub const by_done: ::rxferrix::Index<Todo> = ::rxferrix::Index::new("by_done");

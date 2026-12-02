@@ -75,6 +75,7 @@ pub use cli::RxFerrix;
 pub use db::aggregate::{AggregateGroup, AggregateQuery, AggregateValue, Sum as AggregateSum};
 pub use db::dedup::IdempotencyKey;
 pub use db::pagination::{PaginationOpts, PaginationResult};
+pub use db::patch::{IntoPatch, Patch, PatchValue};
 pub use db::query::{IndexRange, MutationDb, Query, QueryDb, RawIndexRange, RawQuery};
 pub use db::search::{RawSearchQuery, SearchFilter, SearchQuery, VectorFilter, VectorSearchOpts};
 pub use error::{Error, MutationTimeout, OrUserError, QueryTimeout, Result, UserError};
@@ -138,9 +139,9 @@ pub mod prelude {
     pub use crate::migrations::DocChange;
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{
-        ActionCtx, Bytes, Doc, Error, Field, Id, Index, MutationCtx, OrUserError, Order, QueryCtx, Result, RxFerrix,
-        UserError, action, bail_user, ensure_user, internal_action, internal_mutation, internal_query, json, migration,
-        mutation, object, query, table, workflow,
+        ActionCtx, Bytes, Doc, Error, Field, Id, Index, MutationCtx, OrUserError, Order, Patch, QueryCtx, Result,
+        RxFerrix, UserError, action, bail_user, ensure_user, internal_action, internal_mutation, internal_query, json,
+        migration, mutation, object, patch, query, table, workflow,
     };
     pub use crate::{Aggregate, SearchIndex, VectorFilter, VectorIndex, VectorSearchOpts};
     pub use crate::{PaginationOpts, PaginationResult};

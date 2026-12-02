@@ -206,7 +206,7 @@ pub async fn mark_read(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
         .first()
         .await?;
     if newer.is_some() {
-        ctx.db.patch(member.id, json!({ "lastReadAt": ctx.now() })).await?;
+        ctx.db.patch(member.id, patch!(Member { last_read_at: ctx.now() })).await?;
     }
     Ok(())
 }

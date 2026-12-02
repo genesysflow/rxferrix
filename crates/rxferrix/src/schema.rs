@@ -244,19 +244,51 @@ pub struct IndexDef {
     pub fields: Vec<&'static str>,
 }
 
-/// Typed handle for a document field. `V` is the Rust value type, so range builders type-check their values.
+/// Typed handle for a document field. `V` is the Rust value type, so range builders and [`crate::Patch::set`]
+/// type-check their values.
 pub struct Field<T, V> {
     name: &'static str,
+    /// How the table serializes the field, when not with `V`'s `Serialize` (`#[serde(with = "...")]`).
+    serializer: Option<FieldSerializer<V>>,
+    /// `Some("flatten")` etc. when the field isn't stored under its own key (see [`Field::unstored`]).
+    unstored: Option<&'static str>,
     _p: PhantomData<fn() -> (T, V)>,
 }
 
+/// Serializes a field value the way its table does (see [`Field::with_serializer`]).
+pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
+
 impl<T, V> Field<T, V> {
     pub const fn new(name: &'static str) -> Self {
-        Field { name, _p: PhantomData }
+        Field { name, serializer: None, unstored: None, _p: PhantomData }
+    }
+    /// A field whose table serializes it with `serializer` rather than `V`'s `Serialize` impl
+    /// (`#[serde(with = "...")]` / `serialize_with`), so that a patch writes what an insert would.
+    pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self {
+        Field { name, serializer: Some(serializer), unstored: None, _p: PhantomData }
+    }
+    /// A field that isn't stored under its own key: `attr` is the serde attribute that says so (`"flatten"`,
+    /// `"skip"`, `"skip_serializing"`). A [`crate::Patch`] refuses it.
+    pub const fn unstored(name: &'static str, attr: &'static str) -> Self {
+        Field { name, serializer: None, unstored: Some(attr), _p: PhantomData }
+    }
+    /// The serde attribute that keeps the field from being stored under its own key, if any.
+    pub fn unstored_attr(&self) -> Option<&'static str> {
+        self.unstored
     }
     /// The JSON name of the field.
     pub fn name(&self) -> &'static str {
         self.name
+    }
+    /// `value` as the table stores it in this field.
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value>
+    where
+        V: serde::Serialize,
+    {
+        match self.serializer {
+            Some(serialize) => serialize(value),
+            None => serde_json::to_value(value),
+        }
     }
 }
 

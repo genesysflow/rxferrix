@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::db::catalog::{Catalog, IndexInfo, TableInfo};
 use crate::db::pagination::{PaginationOpts, PaginationResult};
+use crate::db::patch::IntoPatch;
 use crate::db::readset::{KeyRange, ReadSet};
 use crate::db::search::{SearchFilter, SearchQuery};
 use crate::db::{Snapshot, WriteTxn, check_table, storage};
@@ -263,14 +264,15 @@ impl MutationDb {
         self.txn.with_state(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
     }
 
-    /// Shallow-merge `patch` (a JSON object) into the document. A `null` value sets the field to null. Keys must be
-    /// fields of `T` by their JSON names (`"completedAt"` for `completed_at`): a key that isn't is an error, since the
-    /// merged document would still deserialize (serde ignores unknown keys) while the field meant stays unchanged.
-    /// The merged document must deserialize as `Doc<T>`; otherwise the patch is rejected and nothing is written.
-    pub async fn patch<T: Table>(&self, id: Id<T>, patch: Value) -> crate::Result<()> {
+    /// Shallow-merge `patch` into the document: a typed [`patch!`](crate::patch!) (`patch!(Todo { done: true })`),
+    /// or a JSON object keyed by the fields' JSON names (`json!({ "completedAt": null })`). A `null` value sets the
+    /// field to null. JSON keys must be fields of `T`: a key that isn't is an error, since the merged document would
+    /// still deserialize (serde ignores unknown keys) while the field meant stays unchanged. The merged document must
+    /// deserialize as `Doc<T>`; otherwise the patch is rejected and nothing is written.
+    pub async fn patch<T: Table>(&self, id: Id<T>, patch: impl IntoPatch<T>) -> crate::Result<()> {
         let table = self.table::<T>()?.clone();
         self.check_id(&table, id)?;
-        let Value::Object(patch) = patch else { bail!("patch must be a JSON object") };
+        let patch = patch.into_patch()?;
         check_patch_keys(&table, &patch)?;
         self.txn.with_state(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
     }

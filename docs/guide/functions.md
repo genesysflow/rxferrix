@@ -85,7 +85,7 @@ Validate arguments and permissions in the function. A typed ID identifies a tabl
 
 An index with fields `[owner, done]` supports an equality prefix on `owner`, then an equality or range on `done`. Constraints follow declared field order. A post-read `.filter(...)` does not replace an index: it still scans the selected range.
 
-For equalities only, pass the values to `.by`: the first field's value, or a tuple of the first fields' values, in field order. The compiler checks each value against its field's type.
+For equalities only, pass the values to `.by`: the first field's value, or a tuple of the first fields' values, in field order. The compiler checks each value against its field's type. An index over a field with `#[serde(with = "...")]` or `serialize_with` takes `with_index` instead: its bounds go through the field's codec.
 
 ```rust
 // #[index(by_owner_done = [owner, done])]

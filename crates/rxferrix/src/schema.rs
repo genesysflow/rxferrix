@@ -294,6 +294,18 @@ impl<T, V> Field<T, V> {
     }
 }
 
+impl<T, V: serde::Serialize> Field<T, V> {
+    /// `value` as stored in this field, for comparing against stored values (index ranges, search and vector
+    /// filters): through the field's `#[serde(with)]` when it has one, else `V`'s `Serialize`.
+    pub(crate) fn stored_value(&self, value: &V) -> Result<serde_json::Value, String> {
+        match self.serializer {
+            Some(serialize) => serialize(value),
+            None => serde_json::to_value(value),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 fn serialize_value<V: serde::Serialize>(value: &V) -> serde_json::Result<serde_json::Value> {
     serde_json::to_value(value)
 }

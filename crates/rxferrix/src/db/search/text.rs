@@ -81,7 +81,7 @@ impl<T> SearchFilter<T> {
 
     /// Keep only documents whose `field` (one of the index's filter fields) equals `value`.
     pub fn eq<V: Serialize>(mut self, field: Field<T, V>, value: V) -> Self {
-        self.eqs.push((field.name(), serde_json::to_value(value).map_err(|e| e.to_string())));
+        self.eqs.push((field.name(), field.stored_value(&value)));
         self
     }
 }

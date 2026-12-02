@@ -479,7 +479,7 @@ impl<T> IndexRange<T> {
     }
 
     fn push<V: Serialize>(mut self, f: Field<T, V>, kind: OpKind, v: V) -> Self {
-        let value = serde_json::to_value(v).map_err(|e| e.to_string());
+        let value = f.stored_value(&v);
         self.ops.push(Cow::Borrowed(f.name()), kind, value);
         self
     }
@@ -713,7 +713,23 @@ impl<'a, T: Table> Query<'a, T> {
     pub fn by<K>(mut self, index: Index<T, K>, values: impl IndexPrefix<K>) -> Self {
         self.index = index.name();
         let mut range = IndexRange::new();
-        for (field, value) in index.fields().iter().zip(values.into_values()) {
+        let mut values = values.into_values();
+        let fields = index.fields();
+        // Only a hand-built `Index::with_fields` can list fewer fields than its key type has: fail the query (the
+        // first value becomes the error) rather than drop the values with no field, a broader range than asked for.
+        if values.len() > fields.len() {
+            let error = format!(
+                "index handle `{}` lists {} field(s) for {} value(s)",
+                index.name(),
+                fields.len(),
+                values.len()
+            );
+            match fields.first() {
+                Some(_) => values[0] = Err(error),
+                None => range.ops.push(Cow::Owned(error), OpKind::Eq, Err(String::new())),
+            }
+        }
+        for (field, value) in fields.iter().zip(values) {
             range.ops.push(Cow::Borrowed(field), OpKind::Eq, value);
         }
         self.range = range;

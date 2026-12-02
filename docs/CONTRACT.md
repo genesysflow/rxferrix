@@ -182,12 +182,15 @@ impl<T, V> Field<T, V> {
 pub struct Index<T, K = ()> { /* name: &'static str, fields: &'static [&'static str], PhantomData<(T, K)> */ }
 impl<T> Index<T> { pub const fn new(name: &'static str) -> Self; }   // fields unknown: with_index only
 impl<T, K> Index<T, K> {
-    pub const fn with_fields(name: &'static str, fields: &'static [&'static str]) -> Self; // #[table]: K = tuple of field types
+    pub const fn with_fields(name: &'static str, fields: &'static [&'static str]) -> Self; // #[table]: K = tuple of field types,
+    // or K = () when a field has #[serde(with / serialize_with)] (Query::by would serialize its value with the type's
+    // own Serialize, not the codec: such an index takes with_index, whose bounds go through the field handle's codec)
     pub fn name(&self) -> &'static str;
     pub fn fields(&self) -> &'static [&'static str];   // JSON names of the declared fields
 }
 // IndexPrefix<K>: values for Query::by. For K = (A, B, ..) (up to 8 fields): A alone, and every tuple prefix
-// (A,), (A, B), ... Each element is serialized and becomes an eq on the field at its position.
+// (A,), (A, B), ... Each element is serialized and becomes an eq on the field at its position. More values than the
+// handle lists fields (a hand-built with_fields) fail the query.
 pub trait IndexPrefix<K> { fn into_values(self) -> Vec<Result<serde_json::Value, String>>; }
 /// Typed handles for search and vector indexes (same shape as Index<T>: new, name, Copy).
 pub struct SearchIndex<T> { /* … */ }

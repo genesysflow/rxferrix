@@ -57,6 +57,7 @@ pub mod items {
     }
 
     #[table(name = "patch_items")]
+    #[index(by_count = [count, title])]
     pub struct Item {
         pub title: String,
         pub done: bool,
@@ -171,6 +172,15 @@ pub mod items {
         }))
     }
 
+    /// An index over a field stored through a codec (`count` is a `u32` stored as a string): `with_index` serializes
+    /// the bound with the codec. (The handle has no key type, so `.by` doesn't compile on it.)
+    #[query]
+    pub async fn with_count(ctx: &QueryCtx, count: u32) -> Result<Vec<Id<Item>>> {
+        let index: Index<Item> = Item::by_count;
+        let items = ctx.db.query::<Item>().with_index(index, |q| q.eq(Item::count, count));
+        Ok(items.collect().await?.into_iter().map(|doc| doc.id).collect())
+    }
+
     #[query]
     pub async fn get(ctx: &QueryCtx, id: Id<Item>) -> Result<Option<Doc<Item>>> {
         ctx.db.get(id).await
@@ -219,6 +229,16 @@ async fn typed_patches_write_json_names_and_typed_values() {
     t.mutation::<items::rename>((id, Some("eggs".to_string()))).await.unwrap();
     t.mutation::<items::rename>((id, None)).await.unwrap();
     assert_eq!(raw().await["title"], Value::from("eggs"));
+}
+
+#[tokio::test]
+async fn an_index_bound_on_a_codec_field_uses_the_codec() {
+    let t = TestApp::new().await.unwrap();
+    let id = t.mutation::<items::add>("milk".to_string()).await.unwrap();
+    t.mutation::<items::reset>(id).await.unwrap();
+    t.mutation::<items::add>("eggs".to_string()).await.unwrap();
+    assert_eq!(t.query::<items::with_count>(7).await.unwrap(), vec![id]);
+    assert_eq!(t.query::<items::with_count>(0).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

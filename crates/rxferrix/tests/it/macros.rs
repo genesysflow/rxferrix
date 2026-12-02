@@ -38,6 +38,13 @@ mod notes {
         }
     }
 
+    /// A hand-built handle listing fewer fields than its key type: the extra value fails the query.
+    #[query]
+    pub async fn by_short_handle(ctx: &QueryCtx, board: String) -> Result<Vec<Doc<Note>>> {
+        let handle: Index<Note, (String, bool)> = Index::with_fields(Note::by_board.name(), &["board"]);
+        ctx.db.query::<Note>().by(handle, (board, true)).collect().await
+    }
+
     /// The same with `with_index`, to compare.
     #[query]
     pub async fn by_ranges(ctx: &QueryCtx, board: String, pinned: Option<bool>) -> Result<Vec<Doc<Note>>> {
@@ -194,4 +201,8 @@ async fn index_lookups_by_value() {
     let only_pinned = t.query::<notes::by_values>(("a".to_string(), Some(true))).await.unwrap();
     assert_eq!(only_pinned.iter().map(|d| d.id).collect::<Vec<_>>(), vec![pinned]);
     assert_eq!(t.query::<notes::by_values>(("a".to_string(), None)).await.unwrap().len(), 3);
+
+    let err = t.query::<notes::by_short_handle>("a".to_string()).await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("index handle `by_board` lists 1 field(s) for 2 value(s)"), "{message}");
 }

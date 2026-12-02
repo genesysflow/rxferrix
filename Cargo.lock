@@ -3534,6 +3534,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
+ "regex-syntax",
  "rxferrix-mock",
  "serde_json",
  "syn 2.0.119",

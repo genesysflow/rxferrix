@@ -38,7 +38,7 @@ pub mod forms {
         _ctx: &QueryCtx,
         #[validate(trim, non_empty, code = "empty")]
         #[validate(length(..=4), code = "too_long")]
-        #[validate(pattern = "[A-Z]+", code = "not_upper")]
+        #[validate(pattern = "(?x) [A-Z]+  # capitals only", code = "not_upper")]
         code: String,
     ) -> Result<String> {
         Ok(code)

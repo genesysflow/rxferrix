@@ -806,7 +806,7 @@ fn function_validated_arguments() {
                 #[serde(default)]
                 display_name: String,
                 #[validate(range(..=100))] limit: u32,
-                #[validate(pattern = "[a-z]+")] #[validate(non_empty)] tag: Option<String>,
+                #[validate(pattern = "(?x) [a-z]+  # lowercase")] #[validate(non_empty)] tag: Option<String>,
                 #[validate(non_empty)] #[serde(rename = "kind")] r#type: String,
                 #[serde(rename(serialize = "s", deserialize = "d"), default)] #[validate(non_empty)] other: String,
             ) -> Result<()> { BODY }
@@ -844,6 +844,7 @@ fn validate_errors() {
             err(quote!(#[validate(range(1.5..1.5))] x: f64)),
             err(quote!(#[validate(length(..0))] x: String)),
             err(quote!(#[validate(length(-1..=3))] x: String)),
+            err(quote!(#[validate(length(1..=32, non_empty))] x: String)),
             err(quote!(#[validate(trim, code = "a", code = "b")] x: String)),
             err(quote!(#[validate(trim)] SignedIn(user): SignedIn)),
         ]

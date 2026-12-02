@@ -1,6 +1,6 @@
 ---
 source: crates/rxferrix-macros/src/tests.rs
-expression: "func(FnKind::Mutation, false, quote!\n{\n    pub async fn\n    create(ctx: &MutationCtx,\n    #[validate(trim, length(1..=32), code = \"invalid_name\", message =\n    \"A name has 1 to 32 characters\")] #[serde(default)] display_name: String,\n    #[validate(range(..=100))] limit: u32, #[validate(pattern = \"[a-z]+\")]\n    #[validate(non_empty)] tag: Option<String>, #[validate(non_empty)]\n    #[serde(rename = \"kind\")] r#type: String,\n    #[serde(rename(serialize = \"s\", deserialize = \"d\"), default)]\n    #[validate(non_empty)] other: String,) -> Result<()> { BODY }\n})"
+expression: "func(FnKind::Mutation, false, quote!\n{\n    pub async fn\n    create(ctx: &MutationCtx,\n    #[validate(trim, length(1..=32), code = \"invalid_name\", message =\n    \"A name has 1 to 32 characters\")] #[serde(default)] display_name: String,\n    #[validate(range(..=100))] limit: u32,\n    #[validate(pattern = \"(?x) [a-z]+  # lowercase\")] #[validate(non_empty)]\n    tag: Option<String>, #[validate(non_empty)] #[serde(rename = \"kind\")]\n    r#type: String,\n    #[serde(rename(serialize = \"s\", deserialize = \"d\"), default)]\n    #[validate(non_empty)] other: String,) -> Result<()> { BODY }\n})"
 ---
 pub async fn create(
     ctx: &MutationCtx,
@@ -102,7 +102,7 @@ static __RXFERRIX_FN_create: ::rxferrix::__private::FunctionDef = ::rxferrix::__
         )?;
         {
             static __RXFERRIX_PATTERN: ::rxferrix::__private::validate::Pattern = ::rxferrix::__private::validate::Pattern::new(
-                "[a-z]+",
+                "(?x)[a-z]+",
             );
             ::rxferrix::__private::validate::pattern(
                 &__rxferrix_decoded.tag,

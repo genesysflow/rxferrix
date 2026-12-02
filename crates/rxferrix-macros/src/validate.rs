@@ -71,18 +71,25 @@ fn parse_one(attr: &syn::Attribute, errors: &mut Errors) -> Option<Validation> {
                 let syn::Expr::Range(range) = expr else {
                     return Err(syn::Error::new_spanned(expr, format_args!("`{name}` takes a range: {example}")));
                 };
+                if !content.is_empty() {
+                    return Err(content.error(format_args!("`{name}` takes one range: {example}")));
+                }
                 check_range(&range, &name)?;
                 v.checks.push((if name == "length" { Check::Length(range) } else { Check::Range(range) }, span));
             }
             "pattern" => {
                 let lit: syn::LitStr = meta.value()?.parse()?;
-                // On its own first (an unbalanced `)` would pair with the anchoring group), then as the runtime
-                // compiles it, with the same size limits.
-                let anchored = format!(r"\A(?:{})\z", lit.value());
-                if let Err(e) = regex::Regex::new(&lit.value()).and_then(|_| regex::Regex::new(&anchored)) {
-                    return Err(syn::Error::new(lit.span(), format_args!("not a valid regular expression: {e}")));
-                }
-                v.checks.push((Check::Pattern(lit), span));
+                let invalid = |e: &dyn std::fmt::Display| {
+                    syn::Error::new(lit.span(), format_args!("not a valid regular expression: {e}"))
+                };
+                // Parsed on its own (an unbalanced `)` would otherwise pair with the anchoring group) and printed
+                // back without comments and free-spacing whitespace (a trailing `# comment` would swallow the anchor),
+                // then compiled as the runtime compiles it, with the same size limits.
+                let ast = regex_syntax::ast::parse::Parser::new().parse(&lit.value()).map_err(|e| invalid(&e))?;
+                let mut source = String::new();
+                regex_syntax::ast::print::Printer::new().print(&ast, &mut source).map_err(|e| invalid(&e))?;
+                regex::Regex::new(&format!(r"\A(?:{source})\z")).map_err(|e| invalid(&e))?;
+                v.checks.push((Check::Pattern(syn::LitStr::new(&source, lit.span())), span));
             }
             "code" | "message" => {
                 let lit: syn::LitStr = meta.value()?.parse()?;

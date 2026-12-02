@@ -101,7 +101,8 @@ Function declaration rules:
   (`"displayName must have 1 to 32 characters"`) and data `{ "argument": "displayName" }` (the client's name for it).
   `code = ".."` and `message = ".."` replace the code and message for the rules of that attribute:
   `#[validate(trim, length(1..=40), code = "invalid_name", message = "A name has 1 to 40 characters")] name: String`.
-  A rule on a type it doesn't apply to, an unknown rule, an empty range (`length(5..=1)`) and a bad pattern are
+  A rule on a type it doesn't apply to, an unknown rule, a range written with literals that is empty (`length(5..=1)`,
+  `length(..0)`; bounds given by consts or other expressions are only evaluated at run time) and a bad pattern are
   compile errors. Job, cron and workflow args stored before a rule was added are checked when they run.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.

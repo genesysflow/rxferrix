@@ -232,8 +232,8 @@ impl<T: Text> Text for Option<T> {
     }
 }
 
-/// A `pattern`'s regular expression, compiled on first use (the macro has checked its syntax). It must match the
-/// whole value.
+/// A `pattern`'s regular expression, compiled on first use: the macro has compiled it already, and passes it printed
+/// back without comments, so anchoring it here can't change its meaning. It must match the whole value.
 pub struct Pattern {
     source: &'static str,
     regex: OnceLock<regex::Regex>,

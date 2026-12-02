@@ -3533,7 +3533,7 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "quote",
- "regex-syntax",
+ "regex",
  "rxferrix-mock",
  "serde_json",
  "syn 2.0.119",

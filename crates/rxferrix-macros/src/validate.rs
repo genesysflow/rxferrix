@@ -76,8 +76,10 @@ fn parse_one(attr: &syn::Attribute, errors: &mut Errors) -> Option<Validation> {
             }
             "pattern" => {
                 let lit: syn::LitStr = meta.value()?.parse()?;
+                // On its own first (an unbalanced `)` would pair with the anchoring group), then as the runtime
+                // compiles it, with the same size limits.
                 let anchored = format!(r"\A(?:{})\z", lit.value());
-                if let Err(e) = regex_syntax::Parser::new().parse(&anchored) {
+                if let Err(e) = regex::Regex::new(&lit.value()).and_then(|_| regex::Regex::new(&anchored)) {
                     return Err(syn::Error::new(lit.span(), format_args!("not a valid regular expression: {e}")));
                 }
                 v.checks.push((Check::Pattern(lit), span));
@@ -104,19 +106,54 @@ fn parse_one(attr: &syn::Attribute, errors: &mut Errors) -> Option<Validation> {
     Some(v)
 }
 
-/// A range with at least one bound, and not empty when both bounds are integer literals.
-fn check_range(range: &syn::ExprRange, name: &str) -> syn::Result<()> {
-    let int = |e: &Option<Box<syn::Expr>>| match e.as_deref() {
-        Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. })) => i.base10_parse::<u128>().ok(),
+/// A number literal, possibly negative (`3`, `-5`, `1.5`).
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+fn num(expr: &syn::Expr) -> Option<Num> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) => i.base10_parse().ok().map(Num::Int),
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Float(f), .. }) => f.base10_parse().ok().map(Num::Float),
+        syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => match num(expr)? {
+            Num::Int(i) => Some(Num::Int(-i)),
+            Num::Float(f) => Some(Num::Float(-f)),
+        },
+        syn::Expr::Paren(p) => num(&p.expr),
+        syn::Expr::Group(g) => num(&g.expr),
         _ => None,
-    };
+    }
+}
+
+/// A range with at least one bound, and not empty when its bounds are literals: `5..=1`, `3..3`, `-1..=-5`, and for
+/// `length` (a count, from 0) `..0`.
+fn check_range(range: &syn::ExprRange, name: &str) -> syn::Result<()> {
     if range.start.is_none() && range.end.is_none() {
         return Err(syn::Error::new_spanned(range, format_args!("`{name}(..)` checks nothing: give a bound")));
     }
     let closed = matches!(range.limits, syn::RangeLimits::Closed(_));
-    if let (Some(lo), Some(hi)) = (int(&range.start), int(&range.end))
-        && (lo > hi || (lo == hi && !closed))
-    {
+    let lo = match range.start.as_deref() {
+        Some(e) => num(e),
+        None if name == "length" => Some(Num::Int(0)),
+        None => None,
+    };
+    let hi = range.end.as_deref().and_then(num);
+    let empty = match (lo, hi) {
+        (Some(Num::Int(lo)), Some(Num::Int(hi))) => lo > hi || (lo == hi && !closed),
+        (Some(lo), Some(hi)) => {
+            let as_f64 = |n| match n {
+                Num::Int(i) => i as f64,
+                Num::Float(f) => f,
+            };
+            let (lo, hi) = (as_f64(lo), as_f64(hi));
+            lo > hi || (lo == hi && !closed)
+        }
+        _ => false,
+    };
+    let negative_length = name == "length" && [lo, hi].iter().any(|n| matches!(n, Some(Num::Int(i)) if *i < 0));
+    if empty || negative_length {
         return Err(syn::Error::new_spanned(range, format_args!("`{name}` is given an empty range")));
     }
     Ok(())

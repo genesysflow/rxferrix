@@ -161,6 +161,41 @@ enum Param {
     Injected(syn::Type),
 }
 
+/// The name given by `#[serde(rename = "..")]` or `#[serde(rename(deserialize = ".."))]`, if any.
+fn serde_rename(attrs: &[syn::Attribute]) -> Option<String> {
+    fn skip_value(meta: &syn::meta::ParseNestedMeta) -> syn::Result<()> {
+        if meta.input.peek(syn::Token![=]) {
+            meta.value()?.parse::<syn::Expr>()?;
+        } else if meta.input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            content.parse::<TokenStream>()?;
+        }
+        Ok(())
+    }
+    let mut name = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("rename") {
+                return skip_value(&meta);
+            }
+            if meta.input.peek(syn::Token![=]) {
+                name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                return Ok(());
+            }
+            meta.parse_nested_meta(|inner| {
+                if inner.path.is_ident("deserialize") {
+                    name = Some(inner.value()?.parse::<syn::LitStr>()?.value());
+                    Ok(())
+                } else {
+                    skip_value(&inner)
+                }
+            })
+        });
+    }
+    name
+}
+
 /// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
 fn is_moved_param_attr(a: &syn::Attribute) -> bool {
     a.path().is_ident("serde") || a.path().is_ident("ts") || a.path().is_ident("doc")
@@ -344,6 +379,8 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             );
         }
         let validations = validate::parse(&pt.attrs, &mut errors);
+        // The name a client sends, for validation errors: a `#[serde(rename)]` of the parameter wins.
+        let json = serde_rename(&field_attrs).unwrap_or(json);
         params.push(Param::Arg(ident.clone()));
         args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs, validations, json });
     }

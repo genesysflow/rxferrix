@@ -807,6 +807,8 @@ fn function_validated_arguments() {
                 display_name: String,
                 #[validate(range(..=100))] limit: u32,
                 #[validate(pattern = "[a-z]+")] #[validate(non_empty)] tag: Option<String>,
+                #[validate(non_empty)] #[serde(rename = "kind")] r#type: String,
+                #[serde(rename(serialize = "s", deserialize = "d"), default)] #[validate(non_empty)] other: String,
             ) -> Result<()> { BODY }
         }
     ));
@@ -836,6 +838,12 @@ fn validate_errors() {
             err(quote!(#[validate(length(5..=1))] x: String)),
             err(quote!(#[validate(range(3..3))] x: u32)),
             err(quote!(#[validate(pattern = "[a-z")] x: String)),
+            err(quote!(#[validate(pattern = "a)|(b")] x: String)),
+            err(quote!(#[validate(pattern = "a{1000}{1000}")] x: String)),
+            err(quote!(#[validate(range(-1..=-5))] x: i32)),
+            err(quote!(#[validate(range(1.5..1.5))] x: f64)),
+            err(quote!(#[validate(length(..0))] x: String)),
+            err(quote!(#[validate(length(-1..=3))] x: String)),
             err(quote!(#[validate(trim, code = "a", code = "b")] x: String)),
             err(quote!(#[validate(trim)] SignedIn(user): SignedIn)),
         ]

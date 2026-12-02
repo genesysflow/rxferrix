@@ -52,6 +52,17 @@ pub mod forms {
         Ok((first, second))
     }
 
+    /// A renamed argument: errors name it as the client sends it.
+    #[query]
+    pub async fn titled(
+        _ctx: &QueryCtx,
+        #[serde(rename = "title")]
+        #[validate(non_empty)]
+        heading: String,
+    ) -> Result<String> {
+        Ok(heading)
+    }
+
     #[internal_mutation]
     pub async fn record(ctx: &MutationCtx, #[validate(range(..10))] n: u32) -> Result<()> {
         let _ = (ctx, n);
@@ -117,6 +128,13 @@ async fn default_codes_and_messages() {
         assert_eq!(err.message, message);
         assert_eq!(err.data, json!({ "argument": argument }));
     }
+}
+
+#[tokio::test]
+async fn a_renamed_argument_is_named_as_sent() {
+    let t = TestApp::new().await.unwrap();
+    let err = user_error(t.query::<titled>(String::new()).await);
+    assert_eq!((err.message.as_str(), &err.data), ("title can't be empty", &json!({ "argument": "title" })));
 }
 
 #[tokio::test]

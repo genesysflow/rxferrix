@@ -116,11 +116,18 @@ impl TodoItem {
     pub const _creation_time: ::rxferrix::Field<TodoItem, ::core::primitive::f64> = ::rxferrix::Field::new(
         "_creationTime",
     );
-    pub const by_owner: ::rxferrix::Index<TodoItem> = ::rxferrix::Index::new("by_owner");
-    pub const by_owner_and_due: ::rxferrix::Index<TodoItem> = ::rxferrix::Index::new(
-        "by_owner_and_due",
+    pub const by_owner: ::rxferrix::Index<TodoItem, (String,)> = ::rxferrix::Index::with_fields(
+        "by_owner",
+        &["owner"],
     );
-    pub const by_label: ::rxferrix::Index<TodoItem> = ::rxferrix::Index::new("by_label");
+    pub const by_owner_and_due: ::rxferrix::Index<TodoItem, (String, Option<f64>)> = ::rxferrix::Index::with_fields(
+        "by_owner_and_due",
+        &["owner", "dueAt"],
+    );
+    pub const by_label: ::rxferrix::Index<TodoItem, (String,)> = ::rxferrix::Index::with_fields(
+        "by_label",
+        &["type"],
+    );
     pub const by_creation_time: ::rxferrix::Index<TodoItem> = ::rxferrix::Index::new(
         "by_creation_time",
     );

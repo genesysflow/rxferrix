@@ -94,8 +94,8 @@ pub use rxferrix_macros::{
 };
 pub use scheduler::{CronSpec, ScheduledJob, Scheduler, SchedulerOptions};
 pub use schema::{
-    Aggregate, AggregateDef, Doc, Field, HnswParams, Index, IndexDef, Order, SearchIndex, SearchIndexDef, Table,
-    TableDef, Tokenizer, TokenizerKind, VectorIndex, VectorIndexDef, VectorIndexKind,
+    Aggregate, AggregateDef, Doc, Field, HnswParams, Index, IndexDef, IndexPrefix, Order, SearchIndex, SearchIndexDef,
+    Table, TableDef, Tokenizer, TokenizerKind, VectorIndex, VectorIndexDef, VectorIndexKind,
 };
 pub use serde_json::json;
 pub use server::{router, serve, serve_with_shutdown};

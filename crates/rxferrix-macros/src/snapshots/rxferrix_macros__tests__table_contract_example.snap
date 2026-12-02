@@ -85,7 +85,10 @@ impl Todo {
     pub const _creation_time: ::rxferrix::Field<Todo, ::core::primitive::f64> = ::rxferrix::Field::new(
         "_creationTime",
     );
-    pub const by_done: ::rxferrix::Index<Todo> = ::rxferrix::Index::new("by_done");
+    pub const by_done: ::rxferrix::Index<Todo, (bool, Option<String>)> = ::rxferrix::Index::with_fields(
+        "by_done",
+        &["done", "createdBy"],
+    );
     pub const by_creation_time: ::rxferrix::Index<Todo> = ::rxferrix::Index::new(
         "by_creation_time",
     );

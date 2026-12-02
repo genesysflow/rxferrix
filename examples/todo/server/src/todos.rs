@@ -22,7 +22,7 @@ pub struct Todo {
 #[query]
 pub async fn list(ctx: &QueryCtx, done: Option<bool>) -> Result<Vec<Doc<Todo>>> {
     let query = match done {
-        Some(done) => ctx.db.query::<Todo>().with_index(Todo::by_done, |q| q.eq(Todo::done, done)),
+        Some(done) => ctx.db.query::<Todo>().by(Todo::by_done, done),
         None => ctx.db.query::<Todo>(),
     };
     query.order(Order::Desc).take(500).await
@@ -48,7 +48,7 @@ pub async fn search(ctx: &QueryCtx, text: String, done: Option<bool>) -> Result<
 /// How many todos are still open.
 #[query]
 pub async fn remaining(ctx: &QueryCtx) -> Result<u32> {
-    let open = ctx.db.query::<Todo>().with_index(Todo::by_done, |q| q.eq(Todo::done, false)).collect().await?;
+    let open = ctx.db.query::<Todo>().by(Todo::by_done, false).collect().await?;
     Ok(open.len() as u32)
 }
 
@@ -124,7 +124,7 @@ pub async fn image_url(ctx: &QueryCtx, image: Id<StoredFile>) -> Result<Option<S
 /// Deletes every completed todo; returns how many were removed.
 #[mutation]
 pub async fn clear_completed(ctx: &MutationCtx) -> Result<u32> {
-    let done = ctx.db.query::<Todo>().with_index(Todo::by_done, |q| q.eq(Todo::done, true)).collect().await?;
+    let done = ctx.db.query::<Todo>().by(Todo::by_done, true).collect().await?;
     for todo in &done {
         delete_image(ctx, &todo.value).await?;
         ctx.db.delete(todo.id).await?;
@@ -137,7 +137,7 @@ pub async fn clear_completed(ctx: &MutationCtx) -> Result<u32> {
 #[internal_mutation]
 pub async fn purge_completed(ctx: &MutationCtx) -> Result<u32> {
     let cutoff = ctx.now() - 24.0 * 3600.0 * 1000.0;
-    let done = ctx.db.query::<Todo>().with_index(Todo::by_done, |q| q.eq(Todo::done, true)).collect().await?;
+    let done = ctx.db.query::<Todo>().by(Todo::by_done, true).collect().await?;
     let mut purged = 0;
     for todo in done.iter().filter(|t| t.completed_at.is_some_and(|at| at < cutoff)) {
         ctx.db.delete(todo.id).await?;

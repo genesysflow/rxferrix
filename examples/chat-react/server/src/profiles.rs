@@ -33,13 +33,7 @@ pub async fn ensure(ctx: &MutationCtx, SignedIn(user): SignedIn) -> Result<Id<Pr
     let color = COLORS[user.as_str().bytes().map(usize::from).sum::<usize>() % COLORS.len()].to_string();
     let id = ctx.db.insert(Profile { user, name, color }).await?;
 
-    let general = match ctx
-        .db
-        .query::<Channel>()
-        .with_index(Channel::by_name, |q| q.eq(Channel::name, "general".to_string()))
-        .first()
-        .await?
-    {
+    let general = match ctx.db.query::<Channel>().by(Channel::by_name, "general".to_string()).first().await? {
         Some(channel) => channel.id,
         None => {
             let channel = Channel {
@@ -69,7 +63,7 @@ pub async fn rename(ctx: &MutationCtx, SignedIn(user): SignedIn, name: String) -
 }
 
 pub async fn profile_of(db: &QueryDb, user: Id<User>) -> Result<Option<Doc<Profile>>> {
-    db.query::<Profile>().with_index(Profile::by_user, |q| q.eq(Profile::user, user)).first().await
+    db.query::<Profile>().by(Profile::by_user, user).first().await
 }
 
 /// Looks up (and caches) display names and colors while building a list. Shared by reference (the lock is never

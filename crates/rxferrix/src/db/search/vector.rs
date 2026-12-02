@@ -123,16 +123,13 @@ impl<T> Clone for VectorFilter<T> {
 impl<T> VectorFilter<T> {
     /// `field == value`.
     pub fn eq<V: Serialize>(field: Field<T, V>, value: V) -> Self {
-        let value = serde_json::to_value(value).map_err(|e| e.to_string());
+        let value = field.stored_value(&value);
         VectorFilter { branches: vec![vec![(field.name(), value)]], _p: PhantomData }
     }
 
     /// `field` equals any of `values` (no values: matches nothing).
     pub fn any_of<V: Serialize>(field: Field<T, V>, values: impl IntoIterator<Item = V>) -> Self {
-        let branches = values
-            .into_iter()
-            .map(|v| vec![(field.name(), serde_json::to_value(v).map_err(|e| e.to_string()))])
-            .collect();
+        let branches = values.into_iter().map(|v| vec![(field.name(), field.stored_value(&v))]).collect();
         VectorFilter { branches, _p: PhantomData }
     }
 

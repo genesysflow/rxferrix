@@ -289,9 +289,17 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     ),
                 );
             }
+            // `serde` anywhere in a `cfg_attr`, nested ones included (`cfg_attr(a, cfg_attr(b, serde(..)))`).
+            fn names_serde(tokens: proc_macro2::TokenStream) -> bool {
+                tokens.into_iter().any(|t| match t {
+                    proc_macro2::TokenTree::Ident(i) => i == "serde",
+                    proc_macro2::TokenTree::Group(g) => names_serde(g.stream()),
+                    _ => false,
+                })
+            }
             let serde_in_cfg_attr = f.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")).any(|a| {
                 let Ok(list) = a.meta.require_list() else { return false };
-                list.tokens.clone().into_iter().any(|t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "serde"))
+                names_serde(list.tokens.clone())
             });
             fields.push(FieldInfo { ident, ty: &f.ty, json_name, serialize_with, serde_in_cfg_attr, unstored });
         }
@@ -326,6 +334,8 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
             errors.error_at(spec.bracket_span, "an index needs at least one field");
         }
         let mut json_fields = Vec::new();
+        let mut field_types: Vec<syn::Type> = Vec::new();
+        let mut custom_serialized = false;
         let mut seen_fields = HashSet::new();
         for field in &spec.fields {
             let fname = field.unraw().to_string();
@@ -336,6 +346,8 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     }
                     unstored_field_error(&mut errors, field, info, &format!("index `{name}`"));
                     json_fields.push(info.json_name.clone());
+                    field_types.push(info.ty.clone());
+                    custom_serialized |= info.serialize_with.is_some() || info.serde_in_cfg_attr;
                 }
                 None if fname == "_id" || fname == "_creation_time" => errors.error(
                     field,
@@ -344,7 +356,12 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                 None => errors.error(field, format_args!("unknown field `{fname}` in index `{name}`; struct `{}` has no such field", strukt.ident)),
             }
         }
-        index_defs.push((spec, name, json_fields));
+        // `Query::by` serializes values with their types' own `Serialize`: an index over a field stored through
+        // `#[serde(with)]`, or with serde attributes in a `cfg_attr` (which may hold one), gets no key type, so `by`
+        // doesn't compile on it (`with_index` uses the field's serializer).
+        // `IndexPrefix` covers keys of up to 8 fields: a longer index gets no key type either.
+        let key_types = (!custom_serialized && field_types.len() <= 8).then_some(field_types);
+        index_defs.push((spec, name, json_fields, key_types));
     }
 
     // --- search and vector indexes: one namespace with the indexes above (they all become associated consts).
@@ -510,7 +527,7 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
     };
     let cfgs: Vec<_> = strukt.attrs.iter().filter(|a| is_cfg(a)).cloned().collect();
 
-    let index_def_exprs = index_defs.iter().map(|(_, name, json_fields)| {
+    let index_def_exprs = index_defs.iter().map(|(_, name, json_fields, _)| {
         quote! { ::rxferrix::IndexDef { name: #name, fields: ::std::vec![#(#json_fields),*] } }
     });
     let field_consts = fields.iter().map(|f| {
@@ -545,10 +562,17 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
             },
         }
     });
-    let index_consts = index_defs.iter().map(|(spec, name, _)| {
+    // The index's field types as a tuple, for `Query::by`.
+    let index_consts = index_defs.iter().map(|(spec, name, json_fields, key_types)| {
         let iident = &spec.name;
-        quote_spanned! {iident.span()=>
-            pub const #iident: ::rxferrix::Index<#ident> = ::rxferrix::Index::new(#name);
+        match key_types {
+            Some(field_types) => quote_spanned! {iident.span()=>
+                pub const #iident: ::rxferrix::Index<#ident, (#(#field_types,)*)> =
+                    ::rxferrix::Index::with_fields(#name, &[#(#json_fields),*]);
+            },
+            None => quote_spanned! {iident.span()=>
+                pub const #iident: ::rxferrix::Index<#ident> = ::rxferrix::Index::with_fields(#name, &[#(#json_fields),*]);
+            },
         }
     });
     let search_def_exprs =

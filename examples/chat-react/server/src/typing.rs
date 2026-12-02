@@ -25,12 +25,7 @@ pub struct TypingUser {
 #[query]
 pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<Vec<TypingUser>> {
     require_readable(&ctx.db, channel, user).await?;
-    let rows = ctx
-        .db
-        .query::<Typing>()
-        .with_index(Typing::by_channel_user, |q| q.eq(Typing::channel, channel))
-        .take(50)
-        .await?;
+    let rows = ctx.db.query::<Typing>().by(Typing::by_channel_user, channel).take(50).await?;
     let names = Names::default();
     let mut out = Vec::new();
     for row in rows.into_iter().filter(|r| r.user != user) {
@@ -45,12 +40,7 @@ pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>
 pub async fn start(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
     let expires_at = ctx.now() + TYPING_TTL.as_millis() as f64;
-    let existing = ctx
-        .db
-        .query::<Typing>()
-        .with_index(Typing::by_channel_user, |q| q.eq(Typing::channel, channel).eq(Typing::user, user))
-        .first()
-        .await?;
+    let existing = ctx.db.query::<Typing>().by(Typing::by_channel_user, (channel, user)).first().await?;
     match existing {
         // Its expiry job is still pending: it sees the later `expires_at` and reschedules itself.
         Some(row) => ctx.db.patch(row.id, patch!(Typing { expires_at })).await,

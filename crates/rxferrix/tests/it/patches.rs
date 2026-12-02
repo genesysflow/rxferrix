@@ -57,6 +57,7 @@ pub mod items {
     }
 
     #[table(name = "patch_items")]
+    #[index(by_count = [count, title])]
     pub struct Item {
         pub title: String,
         pub done: bool,
@@ -81,6 +82,8 @@ pub mod items {
 
     /// Extra keys live in a flattened map: the shape is open, so a patch's keys aren't checked against the fields.
     #[table(name = "patch_open_items")]
+    #[index(by_outside = [outside])]
+    #[index(by_nested = [nested])]
     pub struct OpenItem {
         pub title: String,
         #[serde(flatten)]
@@ -89,12 +92,21 @@ pub mod items {
         #[cfg_attr(all(), serde(with = "celsius"))]
         #[ts(type = "string")]
         pub outside: Celsius,
+        #[cfg_attr(all(), cfg_attr(all(), serde(with = "celsius")))]
+        #[ts(type = "string")]
+        pub nested: Celsius,
     }
 
     #[mutation]
     pub async fn add_open(ctx: &MutationCtx) -> Result<Id<OpenItem>> {
-        ctx.db.insert(OpenItem { title: "x".into(), extra: Default::default(), outside: Celsius(1) }).await
+        ctx.db
+            .insert(OpenItem { title: "x".into(), extra: Default::default(), outside: Celsius(1), nested: Celsius(2) })
+            .await
     }
+
+    /// An index over a field whose serde attributes sit in a `cfg_attr` keeps no key type either.
+    const _: Index<OpenItem> = OpenItem::by_outside;
+    const _: Index<OpenItem> = OpenItem::by_nested;
 
     /// A field whose serde attribute sits in a `cfg_attr`: the macro can't tell how it is stored.
     #[mutation]
@@ -171,6 +183,15 @@ pub mod items {
         }))
     }
 
+    /// An index over a field stored through a codec (`count` is a `u32` stored as a string): `with_index` serializes
+    /// the bound with the codec. (The handle has no key type, so `.by` doesn't compile on it.)
+    #[query]
+    pub async fn with_count(ctx: &QueryCtx, count: u32) -> Result<Vec<Id<Item>>> {
+        let index: Index<Item> = Item::by_count;
+        let items = ctx.db.query::<Item>().with_index(index, |q| q.eq(Item::count, count));
+        Ok(items.collect().await?.into_iter().map(|doc| doc.id).collect())
+    }
+
     #[query]
     pub async fn get(ctx: &QueryCtx, id: Id<Item>) -> Result<Option<Doc<Item>>> {
         ctx.db.get(id).await
@@ -219,6 +240,16 @@ async fn typed_patches_write_json_names_and_typed_values() {
     t.mutation::<items::rename>((id, Some("eggs".to_string()))).await.unwrap();
     t.mutation::<items::rename>((id, None)).await.unwrap();
     assert_eq!(raw().await["title"], Value::from("eggs"));
+}
+
+#[tokio::test]
+async fn an_index_bound_on_a_codec_field_uses_the_codec() {
+    let t = TestApp::new().await.unwrap();
+    let id = t.mutation::<items::add>("milk".to_string()).await.unwrap();
+    t.mutation::<items::reset>(id).await.unwrap();
+    t.mutation::<items::add>("eggs".to_string()).await.unwrap();
+    assert_eq!(t.query::<items::with_count>(7).await.unwrap(), vec![id]);
+    assert_eq!(t.query::<items::with_count>(0).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

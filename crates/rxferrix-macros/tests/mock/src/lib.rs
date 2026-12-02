@@ -322,24 +322,29 @@ impl<T, V> Clone for Field<T, V> {
 }
 impl<T, V> Copy for Field<T, V> {}
 
-pub struct Index<T> {
+pub struct Index<T, K = ()> {
     name: &'static str,
-    _t: PhantomData<fn() -> T>,
+    _t: PhantomData<fn() -> (T, K)>,
 }
 impl<T> Index<T> {
     pub const fn new(name: &'static str) -> Self {
+        Self { name, _t: PhantomData }
+    }
+}
+impl<T, K> Index<T, K> {
+    pub const fn with_fields(name: &'static str, _: &'static [&'static str]) -> Self {
         Self { name, _t: PhantomData }
     }
     pub fn name(&self) -> &'static str {
         self.name
     }
 }
-impl<T> Clone for Index<T> {
+impl<T, K> Clone for Index<T, K> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> Copy for Index<T> {}
+impl<T, K> Copy for Index<T, K> {}
 
 pub enum Order {
     Asc,

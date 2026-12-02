@@ -294,6 +294,18 @@ impl<T, V> Field<T, V> {
     }
 }
 
+impl<T, V: serde::Serialize> Field<T, V> {
+    /// `value` as stored in this field, for comparing against stored values (index ranges, search and vector
+    /// filters): through the field's `#[serde(with)]` when it has one, else `V`'s `Serialize`.
+    pub(crate) fn stored_value(&self, value: &V) -> Result<serde_json::Value, String> {
+        match self.serializer {
+            Some(serialize) => serialize(value),
+            None => serde_json::to_value(value),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 fn serialize_value<V: serde::Serialize>(value: &V) -> serde_json::Result<serde_json::Value> {
     serde_json::to_value(value)
 }
@@ -310,32 +322,116 @@ impl<T, V> std::fmt::Debug for Field<T, V> {
     }
 }
 
-/// Typed handle for an index of table `T`.
-pub struct Index<T> {
+/// Typed handle for an index of table `T`. `#[table]` sets `K` to the tuple of the index's field types
+/// (`Index<Member, (Id<Channel>, Id<User>)>` for `#[index(by_channel_user = [channel, user])]`), which
+/// [`crate::Query::by`] checks its values against. An `Index<T>` made with [`Index::new`] has no known fields.
+pub struct Index<T, K = ()> {
     name: &'static str,
-    _p: PhantomData<fn() -> T>,
+    fields: &'static [&'static str],
+    _p: PhantomData<fn() -> (T, K)>,
 }
 
 impl<T> Index<T> {
+    /// An index by name, with unknown fields: usable with `with_index`, not with `by`.
     pub const fn new(name: &'static str) -> Self {
-        Index { name, _p: PhantomData }
+        Index { name, fields: &[], _p: PhantomData }
+    }
+}
+
+impl<T, K> Index<T, K> {
+    /// An index whose declared fields have these JSON names, and whose values have the types in the tuple `K`.
+    pub const fn with_fields(name: &'static str, fields: &'static [&'static str]) -> Self {
+        Index { name, fields, _p: PhantomData }
     }
     pub fn name(&self) -> &'static str {
         self.name
     }
+    /// The JSON names of the declared fields (empty for [`Index::new`]).
+    pub fn fields(&self) -> &'static [&'static str] {
+        self.fields
+    }
 }
 
-impl<T> Clone for Index<T> {
+impl<T, K> Clone for Index<T, K> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> Copy for Index<T> {}
-impl<T> std::fmt::Debug for Index<T> {
+impl<T, K> Copy for Index<T, K> {}
+impl<T, K> std::fmt::Debug for Index<T, K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Index({})", self.name)
     }
 }
+
+/// Values for the first fields of an index whose field types are the tuple `K`, for [`crate::Query::by`]: a tuple
+/// of the first one or more fields' values (`(channel, user)`, `(channel,)`), or the first field's value alone
+/// (`channel`). Each value must have its field's type. Sealed: only these implementations, so `by` always gets typed,
+/// nonempty values.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't values for the first fields of this index (field types: `{K}`)",
+    label = "expected the first field's value, or a tuple of the first fields' values",
+    note = "field types `()`: this index handle has no `by` (an index over a field stored through `#[serde(with)]` / \
+            `serialize_with` or with serde attributes in a `cfg_attr`, over more than 8 fields, or made with \
+            `Index::new`); use `with_index`"
+)]
+pub trait IndexPrefix<K>: sealed::IndexPrefix<K> {
+    /// The values in field order, serialized.
+    fn into_values(self) -> Vec<Result<serde_json::Value, String>>;
+}
+
+mod sealed {
+    pub trait IndexPrefix<K> {}
+}
+
+fn index_value<V: serde::Serialize>(value: V) -> Result<serde_json::Value, String> {
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+/// `impl IndexPrefix<(A, B, C)> for A, (A,), (A, B), (A, B, C)`: every prefix of every key tuple up to 8 fields.
+macro_rules! index_prefixes {
+    // One key tuple: the bare first value, then each tuple prefix.
+    (@key [$($k:ident),+]) => {
+        index_prefixes!(@bare [$($k),+]);
+        index_prefixes!(@tuples [$($k),+] []);
+    };
+    (@bare [$first:ident $(, $rest:ident)*]) => {
+        impl<$first: serde::Serialize, $($rest),*> sealed::IndexPrefix<($first, $($rest,)*)> for $first {}
+        impl<$first: serde::Serialize, $($rest),*> IndexPrefix<($first, $($rest,)*)> for $first {
+            fn into_values(self) -> Vec<Result<serde_json::Value, String>> {
+                vec![index_value(self)]
+            }
+        }
+    };
+    // Prefix `[$taken]` of the key; `[$next, $rest]` not yet taken.
+    (@tuples [$next:ident $(, $rest:ident)*] [$($taken:ident),*]) => {
+        index_prefixes!(@tuple [$($taken,)* $next] [$($rest),*]);
+        index_prefixes!(@tuples [$($rest),*] [$($taken,)* $next]);
+    };
+    (@tuples [] [$($taken:ident),*]) => {};
+    (@tuple [$($p:ident),+] [$($rest:ident),*]) => {
+        impl<$($p: serde::Serialize,)+ $($rest),*> sealed::IndexPrefix<($($p,)+ $($rest,)*)> for ($($p,)+) {}
+        #[allow(non_snake_case)]
+        impl<$($p: serde::Serialize,)+ $($rest),*> IndexPrefix<($($p,)+ $($rest,)*)> for ($($p,)+) {
+            fn into_values(self) -> Vec<Result<serde_json::Value, String>> {
+                let ($($p,)+) = self;
+                vec![$(index_value($p)),+]
+            }
+        }
+    };
+    ($([$($k:ident),+])*) => { $(index_prefixes!(@key [$($k),+]);)* };
+}
+
+index_prefixes!(
+    [A]
+    [A, B]
+    [A, B, C]
+    [A, B, C, D]
+    [A, B, C, D, E]
+    [A, B, C, D, E, F]
+    [A, B, C, D, E, F, G]
+    [A, B, C, D, E, F, G, H]
+);
 
 /// Typed handle for a live aggregate of table `T` (`#[aggregate]`); see `QueryDb::aggregate`.
 pub struct Aggregate<T> {

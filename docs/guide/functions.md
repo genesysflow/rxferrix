@@ -27,8 +27,7 @@ The table macro provides serialization, TypeScript types, and typed field/index 
 #[query]
 pub async fn list(ctx: &QueryCtx, done: Option<bool>) -> Result<Vec<Doc<Task>>> {
     let query = match done {
-        Some(done) => ctx.db.query::<Task>()
-            .with_index(Task::by_done, |q| q.eq(Task::done, done)),
+        Some(done) => ctx.db.query::<Task>().by(Task::by_done, done),
         None => ctx.db.query::<Task>(),
     };
     query.order(Order::Desc).take(100).await
@@ -85,6 +84,17 @@ Validate arguments and permissions in the function. A typed ID identifies a tabl
 ## Choose indexes for your reads
 
 An index with fields `[owner, done]` supports an equality prefix on `owner`, then an equality or range on `done`. Constraints follow declared field order. A post-read `.filter(...)` does not replace an index: it still scans the selected range.
+
+For equalities only, pass the values to `.by`: the first field's value, or a tuple of the first fields' values, in field order. The compiler checks each value against its field's type. An index over a field with `#[serde(with = "...")]` or `serialize_with`, or with serde attributes inside a `cfg_attr`, takes `with_index` instead (its bounds go through the field's codec), as does an index over more than 8 fields.
+
+```rust
+// #[index(by_owner_done = [owner, done])]
+// #[index(by_owner_due = [owner, due])]
+ctx.db.query::<Task>().by(Task::by_owner_done, owner)              // one owner's tasks
+ctx.db.query::<Task>().by(Task::by_owner_done, (owner, false))     // their open tasks
+ctx.db.query::<Task>()                                             // a range: with_index
+    .with_index(Task::by_owner_due, |q| q.eq(Task::owner, owner).lt(Task::due, now))
+```
 
 Every ordinary index ends with `_creationTime` and `_id`. Equal declared fields therefore sort by creation time. After constraining all declared fields with `eq`, you can bound creation time with a handle such as `Task::_creation_time`.
 

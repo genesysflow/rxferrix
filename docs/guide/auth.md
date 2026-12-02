@@ -67,10 +67,7 @@ pub struct Note {
 
 #[query]
 pub async fn list(ctx: &QueryCtx, SignedIn(owner): SignedIn) -> Result<Vec<Doc<Note>>> {
-    ctx.db.query::<Note>()
-        .with_index(Note::by_owner, |q| q.eq(Note::owner, owner))
-        .take(100)
-        .await
+    ctx.db.query::<Note>().by(Note::by_owner, owner).take(100).await
 }
 
 #[mutation]

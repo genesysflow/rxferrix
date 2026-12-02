@@ -426,7 +426,7 @@ fn table_handles() {
     assert_eq!(f.name(), "_id");
     let f: rxferrix::Field<Todo, f64> = Todo::_creation_time;
     assert_eq!(f.name(), "_creationTime");
-    let i: rxferrix::Index<Todo> = Todo::by_done;
+    let i: rxferrix::Index<Todo, (bool, Option<String>)> = Todo::by_done;
     assert_eq!(i.name(), "by_done");
     assert_eq!(Todo::by_creation_time.name(), "by_creation_time");
     assert_eq!(todos::TodoItem::r#type.name(), "type");

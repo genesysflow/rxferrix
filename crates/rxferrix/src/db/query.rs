@@ -30,7 +30,7 @@ use crate::db::search::{SearchFilter, SearchQuery};
 use crate::db::{Snapshot, WriteTxn, check_table, storage};
 use crate::id::{DocId, Id};
 use crate::keys;
-use crate::schema::{BY_CREATION_TIME, Doc, Field, Index, Order, SearchIndex, Table};
+use crate::schema::{BY_CREATION_TIME, Doc, Field, Index, IndexPrefix, Order, SearchIndex, Table};
 
 /// Rows fetched per SQL round trip when scanning.
 pub(super) const SCAN_BATCH: usize = 256;
@@ -479,7 +479,7 @@ impl<T> IndexRange<T> {
     }
 
     fn push<V: Serialize>(mut self, f: Field<T, V>, kind: OpKind, v: V) -> Self {
-        let value = serde_json::to_value(v).map_err(|e| e.to_string());
+        let value = f.stored_value(&v);
         self.ops.push(Cow::Borrowed(f.name()), kind, value);
         self
     }
@@ -642,9 +642,97 @@ pub struct Query<'a, T> {
 }
 
 impl<'a, T: Table> Query<'a, T> {
-    pub fn with_index(mut self, index: Index<T>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self {
+    pub fn with_index<K>(mut self, index: Index<T, K>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self {
         self.index = index.name();
         self.range = range(IndexRange::new());
+        self
+    }
+
+    /// The documents whose first index fields equal `values`: shorthand for a `with_index` of equalities.
+    ///
+    /// ```ignore
+    /// // = .with_index(Member::by_channel_user, |q| q.eq(Member::channel, channel).eq(Member::user, user))
+    /// ctx.db.query::<Member>().by(Member::by_channel_user, (channel, user)).first().await?
+    /// ctx.db.query::<Member>().by(Member::by_channel_user, channel).collect().await?   // a prefix
+    /// ```
+    ///
+    /// `values` is the first field's value, or a tuple of the first fields' values, each of its field's type
+    /// (checked at compile time against the index `#[table]` declared). For a range on the next field, use
+    /// `with_index`.
+    ///
+    /// ```
+    /// use rxferrix::prelude::*;
+    /// #[table(name = "members")]
+    /// #[index(by_channel_user = [channel, user])]
+    /// pub struct Member { pub channel: String, pub user: String, pub admin: bool }
+    /// #[query]
+    /// pub async fn find(ctx: &QueryCtx, channel: String, user: String) -> Result<Option<Doc<Member>>> {
+    ///     ctx.db.query::<Member>().by(Member::by_channel_user, (channel, user)).first().await
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Values go to the fields by position. A value of another type than its field's, or more values than fields,
+    /// doesn't compile (two fields of the same type can still be swapped unnoticed):
+    ///
+    /// ```compile_fail
+    /// use rxferrix::prelude::*;
+    /// #[table(name = "members")]
+    /// #[index(by_channel_user = [channel, user])]
+    /// pub struct Member { pub channel: String, pub user: String, pub admin: bool }
+    /// #[query]
+    /// pub async fn find(ctx: &QueryCtx, channel: String, user: String) -> Result<Option<Doc<Member>>> {
+    ///     ctx.db.query::<Member>().by(Member::by_channel_user, (channel, true)).first().await
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use rxferrix::prelude::*;
+    /// #[table(name = "members")]
+    /// #[index(by_channel_user = [channel, user])]
+    /// pub struct Member { pub channel: String, pub user: String, pub admin: bool }
+    /// #[query]
+    /// pub async fn find(ctx: &QueryCtx, channel: String, user: String) -> Result<Option<Doc<Member>>> {
+    ///     ctx.db.query::<Member>().by(Member::by_channel_user, (channel, user, 1)).first().await
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use rxferrix::prelude::*;
+    /// #[table(name = "members")]
+    /// #[index(by_channel_user = [channel, user])]
+    /// pub struct Member { pub channel: String, pub user: String, pub admin: bool }
+    /// #[query]
+    /// pub async fn find(ctx: &QueryCtx, channel: String, user: String) -> Result<Option<Doc<Member>>> {
+    ///     ctx.db.query::<Member>().by(Member::by_channel_user, (user, 7)).first().await
+    /// }
+    /// # fn main() {}
+    /// ```
+    pub fn by<K>(mut self, index: Index<T, K>, values: impl IndexPrefix<K>) -> Self {
+        self.index = index.name();
+        let mut range = IndexRange::new();
+        let mut values = values.into_values();
+        let fields = index.fields();
+        // Only a hand-built `Index::with_fields` can list fewer fields than its key type has: fail the query (the
+        // first value becomes the error) rather than drop the values with no field, a broader range than asked for.
+        if values.len() > fields.len() {
+            let error = format!(
+                "index handle `{}` lists {} field(s) for {} value(s)",
+                index.name(),
+                fields.len(),
+                values.len()
+            );
+            match fields.first() {
+                Some(_) => values[0] = Err(error),
+                None => range.ops.push(Cow::Owned(error), OpKind::Eq, Err(String::new())),
+            }
+        }
+        for (field, value) in fields.iter().zip(values) {
+            range.ops.push(Cow::Borrowed(field), OpKind::Eq, value);
+        }
+        self.range = range;
         self
     }
 
@@ -655,7 +743,7 @@ impl<'a, T: Table> Query<'a, T> {
 
     /// Full-text search over a search index, most relevant first (see [`SearchQuery`]):
     /// `.with_search_index(T::search_body, |q| q.search(T::body, "hello wor").eq(T::channel, c)).take(10)`.
-    /// Must not follow `with_index` or `order` (the query then fails); a preceding `filter` is kept.
+    /// Must not follow `with_index`, `by` or `order` (the query then fails); a preceding `filter` is kept.
     pub fn with_search_index(
         self,
         index: SearchIndex<T>,

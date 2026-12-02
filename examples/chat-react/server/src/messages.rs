@@ -66,13 +66,8 @@ pub async fn list(
     pagination_opts: PaginationOpts,
 ) -> Result<PaginationResult<MessageView>> {
     require_readable(&ctx.db, channel, user).await?;
-    let page = ctx
-        .db
-        .query::<Message>()
-        .with_index(Message::by_channel, |q| q.eq(Message::channel, channel))
-        .order(Order::Desc)
-        .paginate(pagination_opts)
-        .await?;
+    let page =
+        ctx.db.query::<Message>().by(Message::by_channel, channel).order(Order::Desc).paginate(pagination_opts).await?;
     let names = Names::default();
     page.try_map(|message| view(ctx, &names, user, message)).await
 }
@@ -114,12 +109,7 @@ async fn view(ctx: &QueryCtx, names: &Names, me: Id<User>, message: Doc<Message>
         },
         None => None,
     };
-    let rows = ctx
-        .db
-        .query::<Reaction>()
-        .with_index(Reaction::by_message_user, |q| q.eq(Reaction::message, message.id))
-        .take(500)
-        .await?;
+    let rows = ctx.db.query::<Reaction>().by(Reaction::by_message_user, message.id).take(500).await?;
     let mut reactions: Vec<ReactionGroup> = Vec::new();
     for row in rows {
         let (name, _) = names.get(&ctx.db, row.user).await?;
@@ -295,12 +285,7 @@ pub async fn edit(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Messa
 #[mutation]
 pub async fn remove(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Message>) -> Result<()> {
     let doc = own_message(&ctx.db, user, message).await?;
-    let reactions = ctx
-        .db
-        .query::<Reaction>()
-        .with_index(Reaction::by_message_user, |q| q.eq(Reaction::message, message))
-        .collect()
-        .await?;
+    let reactions = ctx.db.query::<Reaction>().by(Reaction::by_message_user, message).collect().await?;
     for reaction in reactions {
         ctx.db.delete(reaction.id).await?;
     }
@@ -313,11 +298,7 @@ pub async fn remove(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Mes
 }
 
 pub async fn clear_typing(db: &MutationDb, channel: Id<Channel>, user: Id<User>) -> Result<()> {
-    let row = db
-        .query::<Typing>()
-        .with_index(Typing::by_channel_user, |q| q.eq(Typing::channel, channel).eq(Typing::user, user))
-        .first()
-        .await?;
+    let row = db.query::<Typing>().by(Typing::by_channel_user, (channel, user)).first().await?;
     if let Some(row) = row {
         db.delete(row.id).await?;
     }

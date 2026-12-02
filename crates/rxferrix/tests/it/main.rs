@@ -52,6 +52,7 @@ mod search;
 mod search_pages;
 mod settings;
 mod shared;
+mod signed_in;
 mod stemming;
 mod storage;
 mod takeover;

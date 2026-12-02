@@ -14,6 +14,36 @@ use crate::error::InvalidArgs;
 use crate::runtime::{ActionCtx, MutationCtx, QueryCtx};
 use crate::schema::TableDef;
 
+/// A function parameter filled from the context instead of the client's arguments ([`crate::auth::SignedIn`]).
+/// The function macros recognize these parameters by their type's name and call `from_ctx` before decoding the
+/// arguments.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be a parameter of a function with a `&{C}`",
+    label = "not available in this context",
+    note = "a parameter whose type is written `SignedIn` is the signed-in user (`rxferrix::auth::SignedIn`), not a client argument; for an argument of your own type of that name, write its path (`models::SignedIn`) or rename it"
+)]
+pub trait FromCtx<C>: Sized {
+    fn from_ctx(ctx: &C) -> crate::Result<Self>;
+}
+
+impl FromCtx<QueryCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &QueryCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
+impl FromCtx<MutationCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &MutationCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
+impl FromCtx<ActionCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &ActionCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
 /// Field types `#[search_index(search = f)]` accepts. `#[table]` emits `const _: () = assert_search_field::<Ty>();`.
 #[diagnostic::on_unimplemented(
     message = "the search field of a #[search_index] must be a `String` or `Option<String>`, not `{Self}`",
@@ -60,6 +90,17 @@ pub const fn assert_sum_field<T: SumFieldType + ?Sized>() {}
 pub trait WireArg {}
 impl<T: DeserializeOwned + ts_rs::TS> WireArg for T {}
 pub const fn assert_wire_arg<T: WireArg>() {}
+
+/// [`WireArg`] for an argument whose type is called `SignedIn` but isn't written in a way the macros read as the
+/// signed-in user (`auth::SignedIn`): when it is rxferrix's own, this says how to write it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is taken as a client argument here, and it can't be one",
+    label = "write `SignedIn` or `rxferrix::auth::SignedIn`",
+    note = "the macros read a parameter as the signed-in user only when its type is written `SignedIn` or `rxferrix::auth::SignedIn`"
+)]
+pub trait WireArgNamedSignedIn {}
+impl<T: DeserializeOwned + ts_rs::TS> WireArgNamedSignedIn for T {}
+pub const fn assert_wire_arg_named_signed_in<T: WireArgNamedSignedIn>() {}
 
 /// Types a function may return: serialized to JSON and declared in TypeScript (see [`WireArg`]).
 #[diagnostic::on_unimplemented(

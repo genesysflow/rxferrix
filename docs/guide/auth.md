@@ -66,8 +66,7 @@ pub struct Note {
 }
 
 #[query]
-pub async fn list(ctx: &QueryCtx) -> Result<Vec<Doc<Note>>> {
-    let owner = ctx.auth.require_user()?;
+pub async fn list(ctx: &QueryCtx, SignedIn(owner): SignedIn) -> Result<Vec<Doc<Note>>> {
     ctx.db.query::<Note>()
         .with_index(Note::by_owner, |q| q.eq(Note::owner, owner))
         .take(100)
@@ -75,21 +74,21 @@ pub async fn list(ctx: &QueryCtx) -> Result<Vec<Doc<Note>>> {
 }
 
 #[mutation]
-pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Note>> {
-    let owner = ctx.auth.require_user()?;
+pub async fn add(ctx: &MutationCtx, SignedIn(owner): SignedIn, text: String) -> Result<Id<Note>> {
     ctx.db.insert(Note { owner, text }).await
 }
 
 #[mutation]
-pub async fn remove(ctx: &MutationCtx, id: Id<Note>) -> Result<()> {
-    let owner = ctx.auth.require_user()?;
+pub async fn remove(ctx: &MutationCtx, SignedIn(owner): SignedIn, id: Id<Note>) -> Result<()> {
     let note = ctx.db.get(id).await?.or_user("not_found", "Note not found")?;
     ensure_user!(note.owner == owner, "forbidden", "You cannot delete this note");
     ctx.db.delete(id).await
 }
 ```
 
-`require_user()` rejects signed-out callers with `unauthenticated`. The list selects that user's rows; deletion checks ownership explicitly. Knowing an ID never grants access by itself.
+A `SignedIn` parameter is the signed-in user's `Id<User>`. It is not an argument: clients, `ctx.run_mutation::<add>(text)` and `TestApp` calls pass only `text`, and the generated TypeScript leaves it out. A signed-out caller gets `unauthenticated` before the function runs, before its arguments are even read. It is the same check as `let owner = ctx.auth.require_user()?;` at the top of the function, which still works. Where signing in is optional, read `ctx.auth.user_id()`, an `Option`, instead. Write the type `SignedIn` or `rxferrix::auth::SignedIn`: the macros recognize it by those spellings. The list selects that user's rows; deletion checks ownership explicitly. Knowing an ID never grants access by itself.
+
+Scheduled jobs and crons run with no identity, so a function taking `SignedIn` fails there; pass the user as an argument instead (see [scheduler](/guide/scheduler)). A `#[workflow]` can't take one.
 
 Authorization reads are tracked along with a subscribed query's other reads, so changing access data can invalidate the result. Use internal functions for operations that only trusted server code should call.
 

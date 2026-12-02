@@ -10,6 +10,59 @@ use crate::db::query::QueryDb;
 use crate::id::Id;
 use crate::schema::Doc;
 
+/// The signed-in user, as a function parameter: `#[mutation]` and the other function macros fill it from
+/// `ctx.auth` instead of from the client's arguments, like `ctx.auth.require_user()?` at the top of the function.
+///
+/// ```ignore
+/// #[mutation]
+/// pub async fn leave(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
+///     // `user: Id<User>`; a signed-out caller got `unauthenticated` before this line ran.
+/// }
+/// ```
+///
+/// It is not an argument: the generated TypeScript, the args struct and its tuples leave it out, so clients,
+/// `ctx.run_mutation::<leave>(channel)` and `TestApp` calls pass only `channel`. The check runs before the arguments
+/// are decoded. A call with no signed-in caller fails with a `UserError` with code `"unauthenticated"`: an anonymous
+/// client, an admin session, and a scheduled job, cron or workflow step (they run with no identity; pass the user as
+/// an argument there). Like `require_user`, a query that takes it is cached per user. Lint attributes
+/// (`#[allow(..)]`) are kept on it; others are an error.
+///
+/// The macros recognize the parameter by how its type is written: `SignedIn`, or `rxferrix::auth::SignedIn`. An app
+/// type of the same name stays an ordinary argument when written with another path (`models::SignedIn`). A workflow
+/// can't take one (it has no caller):
+///
+/// ```compile_fail
+/// use rxferrix::prelude::*;
+/// #[workflow]
+/// pub async fn onboard(step: &WorkflowCtx, user: SignedIn) -> Result<()> { Ok(()) }   // error: not in this context
+/// # fn main() {}
+/// ```
+///
+/// and it takes no attributes but lints, since it isn't an argument:
+///
+/// ```compile_fail
+/// use rxferrix::prelude::*;
+/// #[mutation]
+/// pub async fn leave(ctx: &MutationCtx, #[serde(rename = "u")] user: SignedIn) -> Result<()> { Ok(()) }
+/// # fn main() {}
+/// ```
+///
+/// ```
+/// use rxferrix::prelude::*;
+/// #[mutation]
+/// pub async fn leave(ctx: &MutationCtx, SignedIn(user): SignedIn) -> Result<()> { Ok(()) }
+/// # fn main() {}
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignedIn(pub Id<User>);
+
+impl std::ops::Deref for SignedIn {
+    type Target = Id<User>;
+    fn deref(&self) -> &Id<User> {
+        &self.0
+    }
+}
+
 /// The caller's identity, derived from a validated access token (or anonymous). Part of every function call: the
 /// sync worker keeps one per socket and passes it to queries, mutations and actions, and actions pass theirs on to
 /// `ctx.run_*`.

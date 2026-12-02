@@ -104,8 +104,12 @@ const BUCKETS: [i64; 13] = [1, 5, 10, 30, 60, 300, 900, 1800, 3600, 10_800, 21_6
 /// Insights over the channels the caller can read, or just `channel`. `tz_offset_minutes`: the caller's offset from
 /// UTC (east positive), so hours and buckets line up with their clock.
 #[action]
-pub async fn overview(ctx: &ActionCtx, channel: Option<Id<Channel>>, tz_offset_minutes: i32) -> Result<Insights> {
-    ctx.auth.require_user()?;
+pub async fn overview(
+    ctx: &ActionCtx,
+    _user: SignedIn,
+    channel: Option<Id<Channel>>,
+    tz_offset_minutes: i32,
+) -> Result<Insights> {
     let readable = ctx.run_query::<channels::list>(()).await?;
     let ids: Vec<Id<Channel>> = match channel {
         Some(c) if readable.iter().any(|r| r.channel.id == c) => vec![c],

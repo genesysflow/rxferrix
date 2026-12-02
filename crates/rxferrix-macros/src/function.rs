@@ -109,6 +109,53 @@ fn ctx_type_name(ty: &syn::Type) -> Option<&syn::Ident> {
     }
 }
 
+/// Whether a parameter is filled from the context (`rxferrix::__private::FromCtx`) rather than the client's
+/// arguments: the type `SignedIn` written bare, or `rxferrix::auth::SignedIn`, with no generics. Any other path
+/// (`models::SignedIn`, `crate::auth::SignedIn`) is an app type, so an ordinary argument.
+fn is_injected_type(ty: &syn::Type) -> bool {
+    match ty {
+        // A type forwarded by a `macro_rules!` `$ty:ty` arrives wrapped in an invisible group.
+        syn::Type::Group(g) => is_injected_type(&g.elem),
+        syn::Type::Paren(p) => is_injected_type(&p.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let segments: Vec<_> = tp.path.segments.iter().collect();
+            let no_args = segments.iter().all(|seg| seg.arguments.is_none());
+            match segments.as_slice() {
+                [only] => tp.path.leading_colon.is_none() && no_args && only.ident == "SignedIn",
+                [krate, auth, last] => {
+                    no_args && krate.ident == "rxferrix" && auth.ident == "auth" && last.ident == "SignedIn"
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A type written with `SignedIn` as its last segment that [`is_injected_type`] doesn't take (`auth::SignedIn`): an
+/// argument, checked with a hint about the spellings in case it is rxferrix's own.
+fn is_other_signed_in(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Group(g) => is_other_signed_in(&g.elem),
+        syn::Type::Paren(p) => is_other_signed_in(&p.elem),
+        syn::Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| seg.ident == "SignedIn"),
+        _ => false,
+    }
+}
+
+/// Lint attributes, which a `SignedIn` parameter keeps (`#[allow(unused_variables)]`).
+fn is_lint_attr(a: &syn::Attribute) -> bool {
+    ["allow", "expect", "warn", "deny"].iter().any(|lint| a.path().is_ident(lint))
+}
+
+/// One parameter after the context, in signature order.
+enum Param {
+    /// From the client's arguments: the args struct field of this name.
+    Arg(syn::Ident),
+    /// Filled from the context with `FromCtx`.
+    Injected(syn::Type),
+}
+
 /// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
 fn is_moved_param_attr(a: &syn::Attribute) -> bool {
     a.path().is_ident("serde") || a.path().is_ident("ts") || a.path().is_ident("doc")
@@ -240,6 +287,8 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         }
     }
     let mut inputs = typed.into_iter();
+    // The context's type without the `&` (`MutationCtx`), for `FromCtx<..>`.
+    let mut sig_ctx_ty: Option<syn::Type> = None;
     match inputs.next() {
         None => errors.error_at(
             sig.paren_token.span.join(),
@@ -252,12 +301,24 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 other => errors.error(other, "parameter patterns must be plain identifiers"),
             }
             check_ctx_type(&pt.ty, kind, &macro_name, sig.generics.params.is_empty(), &mut errors);
+            if let syn::Type::Reference(r) = &*pt.ty {
+                sig_ctx_ty = Some((*r.elem).clone());
+            }
         }
     }
 
     let mut args: Vec<Arg> = Vec::new();
+    let mut params: Vec<Param> = Vec::new();
     let mut seen_json: HashMap<String, syn::Ident> = HashMap::new();
     for pt in inputs {
+        if is_injected_type(&pt.ty) {
+            // Not an argument: any pattern (`SignedIn(user)`), and no attributes to move to an args field.
+            for a in pt.attrs.iter().filter(|a| !is_lint_attr(a)) {
+                errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes except lints");
+            }
+            params.push(Param::Injected((*pt.ty).clone()));
+            continue;
+        }
         let ident = match &*pt.pat {
             syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => pi.ident.clone(),
             other => {
@@ -277,6 +338,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 format_args!("parameters `{}` and `{}` both serialize as `{json}`", prev.unraw(), ident.unraw()),
             );
         }
+        params.push(Param::Arg(ident.clone()));
         args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs });
     }
 
@@ -297,7 +359,11 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         .iter()
         .map(|a| {
             let ty = &a.ty;
-            quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg::<#ty>();)
+            if is_other_signed_in(ty) {
+                quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg_named_signed_in::<#ty>();)
+            } else {
+                quote_spanned!(ty.span()=> ::rxferrix::__private::assert_wire_arg::<#ty>();)
+            }
         })
         .chain(std::iter::once({
             let ty = &output;
@@ -338,7 +404,6 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         // Spanned on the type so that trait errors from the derives (e.g. a missing `Serialize`) point at it.
         quote_spanned! {ty.span()=> #skip_none #(#field_attrs)* pub #ident: #ty }
     });
-    let arg_idents: Vec<_> = args.iter().map(|a| &a.ident).collect();
     let arg_types: Vec<_> = args.iter().map(|a| &a.ty).collect();
     // One parameter: the value itself converts too (`t.mutation::<add>("hi".to_string())`, not only `(x,)`). It can't
     // overlap the tuple impl: `A` and `(A,)` are different types.
@@ -369,7 +434,22 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let args_var = syn::Ident::new("__rxferrix_args", Span::mixed_site());
     let decoded_var = syn::Ident::new("__rxferrix_decoded", Span::mixed_site());
     let out_var = syn::Ident::new("__rxferrix_out", Span::mixed_site());
-    let call_args = arg_idents.iter().map(|ident| quote!(#decoded_var.#ident));
+    let ctx_ty = sig_ctx_ty.as_ref().expect("checked above");
+    // Injected parameters are resolved first, in order, before the arguments are decoded: a signed-out caller gets
+    // `unauthenticated`, not a complaint about the arguments.
+    let injected_vars: Vec<syn::Ident> =
+        (0..params.len()).map(|i| syn::Ident::new(&format!("__rxferrix_injected_{i}"), Span::mixed_site())).collect();
+    let injections = params.iter().zip(&injected_vars).filter_map(|(param, var)| match param {
+        Param::Injected(ty) => Some(quote_spanned! {ty.span()=>
+            let #var = <#ty as ::rxferrix::__private::FromCtx<#ctx_ty>>::from_ctx(&#ctx_var)?;
+        }),
+        Param::Arg(_) => None,
+    });
+    let injections: Vec<TokenStream> = injections.collect();
+    let call_args = params.iter().zip(&injected_vars).map(|(param, var)| match param {
+        Param::Arg(ident) => quote!(#decoded_var.#ident),
+        Param::Injected(_) => quote!(#var),
+    });
     let variant = kind.handler_variant();
     let trait_ident = kind.trait_name();
     // Mutations and actions can be scheduled (`ctx.scheduler.run_after::<f>(..)`, crons); queries can't.
@@ -384,6 +464,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     // Spanned on the fn name so that e.g. "future cannot be sent between threads safely" points at the function.
     let body = quote_spanned! {name.span()=>
         |#ctx_var, #args_var| ::std::boxed::Box::pin(async move {
+            #(#injections)*
             let #decoded_var: #args_ident = ::rxferrix::__private::decode_args(#name_str, #args_var)?;
             // Value namespace: the user's fn (the reference struct is type-namespace only).
             let #out_var = #name(&#ctx_var, #(#call_args),*).await?;

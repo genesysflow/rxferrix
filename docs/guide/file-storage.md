@@ -12,8 +12,7 @@ Define an upload function in a backend module such as `src/files.rs`:
 use rxferrix::prelude::*;
 
 #[mutation]
-pub async fn generate_upload_url(ctx: &MutationCtx) -> Result<String> {
-    ctx.auth.require_user()?;
+pub async fn generate_upload_url(ctx: &MutationCtx, _user: SignedIn) -> Result<String> {
     ctx.storage.generate_upload_url().await
 }
 ```

@@ -23,8 +23,7 @@ pub struct TypingUser {
 
 /// Who else is typing in the channel.
 #[query]
-pub async fn list(ctx: &QueryCtx, channel: Id<Channel>) -> Result<Vec<TypingUser>> {
-    let user = ctx.auth.require_user()?;
+pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<Vec<TypingUser>> {
     require_readable(&ctx.db, channel, user).await?;
     let rows = ctx
         .db
@@ -43,8 +42,7 @@ pub async fn list(ctx: &QueryCtx, channel: Id<Channel>) -> Result<Vec<TypingUser
 
 /// The caller is typing in the channel (until `TYPING_TTL` after the last call).
 #[mutation]
-pub async fn start(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn start(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
     let expires_at = ctx.now() + TYPING_TTL.as_millis() as f64;
     let existing = ctx
@@ -66,8 +64,7 @@ pub async fn start(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
 
 /// The caller stopped typing (cleared the composer, or switched channels).
 #[mutation]
-pub async fn stop(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn stop(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     clear_typing(&ctx.db, channel, user).await
 }
 

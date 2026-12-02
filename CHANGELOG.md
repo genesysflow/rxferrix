@@ -6,10 +6,13 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Added
 
+- **The signed-in user as a parameter.** `pub async fn leave(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>)` replaces `let user = ctx.auth.require_user()?;` at the top of the function. The macros fill it from the caller's identity before decoding the arguments, so a signed-out caller gets `unauthenticated` first; it isn't an argument, so clients, `ctx.run_mutation` and `TestApp` calls pass only `channel`, and the generated TypeScript is unchanged. Scheduled jobs, crons and workflow steps run with no identity, so such a function fails there, as `require_user` did. `SignedIn` is in the prelude (and `rxferrix::auth`); it derefs to `Id<User>`. The macros read the type written `SignedIn` or `rxferrix::auth::SignedIn` (not `auth::SignedIn`). Queries, mutations and actions take it; a workflow can't (compile error). The chat example uses it everywhere it called `require_user`.
+
 - **Typed patches.** `ctx.db.patch(id, patch!(Member { last_read_at: ctx.now() }))` names fields as the struct does, and the compiler checks them: a field the table doesn't have, a value of the wrong type, or a patch of another table doesn't build. Before, a patch was `json!({ "lastReadAt": ... })`, keyed by JSON names and checked only at runtime. `field` alone is shorthand for `field: field`, a plain value fills an `Option` field, and an integer literal takes the field's type; `Patch::new().set(Member::last_read_at, now)` builds one step by step. Values are serialized the way the table stores them, through `#[serde(with = ...)]` when a field has it; a `#[serde(flatten)]` field can't be patched. `patch!` and `Patch` are in the prelude.
 
 ### Changed: check these when upgrading
 
+- A function parameter whose type is written `SignedIn` (or `rxferrix::auth::SignedIn`) is now the signed-in user, not a client argument. An app with its own type called `SignedIn`, imported by that name and taken as an argument, gets a compile error saying so: write its path (`models::SignedIn`) or rename it.
 - `ctx.db.patch` still takes a JSON object (`json!({ ... })`), but its parameter is now `impl IntoPatch<T>` instead of `serde_json::Value`. A call whose argument got its type from that parameter (`value.into()`, `serde_json::from_value(v)?`) needs the type written out: `Value::from(...)`, `from_value::<Value>(v)?`.
 - `Field::new` requires `V: Serialize` (the handle now serializes the field for typed patches). Only hand-written table expansions call it; `#[table]` generates the right constructor for fields with `#[serde(with)]`, `flatten` or `skip`.
 

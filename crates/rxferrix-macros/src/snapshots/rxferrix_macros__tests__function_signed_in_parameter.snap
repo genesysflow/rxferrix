@@ -1,0 +1,87 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "func(FnKind::Query, false, quote!\n{\n    pub async fn\n    mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32,\n    #[allow(unused)] _again: rxferrix::auth::SignedIn) -> Result<Vec<u32>>\n    { BODY }\n})"
+---
+pub async fn mine(
+    ctx: &QueryCtx,
+    SignedIn(user): SignedIn,
+    limit: u32,
+    #[allow(unused)]
+    _again: rxferrix::auth::SignedIn,
+) -> Result<Vec<u32>> {
+    BODY
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    ::rxferrix::__private::serde::Serialize,
+    ::rxferrix::__private::serde::Deserialize,
+    ::rxferrix::__private::ts_rs::TS
+)]
+#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+#[ts(
+    crate = "::rxferrix::__private::ts_rs",
+    rename_all = "camelCase",
+    optional_fields = nullable
+)]
+pub struct __rxferrix_args_mine {
+    pub limit: u32,
+}
+impl ::core::convert::From<(u32,)> for __rxferrix_args_mine {
+    fn from(__rxferrix_tuple: (u32,)) -> Self {
+        Self { limit: __rxferrix_tuple.0 }
+    }
+}
+impl ::core::convert::From<u32> for __rxferrix_args_mine {
+    fn from(limit: u32) -> Self {
+        Self { limit }
+    }
+}
+const _: () = {
+    ::rxferrix::__private::assert_wire_arg::<u32>();
+    ::rxferrix::__private::assert_wire_output::<Vec<u32>>();
+};
+/// Function reference for [`mine`](fn@mine).
+#[allow(non_camel_case_types, dead_code)]
+pub struct mine {}
+impl ::rxferrix::FunctionRef for mine {
+    type Args = __rxferrix_args_mine;
+    type Output = Vec<u32>;
+    fn path() -> ::std::string::String {
+        ::rxferrix::__private::function_path(::core::module_path!(), "mine")
+    }
+}
+impl ::rxferrix::QueryFunction for mine {}
+#[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::FUNCTIONS)]
+#[linkme(crate = ::rxferrix::__private::linkme)]
+#[allow(non_upper_case_globals)]
+static __RXFERRIX_FN_mine: ::rxferrix::__private::FunctionDef = ::rxferrix::__private::FunctionDef {
+    module_path: ::core::module_path!(),
+    name: "mine",
+    visibility: ::rxferrix::__private::Visibility::Public,
+    dev_only: false,
+    docs: "",
+    handler: ::rxferrix::__private::Handler::Query(|__rxferrix_ctx, __rxferrix_args| ::std::boxed::Box::pin(async move {
+        let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<
+            QueryCtx,
+        >>::from_ctx(&__rxferrix_ctx)?;
+        let __rxferrix_injected_2 = <rxferrix::auth::SignedIn as ::rxferrix::__private::FromCtx<
+            QueryCtx,
+        >>::from_ctx(&__rxferrix_ctx)?;
+        let __rxferrix_decoded: __rxferrix_args_mine = ::rxferrix::__private::decode_args(
+            "mine",
+            __rxferrix_args,
+        )?;
+        let __rxferrix_out = mine(
+                &__rxferrix_ctx,
+                __rxferrix_injected_0,
+                __rxferrix_decoded.limit,
+                __rxferrix_injected_2,
+            )
+            .await?;
+        ::rxferrix::__private::encode_output(__rxferrix_out)
+    })),
+    ts: || (
+        ::rxferrix::__private::ts_inline::<__rxferrix_args_mine>(),
+        ::rxferrix::__private::ts_output::<Vec<u32>>(),
+    ),
+};

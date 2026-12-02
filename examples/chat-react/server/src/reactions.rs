@@ -7,8 +7,7 @@ use crate::model::{Message, Reaction, require_member, user_error};
 /// Adds the caller's `emoji` reaction to a message, or removes it if it is already there. Returns whether it was
 /// added.
 #[mutation]
-pub async fn toggle(ctx: &MutationCtx, message: Id<Message>, emoji: String) -> Result<bool> {
-    let user = ctx.auth.require_user()?;
+pub async fn toggle(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Message>, emoji: String) -> Result<bool> {
     let emoji = emoji.trim().to_string();
     if emoji.is_empty() || emoji.chars().count() > 8 || emoji.chars().any(|c| c.is_ascii_alphanumeric()) {
         return Err(user_error("bad_emoji", "React with an emoji"));

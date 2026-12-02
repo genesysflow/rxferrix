@@ -76,7 +76,14 @@ fn main() -> rxferrix::Result<()> {
 Function declaration rules:
 
 - A function's first parameter is the context, `&QueryCtx`, `&MutationCtx` or `&ActionCtx`, matching the macro.
-  The remaining parameters become the args. Parameter patterns must be plain identifiers.
+  The remaining parameters become the args, except `SignedIn` ones (below). Parameter patterns must be plain
+  identifiers.
+- A parameter of type `SignedIn` (`rxferrix::auth::SignedIn`, in the prelude; recognized by how the type is written:
+  `SignedIn` or `rxferrix::auth::SignedIn`, no generics; through a `macro_rules!` `$ty` too) is the signed-in user, filled from `ctx.auth.require_user()` before the args are decoded: a signed-out
+  caller (anonymous, an admin session, a scheduled job or cron) gets the `UserError` `"unauthenticated"`. It may sit
+  anywhere after the context, takes any pattern (`SignedIn(user): SignedIn`) and no attributes but lints (`allow`, `expect`, `warn`, `deny`), and is not an arg:
+  it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
+  error). Any other path (`models::SignedIn`, `crate::auth::SignedIn`) names an app type: an ordinary argument.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.
 - Every arg type must be `Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`. For types that are not tables
@@ -1951,6 +1958,9 @@ pub fn function_path(module_path: &str, name: &str) -> String;
 /// True for paths of rxferrix's own functions (first segment `_system`, §4).
 pub fn is_system_path(path: &str) -> bool;
 
+/// A parameter filled from the context (`SignedIn`), implemented for QueryCtx, MutationCtx and ActionCtx.
+pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; }
+
 /// Deserialize args; on failure returns an error whose message starts with "Invalid args for <name>: ".
 pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> Result<A>;
 pub fn encode_output<O: Serialize>(out: O) -> Result<serde_json::Value>;
@@ -2187,9 +2197,15 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
   typed call with `None` (`ctx.run_query`, the scheduler) sends the args without the field, as clients that omit it
   do, so both share one subscription and query cache entry (args are compared as canonical JSON).
 - Zero params: `pub struct __rxferrix_args_list {}` and `impl From<()>`.
+- A `SignedIn` parameter (`pub async fn mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32)`) is left out of
+  the args struct and its `From` impls; the handler resolves it first and passes it in signature order:
+  `let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<QueryCtx>>::from_ctx(&ctx)?;` then
+  `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
+  An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
+  of `assert_wire_arg`, whose hint names the two spellings.
 - Compile errors (with spans) for: a non-async fn, a missing ctx param, a ctx type that doesn't match the macro kind
   (match on the last path segment: `QueryCtx` / `MutationCtx` / `ActionCtx`), `self` params, non-identifier
-  patterns, generics, and a missing return type.
+  patterns (except on a `SignedIn` parameter), generics, and a missing return type.
 - Mutations use `Handler::Mutation` + `impl MutationFunction`; actions use `Handler::Action` + `impl ActionFunction`.
   Both also get `impl ::rxferrix::SchedulableFunction for <name> {}` (same `#[cfg]`s), right after that impl; queries
   don't.

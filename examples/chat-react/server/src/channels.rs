@@ -67,7 +67,7 @@ pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Vec<Channe
     let mine: HashSet<Id<Channel>> = ctx
         .db
         .query::<Member>()
-        .with_index(Member::by_user, |q| q.eq(Member::user, user))
+        .by(Member::by_user, user)
         .collect()
         .await?
         .into_iter()
@@ -87,12 +87,7 @@ pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Vec<Channe
 #[query]
 pub async fn get(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<ChannelInfo> {
     let doc = require_readable(&ctx.db, channel, user).await?;
-    let rows = ctx
-        .db
-        .query::<Member>()
-        .with_index(Member::by_channel_user, |q| q.eq(Member::channel, channel))
-        .take(1000)
-        .await?;
+    let rows = ctx.db.query::<Member>().by(Member::by_channel_user, channel).take(1000).await?;
     let names = Names::default();
     let mut members = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -142,8 +137,7 @@ pub async fn create(
     if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(user_error("invalid_name", "Channel names use 1-32 lowercase letters, digits or dashes"));
     }
-    let taken =
-        ctx.db.query::<Channel>().with_index(Channel::by_name, |q| q.eq(Channel::name, name.clone())).first().await?;
+    let taken = ctx.db.query::<Channel>().by(Channel::by_name, name.clone()).first().await?;
     if taken.is_some() {
         return Err(user_error("name_taken", format!("#{name} already exists")));
     }
@@ -180,9 +174,7 @@ pub async fn leave(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Chan
 pub async fn invite(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>, email: String) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
     let email = email.trim().to_lowercase();
-    let Some(invitee) =
-        ctx.db.query::<User>().with_index(User::by_email, |q| q.eq(User::email, Some(email.clone()))).first().await?
-    else {
+    let Some(invitee) = ctx.db.query::<User>().by(User::by_email, Some(email.clone())).first().await? else {
         return Err(user_error("no_such_user", format!("Nobody has signed up as {email} yet")));
     };
     if membership(&ctx.db, channel, invitee.id).await?.is_none() {
@@ -213,8 +205,7 @@ pub async fn mark_read(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<
 /// How many messages from others arrived in each of the caller's channels since they last read it.
 #[query]
 pub async fn unread(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Vec<UnreadCount>> {
-    let memberships =
-        ctx.db.query::<Member>().with_index(Member::by_user, |q| q.eq(Member::user, user)).collect().await?;
+    let memberships = ctx.db.query::<Member>().by(Member::by_user, user).collect().await?;
     let mut out = Vec::new();
     for m in memberships {
         let since_read = |q: rxferrix::IndexRange<Message>| {

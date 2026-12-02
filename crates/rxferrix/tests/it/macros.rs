@@ -28,6 +28,28 @@ mod notes {
             .await
     }
 
+    /// `by` with the first field's value alone, and with a tuple of both fields' values.
+    #[query]
+    pub async fn by_values(ctx: &QueryCtx, board: String, pinned: Option<bool>) -> Result<Vec<Doc<Note>>> {
+        let notes = ctx.db.query::<Note>();
+        match pinned {
+            Some(pinned) => notes.by(Note::by_board, (board, pinned)).collect().await,
+            None => notes.by(Note::by_board, board).order(Order::Desc).collect().await,
+        }
+    }
+
+    /// The same with `with_index`, to compare.
+    #[query]
+    pub async fn by_ranges(ctx: &QueryCtx, board: String, pinned: Option<bool>) -> Result<Vec<Doc<Note>>> {
+        let notes = ctx.db.query::<Note>();
+        match pinned {
+            Some(pinned) => {
+                notes.with_index(Note::by_board, |q| q.eq(Note::board, board).eq(Note::pinned, pinned)).collect().await
+            }
+            None => notes.with_index(Note::by_board, |q| q.eq(Note::board, board)).order(Order::Desc).collect().await,
+        }
+    }
+
     #[query]
     pub async fn get(ctx: &QueryCtx, id: Id<Note>) -> Result<Option<Doc<Note>>> {
         ctx.db.get(id).await
@@ -150,4 +172,26 @@ async fn internal_functions_are_hidden_from_http() -> Result<()> {
     let hidden = post("/api/query", json!({ "path": "macros/notes:count", "args": {} })).await;
     assert!(hidden.starts_with("HTTP/1.1 404"), "{hidden}");
     Ok(())
+}
+
+#[tokio::test]
+async fn index_lookups_by_value() {
+    let t = TestApp::new().await.unwrap();
+    for (board, body) in [("a", "one"), ("a", "two"), ("b", "three"), ("a", "four")] {
+        t.mutation::<notes::add>((board.to_string(), body.to_string())).await.unwrap();
+    }
+    let a = t.query::<notes::by_values>(("a".to_string(), None)).await.unwrap();
+    let pinned = a[1].id;
+    t.mutation::<notes::pin>(pinned).await.unwrap();
+
+    for pinned_arg in [None, Some(true), Some(false)] {
+        let args = ("a".to_string(), pinned_arg);
+        let by = t.query::<notes::by_values>(args.clone()).await.unwrap();
+        let ranges = t.query::<notes::by_ranges>(args).await.unwrap();
+        let ids = |docs: &[Doc<Note>]| docs.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(&by), ids(&ranges), "pinned = {pinned_arg:?}");
+    }
+    let only_pinned = t.query::<notes::by_values>(("a".to_string(), Some(true))).await.unwrap();
+    assert_eq!(only_pinned.iter().map(|d| d.id).collect::<Vec<_>>(), vec![pinned]);
+    assert_eq!(t.query::<notes::by_values>(("a".to_string(), None)).await.unwrap().len(), 3);
 }

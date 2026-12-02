@@ -16,14 +16,8 @@ pub async fn toggle(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Mes
         return Err(user_error("not_found", "This message was deleted"));
     };
     require_member(&ctx.db, doc.channel, user).await?;
-    let existing = ctx
-        .db
-        .query::<Reaction>()
-        .with_index(Reaction::by_message_user, |q| {
-            q.eq(Reaction::message, message).eq(Reaction::user, user).eq(Reaction::emoji, emoji.clone())
-        })
-        .first()
-        .await?;
+    let existing =
+        ctx.db.query::<Reaction>().by(Reaction::by_message_user, (message, user, emoji.clone())).first().await?;
     match existing {
         Some(row) => {
             ctx.db.delete(row.id).await?;

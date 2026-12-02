@@ -136,8 +136,9 @@ impl Message {
     pub const _creation_time: ::rxferrix::Field<Message, ::core::primitive::f64> = ::rxferrix::Field::new(
         "_creationTime",
     );
-    pub const by_channel: ::rxferrix::Index<Message> = ::rxferrix::Index::new(
+    pub const by_channel: ::rxferrix::Index<Message, (String,)> = ::rxferrix::Index::with_fields(
         "by_channel",
+        &["channel"],
     );
     pub const by_creation_time: ::rxferrix::Index<Message> = ::rxferrix::Index::new(
         "by_creation_time",

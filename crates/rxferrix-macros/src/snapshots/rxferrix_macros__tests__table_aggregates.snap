@@ -108,8 +108,9 @@ impl Order {
     pub const _creation_time: ::rxferrix::Field<Order, ::core::primitive::f64> = ::rxferrix::Field::new(
         "_creationTime",
     );
-    pub const by_customer: ::rxferrix::Index<Order> = ::rxferrix::Index::new(
+    pub const by_customer: ::rxferrix::Index<Order, (String,)> = ::rxferrix::Index::with_fields(
         "by_customer",
+        &["customer"],
     );
     pub const by_creation_time: ::rxferrix::Index<Order> = ::rxferrix::Index::new(
         "by_creation_time",

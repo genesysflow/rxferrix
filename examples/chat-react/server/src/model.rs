@@ -83,10 +83,7 @@ pub async fn get_channel(db: &QueryDb, channel: Id<Channel>) -> Result<Doc<Chann
 }
 
 pub async fn membership(db: &QueryDb, channel: Id<Channel>, user: Id<User>) -> Result<Option<Doc<Member>>> {
-    db.query::<Member>()
-        .with_index(Member::by_channel_user, |q| q.eq(Member::channel, channel).eq(Member::user, user))
-        .first()
-        .await
+    db.query::<Member>().by(Member::by_channel_user, (channel, user)).first().await
 }
 
 /// The channel, if `user` may read it: public channels are readable by every signed-in user (a preview before

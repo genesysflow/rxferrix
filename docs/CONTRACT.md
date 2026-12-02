@@ -50,7 +50,7 @@ pub struct Todo {
 #[query]
 pub async fn list(ctx: &QueryCtx, done: Option<bool>) -> Result<Vec<Doc<Todo>>> {
     match done {
-        Some(d) => ctx.db.query::<Todo>().with_index(Todo::by_done, |q| q.eq(Todo::done, d)).collect().await,
+        Some(d) => ctx.db.query::<Todo>().by(Todo::by_done, d).collect().await,
         None => ctx.db.query::<Todo>().order(Order::Desc).take(100).await,
     }
 }
@@ -179,8 +179,16 @@ impl<T, V> Field<T, V> {
 // Copy + Clone regardless of T, V (implement manually).
 
 /// Typed handle for an index.
-pub struct Index<T> { /* name: &'static str, PhantomData */ }
-impl<T> Index<T> { pub const fn new(name: &'static str) -> Self; pub fn name(&self) -> &'static str; }
+pub struct Index<T, K = ()> { /* name: &'static str, fields: &'static [&'static str], PhantomData<(T, K)> */ }
+impl<T> Index<T> { pub const fn new(name: &'static str) -> Self; }   // fields unknown: with_index only
+impl<T, K> Index<T, K> {
+    pub const fn with_fields(name: &'static str, fields: &'static [&'static str]) -> Self; // #[table]: K = tuple of field types
+    pub fn name(&self) -> &'static str;
+    pub fn fields(&self) -> &'static [&'static str];   // JSON names of the declared fields
+}
+// IndexPrefix<K>: values for Query::by. For K = (A, B, ..) (up to 8 fields): A alone, and every tuple prefix
+// (A,), (A, B), ... Each element is serialized and becomes an eq on the field at its position.
+pub trait IndexPrefix<K> { fn into_values(self) -> Vec<Result<serde_json::Value, String>>; }
 /// Typed handles for search and vector indexes (same shape as Index<T>: new, name, Copy).
 pub struct SearchIndex<T> { /* … */ }
 pub struct VectorIndex<T> { /* … */ }
@@ -290,7 +298,8 @@ impl MutationDb {   // MutationDb: Deref<Target = QueryDb>, so reads work identi
 // _creation_time ("system field `_id` cannot be written"), which compile since they have handles. A value's type
 // is not inferred from the field: `Default::default()`, `.into()`, `.collect()` need it written out.
 impl<'a, T: Table> Query<'a, T> {
-    pub fn with_index(self, index: Index<T>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self; // default: by_creation_time, full range
+    pub fn with_index<K>(self, index: Index<T, K>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self; // default: by_creation_time, full range
+    pub fn by<K>(self, index: Index<T, K>, values: impl IndexPrefix<K>) -> Self; // eq on the first fields: `by(idx, a)`, `by(idx, (a, b))`
     pub fn order(self, order: Order) -> Self;                                   // default Asc
     pub fn filter(self, pred: impl Fn(&Doc<T>) -> bool + Send + Sync + 'a) -> Self;
     pub async fn collect(self) -> Result<Vec<Doc<T>>>;
@@ -2049,7 +2058,7 @@ impl Todo {
     //   pub const f: Field<Todo, T> = Field::unpatchable("f", "field `f` has #[serde(flatten)], so it isn't stored under its own key");
     pub const _id: ::rxferrix::Field<Todo, ::rxferrix::Id<Todo>> = ::rxferrix::Field::new("_id");
     pub const _creation_time: ::rxferrix::Field<Todo, f64> = ::rxferrix::Field::new("_creationTime");
-    pub const by_done: ::rxferrix::Index<Todo> = ::rxferrix::Index::new("by_done");
+    pub const by_done: ::rxferrix::Index<Todo, (bool, Option<String>)> = ::rxferrix::Index::with_fields("by_done", &["done", "createdBy"]);
     pub const by_creation_time: ::rxferrix::Index<Todo> = ::rxferrix::Index::new("by_creation_time");
 }
 

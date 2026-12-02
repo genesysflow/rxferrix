@@ -19,7 +19,8 @@ use crate::schema::TableDef;
 /// arguments.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be a parameter of a function with a `&{C}`",
-    label = "not available in this context"
+    label = "not available in this context",
+    note = "a parameter whose type is written `SignedIn` is the signed-in user (`rxferrix::auth::SignedIn`), not a client argument; for an argument of your own type of that name, write its path (`models::SignedIn`) or rename it"
 )]
 pub trait FromCtx<C>: Sized {
     fn from_ctx(ctx: &C) -> crate::Result<Self>;

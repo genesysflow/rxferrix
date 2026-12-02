@@ -35,7 +35,8 @@ pub mod greetings {
     }
 }
 
-/// An app type that happens to be called `SignedIn`: written with its path, it is an ordinary argument.
+/// App types that happen to be called `SignedIn`: written with their path, they are ordinary arguments (also under an
+/// `auth` module of the app's own).
 pub mod badges {
     use rxferrix::prelude::*;
 
@@ -49,9 +50,25 @@ pub mod badges {
         }
     }
 
+    pub mod auth {
+        use rxferrix::prelude::*;
+
+        #[object]
+        #[derive(Clone, Debug)]
+        #[ts(rename = "LastSignIn")]
+        pub struct SignedIn {
+            pub at: f64,
+        }
+    }
+
     #[query]
     pub async fn streak(_ctx: &QueryCtx, record: models::SignedIn, me: rxferrix::auth::SignedIn) -> Result<String> {
         Ok(format!("{} days for {}", record.days, *me))
+    }
+
+    #[query]
+    pub async fn last_seen(_ctx: &QueryCtx, seen: self::auth::SignedIn) -> Result<f64> {
+        Ok(seen.at)
     }
 
     /// A `SignedIn` forwarded by a `macro_rules!` `$ty`: still the signed-in user.
@@ -88,6 +105,7 @@ async fn signed_in_parameters_come_from_the_caller() {
     let record = badges::models::SignedIn { days: 3 };
     assert_eq!(t.as_user(ann).query::<badges::streak>(record).await.unwrap(), format!("3 days for {ann}"));
     assert_eq!(t.as_user(bob).query::<badges::via_macro>(()).await.unwrap(), bob);
+    assert_eq!(t.query::<badges::last_seen>(badges::auth::SignedIn { at: 5.0 }).await.unwrap(), 5.0);
 
     // Signed out: unauthenticated, for every kind of function.
     assert_eq!(

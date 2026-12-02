@@ -111,8 +111,8 @@ fn ctx_type_name(ty: &syn::Type) -> Option<&syn::Ident> {
 
 /// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
 /// Whether a parameter is filled from the context (`rxferrix::__private::FromCtx`) rather than the client's
-/// arguments: the type `SignedIn` written bare, or as a path ending in `auth::SignedIn` (`rxferrix::auth::SignedIn`),
-/// with no generics. Any other path (`models::SignedIn`, `self::SignedIn`) is an app type, so an ordinary argument.
+/// arguments: the type `SignedIn` written bare, or `rxferrix::auth::SignedIn`, with no generics. Any other path
+/// (`models::SignedIn`, `crate::auth::SignedIn`) is an app type, so an ordinary argument.
 fn is_injected_type(ty: &syn::Type) -> bool {
     match ty {
         // A type forwarded by a `macro_rules!` `$ty:ty` arrives wrapped in an invisible group.
@@ -123,8 +123,10 @@ fn is_injected_type(ty: &syn::Type) -> bool {
             let no_args = segments.iter().all(|seg| seg.arguments.is_none());
             match segments.as_slice() {
                 [only] => tp.path.leading_colon.is_none() && no_args && only.ident == "SignedIn",
-                [.., auth, last] => no_args && auth.ident == "auth" && last.ident == "SignedIn",
-                [] => false,
+                [krate, auth, last] => {
+                    no_args && krate.ident == "rxferrix" && auth.ident == "auth" && last.ident == "SignedIn"
+                }
+                _ => false,
             }
         }
         _ => false,

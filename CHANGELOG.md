@@ -12,6 +12,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Changed: check these when upgrading
 
+- A function parameter whose type is written `SignedIn` (or `rxferrix::auth::SignedIn`) is now the signed-in user, not a client argument. An app with its own type called `SignedIn`, imported by that name and taken as an argument, gets a compile error saying so: write its path (`models::SignedIn`) or rename it.
 - `ctx.db.patch` still takes a JSON object (`json!({ ... })`), but its parameter is now `impl IntoPatch<T>` instead of `serde_json::Value`. A call whose argument got its type from that parameter (`value.into()`, `serde_json::from_value(v)?`) needs the type written out: `Value::from(...)`, `from_value::<Value>(v)?`.
 - `Field::new` requires `V: Serialize` (the handle now serializes the field for typed patches). Only hand-written table expansions call it; `#[table]` generates the right constructor for fields with `#[serde(with)]`, `flatten` or `skip`.
 

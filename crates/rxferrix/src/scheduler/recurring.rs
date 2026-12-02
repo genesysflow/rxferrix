@@ -13,7 +13,7 @@ use crate::{ActionFunction, MutationFunction, SchedulableFunction};
 /// RxFerrix::new().schedule(|s| {
 ///     s.mutation::<todos::purge_completed>().hourly();
 ///     s.action::<reports::send_digest>().named("digest").timezone("Europe/Bucharest").daily_at("09:00");
-///     s.mutation_with::<sync::pull>("eu").every(5.minutes());
+///     s.mutation_with::<sync::pull>("eu".to_string()).every(5.minutes());
 /// })
 /// ```
 ///
@@ -38,7 +38,7 @@ use crate::{ActionFunction, MutationFunction, SchedulableFunction};
 ///
 /// A function that takes arguments needs `mutation_with` / `action_with`:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use rxferrix::prelude::*;
 /// #[internal_mutation]
 /// pub async fn tick(_ctx: &MutationCtx, label: String) -> Result<()> { Ok(()) }
@@ -134,8 +134,8 @@ impl Scheduled<'_> {
         self.push(Ok(ScheduleKind::Expr(expr.into())))
     }
 
-    /// Every `every` (`5.minutes()`), the first time `every` after startup; not aligned to the clock (for that, a
-    /// cron: [`Scheduled::every_minutes`], [`Scheduled::hourly`], ...).
+    /// Every `every` (`5.minutes()`): first `every` after the cron is declared (or changed), then on that schedule across
+    /// restarts. Not aligned to the clock (for that, a cron: [`Scheduled::every_minutes`], [`Scheduled::hourly`], ...).
     pub fn every(self, every: impl Into<Duration>) {
         self.push(Ok(ScheduleKind::Interval(every.into())))
     }
@@ -145,11 +145,14 @@ impl Scheduled<'_> {
         self.expr("0 * * * * *".to_string())
     }
 
-    /// Every `n` minutes, on the clock: at minutes 0, n, 2n, ... of each hour (`n` from 1 to 59).
+    /// Every `n` minutes, on the clock: at minutes 0, n, 2n, ... of each hour. `n` divides the hour (1, 2, 3, 4, 5, 6,
+    /// 10, 12, 15, 20 or 30), so the runs are evenly spaced; for another gap, [`Scheduled::every`].
     pub fn every_minutes(self, n: u32) {
         match n {
-            1..=59 => self.expr(format!("0 */{n} * * * *")),
-            _ => self.invalid(format!("every_minutes({n}): use 1 to 59")),
+            1..=30 if 60 % n == 0 => self.expr(format!("0 */{n} * * * *")),
+            _ => self.invalid(format!(
+                "every_minutes({n}): use a number of minutes that divides the hour (1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30), or every({n}.minutes())"
+            )),
         }
     }
 
@@ -287,7 +290,7 @@ mod tests {
             err.contains("cron `_cleanup`: names starting with `_` are reserved") && err.contains(".named"),
             "{err}"
         );
-        // `cleanup` and `_cleanup` keep apart; an explicit `_` name is still refused.
+        // An explicit name starting with `_` is still refused.
         let mut schedule = Schedule::default();
         entry(&mut schedule, "_cleanup", Some("_x"));
         let err = super::super::cron::parse_all(&schedule.crons).err().unwrap().to_string();

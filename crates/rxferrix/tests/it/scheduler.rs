@@ -796,8 +796,14 @@ async fn invalid_schedules_fail_startup() {
     let plain = cron_plain::path();
     let msg = bad(|s| s.mutation::<cron_plain>().daily_at("25:00")).await;
     assert!(msg.contains(&format!("cron `{plain}`: daily_at(\"25:00\"): expected a time of day")), "{msg}");
-    let msg = bad(|s| s.mutation::<cron_plain>().every_minutes(0)).await;
-    assert!(msg.contains("every_minutes(0): use 1 to 59"), "{msg}");
+    for (n, msg) in [
+        (0, bad(|s| s.mutation::<cron_plain>().every_minutes(0)).await),
+        (7, bad(|s| s.mutation::<cron_plain>().every_minutes(7)).await),
+        (45, bad(|s| s.mutation::<cron_plain>().every_minutes(45)).await),
+        (60, bad(|s| s.mutation::<cron_plain>().every_minutes(60)).await),
+    ] {
+        assert!(msg.contains(&format!("every_minutes({n}): use a number of minutes that divides the hour")), "{msg}");
+    }
     let msg = bad(|s| s.mutation::<cron_plain>().hourly_at(60)).await;
     assert!(msg.contains("hourly_at(60): the minute is 0 to 59"), "{msg}");
     let msg = bad(|s| s.mutation::<cron_plain>().weekly_on("Funday", "10:00")).await;

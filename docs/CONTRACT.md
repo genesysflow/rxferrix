@@ -246,8 +246,9 @@ pub trait TimeUnits { fn millis(self) -> TimeSpan; /* seconds, minutes, hours, d
 The rxferrix APIs an app passes a length of time take `impl Into<Duration>`, so a `TimeSpan` or a `Duration`:
 `run_after`, `RxFerrix::interval` / `Schedule`'s `every`, the `backoff`s, `WorkflowCtx::sleep`,
 `TestApp::advance_time`, the storage URL lifetimes (`get_signed_url`, `get_download_url[_with]`), and the
-`AuthConfig` / `JwtProvider` / `StorageConfig` setters (`session_ttl(30.days())`). Elsewhere (option struct fields,
-`Clock::advance`), write `5.minutes().into()`.
+`AuthConfig` / `JwtProvider` / `StorageConfig` setters (`session_ttl(30.days())`), and `ScheduledBackup::cron`.
+Elsewhere (option struct fields, `Clock::advance`, the `Option<Duration>` setters `sweep_interval` / `keep_deleted`),
+write `.into()`: `keep_deleted(Some(7.days().into()))`.
 
 ### 1.2 Contexts and database API
 
@@ -1157,9 +1158,9 @@ with `_` (reserved for system crons), a zero interval, or args that don't serial
       pub fn named(self, name) -> Self;      // default: the function's path, `todos:purge_completed`; one starting with `_` needs a name
       pub fn timezone(self, tz) -> Self;     // as CronSpec::timezone
       pub fn cron(self, expr);               // the expression as given
-      pub fn every(self, every: impl Into<Duration>);   // an interval (from startup, not clock-aligned)
+      pub fn every(self, every: impl Into<Duration>);   // an interval (first `every` after it's declared, then kept across restarts; not clock-aligned)
       pub fn every_minute(self);             // "0 * * * * *"
-      pub fn every_minutes(self, n: u32);    // "0 */n * * * *", n 1..=59
+      pub fn every_minutes(self, n: u32);    // "0 */n * * * *", n divides 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30)
       pub fn hourly(self);                   // "0 0 * * * *"
       pub fn hourly_at(self, minute: u32);   // "0 m * * * *", m 0..=59
       pub fn daily(self);                    // "0 0 0 * * *"

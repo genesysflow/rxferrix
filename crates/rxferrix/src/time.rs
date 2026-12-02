@@ -1,7 +1,8 @@
 //! Lengths of time written as units: `5.minutes()`, `1.days()`, `1.5.hours()`.
 //!
-//! A [`TimeSpan`] goes wherever rxferrix takes a `std::time::Duration` (`ctx.scheduler.run_after(5.minutes(), ..)`,
-//! `t.advance_time(1.days())`) and does arithmetic with timestamps, which stay `f64` milliseconds since the epoch:
+//! A [`TimeSpan`] goes where an app passes rxferrix a length of time (`ctx.scheduler.run_after(5.minutes(), ..)`,
+//! `t.advance_time(1.days())`, `.session_ttl(30.days())`; elsewhere, `.into()` makes it a `Duration`) and does arithmetic
+//! with timestamps, which stay `f64` milliseconds since the epoch:
 //!
 //! ```
 //! use rxferrix::prelude::*;
@@ -58,7 +59,8 @@ impl TimeSpan {
     }
     /// In milliseconds, the unit of timestamps.
     pub fn as_millis_f64(self) -> f64 {
-        self.0.as_secs_f64() * 1000.0
+        // Whole milliseconds exactly (`as_secs_f64() * 1000.0` makes 1001 ms 1000.9999999999999).
+        self.0.as_millis() as f64 + f64::from(self.0.subsec_nanos() % 1_000_000) / 1e6
     }
 }
 
@@ -177,6 +179,8 @@ mod tests {
         assert_eq!(2u32.days(), TimeSpan::hours(48));
         assert_eq!(1.weeks(), 7.days());
         assert_eq!(250.millis().as_millis_f64(), 250.0);
+        assert!((0..100_000u64).all(|ms| ms.millis().as_millis_f64() == ms as f64));
+        assert_eq!(TimeSpan::from(Duration::from_nanos(1_500_000)).as_millis_f64(), 1.5);
         assert_eq!(1000.0 - 1.seconds(), 0.0);
         assert_eq!(1000.0 + 1.seconds() + 1.seconds(), 3000.0);
         assert_eq!(TimeSpan::from(Duration::from_secs(1)), 1.seconds());

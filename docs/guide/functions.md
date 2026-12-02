@@ -64,13 +64,21 @@ pub async fn set_done(ctx: &MutationCtx, id: Id<Task>, done: bool) -> Result<()>
     let task = ctx.db.get(id).await?
         .or_user("not_found", "This task no longer exists")?;
     if task.done != done {
-        ctx.db.patch(id, json!({ "done": done })).await?;
+        ctx.db.patch(id, patch!(Task { done })).await?;
     }
     Ok(())
 }
 ```
 
-All reads and writes in one mutation share a transaction. An error rolls them back. `insert` returns an ID, `patch` changes named fields, `replace` supplies a complete new value, and `delete` removes a document. Patches use JSON field names: `completed_at` in Rust becomes `"completedAt"` in a patch.
+All reads and writes in one mutation share a transaction. An error rolls them back. `insert` returns an ID, `patch` changes named fields, `replace` supplies a complete new value, and `delete` removes a document.
+
+`patch!(Table { field: value, ... })` names fields as the struct does, and the compiler checks each one: a field the table doesn't have, or a value of the wrong type, doesn't build. `field` alone is shorthand for `field: field`, as in a struct literal. An `Option` field takes `None` to clear it, or a plain value. Fields are written the way the table stores them, under their JSON names (`completed_at` is `"completedAt"`):
+
+```rust
+ctx.db.patch(id, patch!(Todo { done, completed_at: done.then(|| ctx.now()) })).await?;
+```
+
+To build a patch step by step, start from `Patch::new()` and call `.set(Todo::done, true)`. `patch` also takes a JSON object (`json!({ "completedAt": null })`), keyed by JSON names; a key the table doesn't have is an error at runtime.
 
 Validate arguments and permissions in the function. A typed ID identifies a table; it does not prove that the caller may read or change that document. See [authorization](/guide/auth#check-access-to-each-document).
 

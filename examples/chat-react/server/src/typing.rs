@@ -55,7 +55,7 @@ pub async fn start(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
         .await?;
     match existing {
         // Its expiry job is still pending: it sees the later `expires_at` and reschedules itself.
-        Some(row) => ctx.db.patch(row.id, json!({ "expiresAt": expires_at })).await,
+        Some(row) => ctx.db.patch(row.id, patch!(Typing { expires_at })).await,
         None => {
             let id = ctx.db.insert(Typing { channel, user, expires_at }).await?;
             ctx.scheduler.run_after::<expire>(TYPING_TTL, (id,)).await?;

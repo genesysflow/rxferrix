@@ -22,7 +22,7 @@ pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Task>> {
 
 #[mutation]
 pub async fn set_done(ctx: &MutationCtx, id: Id<Task>, done: bool) -> Result<()> {
-    ctx.db.patch(id, json!({ "done": done })).await
+    ctx.db.patch(id, patch!(Task { done })).await
 }
 
 #[mutation]

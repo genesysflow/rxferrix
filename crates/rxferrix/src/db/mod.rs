@@ -30,6 +30,7 @@ pub mod dedup;
 pub mod floats;
 pub mod journal;
 pub mod pagination;
+pub mod patch;
 pub mod query;
 pub mod readset;
 pub mod schema_check;

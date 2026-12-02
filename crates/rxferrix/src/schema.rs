@@ -244,20 +244,58 @@ pub struct IndexDef {
     pub fields: Vec<&'static str>,
 }
 
-/// Typed handle for a document field. `V` is the Rust value type, so range builders type-check their values.
+/// Typed handle for a document field. `V` is the Rust value type, so range builders and [`crate::Patch::set`]
+/// type-check their values.
 pub struct Field<T, V> {
     name: &'static str,
+    /// How the table serializes the field: `V`'s `Serialize`, or its `#[serde(with = "...")]`. `None` for a field
+    /// that isn't stored under its own key.
+    serializer: Option<FieldSerializer<V>>,
+    /// Why a patch can't set the field, if it can't (see [`Field::unpatchable`]).
+    unpatchable: Option<&'static str>,
     _p: PhantomData<fn() -> (T, V)>,
 }
 
+/// Serializes a field value the way its table does (see [`Field::with_serializer`]).
+pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
+
 impl<T, V> Field<T, V> {
-    pub const fn new(name: &'static str) -> Self {
-        Field { name, _p: PhantomData }
+    /// A field stored with `V`'s `Serialize` impl.
+    pub const fn new(name: &'static str) -> Self
+    where
+        V: serde::Serialize,
+    {
+        Field { name, serializer: Some(serialize_value::<V>), unpatchable: None, _p: PhantomData }
+    }
+    /// A field whose table serializes it with `serializer` rather than `V`'s `Serialize` impl
+    /// (`#[serde(with = "...")]` / `serialize_with`), so that a patch writes what an insert would.
+    pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self {
+        Field { name, serializer: Some(serializer), unpatchable: None, _p: PhantomData }
+    }
+    /// A field a [`crate::Patch`] can't set, for the reason given (`#[table]` uses it for a field that isn't stored
+    /// under its own key, such as `#[serde(flatten)]`, and for one whose serde attributes sit in a `cfg_attr`).
+    pub const fn unpatchable(name: &'static str, reason: &'static str) -> Self {
+        Field { name, serializer: None, unpatchable: Some(reason), _p: PhantomData }
+    }
+    /// Why a patch can't set the field, if it can't.
+    pub fn unpatchable_reason(&self) -> Option<&'static str> {
+        self.unpatchable
     }
     /// The JSON name of the field.
     pub fn name(&self) -> &'static str {
         self.name
     }
+    /// `value` as the table stores it in this field. An error for a field a patch can't set.
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> {
+        match self.serializer {
+            Some(serialize) => serialize(value),
+            None => Err(serde::ser::Error::custom(self.unpatchable.unwrap_or("this field handle has no serializer"))),
+        }
+    }
+}
+
+fn serialize_value<V: serde::Serialize>(value: &V) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(value)
 }
 
 impl<T, V> Clone for Field<T, V> {

@@ -70,8 +70,7 @@ pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32) -> R
 
 #[mutation]
 pub async fn set_done(ctx: &MutationCtx, id: Id<Todo>, done: bool) -> Result<()> {
-    let completed_at = done.then(|| ctx.now());
-    ctx.db.patch(id, json!({ "done": done, "completedAt": completed_at })).await
+    ctx.db.patch(id, patch!(Todo { done, completed_at: done.then(|| ctx.now()) })).await
 }
 
 /// Deletes a todo and its image.
@@ -113,7 +112,7 @@ pub async fn set_image(ctx: &MutationCtx, id: Id<Todo>, image: Option<Id<StoredF
     if todo.image != image {
         delete_image(ctx, &todo.value).await?;
     }
-    ctx.db.patch(id, json!({ "image": image })).await
+    ctx.db.patch(id, patch!(Todo { image })).await
 }
 
 /// The URL of a todo's image, or `null` once it is deleted (live, like any query).

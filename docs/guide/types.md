@@ -43,7 +43,8 @@ as JSON; this is how each Rust type looks on the client.
   `i64` or `u64` (a snowflake id, an external API's id, nanoseconds) arrives rounded, and nothing warns. Send such
   values as `String`.
 - **Field names are camelCase** in `#[table]` and `#[object]` types and in function arguments (`created_at` is
-  `createdAt`), also when you write them by hand, as in `ctx.db.patch(id, json!({ "createdAt": now }))`. The fields of
+  `createdAt`), also when you write them by hand, as in `ctx.db.patch(id, json!({ "createdAt": now }))`
+  (`patch!(Note { created_at: now })` names them as in Rust). The fields of
   an enum's struct variants keep their Rust names unless the enum sets `#[serde(rename_all_fields = "camelCase")]`.
 - **Function names stay as written** (`api.todos.set_done`).
 - **Your own types need `#[object]`** (or hand-written `Serialize`, `Deserialize` and `ts_rs::TS` derives) to appear in

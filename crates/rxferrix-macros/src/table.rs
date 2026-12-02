@@ -93,6 +93,10 @@ struct FieldInfo<'a> {
     ident: &'a syn::Ident,
     ty: &'a syn::Type,
     json_name: String,
+    /// `#[serde(with = "module")]` / `serialize_with = "path"`: how the struct serializes the field.
+    serialize_with: Option<syn::ExprPath>,
+    /// Has `#[cfg_attr(.., serde(..))]`: whether it applies (and how the field is stored) isn't known here.
+    serde_in_cfg_attr: bool,
     /// Not under its own key in the stored JSON (`#[serde(skip)]`, `skip_serializing` or `flatten`): no index can
     /// read it.
     unstored: Option<&'static str>,
@@ -243,12 +247,23 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
             let ident = f.ident.as_ref().expect("named field");
             let mut json_name = camel_case(&ident.unraw().to_string());
             let mut unstored = None;
+            let mut serialize_with = None;
             for attr in f.attrs.iter().filter(|a| a.path().is_ident("serde")) {
                 for item in attr_items(attr).unwrap_or_default() {
                     match item.key().map(|k| k.to_string()).as_deref() {
                         Some("skip") => unstored = Some("skip"),
                         Some("skip_serializing") => unstored = Some("skip_serializing"),
                         Some("flatten") => unstored = Some("flatten"),
+                        // Parsed as serde does (an expression path, so `<Codec as Encode>::serialize` works too).
+                        // A string that isn't one is left alone: serde's own error says what is wrong.
+                        Some(key @ ("with" | "serialize_with")) => {
+                            if let Some(mut path) = item.str_value().and_then(|v| v.parse::<syn::ExprPath>().ok()) {
+                                if key == "with" {
+                                    path.path.segments.push(syn::parse_quote!(serialize));
+                                }
+                                serialize_with = Some(path);
+                            }
+                        }
                         _ => {}
                     }
                     if item.key().is_some_and(|k| k == "rename") {
@@ -274,7 +289,11 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     ),
                 );
             }
-            fields.push(FieldInfo { ident, ty: &f.ty, json_name, unstored });
+            let serde_in_cfg_attr = f.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")).any(|a| {
+                let Ok(list) = a.meta.require_list() else { return false };
+                list.tokens.clone().into_iter().any(|t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "serde"))
+            });
+            fields.push(FieldInfo { ident, ty: &f.ty, json_name, serialize_with, serde_in_cfg_attr, unstored });
         }
     }
     let mut seen_json = HashMap::new();
@@ -495,9 +514,35 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         quote! { ::rxferrix::IndexDef { name: #name, fields: ::std::vec![#(#json_fields),*] } }
     });
     let field_consts = fields.iter().map(|f| {
-        let FieldInfo { ident: fident, ty, json_name, .. } = f;
-        quote_spanned! {fident.span()=>
-            pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::new(#json_name);
+        let FieldInfo { ident: fident, ty, json_name, serialize_with, unstored, serde_in_cfg_attr, .. } = f;
+        let rust_name = fident.unraw();
+        // `Patch::set` refuses these: the field isn't one key of the stored document, or how it is stored depends on
+        // a cfg this macro can't evaluate.
+        let unpatchable = match (unstored, serde_in_cfg_attr) {
+            (Some(attr), _) => {
+                Some(format!("field `{rust_name}` has #[serde({attr})], so it isn't stored under its own key"))
+            }
+            (None, true) => Some(format!(
+                "field `{rust_name}` has a serde attribute inside #[cfg_attr], which a typed patch can't follow; patch it with json!"
+            )),
+            (None, false) => None,
+        };
+        if let Some(reason) = unpatchable {
+            return quote_spanned! {fident.span()=>
+                pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::unpatchable(#json_name, #reason);
+            };
+        }
+        match serialize_with {
+            // The struct's own serializer, so that a patch writes what an insert would.
+            Some(path) => quote_spanned! {fident.span()=>
+                pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::with_serializer(
+                    #json_name,
+                    |value: &#ty| #path(value, ::rxferrix::__private::serde_json::value::Serializer),
+                );
+            },
+            None => quote_spanned! {fident.span()=>
+                pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::new(#json_name);
+            },
         }
     });
     let index_consts = index_defs.iter().map(|(spec, name, _)| {

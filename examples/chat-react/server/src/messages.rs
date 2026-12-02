@@ -9,7 +9,7 @@ use rxferrix::prelude::*;
 use rxferrix::storage::StoredFile;
 use rxferrix::{MutationDb, QueryDb};
 
-use crate::model::{Channel, Message, Reaction, Typing, require_member, require_readable, user_error};
+use crate::model::{Channel, Member, Message, Reaction, Typing, require_member, require_readable, user_error};
 use crate::profiles::Names;
 
 pub const MAX_BODY: usize = 4000;
@@ -163,7 +163,7 @@ pub async fn send(
     // Sending ends "typing…" and means the author has read the channel, up to their own message.
     clear_typing(&ctx.db, channel, user).await?;
     let sent_at = ctx.db.get(id).await?.map_or_else(|| ctx.now(), |m| m.creation_time);
-    ctx.db.patch(member.id, json!({ "lastReadAt": sent_at })).await?;
+    ctx.db.patch(member.id, patch!(Member { last_read_at: sent_at })).await?;
     Ok(SendResult { message: Some(id), notice: None })
 }
 
@@ -286,7 +286,7 @@ pub async fn edit(ctx: &MutationCtx, message: Id<Message>, body: String) -> Resu
     if body == doc.body {
         return Ok(());
     }
-    ctx.db.patch(message, json!({ "body": body, "edited": true })).await
+    ctx.db.patch(message, patch!(Message { body, edited: true })).await
 }
 
 /// Deletes a message with its reactions and attachment.

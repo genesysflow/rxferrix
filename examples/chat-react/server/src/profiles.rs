@@ -68,7 +68,7 @@ pub async fn rename(ctx: &MutationCtx, name: String) -> Result<()> {
     let Some(profile) = profile_of(&ctx.db, user).await? else {
         return Err(user_error("no_profile", "Finish signing in first"));
     };
-    ctx.db.patch(profile.id, json!({ "name": name })).await
+    ctx.db.patch(profile.id, patch!(Profile { name })).await
 }
 
 pub async fn profile_of(db: &QueryDb, user: Id<User>) -> Result<Option<Doc<Profile>>> {

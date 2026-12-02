@@ -40,6 +40,7 @@ mod oauth_presets;
 mod olap;
 mod ops;
 mod pagination;
+mod patches;
 mod query_cache;
 mod query_engine;
 mod read_lanes;

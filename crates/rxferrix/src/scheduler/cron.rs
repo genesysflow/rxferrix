@@ -262,6 +262,9 @@ pub(crate) fn parse_all(specs: &[CronSpec]) -> crate::Result<Vec<ParsedCron>> {
         if name.is_empty() {
             bail!("a cron needs a name");
         }
+        if let Every::Invalid(why) = &spec.schedule {
+            bail!("cron `{name}`: {why}");
+        }
         if name.starts_with('_') && !spec.system {
             bail!("cron `{name}`: names starting with `_` are reserved for rxferrix's own crons");
         }
@@ -292,7 +295,7 @@ pub(crate) fn parse_all(specs: &[CronSpec]) -> crate::Result<Vec<ParsedCron>> {
                 let timezone = tz.map(|tz| tz.name().to_string());
                 (Parsed::Expr { schedule: Box::new(schedule), tz }, expr.to_string(), timezone)
             }
-            Every::Invalid(why) => bail!("cron `{name}`: {why}"),
+            Every::Invalid(_) => unreachable!("refused above"),
             Every::Interval(every) => {
                 if every.is_zero() {
                     bail!("cron `{name}`: the interval must be longer than zero");

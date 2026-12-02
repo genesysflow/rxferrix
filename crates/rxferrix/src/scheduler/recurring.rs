@@ -115,8 +115,8 @@ pub struct Scheduled<'a> {
 }
 
 impl Scheduled<'_> {
-    /// The cron's name (default: the function's path, `todos:purge_completed`, without a leading `_`, which is
-    /// reserved for rxferrix's own crons). Renaming a cron starts it over: `_crons` keys its state by name.
+    /// The cron's name (default: the function's path, `todos:purge_completed`; a function whose path starts with `_`,
+    /// reserved for rxferrix's own crons, needs one). Renaming a cron starts it over: `_crons` keys its state by name.
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -214,19 +214,18 @@ impl Scheduled<'_> {
     }
 
     fn push(self, kind: Result<ScheduleKind, String>) {
-        // A leading `_` is reserved for rxferrix's own crons: a default name drops it (a crate-root `_cleanup` is
-        // `cleanup`), an explicit `.named("_x")` is still refused.
-        let name = self.name.unwrap_or_else(|| default_name(&self.path));
+        // A leading `_` is reserved for rxferrix's own crons, so a function whose path starts with one (a crate-root
+        // `_cleanup`) needs a name. Dropping the `_` could give two functions (`cleanup`, `_cleanup`) the same one.
+        let kind = match &self.name {
+            None if self.path.starts_with('_') => {
+                Err("names starting with `_` are reserved for rxferrix's own crons: name this one with `.named(..)`"
+                    .to_string())
+            }
+            _ => kind,
+        };
+        let name = self.name.unwrap_or_else(|| self.path.clone());
         let spec = CronSpec::scheduled(name, kind, self.path, self.args, self.timezone);
         self.schedule.crons.push(spec);
-    }
-}
-
-/// A cron's default name: the function's path, without a leading `_`.
-fn default_name(path: &str) -> String {
-    match path.trim_start_matches('_') {
-        "" => path.to_string(),
-        name => name.to_string(),
     }
 }
 
@@ -272,10 +271,27 @@ mod tests {
         ] {
             assert!(time_of_day(bad).is_err(), "{bad}");
         }
-        assert_eq!(default_name("todos:purge"), "todos:purge");
-        assert_eq!(default_name("_cleanup"), "cleanup");
-        assert_eq!(default_name("__cleanup"), "cleanup");
         assert_eq!(weekday("monday"), Some("Mon"));
+    }
+
+    #[test]
+    fn a_path_starting_with_an_underscore_needs_a_name() {
+        let mut schedule = Schedule::default();
+        let entry = |schedule: &mut Schedule, path: &str, name: Option<&str>| {
+            let name = name.map(str::to_string);
+            Scheduled { schedule, name, path: path.to_string(), args: Ok(Value::Null), timezone: None }.hourly();
+        };
+        entry(&mut schedule, "_cleanup", None);
+        let err = super::super::cron::parse_all(&schedule.crons).err().unwrap().to_string();
+        assert!(
+            err.contains("cron `_cleanup`: names starting with `_` are reserved") && err.contains(".named"),
+            "{err}"
+        );
+        // `cleanup` and `_cleanup` keep apart; an explicit `_` name is still refused.
+        let mut schedule = Schedule::default();
+        entry(&mut schedule, "_cleanup", Some("_x"));
+        let err = super::super::cron::parse_all(&schedule.crons).err().unwrap().to_string();
+        assert!(err.contains("cron `_x`: names starting with `_` are reserved for rxferrix's own crons"), "{err}");
         assert_eq!(weekday("SUN"), Some("Sun"));
         assert_eq!(weekday("Mo"), None);
     }

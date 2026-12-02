@@ -186,15 +186,15 @@ impl AuthConfig {
     }
 
     /// Lifetime of access tokens. Default: 15 minutes.
-    pub fn access_token_ttl(mut self, ttl: Duration) -> Self {
-        self.access_token_ttl = ttl;
+    pub fn access_token_ttl(mut self, ttl: impl Into<Duration>) -> Self {
+        self.access_token_ttl = ttl.into();
         self.explicit.access_token_ttl = true;
         self
     }
 
     /// Sessions end after this long without a refresh. Default: 30 days.
-    pub fn session_ttl(mut self, ttl: Duration) -> Self {
-        self.session_ttl = ttl;
+    pub fn session_ttl(mut self, ttl: impl Into<Duration>) -> Self {
+        self.session_ttl = ttl.into();
         self.explicit.session_ttl = true;
         self
     }
@@ -207,8 +207,8 @@ impl AuthConfig {
     }
 
     /// How long dashboard audit log entries (`_audit_log`) are kept. Default: 90 days.
-    pub fn audit_retention(mut self, retention: Duration) -> Self {
-        self.audit_retention = retention;
+    pub fn audit_retention(mut self, retention: impl Into<Duration>) -> Self {
+        self.audit_retention = retention.into();
         self
     }
 
@@ -221,8 +221,8 @@ impl AuthConfig {
 
     /// For this long after a refresh token was rotated, presenting it again is answered with
     /// `stale_refresh_token` (the client lost a race with another tab) instead of revoking the session. Default: 10s.
-    pub fn refresh_reuse_grace(mut self, grace: Duration) -> Self {
-        self.refresh_reuse_grace = grace;
+    pub fn refresh_reuse_grace(mut self, grace: impl Into<Duration>) -> Self {
+        self.refresh_reuse_grace = grace.into();
         self
     }
 

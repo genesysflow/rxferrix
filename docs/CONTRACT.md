@@ -243,9 +243,11 @@ pub trait TimeUnits { fn millis(self) -> TimeSpan; /* seconds, minutes, hours, d
 // non-finite number ("a time span can't be negative: -1.days()") or one too long for a Duration
 ```
 
-rxferrix's own APIs that take a length of time take `impl Into<Duration>`, so a `TimeSpan` or a `Duration`:
+The rxferrix APIs an app passes a length of time take `impl Into<Duration>`, so a `TimeSpan` or a `Duration`:
 `run_after`, `RxFerrix::interval` / `Schedule`'s `every`, the `backoff`s, `WorkflowCtx::sleep`,
-`TestApp::advance_time`.
+`TestApp::advance_time`, the storage URL lifetimes (`get_signed_url`, `get_download_url[_with]`), and the
+`AuthConfig` / `JwtProvider` / `StorageConfig` setters (`session_ttl(30.days())`). Elsewhere (option struct fields,
+`Clock::advance`), write `5.minutes().into()`.
 
 ### 1.2 Contexts and database API
 
@@ -717,7 +719,7 @@ an HTML version is sent as `multipart/alternative`; apps send their own email th
 sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start),
-`jwt(JwtProvider)` (external tokens, below), `audit_retention(Duration)` (`_audit_log`, 90 days),
+`jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
 session, method, client }`, `SignInMethod::{Password, SignUp, PasswordReset, MagicLink, OAuth(provider)}`; not for
@@ -911,9 +913,9 @@ Files page).
 ```rust
 impl QueryStorage {      // deterministic, tracked reads: a query reruns when the file is deleted
     pub async fn get_url(&self, id: Id<StoredFile>) -> Result<Option<String>>;           // None if no such file
-    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>>; // expiry bucketed
-    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>>; // presigned S3
-    pub async fn get_download_url_with(&self, id: Id<StoredFile>, ttl: Duration, options: DownloadOptions)
+    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>>; // expiry bucketed
+    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>>; // presigned S3
+    pub async fn get_download_url_with(&self, id: Id<StoredFile>, ttl: impl Into<Duration>, options: DownloadOptions)
         -> Result<Option<String>>;                    // DownloadOptions::default().attachment()
     pub async fn get_metadata(&self, id: Id<StoredFile>) -> Result<Option<Doc<StoredFile>>>;
 }
@@ -1150,7 +1152,7 @@ with `_` (reserved for system crons), a zero interval, or args that don't serial
   }
   #[must_use] pub struct Scheduled<'a>;   // the frequency (consuming) adds the entry; without one, nothing is scheduled
   impl Scheduled<'_> {
-      pub fn named(self, name) -> Self;      // default: the function's path, `todos:purge_completed`
+      pub fn named(self, name) -> Self;      // default: the function's path, `todos:purge_completed`; one starting with `_` needs a name
       pub fn timezone(self, tz) -> Self;     // as CronSpec::timezone
       pub fn cron(self, expr);               // the expression as given
       pub fn every(self, every: impl Into<Duration>);   // an interval (from startup, not clock-aligned)

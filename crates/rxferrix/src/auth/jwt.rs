@@ -139,8 +139,8 @@ impl JwtProvider {
     }
 
     /// Clock skew tolerated for `exp` and `nbf`. Default: 60s.
-    pub fn leeway(mut self, leeway: Duration) -> Self {
-        self.leeway = leeway;
+    pub fn leeway(mut self, leeway: impl Into<Duration>) -> Self {
+        self.leeway = leeway.into();
         self
     }
 
@@ -151,14 +151,14 @@ impl JwtProvider {
     }
 
     /// Minimum time between JWKS refetches triggered by an unknown `kid`. Default: 30s.
-    pub fn jwks_refetch_interval(mut self, interval: Duration) -> Self {
-        self.refetch_interval = interval;
+    pub fn jwks_refetch_interval(mut self, interval: impl Into<Duration>) -> Self {
+        self.refetch_interval = interval.into();
         self
     }
 
     /// How long fetched keys are used before they are refreshed. Default: 1 hour.
-    pub fn jwks_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.cache_ttl = ttl;
+    pub fn jwks_cache_ttl(mut self, ttl: impl Into<Duration>) -> Self {
+        self.cache_ttl = ttl.into();
         self
     }
 

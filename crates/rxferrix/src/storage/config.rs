@@ -186,13 +186,13 @@ impl StorageConfig {
         self
     }
 
-    pub fn upload_url_ttl(mut self, ttl: Duration) -> Self {
-        self.upload_url_ttl = ttl;
+    pub fn upload_url_ttl(mut self, ttl: impl Into<Duration>) -> Self {
+        self.upload_url_ttl = ttl.into();
         self
     }
 
-    pub fn cache_max_age(mut self, max_age: Duration) -> Self {
-        self.cache_max_age = max_age;
+    pub fn cache_max_age(mut self, max_age: impl Into<Duration>) -> Self {
+        self.cache_max_age = max_age.into();
         self
     }
 
@@ -212,8 +212,8 @@ impl StorageConfig {
         self
     }
 
-    pub fn orphan_grace(mut self, grace: Duration) -> Self {
-        self.orphan_grace = grace;
+    pub fn orphan_grace(mut self, grace: impl Into<Duration>) -> Self {
+        self.orphan_grace = grace.into();
         self
     }
 
@@ -236,8 +236,8 @@ impl StorageConfig {
         self
     }
 
-    pub fn max_signed_url_ttl(mut self, ttl: Duration) -> Self {
-        self.max_signed_url_ttl = ttl;
+    pub fn max_signed_url_ttl(mut self, ttl: impl Into<Duration>) -> Self {
+        self.max_signed_url_ttl = ttl.into();
         self
     }
 

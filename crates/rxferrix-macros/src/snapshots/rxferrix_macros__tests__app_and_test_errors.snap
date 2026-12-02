@@ -1,0 +1,16 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "cases.join(\"\\n\")"
+---
+#[rxferrix::app] takes no arguments
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, not an async fn
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, with no parameters
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, with no generics
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: add `async`
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
+#[rxferrix::test] goes on `async fn name(t: TestApp)`, with no generics
+#[rxferrix::test] checks #[should_panic] itself, so it can't be inside a `cfg_attr`: write it directly
+a #[should_panic] test returns `()`
+expected `#[should_panic]` or `#[should_panic(expected = "..")]`
+#[should_panic] given twice

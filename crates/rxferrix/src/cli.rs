@@ -492,7 +492,8 @@ impl RxFerrix {
     /// })
     /// ```
     ///
-    /// Only `serve` uses it; tests set [`AppOptions::guard`] (`TestApp::with_options`).
+    /// `serve` and a test app built from this builder (`TestApp::configured`, `#[rxferrix::test]`) use it; other
+    /// commands don't run functions. A hand-built test app sets [`AppOptions::guard`] (`TestApp::with_options`).
     pub fn guard<F, Fut>(mut self, guard: F) -> Self
     where
         F: Fn(crate::guard::GuardCtx, crate::guard::GuardedFunction) -> Fut + Send + Sync + 'static,
@@ -522,7 +523,7 @@ impl RxFerrix {
     ///
     /// With `serve --takeover`, the hooks run after the old server has stopped (that is when the new one opens the
     /// database), so its services have let go of their ports; a hook that fails there leaves no server running. Other
-    /// commands (`migrate`, `admin`, ...) and `TestApp` don't run the hooks.
+    /// commands (`migrate`, `admin`, ...) and `TestApp` (also one built from this builder) don't run the hooks.
     pub fn on_start<F, Fut>(mut self, hook: F) -> Self
     where
         F: FnOnce(App) -> Fut + Send + 'static,
@@ -530,6 +531,23 @@ impl RxFerrix {
     {
         self.on_start.push(StartHook(Box::new(move |app| Box::pin(hook(app)))));
         self
+    }
+
+    /// `base` with what this builder configures that a [`crate::testing::TestApp`] takes: auth, the scheduler (crons,
+    /// intervals, workpools), the guard, and the storage limits. Nothing leaves the test: no email goes out (the SMTP
+    /// server and custom mailer are dropped, so the dev mailer gets it: `dev_mailer` when set, else the log), and
+    /// files stay in the temp directory (the backend is reset to `<data dir>/storage`, without a URL signer). The web
+    /// files and `on_start` hooks are left out.
+    pub(crate) fn into_test_options(self, base: AppOptions) -> AppOptions {
+        let mut auth = self.auth;
+        auth.smtp = None;
+        auth.mailer = None;
+        let storage = crate::storage::StorageConfig {
+            backend: crate::storage::StorageBackend::Local(None),
+            signer: None,
+            ..self.storage
+        };
+        AppOptions { auth, storage, scheduler: self.scheduler, guard: self.guard, ..base }
     }
 
     /// Parse the command line and run it. Builds its own tokio runtime.

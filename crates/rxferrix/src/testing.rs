@@ -1,11 +1,34 @@
 //! Test helpers for applications: an [`App`] on a temporary directory, with typed calls.
 //!
 //! ```ignore
-//! let t = TestApp::new().await?;
-//! let id = t.mutation::<add>(("hi".to_string(),)).await?;
-//! let todos = t.query::<list>((None,)).await?;
-//! t.advance_time(Duration::from_secs(60)).await?;   // runs the jobs and crons due within the next minute
+//! use rxferrix::testing::*;
+//!
+//! #[rxferrix::test]   // a TestApp configured by the app's `#[rxferrix::app]` function
+//! async fn adds_a_todo(t: TestApp) {
+//!     let id = t.mutation::<add>("hi".to_string()).await.unwrap();
+//!     let todos = t.query::<list>(None).await.unwrap();
+//!     t.mutation::<add>(String::new()).await.assert_user_error("empty_text");
+//!     t.advance_time(Duration::from_secs(60)).await.unwrap();   // runs the jobs and crons due within the next minute
+//! }
 //! ```
+//!
+//! The app's configuration lives in one function, used by `main` and by the tests:
+//!
+//! ```ignore
+//! // src/app.rs
+//! #[rxferrix::app]
+//! pub fn configure() -> RxFerrix {
+//!     RxFerrix::new().auth(AuthConfig::password()).cron::<todos::purge>("purge", "0 0 * * * *", ())
+//! }
+//! // src/main.rs
+//! fn main() -> rxferrix::Result<()> {
+//!     app::configure().run()
+//! }
+//! ```
+//!
+//! A test app built from it ([`TestApp::configured`]) takes the builder's auth, crons, intervals, workpools, guard
+//! and storage limits; its files stay in the temp directory, and the web files and `on_start` hooks are left out.
+//! [`TestApp::new`] is a bare app with none of them.
 //!
 //! The scheduler does not run in the background in a `TestApp` (unless [`TestApp::start_scheduler`] is called):
 //! scheduled jobs run when the test calls [`TestApp::run_due_jobs`] or [`TestApp::advance_time`], so tests are
@@ -16,7 +39,7 @@ use std::time::Duration;
 
 use crate::guard::Origin;
 use crate::runtime::{App, AppOptions, Identity};
-use crate::{ActionFunction, MutationFunction, QueryFunction};
+use crate::{ActionFunction, MutationFunction, QueryFunction, RxFerrix, UserError};
 
 /// A fresh app on a temp dir (deleted on drop). Runs in dev mode so errors carry their real messages. Typed calls
 /// may target internal functions too.
@@ -26,16 +49,30 @@ pub struct TestApp {
     options: AppOptions,
 }
 
+/// What every test app runs with: dev mode (real error messages, the determinism check), and no fsync (a temporary
+/// directory: waiting for the disk would only slow the tests down).
+fn test_options() -> AppOptions {
+    AppOptions {
+        dev: true,
+        determinism_check: Some(crate::runtime::DEV_DETERMINISM_CHECK),
+        fsync_commits: false,
+        ..Default::default()
+    }
+}
+
 impl TestApp {
+    /// A bare app: no auth configuration, crons or guard (see [`TestApp::configured`] for the app's own).
     pub async fn new() -> crate::Result<TestApp> {
-        Self::with_options(AppOptions {
-            dev: true,
-            determinism_check: Some(crate::runtime::DEV_DETERMINISM_CHECK),
-            // A temporary directory: waiting for the disk would only slow the tests down.
-            fsync_commits: false,
-            ..Default::default()
-        })
-        .await
+        Self::with_options(test_options()).await
+    }
+
+    /// An app configured like `serve` runs it: `TestApp::configured(app::configure()).await`. Takes the builder's
+    /// auth, crons, intervals, workpools, guard and storage limits. Nothing leaves the test: emails go to the dev
+    /// mailer (`AuthConfig::dev_mailer`, else the log) instead of a configured SMTP server or mailer, files stay in the
+    /// temp directory; the web files and `on_start` hooks are left out. `#[rxferrix::test]` builds its app this way from the
+    /// `#[rxferrix::app]` function.
+    pub async fn configured(app: RxFerrix) -> crate::Result<TestApp> {
+        Self::with_options(app.into_test_options(test_options())).await
     }
 
     pub async fn with_options(options: AppOptions) -> crate::Result<TestApp> {
@@ -93,14 +130,7 @@ impl TestApp {
 
     /// A dev-mode app with this auth configuration.
     pub async fn with_auth(auth: crate::auth::AuthConfig) -> crate::Result<TestApp> {
-        Self::with_options(AppOptions {
-            dev: true,
-            auth,
-            determinism_check: Some(crate::runtime::DEV_DETERMINISM_CHECK),
-            fsync_commits: false,
-            ..Default::default()
-        })
-        .await
+        Self::with_options(AppOptions { auth, ..test_options() }).await
     }
 
     /// Run a query as `identity` (e.g. `Identity::user(id, None)`).
@@ -237,5 +267,34 @@ impl TestUser<'_> {
 
     pub async fn action<F: ActionFunction>(&self, args: impl Into<F::Args>) -> crate::Result<F::Output> {
         self.app.action_as::<F>(&self.identity, args).await
+    }
+}
+
+/// `result.assert_user_error("code")`: check that a call failed with a [`UserError`] of that code, and get the error.
+/// Panics (at the caller's line) on success, on another code, or on an error that isn't a `UserError`.
+///
+/// ```ignore
+/// as_bob.mutation::<channels::join>(secret).await.assert_user_error("private_channel");
+/// let err = t.mutation::<add>(String::new()).await.assert_user_error("empty_text");
+/// assert_eq!(err.message, "A task needs some text");
+/// ```
+pub trait AssertUserError {
+    /// The [`UserError`] with code `code`, or a panic.
+    #[track_caller]
+    fn assert_user_error(self, code: &str) -> UserError;
+}
+
+impl<T> AssertUserError for crate::Result<T> {
+    #[track_caller]
+    fn assert_user_error(self, code: &str) -> UserError {
+        let err = match self {
+            Ok(_) => panic!("expected the user error `{code}`, but the call succeeded"),
+            Err(err) => err,
+        };
+        match UserError::of(&err) {
+            Some(user) if user.code == code => user.clone(),
+            Some(user) => panic!("expected the user error `{code}`, got `{}`: {}", user.code, user.message),
+            None => panic!("expected the user error `{code}`, got an error that isn't a user error: {err:#}"),
+        }
     }
 }

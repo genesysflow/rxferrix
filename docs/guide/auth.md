@@ -1,20 +1,24 @@
 # Authentication and authorization
 
-Authentication identifies the caller. Authorization decides which data that caller may use. Configure sign-in methods in `main.rs`, then enforce access in your public queries, mutations, and actions.
+Authentication identifies the caller. Authorization decides which data that caller may use. Configure sign-in methods in the app's `configure` function (`src/app.rs`), then enforce access in your public queries, mutations, and actions.
 
 ## Enable sign-in
 
 ```rust
+// src/app.rs
+use rxferrix::RxFerrix;
 use rxferrix::auth::AuthConfig;
 
-fn main() -> rxferrix::Result<()> {
-    rxferrix::RxFerrix::new()
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new()
         .auth(AuthConfig::password()
             .magic_link()
             .redirect_url("http://localhost:5173"))
-        .run()
 }
 ```
+
+`main` runs it with `app::configure().run()`, and [tests](/guide/testing) get the same configuration.
 
 `password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. The redirect URL is the frontend users return to after following a link or completing OAuth.
 
@@ -104,7 +108,7 @@ rxferrix::RxFerrix::new()
 
 The callback can also read access data through `ctx.db` or exempt selected functions with `function.is::<module::function>()`. Its reads use the call's snapshot/transaction and participate in query invalidation.
 
-Guards apply to client calls to app public functions. Internal functions, built-in `_system/*` functions, scheduled jobs, action-to-function calls, trusted `App` calls, and the admin function runner bypass them. Keep document-specific checks in the functions that need them. In tests, set `AppOptions::guard` with `Guard::new(...)`; `TestApp::as_user` exercises client access checks.
+Guards apply to client calls to app public functions. Internal functions, built-in `_system/*` functions, scheduled jobs, action-to-function calls, trusted `App` calls, and the admin function runner bypass them. Keep document-specific checks in the functions that need them. In a `#[rxferrix::test]`, the guard from the app's `#[rxferrix::app]` function applies ([Testing](/guide/testing)); a hand-built `TestApp` sets `AppOptions::guard` with `Guard::new(...)`. `TestApp::as_user` exercises client access checks.
 
 ## Add OAuth
 

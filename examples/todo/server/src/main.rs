@@ -10,22 +10,12 @@
 //! notices a `dist/` created after the last build of this crate once one of its files changes: run
 //! `touch examples/todo/server/src/main.rs` after building the web app for the first time.
 
+mod app;
 mod migrations;
+#[cfg(test)]
+mod tests;
 mod todos;
 
-/// The built web app (empty when `web/dist` doesn't exist).
-#[derive(rxferrix::rust_embed::Embed)]
-#[folder = "../web/dist/"]
-#[crate_path = "rxferrix::rust_embed"]
-#[allow_missing = true]
-struct Web;
-
 fn main() -> rxferrix::Result<()> {
-    let mut app = rxferrix::RxFerrix::new()
-        // Every hour, on the hour (UTC): delete todos completed more than a day ago.
-        .cron::<todos::purge_completed>("purge-completed", "0 0 * * * *", ());
-    if Web::get("index.html").is_some() {
-        app = app.embed_static::<Web>();
-    }
-    app.run()
+    app::configure().run()
 }

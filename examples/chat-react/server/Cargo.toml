@@ -9,9 +9,6 @@ publish = false
 [dependencies]
 rxferrix = { path = "../../../crates/rxferrix" }
 
-[dev-dependencies]
-tokio = { workspace = true }
-
 [features]
 # The Insights view: SQL over the analytics copy (DuckDB). Serve with `--olap`.
 olap = ["rxferrix/olap"]

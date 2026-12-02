@@ -90,7 +90,8 @@ pub use runtime::{
 /// For `RxFerrix::embed_static`: `#[derive(rxferrix::rust_embed::Embed)] #[crate_path = "rxferrix::rust_embed"]`.
 pub use rust_embed;
 pub use rxferrix_macros::{
-    action, internal_action, internal_mutation, internal_query, migration, mutation, object, query, table, workflow,
+    action, app, internal_action, internal_mutation, internal_query, migration, mutation, object, query, table, test,
+    workflow,
 };
 pub use scheduler::{CronSpec, ScheduledJob, Scheduler, SchedulerOptions};
 pub use schema::{

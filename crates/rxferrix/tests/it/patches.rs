@@ -82,6 +82,7 @@ pub mod items {
 
     /// Extra keys live in a flattened map: the shape is open, so a patch's keys aren't checked against the fields.
     #[table(name = "patch_open_items")]
+    #[index(by_outside = [outside])]
     pub struct OpenItem {
         pub title: String,
         #[serde(flatten)]
@@ -96,6 +97,9 @@ pub mod items {
     pub async fn add_open(ctx: &MutationCtx) -> Result<Id<OpenItem>> {
         ctx.db.insert(OpenItem { title: "x".into(), extra: Default::default(), outside: Celsius(1) }).await
     }
+
+    /// An index over a field whose serde attributes sit in a `cfg_attr` keeps no key type either.
+    const _: Index<OpenItem> = OpenItem::by_outside;
 
     /// A field whose serde attribute sits in a `cfg_attr`: the macro can't tell how it is stored.
     #[mutation]

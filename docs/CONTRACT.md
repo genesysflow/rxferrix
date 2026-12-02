@@ -183,8 +183,9 @@ pub struct Index<T, K = ()> { /* name: &'static str, fields: &'static [&'static 
 impl<T> Index<T> { pub const fn new(name: &'static str) -> Self; }   // fields unknown: with_index only
 impl<T, K> Index<T, K> {
     pub const fn with_fields(name: &'static str, fields: &'static [&'static str]) -> Self; // #[table]: K = tuple of field types,
-    // or K = () when a field has #[serde(with / serialize_with)] (Query::by would serialize its value with the type's
-    // own Serialize, not the codec: such an index takes with_index, whose bounds go through the field handle's codec)
+    // or K = () when a field has #[serde(with / serialize_with)] or serde attributes inside cfg_attr: Query::by would
+    // serialize its value with the type's own Serialize, not the codec. Such an index takes with_index, whose bounds
+    // go through the field handle's codec (for a cfg_attr one, which the macro can't see, the type's Serialize).
     pub fn name(&self) -> &'static str;
     pub fn fields(&self) -> &'static [&'static str];   // JSON names of the declared fields
 }

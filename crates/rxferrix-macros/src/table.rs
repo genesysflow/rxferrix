@@ -339,7 +339,7 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     unstored_field_error(&mut errors, field, info, &format!("index `{name}`"));
                     json_fields.push(info.json_name.clone());
                     field_types.push(info.ty.clone());
-                    custom_serialized |= info.serialize_with.is_some();
+                    custom_serialized |= info.serialize_with.is_some() || info.serde_in_cfg_attr;
                 }
                 None if fname == "_id" || fname == "_creation_time" => errors.error(
                     field,
@@ -349,7 +349,8 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
             }
         }
         // `Query::by` serializes values with their types' own `Serialize`: an index over a field stored through
-        // `#[serde(with)]` gets no key type, so `by` doesn't compile on it (`with_index` uses the field's serializer).
+        // `#[serde(with)]`, or with serde attributes in a `cfg_attr` (which may hold one), gets no key type, so `by`
+        // doesn't compile on it (`with_index` uses the field's serializer).
         let key_types = (!custom_serialized).then_some(field_types);
         index_defs.push((spec, name, json_fields, key_types));
     }

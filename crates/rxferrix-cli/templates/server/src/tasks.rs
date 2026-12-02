@@ -14,9 +14,10 @@ pub async fn list(ctx: &QueryCtx) -> Result<Vec<Doc<Task>>> {
 }
 
 #[mutation]
-pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Task>> {
-    let text = text.trim().to_string();
-    ensure_user!(!text.is_empty(), "empty_text", "A task needs some text");
+pub async fn add(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A task needs some text")] text: String,
+) -> Result<Id<Task>> {
     ctx.db.insert(Task { text, done: false }).await
 }
 

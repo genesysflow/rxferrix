@@ -8,6 +8,7 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 
 use crate::util::{Errors, camel_case, check_owned_type, is_cfg};
+use crate::validate::{self, Validation, is_validate_attr};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FnKind {
@@ -64,6 +65,10 @@ struct Arg {
     ty: syn::Type,
     /// `#[serde(..)]` / `#[ts(..)]` / doc attributes moved from the parameter to the args struct field.
     field_attrs: Vec<syn::Attribute>,
+    /// `#[validate(..)]` rules, checked after decoding.
+    validations: Vec<Validation>,
+    /// The name the client sends (`displayName`).
+    json: String,
 }
 
 /// Returns the `T` of a `...::Result<T, ...>` return type.
@@ -154,6 +159,41 @@ enum Param {
     Arg(syn::Ident),
     /// Filled from the context with `FromCtx`.
     Injected(syn::Type),
+}
+
+/// The name given by `#[serde(rename = "..")]` or `#[serde(rename(deserialize = ".."))]`, if any.
+fn serde_rename(attrs: &[syn::Attribute]) -> Option<String> {
+    fn skip_value(meta: &syn::meta::ParseNestedMeta) -> syn::Result<()> {
+        if meta.input.peek(syn::Token![=]) {
+            meta.value()?.parse::<syn::Expr>()?;
+        } else if meta.input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            content.parse::<TokenStream>()?;
+        }
+        Ok(())
+    }
+    let mut name = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("rename") {
+                return skip_value(&meta);
+            }
+            if meta.input.peek(syn::Token![=]) {
+                name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                return Ok(());
+            }
+            meta.parse_nested_meta(|inner| {
+                if inner.path.is_ident("deserialize") {
+                    name = Some(inner.value()?.parse::<syn::LitStr>()?.value());
+                    Ok(())
+                } else {
+                    skip_value(&inner)
+                }
+            })
+        });
+    }
+    name
 }
 
 /// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
@@ -338,18 +378,31 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 format_args!("parameters `{}` and `{}` both serialize as `{json}`", prev.unraw(), ident.unraw()),
             );
         }
+        let validations = validate::parse(&pt.attrs, &mut errors);
+        if kind == FnKind::Workflow
+            && let Some(a) = pt.attrs.iter().find(|a| is_validate_attr(a))
+        {
+            // A workflow's arguments are decoded when it first runs, after the start has committed: the caller
+            // couldn't see the error.
+            errors.error(
+                a,
+                "#[validate] isn't available on a workflow's arguments (they are only read once the workflow runs): check them in the function that starts it",
+            );
+        }
+        // The name a client sends, for validation errors: a `#[serde(rename)]` of the parameter wins.
+        let json = serde_rename(&field_attrs).unwrap_or(json);
         params.push(Param::Arg(ident.clone()));
-        args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs });
+        args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs, validations, json });
     }
 
     errors.finish()?;
     let output = output.expect("checked above");
 
     // The user's fn is emitted unchanged, except that parameter-level `#[serde]` / `#[ts]` / doc attributes (which
-    // rustc would reject on a fn parameter) are moved to the args struct fields.
+    // rustc would reject on a fn parameter) are moved to the args struct fields, and `#[validate]` goes to the handler.
     for input in func.sig.inputs.iter_mut().skip(1) {
         if let syn::FnArg::Typed(pt) = input {
-            pt.attrs.retain(|a| !is_moved_param_attr(a));
+            pt.attrs.retain(|a| !is_moved_param_attr(a) && !is_validate_attr(a));
         }
     }
 
@@ -394,7 +447,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
 
     // --- args struct
     let field_defs = args.iter().map(|a| {
-        let Arg { ident, ty, field_attrs } = a;
+        let Arg { ident, ty, field_attrs, .. } = a;
         // `None` is left out rather than sent as `null` (reading treats a missing `Option` as `None` anyway), so a
         // typed call (`ctx.run_query`, the scheduler) sends the same args as a client that omits the field, and both
         // share one subscription and query cache entry, which compare args as JSON.
@@ -450,6 +503,10 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         Param::Arg(ident) => quote!(#decoded_var.#ident),
         Param::Injected(_) => quote!(#var),
     });
+    // `#[validate]` rules, in parameter order, after decoding (nothing for a function without any).
+    let validations: TokenStream =
+        args.iter().map(|a| validate::expand(&a.validations, &decoded_var, &a.ident, &a.json)).collect();
+    let decoded_mut = args.iter().any(|a| validate::transforms(&a.validations)).then(|| quote!(mut));
     let variant = kind.handler_variant();
     let trait_ident = kind.trait_name();
     // Mutations and actions can be scheduled (`ctx.scheduler.run_after::<f>(..)`, crons); queries can't.
@@ -465,7 +522,8 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let body = quote_spanned! {name.span()=>
         |#ctx_var, #args_var| ::std::boxed::Box::pin(async move {
             #(#injections)*
-            let #decoded_var: #args_ident = ::rxferrix::__private::decode_args(#name_str, #args_var)?;
+            let #decoded_mut #decoded_var: #args_ident = ::rxferrix::__private::decode_args(#name_str, #args_var)?;
+            #validations
             // Value namespace: the user's fn (the reference struct is type-namespace only).
             let #out_var = #name(&#ctx_var, #(#call_args),*).await?;
             ::rxferrix::__private::encode_output(#out_var)

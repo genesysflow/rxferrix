@@ -51,9 +51,10 @@ pub async fn remaining(ctx: &QueryCtx) -> Result<u32> {
 }
 
 #[mutation]
-pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Todo>> {
-    let text = text.trim().to_string();
-    ensure_user!(!text.is_empty(), "empty_text", "A todo needs some text");
+pub async fn add(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A todo needs some text")] text: String,
+) -> Result<Id<Todo>> {
     log::info!(len = text.len(), "adding a todo");
     ctx.db.insert(Todo { text, done: false, image: None, completed_at: None }).await
 }
@@ -61,8 +62,11 @@ pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Todo>> {
 /// Adds the todo after `delay_seconds` (a delayed reminder): schedules `add`, in this mutation's transaction.
 /// Returns the scheduled job, which `ctx.scheduler.cancel` (or the dashboard) can cancel.
 #[mutation]
-pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32) -> Result<Id<ScheduledJob>> {
-    ensure_user!(!text.trim().is_empty(), "empty_text", "A todo needs some text");
+pub async fn add_later(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A todo needs some text")] text: String,
+    delay_seconds: u32,
+) -> Result<Id<ScheduledJob>> {
     ctx.scheduler.run_after::<add>(delay_seconds.seconds(), (text,)).await
 }
 

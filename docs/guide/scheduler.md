@@ -13,15 +13,16 @@ use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;
 
 #[mutation]
-pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32)
-    -> Result<Id<ScheduledJob>>
-{
-    ensure_user!(!text.trim().is_empty(), "empty_text", "A task needs some text");
+pub async fn add_later(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A task needs some text")] text: String,
+    delay_seconds: u32,
+) -> Result<Id<ScheduledJob>> {
     ctx.scheduler.run_after::<add>(delay_seconds.seconds(), (text,)).await
 }
 ```
 
-Scheduling inside a mutation commits with that mutation: a rollback creates no job. Scheduling inside an action takes effect immediately in a separate transaction.
+The `#[validate]` here is on `add_later`, so its caller hears about empty text. Rules on the scheduled function (`add`) are only checked when the job runs, and a bad value then fails the job. Scheduling inside a mutation commits with that mutation: a rollback creates no job. Scheduling inside an action takes effect immediately in a separate transaction.
 
 Lengths of time read as units: `5.minutes()`, `1.days()`, `1.5.hours()` (`TimeUnits`, in the prelude). They go wherever an app passes rxferrix a length of time (`run_after`, `every`, `session_ttl`, `get_signed_url`, ...; an `Option<Duration>` or a struct field takes `5.minutes().into()`), and move a timestamp, which stays milliseconds since the epoch: `ctx.now() - 1.days()` is a day ago. For a constant, `const TTL: TimeSpan = TimeSpan::seconds(4);`.
 

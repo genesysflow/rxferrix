@@ -7,6 +7,8 @@ pub use ::serde;
 pub use ::serde_json;
 pub use ::ts_rs;
 
+pub mod validate;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

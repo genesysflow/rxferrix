@@ -794,6 +794,72 @@ fn function_signed_in_parameter() {
     ));
 }
 
+#[test]
+fn function_validated_arguments() {
+    insta::assert_snapshot!(func(
+        FnKind::Mutation,
+        false,
+        quote! {
+            pub async fn create(
+                ctx: &MutationCtx,
+                #[validate(trim, length(1..=32), code = "invalid_name", message = "A name has 1 to 32 characters")]
+                #[serde(default)]
+                display_name: String,
+                #[validate(range(..=100))] limit: u32,
+                #[validate(pattern = "(?x) [a-z]+  # lowercase")] #[validate(non_empty)] tag: Option<String>,
+                #[validate(non_empty)] #[serde(rename = "kind")] r#type: String,
+                #[serde(rename(serialize = "s", deserialize = "d"), default)] #[validate(non_empty)] other: String,
+            ) -> Result<()> { BODY }
+        }
+    ));
+}
+
+#[test]
+fn function_without_validation_reads_the_args_immutably() {
+    let out = func(FnKind::Query, false, quote! { pub async fn f(ctx: &QueryCtx, x: u32) -> Result<u32> { BODY } });
+    assert!(out.contains("let __rxferrix_decoded: __rxferrix_args_f"), "{out}");
+    assert!(!out.contains("validate"), "{out}");
+}
+
+#[test]
+fn validate_errors() {
+    let err = |param: TokenStream| {
+        func_err(FnKind::Mutation, quote!(), quote! { async fn f(ctx: &MutationCtx, #param) -> Result<()> {} })
+    };
+    insta::assert_snapshot!(
+        [
+            err(quote!(#[validate] x: String)),
+            err(quote!(#[validate()] x: String)),
+            err(quote!(#[validate(code = "x")] x: String)),
+            err(quote!(#[validate(trimmed)] x: String)),
+            err(quote!(#[validate(trim = true)] x: String)),
+            err(quote!(#[validate(length(5))] x: String)),
+            err(quote!(#[validate(length(..))] x: String)),
+            err(quote!(#[validate(length(5..=1))] x: String)),
+            err(quote!(#[validate(range(3..3))] x: u32)),
+            err(quote!(#[validate(pattern = "[a-z")] x: String)),
+            err(quote!(#[validate(pattern = "a)|(b")] x: String)),
+            err(quote!(#[validate(pattern = "a{1000}{1000}")] x: String)),
+            err(quote!(#[validate(range(-1..=-5))] x: i32)),
+            err(quote!(#[validate(range(1.5..1.5))] x: f64)),
+            err(quote!(#[validate(length(..0))] x: String)),
+            err(quote!(#[validate(length(-1..=3))] x: String)),
+            err(quote!(#[validate(length(1..=32, non_empty))] x: String)),
+            err(quote!(#[validate(trim, code = "a", code = "b")] x: String)),
+            err(quote!(#[validate(trim)] SignedIn(user): SignedIn)),
+            expand_function(
+                FnKind::Workflow,
+                false,
+                quote!(),
+                quote! { async fn w(ctx: &WorkflowCtx, #[validate(non_empty)] x: String) -> Result<()> {} },
+            )
+            .expect_err("expansion fails")
+            .to_string(),
+        ]
+        .join("\n")
+    );
+}
+
 // ----------------------------------------------------------------------------------------- #[app] / #[test]
 
 fn errors(result: syn::Result<TokenStream>) -> String {

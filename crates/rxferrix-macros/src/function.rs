@@ -8,6 +8,7 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 
 use crate::util::{Errors, camel_case, check_owned_type, is_cfg};
+use crate::validate::{self, Validation, is_validate_attr};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FnKind {
@@ -64,6 +65,10 @@ struct Arg {
     ty: syn::Type,
     /// `#[serde(..)]` / `#[ts(..)]` / doc attributes moved from the parameter to the args struct field.
     field_attrs: Vec<syn::Attribute>,
+    /// `#[validate(..)]` rules, checked after decoding.
+    validations: Vec<Validation>,
+    /// The name the client sends (`displayName`).
+    json: String,
 }
 
 /// Returns the `T` of a `...::Result<T, ...>` return type.
@@ -338,18 +343,19 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 format_args!("parameters `{}` and `{}` both serialize as `{json}`", prev.unraw(), ident.unraw()),
             );
         }
+        let validations = validate::parse(&pt.attrs, &mut errors);
         params.push(Param::Arg(ident.clone()));
-        args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs });
+        args.push(Arg { ident, ty: (*pt.ty).clone(), field_attrs, validations, json });
     }
 
     errors.finish()?;
     let output = output.expect("checked above");
 
     // The user's fn is emitted unchanged, except that parameter-level `#[serde]` / `#[ts]` / doc attributes (which
-    // rustc would reject on a fn parameter) are moved to the args struct fields.
+    // rustc would reject on a fn parameter) are moved to the args struct fields, and `#[validate]` goes to the handler.
     for input in func.sig.inputs.iter_mut().skip(1) {
         if let syn::FnArg::Typed(pt) = input {
-            pt.attrs.retain(|a| !is_moved_param_attr(a));
+            pt.attrs.retain(|a| !is_moved_param_attr(a) && !is_validate_attr(a));
         }
     }
 
@@ -394,7 +400,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
 
     // --- args struct
     let field_defs = args.iter().map(|a| {
-        let Arg { ident, ty, field_attrs } = a;
+        let Arg { ident, ty, field_attrs, .. } = a;
         // `None` is left out rather than sent as `null` (reading treats a missing `Option` as `None` anyway), so a
         // typed call (`ctx.run_query`, the scheduler) sends the same args as a client that omits the field, and both
         // share one subscription and query cache entry, which compare args as JSON.
@@ -450,6 +456,10 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         Param::Arg(ident) => quote!(#decoded_var.#ident),
         Param::Injected(_) => quote!(#var),
     });
+    // `#[validate]` rules, in parameter order, after decoding (nothing for a function without any).
+    let validations: TokenStream =
+        args.iter().map(|a| validate::expand(&a.validations, &decoded_var, &a.ident, &a.json)).collect();
+    let decoded_mut = args.iter().any(|a| validate::transforms(&a.validations)).then(|| quote!(mut));
     let variant = kind.handler_variant();
     let trait_ident = kind.trait_name();
     // Mutations and actions can be scheduled (`ctx.scheduler.run_after::<f>(..)`, crons); queries can't.
@@ -465,7 +475,8 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let body = quote_spanned! {name.span()=>
         |#ctx_var, #args_var| ::std::boxed::Box::pin(async move {
             #(#injections)*
-            let #decoded_var: #args_ident = ::rxferrix::__private::decode_args(#name_str, #args_var)?;
+            let #decoded_mut #decoded_var: #args_ident = ::rxferrix::__private::decode_args(#name_str, #args_var)?;
+            #validations
             // Value namespace: the user's fn (the reference struct is type-namespace only).
             let #out_var = #name(&#ctx_var, #(#call_args),*).await?;
             ::rxferrix::__private::encode_output(#out_var)

@@ -21,6 +21,7 @@ mod search;
 mod shape;
 mod table;
 mod util;
+mod validate;
 
 #[cfg(test)]
 mod tests;

@@ -86,6 +86,23 @@ Function declaration rules:
   anywhere after the context, takes any pattern (`SignedIn(user): SignedIn`) and no attributes but lints (`allow`, `expect`, `warn`, `deny`), and is not an arg:
   it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
   error). Any other path (`models::SignedIn`, `crate::auth::SignedIn`) names an app type: an ordinary argument.
+- `#[validate(..)]` on an argument: rules applied after the args are decoded (after any `SignedIn`), before the fn
+  runs, on every call: clients, `ctx.run_*`, `TestApp`, scheduled jobs, crons and workflow starts. Not on a direct
+  Rust call of the fn, and not inside an object argument's fields. The rules, in the order written:
+  - `trim` removes leading and trailing whitespace (a `String` or `Option<String>`).
+  - `non_empty`: at least one character or item.
+  - `length(1..=32)` (any range form, bounds may be consts): characters of a `String`, items of a `Vec`, bytes of
+    `Bytes`.
+  - `range(1..=100)`: a number.
+  - `pattern = "[a-z0-9-]+"`: a regular expression (`regex` syntax) that must match the **whole** value; checked at
+    compile time.
+  `None` passes every rule. Several `#[validate]` attributes may sit on one argument; arguments are checked in order
+  and the first failing rule is the error: the `UserError` `"invalid_argument"` with a message naming the argument
+  (`"displayName must have 1 to 32 characters"`) and data `{ "argument": "displayName" }` (the client's name for it).
+  `code = ".."` and `message = ".."` replace the code and message for the rules of that attribute:
+  `#[validate(trim, length(1..=40), code = "invalid_name", message = "A name has 1 to 40 characters")] name: String`.
+  A rule on a type it doesn't apply to, an unknown rule, an empty range (`length(5..=1)`) and a bad pattern are
+  compile errors. Job, cron and workflow args stored before a rule was added are checked when they run.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.
 - Every arg type must be `Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`. For types that are not tables
@@ -2073,6 +2090,19 @@ pub fn is_system_path(path: &str) -> bool;
 /// A parameter filled from the context (`SignedIn`), implemented for QueryCtx, MutationCtx and ActionCtx.
 pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; }
 
+/// `#[validate(..)]` (§1, function declaration rules). Each check takes the value through a trait implemented for
+/// the types the rule applies to and `Option` of them; a failure is a `UserError` built from the `Rule`.
+pub mod validate {
+    pub struct Rule { pub argument: &'static str, pub code: Option<&'static str>, pub message: Option<&'static str> }
+    pub trait Trim; pub trait Length; pub trait Bounded { type Num: PartialOrd + Display; } pub trait Text;
+    pub fn trim(value: &mut impl Trim);
+    pub fn non_empty<V: Length>(value: &V, rule: &Rule) -> Result<()>;
+    pub fn length<V: Length>(value: &V, range: impl RangeBounds<usize>, rule: &Rule) -> Result<()>;
+    pub fn range<V: Bounded>(value: &V, range: impl RangeBounds<V::Num>, rule: &Rule) -> Result<()>;
+    pub struct Pattern;   // const fn new(source: &'static str); compiled on first use as \A(?:source)\z
+    pub fn pattern<V: Text>(value: &V, pattern: &Pattern, rule: &Rule) -> Result<()>;
+}
+
 /// Deserialize args; on failure returns an error whose message starts with "Invalid args for <name>: ".
 pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> Result<A>;
 pub fn encode_output<O: Serialize>(out: O) -> Result<serde_json::Value>;
@@ -2325,6 +2355,12 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
   `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
   An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
   of `assert_wire_arg`, whose hint names the two spellings.
+- `#[validate(..)]` attributes are removed from the fn (and not moved to the args struct). Right after `decode_args`
+  (whose result is then `let mut` if a rule is `trim`; a function without rules expands as before), each rule
+  becomes one statement, spanned on the rule, in parameter then written order:
+  `::rxferrix::__private::validate::trim(&mut a.name);`,
+  `::rxferrix::__private::validate::length(&a.name, 1..=32, &Rule { argument: "name", code: Some("invalid_name"), message: None })?;`,
+  and for `pattern` a block with `static __RXFERRIX_PATTERN: Pattern = Pattern::new("..");` before the call.
 - Compile errors (with spans) for: a non-async fn, a missing ctx param, a ctx type that doesn't match the macro kind
   (match on the last path segment: `QueryCtx` / `MutationCtx` / `ActionCtx`), `self` params, non-identifier
   patterns (except on a `SignedIn` parameter), generics, and a missing return type.

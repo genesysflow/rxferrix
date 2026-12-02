@@ -51,11 +51,11 @@ pub async fn ensure(ctx: &MutationCtx, SignedIn(user): SignedIn) -> Result<Id<Pr
 
 /// Renames the signed-in user.
 #[mutation]
-pub async fn rename(ctx: &MutationCtx, SignedIn(user): SignedIn, name: String) -> Result<()> {
-    let name = name.trim().to_string();
-    if name.is_empty() || name.chars().count() > 40 {
-        return Err(user_error("invalid_name", "A name has 1 to 40 characters"));
-    }
+pub async fn rename(
+    ctx: &MutationCtx,
+    SignedIn(user): SignedIn,
+    #[validate(trim, length(1..=40), code = "invalid_name", message = "A name has 1 to 40 characters")] name: String,
+) -> Result<()> {
     let Some(profile) = profile_of(&ctx.db, user).await? else {
         return Err(user_error("no_profile", "Finish signing in first"));
     };

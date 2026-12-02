@@ -1,4 +1,4 @@
-//! Backend tests: authorization, unread counts, typing expiry and reminders. Each `#[rxferrix::test]` gets a fresh
+//! Backend tests: authorization, unread counts, typing expiry, reminders and names. Each `#[rxferrix::test]` gets a fresh
 //! `TestApp` configured by `app::configure` (the auth methods and the cron `main` serves with).
 
 use rxferrix::auth::User;
@@ -161,4 +161,14 @@ async fn the_dev_inbox_is_dev_only(t: TestApp) {
     let prod = TestApp::with_options(rxferrix::AppOptions::default()).await.unwrap();
     let err = prod.action::<crate::dev::last_code>(("nobody@example.com".to_string(),)).await.unwrap_err();
     assert!(err.to_string().contains("dev-only"), "{err}");
+}
+
+#[rxferrix::test]
+async fn names_are_trimmed_and_checked(t: TestApp) {
+    let ann = user(&t, "ann@example.com").await;
+    let as_ann = t.as_user(ann);
+    as_ann.mutation::<profiles::rename>("  Ann Lee  ".to_string()).await.unwrap();
+    assert_eq!(as_ann.query::<profiles::me>(()).await.unwrap().unwrap().name, "Ann Lee");
+    as_ann.mutation::<profiles::rename>("   ".to_string()).await.assert_user_error("invalid_name");
+    as_ann.mutation::<profiles::rename>("a".repeat(41)).await.assert_user_error("invalid_name");
 }

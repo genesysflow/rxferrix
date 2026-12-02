@@ -52,9 +52,10 @@ A query reads one consistent snapshot. Subscriptions rerun when a write touches 
 
 ```rust
 #[mutation]
-pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Task>> {
-    let text = text.trim().to_string();
-    ensure_user!(!text.is_empty(), "empty_text", "A task needs some text");
+pub async fn add(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A task needs some text")] text: String,
+) -> Result<Id<Task>> {
     ctx.db.insert(Task { text, done: false }).await
 }
 
@@ -140,6 +141,34 @@ Each `run_mutation` commits independently. If a later call fails, earlier insert
 Queries and mutations share logic through ordinary Rust helper functions using their existing context. A direct Rust call does not create another transaction or add access checks.
 
 For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
+
+## Validate arguments
+
+`#[validate(..)]` on an argument checks it before the function runs, and `trim` tidies it first:
+
+```rust
+#[mutation]
+pub async fn create_channel(
+    ctx: &MutationCtx,
+    #[validate(trim, length(1..=32), pattern = "[a-z0-9-]+")] name: String,
+    #[validate(range(2..=500))] seats: u32,
+    #[validate(trim, length(..=200))] topic: Option<String>,
+) -> Result<Id<Channel>> {
+    // `name` is trimmed, 1 to 32 characters, and only lowercase letters, digits and dashes.
+}
+```
+
+The rules are `trim`, `non_empty`, `length(..)` (characters of a string, items of a list), `range(..)` for numbers, and `pattern = ".."`, a regular expression the whole value must match. They run in the order written, so `trim` comes before the checks it should affect. An `Option` that is `None` passes.
+
+A failed rule is a user error with the code `invalid_argument`, a message such as `name must have 1 to 32 characters`, and `{ "argument": "name" }` as its data, which a form can use to highlight the field. Give your own with `code` and `message`; they apply to the rules of that attribute, so split the rules over several attributes for different errors:
+
+```rust
+#[validate(trim, non_empty, code = "empty_name", message = "Choose a name")]
+#[validate(length(..=32), code = "long_name", message = "Names are at most 32 characters")]
+name: String,
+```
+
+The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. Calling the function directly as a Rust function skips them. Checks that need the database, such as a name already being taken, stay in the body.
 
 ## Return useful errors
 

@@ -58,6 +58,8 @@ url = "2.5.8"
 # The trusted proxy's address ranges (`--trust-proxy-from`, the `trustedProxy` setting).
 ipnet = "2.12.2"
 cron = "0.17.0"
+# `#[validate(pattern = "..")]` on function arguments.
+regex = "1.13.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 # `Uuid` in tables and function signatures (feature `uuid`).
 uuid = { version = "1", default-features = false, features = ["serde"], optional = true }

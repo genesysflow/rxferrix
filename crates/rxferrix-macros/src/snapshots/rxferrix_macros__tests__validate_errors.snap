@@ -1,0 +1,19 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "[err(quote!(#[validate] x: String)), err(quote!(#[validate()] x: String)),\nerr(quote!(#[validate(code = \"x\")] x: String)),\nerr(quote!(#[validate(trimmed)] x: String)),\nerr(quote!(#[validate(trim = true)] x: String)),\nerr(quote!(#[validate(length(5))] x: String)),\nerr(quote!(#[validate(length(..))] x: String)),\nerr(quote!(#[validate(length(5..=1))] x: String)),\nerr(quote!(#[validate(range(3..3))] x: u32)),\nerr(quote!(#[validate(pattern = \"[a-z\")] x: String)),\nerr(quote!(#[validate(trim, code = \"a\", code = \"b\")] x: String)),\nerr(quote!(#[validate(trim)] SignedIn(user): SignedIn)),].join(\"\\n\")"
+---
+write the rules in parentheses: `#[validate(..)]` with `trim`, `non_empty`, `length(min..=max)`, `range(min..=max)` or `pattern = ".."`
+#[validate] needs a rule: `trim`, `non_empty`, `length(min..=max)`, `range(min..=max)` or `pattern = ".."`
+#[validate] needs a rule: `trim`, `non_empty`, `length(min..=max)`, `range(min..=max)` or `pattern = ".."`
+unknown rule; the rules are `trim`, `non_empty`, `length(min..=max)`, `range(min..=max)` or `pattern = ".."`, with `code` / `message`
+`trim` takes no value
+`length` takes a range: `length(1..=32)`, `length(..=32)` or `length(1..)`
+`length(..)` checks nothing: give a bound
+`length` is given an empty range
+`range` is given an empty range
+not a valid regular expression: regex parse error:
+    \A(?:[a-z)\z
+         ^
+error: unclosed character class
+`code` given twice
+a `SignedIn` parameter is not a client argument and takes no attributes except lints

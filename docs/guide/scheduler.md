@@ -13,10 +13,11 @@ use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;
 
 #[mutation]
-pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32)
-    -> Result<Id<ScheduledJob>>
-{
-    ensure_user!(!text.trim().is_empty(), "empty_text", "A task needs some text");
+pub async fn add_later(
+    ctx: &MutationCtx,
+    #[validate(trim, non_empty, code = "empty_text", message = "A task needs some text")] text: String,
+    delay_seconds: u32,
+) -> Result<Id<ScheduledJob>> {
     ctx.scheduler.run_after::<add>(delay_seconds.seconds(), (text,)).await
 }
 ```

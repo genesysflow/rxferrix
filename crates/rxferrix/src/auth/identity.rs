@@ -26,8 +26,9 @@ use crate::schema::Doc;
 /// client, an admin session, and a scheduled job or cron (they run with no identity). Like `require_user`, a query
 /// that takes it is cached per user.
 ///
-/// The macros recognize the parameter by its type's name (`SignedIn`, or a path ending in it). A workflow can't
-/// take one (it has no caller):
+/// The macros recognize the parameter by its type's name: `SignedIn` written bare, or a path ending in
+/// `auth::SignedIn`. An app type of the same name stays an ordinary argument when written with its path
+/// (`models::SignedIn`, `self::SignedIn`). A workflow can't take one (it has no caller):
 ///
 /// ```compile_fail
 /// use rxferrix::prelude::*;

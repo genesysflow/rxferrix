@@ -78,12 +78,12 @@ Function declaration rules:
 - A function's first parameter is the context, `&QueryCtx`, `&MutationCtx` or `&ActionCtx`, matching the macro.
   The remaining parameters become the args, except `SignedIn` ones (below). Parameter patterns must be plain
   identifiers.
-- A parameter of type `SignedIn` (`rxferrix::auth::SignedIn`, in the prelude; recognized by the last path segment,
-  no generics) is the signed-in user, filled from `ctx.auth.require_user()` before the args are decoded: a signed-out
+- A parameter of type `SignedIn` (`rxferrix::auth::SignedIn`, in the prelude; recognized by name: `SignedIn` written
+  bare or as a path ending in `auth::SignedIn`, no generics; through a `macro_rules!` `$ty` too) is the signed-in user, filled from `ctx.auth.require_user()` before the args are decoded: a signed-out
   caller (anonymous, an admin session, a scheduled job or cron) gets the `UserError` `"unauthenticated"`. It may sit
   anywhere after the context, takes any pattern (`SignedIn(user): SignedIn`) and no attributes, and is not an arg:
   it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
-  error).
+  error). Any other path (`models::SignedIn`, `self::SignedIn`) names an app type: an ordinary argument.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.
 - Every arg type must be `Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`. For types that are not tables

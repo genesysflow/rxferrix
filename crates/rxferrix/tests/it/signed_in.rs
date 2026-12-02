@@ -35,6 +35,37 @@ pub mod greetings {
     }
 }
 
+/// An app type that happens to be called `SignedIn`: written with its path, it is an ordinary argument.
+pub mod badges {
+    use rxferrix::prelude::*;
+
+    pub mod models {
+        use rxferrix::prelude::*;
+
+        #[object]
+        #[derive(Clone, Debug)]
+        pub struct SignedIn {
+            pub days: u32,
+        }
+    }
+
+    #[query]
+    pub async fn streak(_ctx: &QueryCtx, record: models::SignedIn, me: rxferrix::auth::SignedIn) -> Result<String> {
+        Ok(format!("{} days for {}", record.days, *me))
+    }
+
+    /// A `SignedIn` forwarded by a `macro_rules!` `$ty`: still the signed-in user.
+    macro_rules! user_query {
+        ($name:ident, $user:ty) => {
+            #[query]
+            pub async fn $name(_ctx: &QueryCtx, user: $user) -> Result<Id<rxferrix::auth::User>> {
+                Ok(*user)
+            }
+        };
+    }
+    user_query!(via_macro, SignedIn);
+}
+
 fn code(err: rxferrix::Error) -> Option<String> {
     UserError::of(&err).map(|e| e.code.clone())
 }
@@ -54,6 +85,9 @@ async fn signed_in_parameters_come_from_the_caller() {
 
     assert_eq!(t.as_user(ann).mutation::<greetings::whoami>(()).await.unwrap(), ann);
     assert_eq!(t.as_user(bob).action::<greetings::whoami_twice>(()).await.unwrap(), (bob, bob));
+    let record = badges::models::SignedIn { days: 3 };
+    assert_eq!(t.as_user(ann).query::<badges::streak>(record).await.unwrap(), format!("3 days for {ann}"));
+    assert_eq!(t.as_user(bob).query::<badges::via_macro>(()).await.unwrap(), bob);
 
     // Signed out: unauthenticated, for every kind of function.
     assert_eq!(
@@ -86,6 +120,8 @@ fn signed_in_is_not_in_the_generated_api() {
     for expected in [
         "greet: makeFunctionReference<\"query\", { greeting: string, punctuation: string, }, string>(\"query\", \"signed_in/greetings:greet\")",
         "whoami: makeFunctionReference<\"mutation\", Record<string, never>, Id<\"_users\">>(\"mutation\", \"signed_in/greetings:whoami\")",
+        "streak: makeFunctionReference<\"query\", { record: SignedIn, }, string>(\"query\", \"signed_in/badges:streak\")",
+        "via_macro: makeFunctionReference<\"query\", Record<string, never>, Id<\"_users\">>(\"query\", \"signed_in/badges:via_macro\")",
     ] {
         assert!(api.contains(expected), "missing {expected:?} in\n{api}");
     }

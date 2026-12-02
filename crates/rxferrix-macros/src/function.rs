@@ -110,17 +110,23 @@ fn ctx_type_name(ty: &syn::Type) -> Option<&syn::Ident> {
 }
 
 /// Parameter attributes that are moved to the args struct field (and stripped from the impl fn).
-/// Parameter types filled from the context rather than the client's arguments (`rxferrix::__private::FromCtx`),
-/// recognized by name: `SignedIn` or a path ending in it, with no generics.
-const INJECTED_TYPES: &[&str] = &["SignedIn"];
-
+/// Whether a parameter is filled from the context (`rxferrix::__private::FromCtx`) rather than the client's
+/// arguments: the type `SignedIn` written bare, or as a path ending in `auth::SignedIn` (`rxferrix::auth::SignedIn`),
+/// with no generics. Any other path (`models::SignedIn`, `self::SignedIn`) is an app type, so an ordinary argument.
 fn is_injected_type(ty: &syn::Type) -> bool {
     match ty {
-        syn::Type::Path(tp) if tp.qself.is_none() => tp
-            .path
-            .segments
-            .last()
-            .is_some_and(|seg| seg.arguments.is_none() && INJECTED_TYPES.iter().any(|name| seg.ident == name)),
+        // A type forwarded by a `macro_rules!` `$ty:ty` arrives wrapped in an invisible group.
+        syn::Type::Group(g) => is_injected_type(&g.elem),
+        syn::Type::Paren(p) => is_injected_type(&p.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let segments: Vec<_> = tp.path.segments.iter().collect();
+            let no_args = segments.iter().all(|seg| seg.arguments.is_none());
+            match segments.as_slice() {
+                [only] => tp.path.leading_colon.is_none() && no_args && only.ident == "SignedIn",
+                [.., auth, last] => no_args && auth.ident == "auth" && last.ident == "SignedIn",
+                [] => false,
+            }
+        }
         _ => false,
     }
 }

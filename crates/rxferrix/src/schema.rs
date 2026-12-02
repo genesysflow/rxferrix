@@ -370,7 +370,10 @@ impl<T, K> std::fmt::Debug for Index<T, K> {
 /// nonempty values.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't values for the first fields of this index (field types: `{K}`)",
-    label = "expected the first field's value, or a tuple of the first fields' values"
+    label = "expected the first field's value, or a tuple of the first fields' values",
+    note = "field types `()`: this index handle has no `by` (an index over a field stored through `#[serde(with)]` / \
+            `serialize_with` or with serde attributes in a `cfg_attr`, over more than 8 fields, or made with \
+            `Index::new`); use `with_index`"
 )]
 pub trait IndexPrefix<K>: sealed::IndexPrefix<K> {
     /// The values in field order, serialized.

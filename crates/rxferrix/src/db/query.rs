@@ -743,7 +743,7 @@ impl<'a, T: Table> Query<'a, T> {
 
     /// Full-text search over a search index, most relevant first (see [`SearchQuery`]):
     /// `.with_search_index(T::search_body, |q| q.search(T::body, "hello wor").eq(T::channel, c)).take(10)`.
-    /// Must not follow `with_index` or `order` (the query then fails); a preceding `filter` is kept.
+    /// Must not follow `with_index`, `by` or `order` (the query then fails); a preceding `filter` is kept.
     pub fn with_search_index(
         self,
         index: SearchIndex<T>,

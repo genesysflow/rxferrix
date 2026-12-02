@@ -359,7 +359,8 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         // `Query::by` serializes values with their types' own `Serialize`: an index over a field stored through
         // `#[serde(with)]`, or with serde attributes in a `cfg_attr` (which may hold one), gets no key type, so `by`
         // doesn't compile on it (`with_index` uses the field's serializer).
-        let key_types = (!custom_serialized).then_some(field_types);
+        // `IndexPrefix` covers keys of up to 8 fields: a longer index gets no key type either.
+        let key_types = (!custom_serialized && field_types.len() <= 8).then_some(field_types);
         index_defs.push((spec, name, json_fields, key_types));
     }
 

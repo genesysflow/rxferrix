@@ -186,6 +186,7 @@ impl<T, K> Index<T, K> {
     // or K = () when a field has #[serde(with / serialize_with)] or serde attributes inside cfg_attr: Query::by would
     // serialize its value with the type's own Serialize, not the codec. Such an index takes with_index, whose bounds
     // go through the field handle's codec (for a cfg_attr one, which the macro can't see, the type's Serialize).
+    // Also K = () for an index over more than 8 fields (IndexPrefix's limit).
     pub fn name(&self) -> &'static str;
     pub fn fields(&self) -> &'static [&'static str];   // JSON names of the declared fields
 }
@@ -318,6 +319,7 @@ impl<'a, T: Table> Query<'a, T> {
         -> SearchQuery<'a, T>;                                                  // full-text search, see §1.8
 }
 impl<T> IndexRange<T> {   // fields must follow the index field order: eq* then at most one lower and one upper bound on the next field
+                          // each bound is serialized through the field handle's codec (Field::serialize), as stored
     pub fn eq<V: Serialize>(self, f: Field<T, V>, v: V) -> Self;
     pub fn gt<V: Serialize>(self, f: Field<T, V>, v: V) -> Self;   // also gte, lt, lte
 }
@@ -1447,7 +1449,7 @@ impl<T> VectorFilter<T> {   // OR of ANDs of equalities on filter fields
   larger `n` is clamped. `eq` filters are applied inside FTS5 (they don't use up the cap); a `.filter(...)` predicate
   is applied to the ranked candidates.
 - Documents whose search field is missing, null or not a string are not indexed (never returned).
-- `with_search_index` after `with_index` or `order(Desc)` fails when run. Using a field other than the index's search
+- `with_search_index` after `with_index`, `by` or `order(Desc)` fails when run. Using a field other than the index's search
   field in `search`, a field that is not a filter field in `eq`, or `search` other than exactly once is an error.
 - Equality on filter fields compares the memcomparable encoding ([Design](DESIGN.md#storage)), i.e. the same equality as index
   keys: a missing field is not equal to `null`.

@@ -251,8 +251,8 @@ pub struct Field<T, V> {
     /// How the table serializes the field: `V`'s `Serialize`, or its `#[serde(with = "...")]`. `None` for a field
     /// that isn't stored under its own key.
     serializer: Option<FieldSerializer<V>>,
-    /// `Some("flatten")` etc. when the field isn't stored under its own key (see [`Field::unstored`]).
-    unstored: Option<&'static str>,
+    /// Why a patch can't set the field, if it can't (see [`Field::unpatchable`]).
+    unpatchable: Option<&'static str>,
     _p: PhantomData<fn() -> (T, V)>,
 }
 
@@ -265,35 +265,31 @@ impl<T, V> Field<T, V> {
     where
         V: serde::Serialize,
     {
-        Field { name, serializer: Some(serialize_value::<V>), unstored: None, _p: PhantomData }
+        Field { name, serializer: Some(serialize_value::<V>), unpatchable: None, _p: PhantomData }
     }
     /// A field whose table serializes it with `serializer` rather than `V`'s `Serialize` impl
     /// (`#[serde(with = "...")]` / `serialize_with`), so that a patch writes what an insert would.
     pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self {
-        Field { name, serializer: Some(serializer), unstored: None, _p: PhantomData }
+        Field { name, serializer: Some(serializer), unpatchable: None, _p: PhantomData }
     }
-    /// A field that isn't stored under its own key: `attr` is the serde attribute that says so (`"flatten"`,
-    /// `"skip"`, `"skip_serializing"`). A [`crate::Patch`] refuses it.
-    pub const fn unstored(name: &'static str, attr: &'static str) -> Self {
-        Field { name, serializer: None, unstored: Some(attr), _p: PhantomData }
+    /// A field a [`crate::Patch`] can't set, for the reason given (`#[table]` uses it for a field that isn't stored
+    /// under its own key, such as `#[serde(flatten)]`, and for one whose serde attributes sit in a `cfg_attr`).
+    pub const fn unpatchable(name: &'static str, reason: &'static str) -> Self {
+        Field { name, serializer: None, unpatchable: Some(reason), _p: PhantomData }
     }
-    /// The serde attribute that keeps the field from being stored under its own key, if any.
-    pub fn unstored_attr(&self) -> Option<&'static str> {
-        self.unstored
+    /// Why a patch can't set the field, if it can't.
+    pub fn unpatchable_reason(&self) -> Option<&'static str> {
+        self.unpatchable
     }
     /// The JSON name of the field.
     pub fn name(&self) -> &'static str {
         self.name
     }
-    /// `value` as the table stores it in this field. An error for a field not stored under its own key.
+    /// `value` as the table stores it in this field. An error for a field a patch can't set.
     pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> {
         match self.serializer {
             Some(serialize) => serialize(value),
-            None => Err(serde::ser::Error::custom(format_args!(
-                "field `{}` has #[serde({})], so it isn't stored under its own key",
-                self.name,
-                self.unstored.unwrap_or("skip")
-            ))),
+            None => Err(serde::ser::Error::custom(self.unpatchable.unwrap_or("this field handle has no serializer"))),
         }
     }
 }

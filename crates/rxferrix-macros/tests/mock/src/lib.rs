@@ -308,7 +308,7 @@ impl<T, V> Field<T, V> {
     pub const fn with_serializer(name: &'static str, _: fn(&V) -> serde_json::Result<serde_json::Value>) -> Self {
         Self { name, _t: PhantomData }
     }
-    pub const fn unstored(name: &'static str, _: &'static str) -> Self {
+    pub const fn unpatchable(name: &'static str, _: &'static str) -> Self {
         Self { name, _t: PhantomData }
     }
     pub fn name(&self) -> &'static str {

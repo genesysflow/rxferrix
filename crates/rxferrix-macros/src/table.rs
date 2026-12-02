@@ -95,6 +95,8 @@ struct FieldInfo<'a> {
     json_name: String,
     /// `#[serde(with = "module")]` / `serialize_with = "path"`: how the struct serializes the field.
     serialize_with: Option<syn::ExprPath>,
+    /// Has `#[cfg_attr(.., serde(..))]`: whether it applies (and how the field is stored) isn't known here.
+    serde_in_cfg_attr: bool,
     /// Not under its own key in the stored JSON (`#[serde(skip)]`, `skip_serializing` or `flatten`): no index can
     /// read it.
     unstored: Option<&'static str>,
@@ -287,7 +289,11 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     ),
                 );
             }
-            fields.push(FieldInfo { ident, ty: &f.ty, json_name, serialize_with, unstored });
+            let serde_in_cfg_attr = f.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")).any(|a| {
+                let Ok(list) = a.meta.require_list() else { return false };
+                list.tokens.clone().into_iter().any(|t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "serde"))
+            });
+            fields.push(FieldInfo { ident, ty: &f.ty, json_name, serialize_with, serde_in_cfg_attr, unstored });
         }
     }
     let mut seen_json = HashMap::new();
@@ -508,11 +514,22 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         quote! { ::rxferrix::IndexDef { name: #name, fields: ::std::vec![#(#json_fields),*] } }
     });
     let field_consts = fields.iter().map(|f| {
-        let FieldInfo { ident: fident, ty, json_name, serialize_with, unstored, .. } = f;
-        if let Some(attr) = unstored {
-            // A patch can't set it (it isn't one key of the stored document): `Patch::set` refuses it.
+        let FieldInfo { ident: fident, ty, json_name, serialize_with, unstored, serde_in_cfg_attr, .. } = f;
+        let rust_name = fident.unraw();
+        // `Patch::set` refuses these: the field isn't one key of the stored document, or how it is stored depends on
+        // a cfg this macro can't evaluate.
+        let unpatchable = match (unstored, serde_in_cfg_attr) {
+            (Some(attr), _) => {
+                Some(format!("field `{rust_name}` has #[serde({attr})], so it isn't stored under its own key"))
+            }
+            (None, true) => Some(format!(
+                "field `{rust_name}` has a serde attribute inside #[cfg_attr], which a typed patch can't follow; patch it with json!"
+            )),
+            (None, false) => None,
+        };
+        if let Some(reason) = unpatchable {
             return quote_spanned! {fident.span()=>
-                pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::unstored(#json_name, #attr);
+                pub const #fident: ::rxferrix::Field<#ident, #ty> = ::rxferrix::Field::unpatchable(#json_name, #reason);
             };
         }
         match serialize_with {

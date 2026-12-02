@@ -164,10 +164,10 @@ pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
 impl<T, V> Field<T, V> {
     pub const fn new(name: &'static str) -> Self where V: Serialize;       // stored with V's Serialize
     pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self; // #[table] uses it for #[serde(with | serialize_with)] fields
-    pub const fn unstored(name: &'static str, attr: &'static str) -> Self;  // #[table] uses it for flatten / skip / skip_serializing fields
-    pub fn unstored_attr(&self) -> Option<&'static str>;
+    pub const fn unpatchable(name: &'static str, reason: &'static str) -> Self; // #[table]: flatten / skip / skip_serializing fields, serde in cfg_attr
+    pub fn unpatchable_reason(&self) -> Option<&'static str>;
     pub fn name(&self) -> &'static str;
-    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value>; // as the table stores it; Err for an unstored field
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value>; // as the table stores it; Err(reason) for an unpatchable field
 }
 // Copy + Clone regardless of T, V (implement manually).
 
@@ -276,9 +276,12 @@ impl MutationDb {   // MutationDb: Deref<Target = QueryDb>, so reads work identi
 //   so that an integer literal takes the field's type (`patch!(Counter { n: 0 })` on a u32 field).
 // Field names resolve to the table's field handles (`Todo::done`), so an unknown field, a value of another type, or
 // a patch of another table is a compile error. Each value is serialized as the struct serializes that field (a field
-// with #[serde(with = "m")] / serialize_with goes through it, so its type needn't be Serialize) under its JSON name. A field not stored under its own
-// key (#[serde(flatten)], skip, skip_serializing) can't be patched: the patch fails with
-// "the patch could not be serialized (field `<name>` has #[serde(flatten)], ...); nothing was written".
+// with #[serde(with = "m")] / serialize_with goes through it, so its type needn't be Serialize) under its JSON name.
+// The patch fails (nothing is written) for a field not stored under its own key (#[serde(flatten)], skip,
+// skip_serializing: "the patch could not be serialized (field `<name>` has #[serde(flatten)], ...)"), a field whose
+// serde attributes sit in a #[cfg_attr] (patch it with json!), a field set twice, and the system fields _id and
+// _creation_time ("system field `_id` cannot be written"), which compile since they have handles. A value's type
+// is not inferred from the field: `Default::default()`, `.into()`, `.collect()` need it written out.
 impl<'a, T: Table> Query<'a, T> {
     pub fn with_index(self, index: Index<T>, range: impl FnOnce(IndexRange<T>) -> IndexRange<T>) -> Self; // default: by_creation_time, full range
     pub fn order(self, order: Order) -> Self;                                   // default Asc
@@ -2032,7 +2035,8 @@ impl Todo {
     pub const created_by: ::rxferrix::Field<Todo, Option<String>> = ::rxferrix::Field::new("createdBy");
     // A field with #[serde(with = "m")] (or serialize_with = "m::serialize") keeps its serializer, for patch!:
     //   pub const f: Field<Todo, T> = Field::with_serializer("f", |value: &T| m::serialize(value, serde_json::value::Serializer));
-    // A field with #[serde(flatten)] (or skip, skip_serializing): pub const f: Field<Todo, T> = Field::unstored("f", "flatten");
+    // A field with #[serde(flatten)] (or skip, skip_serializing, or serde attributes in a cfg_attr):
+    //   pub const f: Field<Todo, T> = Field::unpatchable("f", "field `f` has #[serde(flatten)], so it isn't stored under its own key");
     pub const _id: ::rxferrix::Field<Todo, ::rxferrix::Id<Todo>> = ::rxferrix::Field::new("_id");
     pub const _creation_time: ::rxferrix::Field<Todo, f64> = ::rxferrix::Field::new("_creationTime");
     pub const by_done: ::rxferrix::Index<Todo> = ::rxferrix::Index::new("by_done");

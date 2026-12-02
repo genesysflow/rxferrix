@@ -7,7 +7,11 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Added
 
 - **Typed patches.** `ctx.db.patch(id, patch!(Member { last_read_at: ctx.now() }))` names fields as the struct does, and the compiler checks them: a field the table doesn't have, a value of the wrong type, or a patch of another table doesn't build. Before, a patch was `json!({ "lastReadAt": ... })`, keyed by JSON names and checked only at runtime. `field` alone is shorthand for `field: field`, a plain value fills an `Option` field, and an integer literal takes the field's type; `Patch::new().set(Member::last_read_at, now)` builds one step by step. Values are serialized the way the table stores them, through `#[serde(with = ...)]` when a field has it; a `#[serde(flatten)]` field can't be patched. `patch!` and `Patch` are in the prelude.
+
+### Changed: check these when upgrading
+
 - `ctx.db.patch` still takes a JSON object (`json!({ ... })`), but its parameter is now `impl IntoPatch<T>` instead of `serde_json::Value`. A call whose argument got its type from that parameter (`value.into()`, `serde_json::from_value(v)?`) needs the type written out: `Value::from(...)`, `from_value::<Value>(v)?`.
+- `Field::new` requires `V: Serialize` (the handle now serializes the field for typed patches). Only hand-written table expansions call it; `#[table]` generates the right constructor for fields with `#[serde(with)]`, `flatten` or `skip`.
 
 ## 0.17.0 - 2026-11-26
 

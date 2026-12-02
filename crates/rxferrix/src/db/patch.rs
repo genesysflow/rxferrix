@@ -31,16 +31,19 @@ impl<T> Patch<T> {
     /// Sets `field` to `value`. `None` sets an `Option` field to null; a plain value is accepted for an `Option`
     /// field too (`Some` is implied), and a `&str` for a `String` field (see [`PatchValue`]).
     pub fn set<V>(mut self, field: Field<T, V>, value: impl PatchValue<V>) -> Self {
-        // Serialized the way the table stores the field (its `#[serde(with)]` too); a field that isn't stored under
-        // its own key (`#[serde(flatten)]`, `skip`) has no serializer and fails here.
+        if self.fields.contains_key(field.name()) {
+            self.error.get_or_insert_with(|| format!("field `{}` is set twice", field.name()));
+            return self;
+        }
+        // Serialized the way the table stores the field (its `#[serde(with)]` too); a field a patch can't set
+        // (`#[serde(flatten)]`, `skip`) has no serializer and fails here, with an error that names it.
         match field.serialize(&value.into_field_value()) {
             Ok(value) => {
                 self.fields.insert(field.name().to_owned(), value);
             }
             Err(e) => {
-                // An unstored field's error already names it.
-                self.error.get_or_insert_with(|| match field.unstored_attr() {
-                    Some(_) => e.to_string(),
+                self.error.get_or_insert_with(|| match field.unpatchable_reason() {
+                    Some(reason) => reason.to_owned(),
                     None => format!("field `{}`: {e}", field.name()),
                 });
             }
@@ -68,13 +71,23 @@ impl<T> Clone for Patch<T> {
 
 impl<T> std::fmt::Debug for Patch<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Patch").field(&self.fields).finish()
+        let mut debug = f.debug_struct("Patch");
+        debug.field("fields", &self.fields);
+        if let Some(error) = &self.error {
+            debug.field("error", error);
+        }
+        debug.finish()
     }
 }
 
 /// A value [`Patch::set`] accepts for a field of type `V`: a `V`, a plain value for an `Option` field (`Some` is
 /// implied), or a `&str` for a `String` field. Narrower than `Into<V>` on purpose: an integer literal then takes the
 /// field's type (`patch!(Counter { n: 0 })` on a `u32` field), as in a struct literal.
+///
+/// Unlike a struct literal, the field's type doesn't flow into the value: `Default::default()`, `x.into()`,
+/// `iter.collect()` or `serde_json::from_value(v)?` need their type written out (`String::default()`,
+/// `x.collect::<Vec<_>>()`). A `&String` or an `Option<&str>` isn't accepted either: write `s.clone()`,
+/// `Some("x".to_string())`.
 pub trait PatchValue<V> {
     fn into_field_value(self) -> V;
 }
@@ -140,7 +153,8 @@ impl<T> IntoPatch<T> for Map<String, Value> {
 /// ```
 ///
 /// Each field must be a field of the table and each value must have that field's type (or be a [`PatchValue`] of it:
-/// a plain value for an `Option`, a `&str` for a `String`), or the call doesn't compile. `field` alone is shorthand for `field: field`. The table may be a path
+/// a plain value for an `Option`, a `&str` for a `String`), or the call doesn't compile. The system fields `_id` and
+/// `_creation_time` compile but can't be written: the patch fails. So does a field named twice. `field` alone is shorthand for `field: field`. The table may be a path
 /// (`patch!(model::Member { ... })`).
 ///
 /// A field the table doesn't have is a compile error:

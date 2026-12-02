@@ -86,11 +86,20 @@ pub mod items {
         #[serde(flatten)]
         #[ts(skip)]
         pub extra: std::collections::BTreeMap<String, Value>,
+        #[cfg_attr(all(), serde(with = "celsius"))]
+        #[ts(type = "string")]
+        pub outside: Celsius,
     }
 
     #[mutation]
     pub async fn add_open(ctx: &MutationCtx) -> Result<Id<OpenItem>> {
-        ctx.db.insert(OpenItem { title: "x".into(), extra: Default::default() }).await
+        ctx.db.insert(OpenItem { title: "x".into(), extra: Default::default(), outside: Celsius(1) }).await
+    }
+
+    /// A field whose serde attribute sits in a `cfg_attr`: the macro can't tell how it is stored.
+    #[mutation]
+    pub async fn patch_outside(ctx: &MutationCtx, id: Id<OpenItem>) -> Result<()> {
+        ctx.db.patch(id, patch!(OpenItem { outside: Celsius(5) })).await
     }
 
     /// Patching the flattened map itself is refused (it would add one key named `extra`).
@@ -220,6 +229,10 @@ async fn a_flattened_field_cannot_be_patched() {
     let message = format!("{err:#}");
     assert!(message.contains("field `extra` has #[serde(flatten)]"), "{message}");
     assert!(message.contains("nothing was written"), "{message}");
+
+    let err = t.mutation::<items::patch_outside>(id).await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("field `outside` has a serde attribute inside #[cfg_attr]"), "{message}");
 }
 
 #[test]
@@ -229,4 +242,9 @@ fn a_patch_with_a_failed_field_is_not_empty() {
     assert!(patch.is_empty());
     let patch = patch.set(items::OpenItem::extra, std::collections::BTreeMap::new());
     assert!(!patch.is_empty(), "the failed `set` must still reach ctx.db.patch");
+    assert!(format!("{patch:?}").contains("isn't stored under its own key"));
+
+    let twice = Patch::<items::Item>::new().set(items::Item::done, true).set(items::Item::done, false);
+    let err = rxferrix::IntoPatch::<items::Item>::into_patch(twice).unwrap_err();
+    assert!(format!("{err:#}").contains("field `done` is set twice"), "{err:#}");
 }

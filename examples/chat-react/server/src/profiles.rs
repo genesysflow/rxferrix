@@ -13,16 +13,14 @@ const COLORS: &[&str] = &["#e11d48", "#d97706", "#059669", "#0284c7", "#7c3aed",
 
 /// The signed-in user's profile, or `null` before `ensure` created it.
 #[query]
-pub async fn me(ctx: &QueryCtx) -> Result<Option<Doc<Profile>>> {
-    let user = ctx.auth.require_user()?;
+pub async fn me(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Option<Doc<Profile>>> {
     profile_of(&ctx.db, user).await
 }
 
 /// Creates the signed-in user's profile on first sign-in (named after the account's name or email) and joins them
 /// to #general (created if missing). Idempotent: the app calls it after every sign-in.
 #[mutation]
-pub async fn ensure(ctx: &MutationCtx) -> Result<Id<Profile>> {
-    let user = ctx.auth.require_user()?;
+pub async fn ensure(ctx: &MutationCtx, SignedIn(user): SignedIn) -> Result<Id<Profile>> {
     if let Some(profile) = profile_of(&ctx.db, user).await? {
         return Ok(profile.id);
     }
@@ -59,8 +57,7 @@ pub async fn ensure(ctx: &MutationCtx) -> Result<Id<Profile>> {
 
 /// Renames the signed-in user.
 #[mutation]
-pub async fn rename(ctx: &MutationCtx, name: String) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn rename(ctx: &MutationCtx, SignedIn(user): SignedIn, name: String) -> Result<()> {
     let name = name.trim().to_string();
     if name.is_empty() || name.chars().count() > 40 {
         return Err(user_error("invalid_name", "A name has 1 to 40 characters"));

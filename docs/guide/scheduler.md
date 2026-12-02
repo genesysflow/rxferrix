@@ -31,7 +31,7 @@ Use `run_at::<f>(at_ms, args)` for an absolute time in milliseconds since the Un
 
 ## Pass the data the job needs
 
-Scheduled functions run with **no user identity**, even when a signed-in user scheduled them. An auth check such as `require_user()` therefore fails inside the job.
+Scheduled functions run with **no user identity**, even when a signed-in user scheduled them. An auth check such as `require_user()` or a `SignedIn` parameter therefore fails inside the job.
 
 Authorize the request in the public function, then pass the user ID and other needed data to an internal job function. Decide whether delayed work should recheck current permissions when it runs. Do not expose a public function that lets callers impersonate a user by supplying an arbitrary ID.
 

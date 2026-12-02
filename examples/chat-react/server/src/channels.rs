@@ -63,8 +63,7 @@ const MAX_UNREAD: usize = 100;
 
 /// Public channels plus the private channels the caller belongs to, by name.
 #[query]
-pub async fn list(ctx: &QueryCtx) -> Result<Vec<ChannelSummary>> {
-    let user = ctx.auth.require_user()?;
+pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Vec<ChannelSummary>> {
     let mine: HashSet<Id<Channel>> = ctx
         .db
         .query::<Member>()
@@ -86,8 +85,7 @@ pub async fn list(ctx: &QueryCtx) -> Result<Vec<ChannelSummary>> {
 
 /// One channel with its members. Fails with `not_a_member` for a private channel the caller isn't in.
 #[query]
-pub async fn get(ctx: &QueryCtx, channel: Id<Channel>) -> Result<ChannelInfo> {
-    let user = ctx.auth.require_user()?;
+pub async fn get(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<ChannelInfo> {
     let doc = require_readable(&ctx.db, channel, user).await?;
     let rows = ctx
         .db
@@ -133,8 +131,13 @@ pub async fn get(ctx: &QueryCtx, channel: Id<Channel>) -> Result<ChannelInfo> {
 
 /// Creates a channel (the caller joins it). Names are lowercase letters, digits and dashes, and unique.
 #[mutation]
-pub async fn create(ctx: &MutationCtx, name: String, topic: Option<String>, private: bool) -> Result<Id<Channel>> {
-    let user = ctx.auth.require_user()?;
+pub async fn create(
+    ctx: &MutationCtx,
+    SignedIn(user): SignedIn,
+    name: String,
+    topic: Option<String>,
+    private: bool,
+) -> Result<Id<Channel>> {
     let name = name.trim().trim_start_matches('#').to_lowercase();
     if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(user_error("invalid_name", "Channel names use 1-32 lowercase letters, digits or dashes"));
@@ -152,8 +155,7 @@ pub async fn create(ctx: &MutationCtx, name: String, topic: Option<String>, priv
 
 /// Joins a public channel. Private channels need an invitation (`private_channel`).
 #[mutation]
-pub async fn join(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn join(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     let doc = get_channel(&ctx.db, channel).await?;
     if membership(&ctx.db, channel, user).await?.is_some() {
         return Ok(());
@@ -166,8 +168,7 @@ pub async fn join(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
 }
 
 #[mutation]
-pub async fn leave(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn leave(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     if let Some(member) = membership(&ctx.db, channel, user).await? {
         ctx.db.delete(member.id).await?;
     }
@@ -176,8 +177,7 @@ pub async fn leave(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
 
 /// Adds the user with this email to a channel the caller belongs to (the way into private channels).
 #[mutation]
-pub async fn invite(ctx: &MutationCtx, channel: Id<Channel>, email: String) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn invite(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>, email: String) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
     let email = email.trim().to_lowercase();
     let Some(invitee) =
@@ -193,8 +193,7 @@ pub async fn invite(ctx: &MutationCtx, channel: Id<Channel>, email: String) -> R
 
 /// Marks everything in the channel as read (the app calls it while the channel is open).
 #[mutation]
-pub async fn mark_read(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn mark_read(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     let Some(member) = membership(&ctx.db, channel, user).await? else { return Ok(()) };
     // Skip the write when nothing is new: every membership write reruns the channel header for all its viewers.
     let newer = ctx
@@ -213,8 +212,7 @@ pub async fn mark_read(ctx: &MutationCtx, channel: Id<Channel>) -> Result<()> {
 
 /// How many messages from others arrived in each of the caller's channels since they last read it.
 #[query]
-pub async fn unread(ctx: &QueryCtx) -> Result<Vec<UnreadCount>> {
-    let user = ctx.auth.require_user()?;
+pub async fn unread(ctx: &QueryCtx, SignedIn(user): SignedIn) -> Result<Vec<UnreadCount>> {
     let memberships =
         ctx.db.query::<Member>().with_index(Member::by_user, |q| q.eq(Member::user, user)).collect().await?;
     let mut out = Vec::new();

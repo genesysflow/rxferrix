@@ -14,6 +14,35 @@ use crate::error::InvalidArgs;
 use crate::runtime::{ActionCtx, MutationCtx, QueryCtx};
 use crate::schema::TableDef;
 
+/// A function parameter filled from the context instead of the client's arguments ([`crate::auth::SignedIn`]).
+/// The function macros recognize these parameters by their type's name and call `from_ctx` before decoding the
+/// arguments.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be a parameter of a function with a `&{C}`",
+    label = "not available in this context"
+)]
+pub trait FromCtx<C>: Sized {
+    fn from_ctx(ctx: &C) -> crate::Result<Self>;
+}
+
+impl FromCtx<QueryCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &QueryCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
+impl FromCtx<MutationCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &MutationCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
+impl FromCtx<ActionCtx> for crate::auth::SignedIn {
+    fn from_ctx(ctx: &ActionCtx) -> crate::Result<Self> {
+        ctx.auth.require_user().map(crate::auth::SignedIn)
+    }
+}
+
 /// Field types `#[search_index(search = f)]` accepts. `#[table]` emits `const _: () = assert_search_field::<Ty>();`.
 #[diagnostic::on_unimplemented(
     message = "the search field of a #[search_index] must be a `String` or `Option<String>`, not `{Self}`",

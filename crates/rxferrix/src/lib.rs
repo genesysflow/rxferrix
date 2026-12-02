@@ -136,6 +136,7 @@ pub trait SchedulableFunction: FunctionRef {}
 /// Logging is not glob-exported (a glob-imported `log` module or `info!` macro would be ambiguous with the `log`
 /// crate): add `use rxferrix::log;` and write `log::info!(...)`. See [`log`](crate::log).
 pub mod prelude {
+    pub use crate::auth::SignedIn;
     pub use crate::migrations::DocChange;
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{

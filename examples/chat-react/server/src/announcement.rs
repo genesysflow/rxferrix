@@ -6,7 +6,6 @@ use rxferrix::prelude::*;
 
 /// The announcement, if one is set (blank counts as none).
 #[query]
-pub async fn get(ctx: &QueryCtx) -> Result<Option<String>> {
-    ctx.auth.require_user()?;
+pub async fn get(ctx: &QueryCtx, _user: SignedIn) -> Result<Option<String>> {
     Ok(ctx.env.get("CHAT_ANNOUNCEMENT").await?.filter(|s| !s.trim().is_empty()))
 }

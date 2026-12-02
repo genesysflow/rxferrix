@@ -61,10 +61,10 @@ pub struct SendResult {
 #[query]
 pub async fn list(
     ctx: &QueryCtx,
+    SignedIn(user): SignedIn,
     channel: Id<Channel>,
     pagination_opts: PaginationOpts,
 ) -> Result<PaginationResult<MessageView>> {
-    let user = ctx.auth.require_user()?;
     require_readable(&ctx.db, channel, user).await?;
     let page = ctx
         .db
@@ -79,8 +79,12 @@ pub async fn list(
 
 /// Messages whose text contains every word of `text` (the last one as a prefix), most relevant first.
 #[query]
-pub async fn search(ctx: &QueryCtx, channel: Id<Channel>, text: String) -> Result<Vec<MessageView>> {
-    let user = ctx.auth.require_user()?;
+pub async fn search(
+    ctx: &QueryCtx,
+    SignedIn(user): SignedIn,
+    channel: Id<Channel>,
+    text: String,
+) -> Result<Vec<MessageView>> {
     require_readable(&ctx.db, channel, user).await?;
     let hits = ctx
         .db
@@ -137,11 +141,11 @@ async fn view(ctx: &QueryCtx, names: &Names, me: Id<User>, message: Doc<Message>
 #[mutation]
 pub async fn send(
     ctx: &MutationCtx,
+    SignedIn(user): SignedIn,
     channel: Id<Channel>,
     body: String,
     attachment: Option<Id<StoredFile>>,
 ) -> Result<SendResult> {
-    let user = ctx.auth.require_user()?;
     let (_, member) = require_member(&ctx.db, channel, user).await?;
     let body = body.trim().to_string();
     if body.starts_with('/') && attachment.is_none() {
@@ -244,8 +248,7 @@ pub async fn deliver_reminder(ctx: &MutationCtx, channel: Id<Channel>, user: Id<
 
 /// Step 1 of attaching an image: a short-lived URL to upload it to.
 #[mutation]
-pub async fn generate_upload_url(ctx: &MutationCtx) -> Result<String> {
-    ctx.auth.require_user()?;
+pub async fn generate_upload_url(ctx: &MutationCtx, _user: SignedIn) -> Result<String> {
     ctx.storage.generate_upload_url().await
 }
 
@@ -272,8 +275,7 @@ async fn own_message(db: &QueryDb, user: Id<User>, id: Id<Message>) -> Result<Do
 }
 
 #[mutation]
-pub async fn edit(ctx: &MutationCtx, message: Id<Message>, body: String) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn edit(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Message>, body: String) -> Result<()> {
     let doc = own_message(&ctx.db, user, message).await?;
     require_member(&ctx.db, doc.channel, user).await?;
     let body = body.trim().to_string();
@@ -291,8 +293,7 @@ pub async fn edit(ctx: &MutationCtx, message: Id<Message>, body: String) -> Resu
 
 /// Deletes a message with its reactions and attachment.
 #[mutation]
-pub async fn remove(ctx: &MutationCtx, message: Id<Message>) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn remove(ctx: &MutationCtx, SignedIn(user): SignedIn, message: Id<Message>) -> Result<()> {
     let doc = own_message(&ctx.db, user, message).await?;
     let reactions = ctx
         .db
@@ -328,8 +329,7 @@ pub async fn clear_typing(db: &MutationDb, channel: Id<Channel>, user: Id<User>)
 /// batches, each batch would land on top of the newest page, which a client that already loaded older pages keeps
 /// pinned, so it would grow to hold them all).
 #[action]
-pub async fn seed(ctx: &ActionCtx, channel: Id<Channel>, count: u32) -> Result<u32> {
-    ctx.auth.require_user()?;
+pub async fn seed(ctx: &ActionCtx, _user: SignedIn, channel: Id<Channel>, count: u32) -> Result<u32> {
     if count == 0 || count > 1000 {
         return Err(user_error("bad_count", "Seed between 1 and 1000 messages"));
     }
@@ -339,8 +339,14 @@ pub async fn seed(ctx: &ActionCtx, channel: Id<Channel>, count: u32) -> Result<u
 
 /// Inserts sample messages `start + 1 ..= start + n` of `total`, in order.
 #[internal_mutation]
-pub async fn insert_seed(ctx: &MutationCtx, channel: Id<Channel>, start: u32, n: u32, total: u32) -> Result<()> {
-    let user = ctx.auth.require_user()?;
+pub async fn insert_seed(
+    ctx: &MutationCtx,
+    SignedIn(user): SignedIn,
+    channel: Id<Channel>,
+    start: u32,
+    n: u32,
+    total: u32,
+) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
     for i in start + 1..=start + n {
         let body = format!("Sample message #{i} of {total}");

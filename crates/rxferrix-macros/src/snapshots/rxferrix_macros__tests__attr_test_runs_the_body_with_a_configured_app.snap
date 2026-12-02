@@ -10,5 +10,5 @@ fn adds_a_task() -> Result<()> {
         t.mutation::<add>("hi".to_string()).await?;
         Ok(())
     }
-    ::rxferrix::__private::run_test(__rxferrix_test_body)
+    ::rxferrix::__private::run_test(false, __rxferrix_test_body)
 }

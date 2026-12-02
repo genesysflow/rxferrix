@@ -3,6 +3,7 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{FnArg, ItemFn, ReturnType};
 
@@ -26,7 +27,7 @@ pub fn expand_app(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
         return Err(syn::Error::new(sig.inputs.span(), format!("{shape}, with no parameters")));
     }
     let name = &sig.ident;
-    let name_str = name.to_string();
+    let name_str = name.unraw().to_string();
     let static_ident = format_ident!("__RXFERRIX_APP_{}", name_str.to_uppercase());
     let cfgs = func.attrs.iter().filter(|a| a.path().is_ident("cfg"));
     // The registration names the fn as a `fn() -> RxFerrix`: another return type is a type error there.
@@ -76,12 +77,14 @@ pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
     // The body in an inner `async fn` with the declared return type, so `?` and `return` work as written; a parameter
     // type other than `TestApp` is a type error at `run_test`.
     let body = format_ident!("__rxferrix_test_body");
+    // With `#[should_panic]`, a failed setup (no app, a panicking `configure`) must not pass for the expected panic.
+    let expects_panic = attrs.iter().any(|a| a.path().is_ident("should_panic"));
     Ok(quote! {
         #(#attrs)*
         #[::core::prelude::v1::test]
         #vis fn #name() #output {
             async fn #body(#(#param_attrs)* #pat: #ty) #output #block
-            ::rxferrix::__private::run_test(#body)
+            ::rxferrix::__private::run_test(#expects_panic, #body)
         }
     })
 }

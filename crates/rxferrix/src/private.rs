@@ -159,12 +159,36 @@ pub struct AppDef {
 }
 
 /// The body of an `#[rxferrix::test]`: runs `body` on a current-thread runtime with a test app built from the
-/// `#[rxferrix::app]` function. Panics when there is none, or more than one.
-pub fn run_test<F, Fut, R>(body: F) -> R
+/// `#[rxferrix::app]` function. Panics when there is none, or more than one, or the app doesn't open; for a
+/// `#[should_panic]` test (`expects_panic`), such a failure aborts the test binary instead, so it can't pass the test.
+pub fn run_test<F, Fut, R>(expects_panic: bool, body: F) -> R
 where
     F: FnOnce(crate::testing::TestApp) -> Fut,
     Fut: std::future::Future<Output = R>,
 {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("#[rxferrix::test]: building the tokio runtime");
+    let app = if expects_panic {
+        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test_app())));
+        match setup {
+            Ok(app) => app,
+            Err(_) => {
+                eprintln!(
+                    "#[rxferrix::test]: setting up the test app failed (above) in a #[should_panic] test: aborting"
+                );
+                std::process::abort();
+            }
+        }
+    } else {
+        runtime.block_on(test_app())
+    };
+    runtime.block_on(body(app))
+}
+
+/// The test app of an `#[rxferrix::test]`, or a panic.
+async fn test_app() -> crate::testing::TestApp {
     let configure = match &APPS[..] {
         [app] => app.configure,
         [] => panic!(
@@ -177,17 +201,10 @@ where
             panic!("more than one `#[rxferrix::app]` function: {}", names.join(", "))
         }
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("#[rxferrix::test]: building the tokio runtime");
-    runtime.block_on(async move {
-        let app = match crate::testing::TestApp::configured(configure()).await {
-            Ok(app) => app,
-            Err(e) => panic!("#[rxferrix::test]: opening the test app: {e:#}"),
-        };
-        body(app).await
-    })
+    match crate::testing::TestApp::configured(configure()).await {
+        Ok(app) => app,
+        Err(e) => panic!("#[rxferrix::test]: opening the test app: {e:#}"),
+    }
 }
 
 /// Every `#[migration]` registers a definition here (`crate::migrations`).

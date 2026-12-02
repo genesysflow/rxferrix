@@ -1961,7 +1961,8 @@ async fn adding_needs_text(t: TestApp) {
 - `#[rxferrix::test]` on `async fn name(<pattern>: TestApp) [-> R]`: a `#[test]` that runs the body on its own
   current-thread tokio runtime (the app needs no tokio dependency) with a fresh `TestApp::configured(configure())`.
   Other attributes (`#[ignore]`, `#[should_panic]`, docs) and the return type (`-> Result<()>`, for `?`) are kept.
-  It panics when the binary has no `#[rxferrix::app]` function, or more than one. Neither macro is in the prelude
+  It panics when the binary has no `#[rxferrix::app]` function, or more than one (in a `#[should_panic]` test, such a
+  setup failure aborts the test binary, so it can't pass for the expected panic). Neither macro is in the prelude
   (a glob-imported `test` would replace the built-in `#[test]`).
 - `TestApp::configured(builder: RxFerrix) -> Result<TestApp>`: a test app (dev mode, the determinism check, no fsync,
   as `TestApp::new`) with the builder's auth, scheduler (crons, intervals, workpools, `SchedulerOptions`), guard and
@@ -2027,8 +2028,9 @@ pub struct AppDef { pub module_path: &'static str, pub name: &'static str, pub c
 /// #[rxferrix::test]'s body: a current-thread runtime, TestApp::configured(the one APPS entry's configure()), then
 /// body(app). Panics with no APPS entry ("... add `#[rxferrix::app] pub fn configure() ...`, or write a
 /// `#[tokio::test]` with `TestApp::new()`"), with several ("more than one `#[rxferrix::app]` function: a::configure,
-/// b::configure"), or when the app doesn't open.
-pub fn run_test<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(body: F) -> R;
+/// b::configure"), or when the app doesn't open. With expects_panic (the test has #[should_panic]), such a failure
+/// aborts the test binary instead of panicking, so it can't pass for the expected panic.
+pub fn run_test<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(expects_panic: bool, body: F) -> R;
 #[linkme::distributed_slice] pub static WORKFLOWS: [WorkflowDef];
 pub type WorkflowHandler = fn(WorkflowCtx, serde_json::Value) -> BoxFuture<'static, Result<serde_json::Value>>;
 pub struct WorkflowDef { pub module_path: &'static str, pub name: &'static str, pub handler: WorkflowHandler }
@@ -2400,7 +2402,7 @@ fn's `#[cfg]` attributes are copied onto the static; a return type other than `R
 #[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
 #[linkme(crate = ::rxferrix::__private::linkme)]
 #[allow(non_upper_case_globals)]
-static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__private::AppDef {
+static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef   // the name without `r#`, uppercased = ::rxferrix::__private::AppDef {
     module_path: ::core::module_path!(),
     name: "configure",
     configure: configure,
@@ -2416,7 +2418,7 @@ parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
 #[::core::prelude::v1::test]
 fn adds_a_task() -> Result<()> {
     async fn __rxferrix_test_body(mut t: TestApp) -> Result<()> { /* the body, as written */ }
-    ::rxferrix::__private::run_test(__rxferrix_test_body)
+    ::rxferrix::__private::run_test(false, __rxferrix_test_body)   // true with #[should_panic]
 }
 ```
 

@@ -837,6 +837,41 @@ fn attr_test_runs_the_body_with_a_configured_app() {
 }
 
 #[test]
+fn app_with_a_raw_name() {
+    let out = pretty(
+        expand_app(
+            quote!(),
+            quote!(
+                pub fn r#type() -> RxFerrix {
+                    RxFerrix::new()
+                }
+            ),
+        )
+        .unwrap(),
+    );
+    assert!(out.contains("static __RXFERRIX_APP_TYPE"), "{out}");
+    assert!(out.contains("name: \"type\""), "{out}");
+    assert!(out.contains("configure: r#type"), "{out}");
+}
+
+#[test]
+fn attr_test_with_should_panic_marks_its_setup() {
+    let out = pretty(
+        expand_test(
+            quote!(),
+            quote!(
+                #[should_panic]
+                async fn boom(t: TestApp) {
+                    panic!("boom")
+                }
+            ),
+        )
+        .unwrap(),
+    );
+    assert!(out.contains("run_test(true, __rxferrix_test_body)"), "{out}");
+}
+
+#[test]
 fn app_and_test_errors() {
     let cases = [
         errors(expand_app(

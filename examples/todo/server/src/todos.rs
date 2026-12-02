@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use rxferrix::log;
 use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;
@@ -65,7 +63,7 @@ pub async fn add(ctx: &MutationCtx, text: String) -> Result<Id<Todo>> {
 #[mutation]
 pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32) -> Result<Id<ScheduledJob>> {
     ensure_user!(!text.trim().is_empty(), "empty_text", "A todo needs some text");
-    ctx.scheduler.run_after::<add>(Duration::from_secs(delay_seconds.into()), (text,)).await
+    ctx.scheduler.run_after::<add>(delay_seconds.seconds(), (text,)).await
 }
 
 #[mutation]
@@ -132,11 +130,10 @@ pub async fn clear_completed(ctx: &MutationCtx) -> Result<u32> {
     Ok(done.len() as u32)
 }
 
-/// Deletes todos completed more than a day ago. Runs hourly as a cron (see `main.rs`); internal, so clients can't
-/// call it.
+/// Deletes todos completed more than a day ago. Runs hourly (see `app.rs`); internal, so clients can't call it.
 #[internal_mutation]
 pub async fn purge_completed(ctx: &MutationCtx) -> Result<u32> {
-    let cutoff = ctx.now() - 24.0 * 3600.0 * 1000.0;
+    let cutoff = ctx.now() - 1.days();
     let done = ctx.db.query::<Todo>().by(Todo::by_done, true).collect().await?;
     let mut purged = 0;
     for todo in done.iter().filter(|t| t.completed_at.is_some_and(|at| at < cutoff)) {

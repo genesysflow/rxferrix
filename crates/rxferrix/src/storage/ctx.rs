@@ -129,8 +129,8 @@ impl QueryStorage {
     /// The result depends on the time, so the query is never answered from the query cache. A subscription is only
     /// rerun when data it read changes, not when the URL expires, so choose a `ttl` longer than the page will show
     /// the result, or get fresh URLs from a mutation or an action (exact expiry there).
-    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        signed_url(&self.db, &self.service, id, ttl, Expiry::Bucketed).await
+    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        signed_url(&self.db, &self.service, id, ttl.into(), Expiry::Bucketed).await
     }
 
     /// A temporary URL that downloads the file **straight from the storage backend**, or `None` if the file doesn't
@@ -147,19 +147,19 @@ impl QueryStorage {
     /// for thumbnails. Deleting the file makes the URL fail (404) once its blob is deleted (right after the commit;
     /// with `keep_deleted`, only when the blob is swept: until then a URL handed out earlier keeps working).
     /// With temporary credentials (an STS session, an instance role), the URL stops working when they expire.
-    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        self.get_download_url_with(id, ttl, DownloadOptions::default()).await
+    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        self.get_download_url_with(id, ttl.into(), DownloadOptions::default()).await
     }
 
     /// [`QueryStorage::get_download_url`] with options: `DownloadOptions::default().attachment()`.
     pub async fn get_download_url_with(
         &self,
         id: Id<StoredFile>,
-        ttl: Duration,
+        ttl: impl Into<Duration>,
         options: DownloadOptions,
     ) -> Result<Option<String>> {
         let _ = self.db.time();
-        download_url(&self.service, self.db.get(id).await?, ttl, Expiry::Bucketed, &options).await
+        download_url(&self.service, self.db.get(id).await?, ttl.into(), Expiry::Bucketed, &options).await
     }
 
     /// The file's `_storage` document (sha256, size, content type, ...), or `None`.
@@ -219,23 +219,23 @@ impl MutationStorage {
 
     /// A signed URL valid for exactly `ttl` from now, or `None` if the file doesn't exist. See
     /// [`QueryStorage::get_signed_url`].
-    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        signed_url(&self.db, &self.service, id, ttl, Expiry::Exact).await
+    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        signed_url(&self.db, &self.service, id, ttl.into(), Expiry::Exact).await
     }
 
     /// A download URL valid for exactly `ttl` from now: see [`QueryStorage::get_download_url`].
-    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        self.get_download_url_with(id, ttl, DownloadOptions::default()).await
+    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        self.get_download_url_with(id, ttl.into(), DownloadOptions::default()).await
     }
 
     /// See [`QueryStorage::get_download_url_with`].
     pub async fn get_download_url_with(
         &self,
         id: Id<StoredFile>,
-        ttl: Duration,
+        ttl: impl Into<Duration>,
         options: DownloadOptions,
     ) -> Result<Option<String>> {
-        download_url(&self.service, self.db.get(id).await?, ttl, Expiry::Exact, &options).await
+        download_url(&self.service, self.db.get(id).await?, ttl.into(), Expiry::Exact, &options).await
     }
 
     /// See [`QueryStorage::get_metadata`].
@@ -296,24 +296,24 @@ impl ActionStorage {
 
     /// A signed URL valid for exactly `ttl` from now, or `None` if the file doesn't exist. See
     /// [`QueryStorage::get_signed_url`].
-    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        let (expires, _) = expiry(self.service(), ttl, Expiry::Exact)?;
+    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        let (expires, _) = expiry(self.service(), ttl.into(), Expiry::Exact)?;
         Ok(self.metadata(id).await?.map(|_| self.service().signed_url(&id.as_str(), expires)))
     }
 
     /// A download URL valid for exactly `ttl` from now: see [`QueryStorage::get_download_url`].
-    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>> {
-        self.get_download_url_with(id, ttl, DownloadOptions::default()).await
+    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>> {
+        self.get_download_url_with(id, ttl.into(), DownloadOptions::default()).await
     }
 
     /// See [`QueryStorage::get_download_url_with`].
     pub async fn get_download_url_with(
         &self,
         id: Id<StoredFile>,
-        ttl: Duration,
+        ttl: impl Into<Duration>,
         options: DownloadOptions,
     ) -> Result<Option<String>> {
-        download_url(self.service(), self.metadata(id).await?, ttl, Expiry::Exact, &options).await
+        download_url(self.service(), self.metadata(id).await?, ttl.into(), Expiry::Exact, &options).await
     }
 
     /// See [`QueryStorage::get_metadata`] (read at the latest snapshot).

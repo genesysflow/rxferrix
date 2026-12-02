@@ -340,6 +340,18 @@ mod app {
         ctx.db.insert(Note { text: format!("cron:{label}") }).await?;
         Ok(())
     }
+
+    /// No arguments: schedulable with `s.mutation::<cron_plain>()`.
+    #[internal_mutation]
+    pub async fn cron_plain(ctx: &MutationCtx) -> Result<()> {
+        ctx.db.insert(Note { text: "cron:plain".to_string() }).await?;
+        Ok(())
+    }
+
+    #[internal_action]
+    pub async fn cron_act(ctx: &ActionCtx) -> Result<()> {
+        ctx.run_mutation::<cron_tick>("act".to_string()).await
+    }
 }
 
 use app::*;
@@ -715,6 +727,97 @@ async fn cron_runs_are_skipped_while_the_previous_one_is_still_running() {
     assert!(ran >= 1, "{ran}");
     let jobs = t.query::<all_jobs>(()).await.unwrap();
     assert!(jobs.iter().all(|j| j.state == JobState::Success), "{jobs:?}");
+}
+
+#[tokio::test]
+async fn schedules_declared_in_code_are_crons() {
+    use rxferrix::prelude::TimeUnits;
+    let tick = |label: &str| label.to_string();
+    let options = SchedulerOptions::default().schedule(|s| {
+        s.mutation::<cron_plain>().hourly();
+        s.mutation_with::<cron_tick>(tick("a")).named("five").every_minutes(5);
+        s.action::<cron_act>().named("nine").timezone("Europe/Bucharest").daily_at("09:00");
+        s.mutation_with::<cron_tick>(tick("w")).named("weekly").weekly_on("monday", "08:30");
+        s.mutation_with::<cron_tick>(tick("m")).named("monthly").monthly_on(1, "00:00");
+        s.mutation_with::<cron_tick>(tick("d")).named("weekdays").weekdays_at("7:05");
+        s.mutation_with::<cron_tick>(tick("i")).named("interval").every(90.seconds());
+        s.mutation_with::<cron_tick>(tick("x")).named("expr").cron("0 15 * * * *");
+        s.mutation_with::<cron_tick>(tick("h")).named("half-past").hourly_at(30);
+        s.mutation_with::<cron_tick>(tick("e")).named("minute").every_minute();
+        s.mutation_with::<cron_tick>(tick("n")).named("midnight").daily();
+    });
+    let t = TestApp::with_options(crons_options(options)).await.unwrap();
+    let rows = cron_rows(&t).await;
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}: {rows:?}"));
+    // The default name is the function's path.
+    let plain = row(&cron_plain::path());
+    assert_eq!((&plain["schedule"], &plain["args"]), (&json!("0 0 * * * *"), &json!({})));
+    for (name, schedule) in [
+        ("five", "0 */5 * * * *"),
+        ("nine", "0 0 9 * * *"),
+        ("weekly", "0 30 8 * * Mon"),
+        ("monthly", "0 0 0 1 * *"),
+        ("weekdays", "0 5 7 * * Mon-Fri"),
+        ("interval", "every 90s"),
+        ("expr", "0 15 * * * *"),
+        ("half-past", "0 30 * * * *"),
+        ("minute", "0 * * * * *"),
+        ("midnight", "0 0 0 * * *"),
+    ] {
+        assert_eq!(row(name)["schedule"], schedule, "{name}");
+    }
+    assert_eq!(row("nine")["timezone"], "Europe/Bucharest");
+    assert_eq!(row("nine")["path"], json!(cron_act::path()));
+    assert_eq!(row("five")["args"], json!({ "label": "a" }));
+
+    // The same `_crons` row as the string form.
+    let written = SchedulerOptions::default().cron::<cron_plain>(cron_plain::path(), "0 0 * * * *", ());
+    let t2 = TestApp::with_options(crons_options(written)).await.unwrap();
+    let mut by_string = cron_rows(&t2).await.remove(0);
+    let mut by_code = plain.clone();
+    for row in [&mut by_string, &mut by_code] {
+        row.as_object_mut().unwrap().retain(|k, _| !k.starts_with('_') && k != "nextRun");
+    }
+    assert_eq!(by_code, by_string);
+
+    // They run like any cron.
+    t.advance_time(1.hours()).await.unwrap();
+    assert!(texts(&t.query::<notes>(()).await.unwrap()).contains(&"cron:plain".to_string()));
+}
+
+#[tokio::test]
+async fn invalid_schedules_fail_startup() {
+    use rxferrix::prelude::TimeUnits;
+    use rxferrix::scheduler::Schedule;
+    let bad = |declare: fn(&mut Schedule)| async move {
+        let options = SchedulerOptions::default().schedule(declare);
+        TestApp::with_options(crons_options(options)).await.err().unwrap().to_string()
+    };
+    let plain = cron_plain::path();
+    let msg = bad(|s| s.mutation::<cron_plain>().daily_at("25:00")).await;
+    assert!(msg.contains(&format!("cron `{plain}`: daily_at(\"25:00\"): expected a time of day")), "{msg}");
+    for (n, msg) in [
+        (0, bad(|s| s.mutation::<cron_plain>().every_minutes(0)).await),
+        (7, bad(|s| s.mutation::<cron_plain>().every_minutes(7)).await),
+        (45, bad(|s| s.mutation::<cron_plain>().every_minutes(45)).await),
+        (60, bad(|s| s.mutation::<cron_plain>().every_minutes(60)).await),
+    ] {
+        assert!(msg.contains(&format!("every_minutes({n}): use a number of minutes that divides the hour")), "{msg}");
+    }
+    let msg = bad(|s| s.mutation::<cron_plain>().hourly_at(60)).await;
+    assert!(msg.contains("hourly_at(60): the minute is 0 to 59"), "{msg}");
+    let msg = bad(|s| s.mutation::<cron_plain>().weekly_on("Funday", "10:00")).await;
+    assert!(msg.contains("not a day of the week"), "{msg}");
+    let msg = bad(|s| s.mutation::<cron_plain>().monthly_on(32, "10:00")).await;
+    assert!(msg.contains("monthly_on(32, ..): the day of the month is 1 to 31"), "{msg}");
+    let msg = bad(|s| s.mutation::<cron_plain>().timezone("Europe/Paris").every(1.minutes())).await;
+    assert!(msg.contains("an interval has no time zone"), "{msg}");
+    let msg = bad(|s| {
+        s.mutation::<cron_plain>().hourly();
+        s.mutation::<cron_plain>().daily();
+    })
+    .await;
+    assert!(msg.contains(&format!("two crons are named `{plain}`")), "{msg}");
 }
 
 #[tokio::test]

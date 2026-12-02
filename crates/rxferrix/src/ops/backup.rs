@@ -659,7 +659,7 @@ pub struct ScheduledBackup {
 impl ScheduledBackup {
     /// The interval cron that runs these backups every `every` (named [`CRON_NAME`]; it shows on the dashboard's
     /// Scheduler page).
-    pub fn cron(self, every: std::time::Duration) -> crate::scheduler::CronSpec {
+    pub fn cron(self, every: impl Into<std::time::Duration>) -> crate::scheduler::CronSpec {
         crate::scheduler::CronSpec::interval::<run_scheduled>(CRON_NAME, every, (self,))
     }
 }

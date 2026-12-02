@@ -1,8 +1,6 @@
 //! Typing indicators. `start` upserts a row that expires a few seconds later; a scheduled job (`expire`) deletes it
 //! then, and an hourly cron (`prune`) sweeps up anything a failed job left behind.
 
-use std::time::Duration;
-
 use rxferrix::auth::User;
 use rxferrix::log;
 use rxferrix::prelude::*;
@@ -12,7 +10,7 @@ use crate::model::{Channel, Typing, require_member, require_readable};
 use crate::profiles::Names;
 
 /// How long "typing…" lasts after the last keystroke the app reported (it reports at most every 2 seconds).
-pub const TYPING_TTL: Duration = Duration::from_secs(4);
+pub const TYPING_TTL: TimeSpan = TimeSpan::seconds(4);
 
 #[object]
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +37,7 @@ pub async fn list(ctx: &QueryCtx, SignedIn(user): SignedIn, channel: Id<Channel>
 #[mutation]
 pub async fn start(ctx: &MutationCtx, SignedIn(user): SignedIn, channel: Id<Channel>) -> Result<()> {
     require_member(&ctx.db, channel, user).await?;
-    let expires_at = ctx.now() + TYPING_TTL.as_millis() as f64;
+    let expires_at = ctx.now() + TYPING_TTL;
     let existing = ctx.db.query::<Typing>().by(Typing::by_channel_user, (channel, user)).first().await?;
     match existing {
         // Its expiry job is still pending: it sees the later `expires_at` and reschedules itself.
@@ -73,7 +71,7 @@ pub async fn expire(ctx: &MutationCtx, id: Id<Typing>) -> Result<()> {
 /// Hourly cron: deletes typing rows that expired more than a minute ago (their job failed or never ran).
 #[internal_mutation]
 pub async fn prune(ctx: &MutationCtx) -> Result<u32> {
-    let cutoff = ctx.now() - 60_000.0;
+    let cutoff = ctx.now() - 1.minutes();
     let stale = ctx
         .db
         .query::<Typing>()

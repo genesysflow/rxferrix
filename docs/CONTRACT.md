@@ -225,6 +225,31 @@ has a version in `_meta` (`key_encoding`, now 3, see §1.2; absent = 1): opening
 rebuilds every index (ordinary, search and vector) before anything else. Pagination cursors from before such an
 upgrade then fail with `paginate: cursor does not belong to this query` (the version is part of their fingerprint).
 
+**Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
+milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:
+
+```rust
+pub struct TimeSpan(/* std::time::Duration */);   // Copy, Eq, Ord, Hash, Default, Debug
+impl TimeSpan {
+    pub const ZERO: TimeSpan;
+    pub const fn millis(n: u64) -> TimeSpan;   // also seconds, minutes, hours, days, weeks (panic on overflow)
+    pub const fn from_duration(d: Duration) -> TimeSpan;  pub const fn duration(self) -> Duration;
+    pub fn as_millis_f64(self) -> f64;
+}
+impl From<TimeSpan> for Duration;  impl From<Duration> for TimeSpan;  impl Add for TimeSpan;
+impl Add<TimeSpan> for f64;  impl Sub<TimeSpan> for f64;   // ctx.now() - 1.days(): a timestamp a day earlier, in ms
+pub trait TimeUnits { fn millis(self) -> TimeSpan; /* seconds, minutes, hours, days, weeks */ }
+// for i32 (a bare literal: `5.minutes()`), i64, u32, u64, usize and f64 (`1.5.hours()`); panics on a negative or
+// non-finite number ("a time span can't be negative: -1.days()") or one too long for a Duration
+```
+
+The rxferrix APIs an app passes a length of time take `impl Into<Duration>`, so a `TimeSpan` or a `Duration`:
+`run_after`, `RxFerrix::interval` / `Schedule`'s `every`, the `backoff`s, `WorkflowCtx::sleep`,
+`TestApp::advance_time`, the storage URL lifetimes (`get_signed_url`, `get_download_url[_with]`), and the
+`AuthConfig` / `JwtProvider` / `StorageConfig` setters (`session_ttl(30.days())`), and `ScheduledBackup::cron`.
+Elsewhere (option struct fields, `Clock::advance`, the `Option<Duration>` setters `sweep_interval` / `keep_deleted`),
+write `.into()`: `keep_deleted(Some(7.days().into()))`.
+
 ### 1.2 Contexts and database API
 
 Choose the context matching the operation: queries read a snapshot, mutations read/write one transaction, and actions coordinate separate calls. Mutations and queries must avoid external side effects; Rust code is not sandboxed.
@@ -695,7 +720,7 @@ an HTML version is sent as `multipart/alternative`; apps send their own email th
 sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start),
-`jwt(JwtProvider)` (external tokens, below), `audit_retention(Duration)` (`_audit_log`, 90 days),
+`jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
 session, method, client }`, `SignInMethod::{Password, SignUp, PasswordReset, MagicLink, OAuth(provider)}`; not for
@@ -889,9 +914,9 @@ Files page).
 ```rust
 impl QueryStorage {      // deterministic, tracked reads: a query reruns when the file is deleted
     pub async fn get_url(&self, id: Id<StoredFile>) -> Result<Option<String>>;           // None if no such file
-    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>>; // expiry bucketed
-    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: Duration) -> Result<Option<String>>; // presigned S3
-    pub async fn get_download_url_with(&self, id: Id<StoredFile>, ttl: Duration, options: DownloadOptions)
+    pub async fn get_signed_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>>; // expiry bucketed
+    pub async fn get_download_url(&self, id: Id<StoredFile>, ttl: impl Into<Duration>) -> Result<Option<String>>; // presigned S3
+    pub async fn get_download_url_with(&self, id: Id<StoredFile>, ttl: impl Into<Duration>, options: DownloadOptions)
         -> Result<Option<String>>;                    // DownloadOptions::default().attachment()
     pub async fn get_metadata(&self, id: Id<StoredFile>) -> Result<Option<Doc<StoredFile>>>;
 }
@@ -1029,19 +1054,22 @@ pub async fn import(ctx: &ActionCtx, pages: u32) -> Result<u32> {
     Ok(pages)
 }
 
-fn main() -> rxferrix::Result<()> {
-    rxferrix::RxFerrix::new()
-        .cron::<cleanup>("cleanup", "0 0 3 * * *", ())                       // 6 fields with seconds, UTC
-        .cron_tz::<report>("report", "0 0 9 * * Mon-Fri", "Europe/Bucharest", ())   // local time, DST-aware
-        .interval::<sync_feeds>("sync-feeds", Duration::from_secs(300), ())
-        .run()
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new().schedule(|s| {
+        s.mutation::<cleanup>().named("cleanup").daily_at("03:00");          // = cron "0 0 3 * * *", UTC
+        s.action::<report>().named("report").timezone("Europe/Bucharest").weekdays_at("09:00");   // local, DST-aware
+        s.action::<sync_feeds>().named("sync-feeds").every(5.minutes());      // an interval
+    })
+    // the string forms: .cron::<cleanup>("cleanup", "0 0 3 * * *", ()), .cron_tz::<report>("report",
+    // "0 0 9 * * Mon-Fri", "Europe/Bucharest", ()), .interval::<sync_feeds>("sync-feeds", 5.minutes(), ())
 }
 ```
 
 ```rust
 pub struct Scheduler { /* private */ }   // ctx.scheduler in MutationCtx and ActionCtx; Send + Sync
 impl Scheduler {
-    pub async fn run_after<F: SchedulableFunction>(&self, delay: Duration, args: impl Into<F::Args>) -> Result<Id<ScheduledJob>>;
+    pub async fn run_after<F: SchedulableFunction>(&self, delay: impl Into<Duration>, args: impl Into<F::Args>) -> Result<Id<ScheduledJob>>;
     pub async fn run_at<F: SchedulableFunction>(&self, at_ms: f64, args: impl Into<F::Args>) -> Result<Id<ScheduledJob>>;
     pub async fn cancel(&self, id: Id<ScheduledJob>) -> Result<()>;      // reason "Canceled by <caller path>"
     pub async fn cancel_with_reason(&self, id: Id<ScheduledJob>, reason: &str) -> Result<()>;
@@ -1106,14 +1134,44 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
 - **Waking:** the background loop sleeps until the next job or cron is due (at most 60s) and wakes as soon as a commit
   in the write log touches `_scheduled_jobs`.
 
-**Crons.** `RxFerrix::cron::<F>(name, expr, args)` / `RxFerrix::cron_tz::<F>(name, expr, tz, args)` /
-`RxFerrix::interval::<F>(name, every, args)` (or the same methods on `SchedulerOptions`; `CronSpec::cron` /
-`CronSpec::cron_tz` / `CronSpec::interval`, and `CronSpec::timezone(tz)`). Expressions have 6 fields with seconds
+**Crons.** `RxFerrix::schedule(|s: &mut Schedule| ..)` (below), `RxFerrix::cron::<F>(name, expr, args)` /
+`RxFerrix::cron_tz::<F>(name, expr, tz, args)` / `RxFerrix::interval::<F>(name, every: impl Into<Duration>, args)` (or
+the same methods on `SchedulerOptions`; `CronSpec::cron` / `CronSpec::cron_tz` / `CronSpec::interval`, and
+`CronSpec::timezone(tz)`). Expressions have 6 fields with seconds
 (`sec min hour day-of-month month day-of-week`, an optional 7th is the year; `cron` crate syntax), evaluated in UTC or
 in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is first declared (or changed), then
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
 with `_` (reserved for system crons), a zero interval, or args that don't serialize.
+- **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
+  compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
+  `next_run` is recomputed, and a run that fell due while the app was down is not made up.
+  ```rust
+  impl Schedule {
+      pub fn mutation<F: MutationFunction + SchedulableFunction>(&mut self) -> Scheduled<'_> where (): Into<F::Args>;
+      pub fn mutation_with<F: MutationFunction + SchedulableFunction>(&mut self, args: impl Into<F::Args>) -> Scheduled<'_>;
+      pub fn action<F: ActionFunction + SchedulableFunction>(&mut self) -> Scheduled<'_> where (): Into<F::Args>;
+      pub fn action_with<F: ActionFunction + SchedulableFunction>(&mut self, args: impl Into<F::Args>) -> Scheduled<'_>;
+  }
+  #[must_use] pub struct Scheduled<'a>;   // the frequency (consuming) adds the entry; without one, nothing is scheduled
+  impl Scheduled<'_> {
+      pub fn named(self, name) -> Self;      // default: the function's path, `todos:purge_completed`; one starting with `_` needs a name
+      pub fn timezone(self, tz) -> Self;     // as CronSpec::timezone
+      pub fn cron(self, expr);               // the expression as given
+      pub fn every(self, every: impl Into<Duration>);   // an interval (first `every` after it's declared, then kept across restarts; not clock-aligned)
+      pub fn every_minute(self);             // "0 * * * * *"
+      pub fn every_minutes(self, n: u32);    // "0 */n * * * *", n divides 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30)
+      pub fn hourly(self);                   // "0 0 * * * *"
+      pub fn hourly_at(self, minute: u32);   // "0 m * * * *", m 0..=59
+      pub fn daily(self);                    // "0 0 0 * * *"
+      pub fn daily_at(self, "HH:MM");        // "0 M H * * *"
+      pub fn weekdays_at(self, "HH:MM");     // "0 M H * * Mon-Fri"
+      pub fn weekly_on(self, day, "HH:MM");  // "0 M H * * Mon"; day: "Mon".."Sun" or "monday".., any case
+      pub fn monthly_on(self, day: u32, "HH:MM");   // "0 M H d * *", d 1..=31
+  }
+  ```
+  An out-of-range value fails `App::open` with ``cron `<name>`: daily_at("25:00"): expected a time of day as "HH:MM"
+  (24-hour clock)`` (and likewise for the others).
 - **Time zones and DST.** Matching local times are mapped to instants: one in a **spring-forward gap** runs later by
   the gap's length (`0 30 2 * * *` in `America/New_York` runs at 03:30 EDT that day), so daily jobs never skip a day;
   one in a **fall-back fold** runs once, at its first occurrence, except for expressions whose hour field is `*`,
@@ -1181,7 +1239,7 @@ how many of its actions run at once, with defaults for their retries:
 
 ```rust
 rxferrix::RxFerrix::new()
-    .workpool(Workpool::new("emails").max_parallelism(5).retries(3).backoff(Duration::from_millis(250), 2.0).jitter(0.5))
+    .workpool(Workpool::new("emails").max_parallelism(5).retries(3).backoff(250.millis(), 2.0).jitter(0.5))
 
 #[mutation]
 pub async fn invite(ctx: &MutationCtx, to: String) -> Result<Id<ScheduledJob>> {
@@ -1200,7 +1258,7 @@ impl Scheduler {   // each returns a ScheduleWith; the options combine, in any o
 }
 impl ScheduleWith<'_> {
     pub fn pool(self, name: &str) -> Self;  pub fn with_retries(self, n: u32) -> Self;
-    pub fn backoff(self, initial: Duration, base: f64) -> Self;  pub fn jitter(self, jitter: f64) -> Self;
+    pub fn backoff(self, initial: impl Into<Duration>, base: f64) -> Self;  pub fn jitter(self, jitter: f64) -> Self;
     pub fn on_complete<F: MutationFunction>(self, context: impl Serialize) -> Self;
     pub async fn run_after<F>(self, delay, args) -> Result<Id<ScheduledJob>>;  run_at<F>(..);  enqueue<F>(args) /* = run_after(0) */
 }
@@ -1254,10 +1312,10 @@ impl WorkflowCtx {
     pub fn run_query<F: QueryFunction>(&self, args) -> Step<F::Output>;        // inside the advancing transaction
     pub fn run_mutation<F: MutationFunction>(&self, args) -> Step<F::Output>;  // a scheduled job: exactly once
     pub fn run_action<F: ActionFunction>(&self, args) -> Step<F::Output>;      // a scheduled job: at most once per attempt
-    pub fn sleep(&self, d: Duration) -> Step<()>;
+    pub fn sleep(&self, d: impl Into<Duration>) -> Step<()>;
     pub fn wait_for_event<T: DeserializeOwned>(&self, name: &str) -> Step<T>;
 }
-impl<T> Step<T> { pub fn with_retries(self, n: u32) -> Self; pub fn pool(self, name: &str) -> Self; pub fn backoff(self, initial: Duration, base: f64) -> Self; pub fn jitter(self, jitter: f64) -> Self; }
+impl<T> Step<T> { pub fn with_retries(self, n: u32) -> Self; pub fn pool(self, name: &str) -> Self; pub fn backoff(self, initial: impl Into<Duration>, base: f64) -> Self; pub fn jitter(self, jitter: f64) -> Self; }
 impl<T: DeserializeOwned> IntoFuture for Step<T> { type Output = Result<T>; }
 pub struct Workflows;   // ctx.workflows in MutationCtx (transactional) and ActionCtx (immediate)
 impl Workflows {

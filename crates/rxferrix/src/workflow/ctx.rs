@@ -149,8 +149,8 @@ impl WorkflowCtx {
     }
 
     /// Wait `duration` (durably: a restart doesn't cut it short or start it over).
-    pub fn sleep(&self, duration: Duration) -> Step<()> {
-        let ms = duration.as_secs_f64() * 1000.0;
+    pub fn sleep(&self, duration: impl Into<Duration>) -> Step<()> {
+        let ms = duration.into().as_secs_f64() * 1000.0;
         self.step(StepKind::Sleep, "sleep".to_string(), Ok(serde_json::json!({ "ms": ms })))
     }
 
@@ -188,9 +188,9 @@ impl<T> Step<T> {
     }
 
     /// The action's retry backoff: `initial`, then `base` times longer each time (at most an hour).
-    pub fn backoff(mut self, initial: Duration, base: f64) -> Self {
+    pub fn backoff(mut self, initial: impl Into<Duration>, base: f64) -> Self {
         if let Ok(call) = &mut self.call {
-            call.backoff = Some(Backoff { initial_ms: initial.as_secs_f64() * 1000.0, base });
+            call.backoff = Some(Backoff { initial_ms: initial.into().as_secs_f64() * 1000.0, base });
         }
         self
     }

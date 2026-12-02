@@ -1,12 +1,14 @@
 //! `#[validate(..)]` on function arguments: checked (and trimmed) after decoding, before the function runs, on every
 //! way a function is called.
 
+use rxferrix::scheduler::JobState;
 use rxferrix::testing::*;
 use rxferrix::{FunctionRef, Identity, UserError};
 use serde_json::json;
 
 pub mod forms {
     use rxferrix::prelude::*;
+    use rxferrix::scheduler::ScheduledJob;
 
     pub const MAX_TAGS: usize = 3;
 
@@ -67,6 +69,17 @@ pub mod forms {
     pub async fn record(ctx: &MutationCtx, #[validate(range(..10))] n: u32) -> Result<()> {
         let _ = (ctx, n);
         Ok(())
+    }
+
+    /// Schedules `record`: the args are only stored, and checked when the job runs.
+    #[mutation]
+    pub async fn record_later(ctx: &MutationCtx, n: u32) -> Result<Id<ScheduledJob>> {
+        ctx.scheduler.run_after::<record>(TimeSpan::ZERO, n).await
+    }
+
+    #[query]
+    pub async fn job(ctx: &QueryCtx, id: Id<ScheduledJob>) -> Result<Option<Doc<ScheduledJob>>> {
+        ctx.db.get(id).await
     }
 }
 
@@ -160,7 +173,13 @@ async fn every_caller_gets_the_checks() {
     let pair = t.action::<rename_twice>(("a ".to_string(), " b".to_string())).await.unwrap();
     assert_eq!(pair, ("a".to_string(), "b".to_string()));
     t.action::<rename_twice>(("a".to_string(), "".to_string())).await.assert_user_error("invalid_name");
-    // An internal function, as the scheduler runs it.
+    // An internal function.
     t.mutation::<record>(9).await.unwrap();
     t.mutation::<record>(10).await.assert_user_error("invalid_argument");
+    // A scheduled job: scheduling succeeds, the job fails when it runs.
+    let (ok, bad) = (t.mutation::<record_later>(9).await.unwrap(), t.mutation::<record_later>(10).await.unwrap());
+    assert_eq!(t.run_due_jobs().await.unwrap(), 2);
+    let (ok, bad) = (t.query::<job>(ok).await.unwrap().unwrap(), t.query::<job>(bad).await.unwrap().unwrap());
+    assert_eq!((ok.state, bad.state), (JobState::Success, JobState::Failed));
+    assert!(bad.error.as_deref().unwrap().contains("n must be less than 10"), "{:?}", bad.error);
 }

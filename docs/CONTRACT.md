@@ -87,14 +87,15 @@ Function declaration rules:
   it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
   error). Any other path (`models::SignedIn`, `crate::auth::SignedIn`) names an app type: an ordinary argument.
 - `#[validate(..)]` on an argument: rules applied after the args are decoded (after any `SignedIn`), before the fn
-  runs, on every call: clients, `ctx.run_*`, `TestApp`, scheduled jobs and crons. Not on a `#[workflow]`'s arguments
+  runs, on every call: clients, `ctx.run_*`, `TestApp`, scheduled jobs and crons. A job's or cron's args are checked
+  when it runs, not when it is scheduled or declared: a failure fails the job (and is retried like any error). Not on a `#[workflow]`'s arguments
   (compile error: they are decoded only once the workflow runs, after its start committed). Not on a direct
   Rust call of the fn, and not inside an object argument's fields. The rules, in the order written:
   - `trim` removes leading and trailing whitespace (a `String` or `Option<String>`).
   - `non_empty`: at least one character or item.
-  - `length(1..=32)` (any range form, bounds may be consts): characters of a `String`, items of a `Vec`, bytes of
-    `Bytes`.
-  - `range(1..=100)`: a number.
+  - `length(1..=32)` (any range form; the bounds are `usize` expressions, consts too): characters of a `String`, items
+    of a `Vec`, bytes of `Bytes`.
+  - `range(1..=100)`: a number; the bounds have the argument's type (`range(0.0..=1.0)` for an `f64`).
   - `pattern = "[a-z0-9-]+"`: a regular expression (`regex` syntax) that must match the **whole** value; checked at
     compile time.
   `None` passes every rule. The pattern is anchored as a parsed expression (`\A` and `\z` around it), not as text,
@@ -105,7 +106,7 @@ Function declaration rules:
   `#[validate(trim, length(1..=40), code = "invalid_name", message = "A name has 1 to 40 characters")] name: String`.
   A rule on a type it doesn't apply to, an unknown rule, a range written with literals that is empty (`length(5..=1)`,
   `length(..0)`; bounds given by consts or other expressions are only evaluated at run time) and a bad pattern are
-  compile errors. Job and cron args stored before a rule was added are checked when they run.
+  compile errors.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.
 - Every arg type must be `Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`. For types that are not tables

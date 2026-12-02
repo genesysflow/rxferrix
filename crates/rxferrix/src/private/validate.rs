@@ -78,7 +78,7 @@ pub fn trim(value: &mut impl Trim) {
 /// `non_empty` and `length(..)`: a string (counted in characters) or a list (in items), or an `Option` of one.
 #[diagnostic::on_unimplemented(
     message = "`#[validate(length(..))]` / `#[validate(non_empty)]` don't apply to `{Self}`",
-    label = "these take a `String` (its length in characters), a `Vec` (in items), or an `Option` of one"
+    label = "these take a `String` (its length in characters), a `Vec` (in items), `Bytes`, or an `Option` of one"
 )]
 pub trait Length {
     /// What the length counts, plural: "characters", "items".

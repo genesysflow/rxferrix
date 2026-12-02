@@ -158,7 +158,7 @@ pub async fn create_channel(
 }
 ```
 
-The rules are `trim`, `non_empty`, `length(..)` (characters of a string, items of a list), `range(..)` for numbers, and `pattern = ".."`, a regular expression the whole value must match. They run in the order written, so `trim` comes before the checks it should affect. An `Option` that is `None` passes.
+The rules are `trim`, `non_empty`, `length(..)` (characters of a string, items of a list, bytes of `Bytes`), `range(..)` for numbers, and `pattern = ".."`, a regular expression the whole value must match. A `length` bound is a `usize` and a `range` bound has the argument's type (`range(0.0..=1.0)` for an `f64`); either may be a const. They run in the order written, so `trim` comes before the checks it should affect. An `Option` that is `None` passes.
 
 A failed rule is a user error with the code `invalid_argument`, a message such as `name must have 1 to 32 characters`, and `{ "argument": "name" }` as its data, which a form can use to highlight the field. Give your own with `code` and `message`; they apply to the rules of that attribute, so split the rules over several attributes for different errors:
 
@@ -168,7 +168,7 @@ A failed rule is a user error with the code `invalid_argument`, a message such a
 name: String,
 ```
 
-The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. Calling the function directly as a Rust function skips them, and a `#[workflow]` doesn't take them: check its arguments in the function that starts it. Checks that need the database, such as a name already being taken, stay in the body.
+The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. A scheduled job's arguments are checked when the job runs, so a bad value fails the job rather than the call that scheduled it: check them there too if the caller should hear about it. Calling the function directly as a Rust function skips them, and a `#[workflow]` doesn't take them: check its arguments in the function that starts it. Checks that need the database, such as a name already being taken, stay in the body.
 
 ## Return useful errors
 

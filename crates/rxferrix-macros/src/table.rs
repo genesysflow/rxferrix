@@ -289,9 +289,17 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                     ),
                 );
             }
+            // `serde` anywhere in a `cfg_attr`, nested ones included (`cfg_attr(a, cfg_attr(b, serde(..)))`).
+            fn names_serde(tokens: proc_macro2::TokenStream) -> bool {
+                tokens.into_iter().any(|t| match t {
+                    proc_macro2::TokenTree::Ident(i) => i == "serde",
+                    proc_macro2::TokenTree::Group(g) => names_serde(g.stream()),
+                    _ => false,
+                })
+            }
             let serde_in_cfg_attr = f.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")).any(|a| {
                 let Ok(list) = a.meta.require_list() else { return false };
-                list.tokens.clone().into_iter().any(|t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "serde"))
+                names_serde(list.tokens.clone())
             });
             fields.push(FieldInfo { ident, ty: &f.ty, json_name, serialize_with, serde_in_cfg_attr, unstored });
         }

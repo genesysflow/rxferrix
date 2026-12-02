@@ -366,14 +366,19 @@ impl<T, K> std::fmt::Debug for Index<T, K> {
 
 /// Values for the first fields of an index whose field types are the tuple `K`, for [`crate::Query::by`]: a tuple
 /// of the first one or more fields' values (`(channel, user)`, `(channel,)`), or the first field's value alone
-/// (`channel`). Each value must have its field's type.
+/// (`channel`). Each value must have its field's type. Sealed: only these implementations, so `by` always gets typed,
+/// nonempty values.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't values for the first fields of this index (field types: `{K}`)",
     label = "expected the first field's value, or a tuple of the first fields' values"
 )]
-pub trait IndexPrefix<K> {
+pub trait IndexPrefix<K>: sealed::IndexPrefix<K> {
     /// The values in field order, serialized.
     fn into_values(self) -> Vec<Result<serde_json::Value, String>>;
+}
+
+mod sealed {
+    pub trait IndexPrefix<K> {}
 }
 
 fn index_value<V: serde::Serialize>(value: V) -> Result<serde_json::Value, String> {
@@ -388,6 +393,7 @@ macro_rules! index_prefixes {
         index_prefixes!(@tuples [$($k),+] []);
     };
     (@bare [$first:ident $(, $rest:ident)*]) => {
+        impl<$first: serde::Serialize, $($rest),*> sealed::IndexPrefix<($first, $($rest,)*)> for $first {}
         impl<$first: serde::Serialize, $($rest),*> IndexPrefix<($first, $($rest,)*)> for $first {
             fn into_values(self) -> Vec<Result<serde_json::Value, String>> {
                 vec![index_value(self)]
@@ -401,6 +407,7 @@ macro_rules! index_prefixes {
     };
     (@tuples [] [$($taken:ident),*]) => {};
     (@tuple [$($p:ident),+] [$($rest:ident),*]) => {
+        impl<$($p: serde::Serialize,)+ $($rest),*> sealed::IndexPrefix<($($p,)+ $($rest,)*)> for ($($p,)+) {}
         #[allow(non_snake_case)]
         impl<$($p: serde::Serialize,)+ $($rest),*> IndexPrefix<($($p,)+ $($rest,)*)> for ($($p,)+) {
             fn into_values(self) -> Vec<Result<serde_json::Value, String>> {

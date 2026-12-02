@@ -192,7 +192,7 @@ impl<T, K> Index<T, K> {
 // IndexPrefix<K>: values for Query::by. For K = (A, B, ..) (up to 8 fields): A alone, and every tuple prefix
 // (A,), (A, B), ... Each element is serialized and becomes an eq on the field at its position. More values than the
 // handle lists fields (a hand-built with_fields) fail the query.
-pub trait IndexPrefix<K> { fn into_values(self) -> Vec<Result<serde_json::Value, String>>; }
+pub trait IndexPrefix<K>: sealed::IndexPrefix<K> { fn into_values(self) -> Vec<Result<serde_json::Value, String>>; } // sealed
 /// Typed handles for search and vector indexes (same shape as Index<T>: new, name, Copy).
 pub struct SearchIndex<T> { /* … */ }
 pub struct VectorIndex<T> { /* … */ }

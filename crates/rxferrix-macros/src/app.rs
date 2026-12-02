@@ -74,17 +74,75 @@ pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
         ReturnType::Type(arrow, ty) => quote!(#arrow #ty),
     };
     let param_attrs = &param.attrs;
+    // `#[should_panic]` is checked around the body only (`run_test`), not left to the harness: a failed setup (no app, a
+    // panicking `configure`) fails the test instead of passing for the expected panic.
+    let mut expected_panic = None;
+    let mut kept = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("should_panic") {
+            if expected_panic.is_some() {
+                return Err(syn::Error::new(attr.span(), "#[should_panic] given twice"));
+            }
+            expected_panic = Some(should_panic_expected(&attr)?);
+        } else if attr.path().is_ident("cfg_attr") && names_should_panic(&attr) {
+            return Err(syn::Error::new(
+                attr.span(),
+                "#[rxferrix::test] checks #[should_panic] itself, so it can't be inside a `cfg_attr`: write it directly",
+            ));
+        } else {
+            kept.push(attr);
+        }
+    }
+    if expected_panic.is_some() && !matches!(sig.output, ReturnType::Default) {
+        return Err(syn::Error::new(sig.output.span(), "a #[should_panic] test returns `()`"));
+    }
     // The body in an inner `async fn` with the declared return type, so `?` and `return` work as written; a parameter
     // type other than `TestApp` is a type error at `run_test`.
     let body = format_ident!("__rxferrix_test_body");
-    // With `#[should_panic]`, a failed setup (no app, a panicking `configure`) must not pass for the expected panic.
-    let expects_panic = attrs.iter().any(|a| a.path().is_ident("should_panic"));
+    let run = match expected_panic {
+        None => quote!(::rxferrix::__private::run_test(#body)),
+        Some(None) => quote!(::rxferrix::__private::run_test_should_panic(::core::option::Option::None, #body)),
+        Some(Some(expected)) => {
+            quote!(::rxferrix::__private::run_test_should_panic(::core::option::Option::Some(#expected), #body))
+        }
+    };
     Ok(quote! {
-        #(#attrs)*
+        #(#kept)*
         #[::core::prelude::v1::test]
         #vis fn #name() #output {
             async fn #body(#(#param_attrs)* #pat: #ty) #output #block
-            ::rxferrix::__private::run_test(#expects_panic, #body)
+            #run
         }
     })
+}
+
+/// The `expected` text of `#[should_panic]`, `#[should_panic = ".."]` or `#[should_panic(expected = "..")]`.
+fn should_panic_expected(attr: &syn::Attribute) -> syn::Result<Option<syn::LitStr>> {
+    let bad = || syn::Error::new(attr.span(), "expected `#[should_panic]` or `#[should_panic(expected = \"..\")]`");
+    match &attr.meta {
+        syn::Meta::Path(_) => Ok(None),
+        syn::Meta::NameValue(nv) => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Ok(Some(s.clone())),
+            _ => Err(bad()),
+        },
+        syn::Meta::List(list) => {
+            let nv: syn::MetaNameValue = list.parse_args().map_err(|_| bad())?;
+            match (&nv.value, nv.path.is_ident("expected")) {
+                (syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }), true) => Ok(Some(s.clone())),
+                _ => Err(bad()),
+            }
+        }
+    }
+}
+
+/// Whether a `cfg_attr` holds `should_panic` (nested ones too).
+fn names_should_panic(attr: &syn::Attribute) -> bool {
+    fn walk(tokens: TokenStream) -> bool {
+        tokens.into_iter().any(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => i == "should_panic",
+            proc_macro2::TokenTree::Group(g) => walk(g.stream()),
+            _ => false,
+        })
+    }
+    attr.meta.require_list().is_ok_and(|list| walk(list.tokens.clone()))
 }

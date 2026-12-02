@@ -94,6 +94,22 @@ async fn assert_user_error_panics_on_another_code(t: TestApp) {
     t.mutation::<counter::add>(String::new()).await.assert_user_error("other");
 }
 
+/// `#[should_panic]` is checked around the body: it must panic, with the expected text.
+#[test]
+fn should_panic_is_checked_around_the_body() {
+    use rxferrix::__private::run_test_should_panic;
+    let message = |run: Box<dyn FnOnce() + std::panic::UnwindSafe>| {
+        let payload = std::panic::catch_unwind(run).expect_err("the run panics");
+        let text = payload.downcast_ref::<String>().cloned();
+        text.or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    };
+    let quiet = message(Box::new(|| run_test_should_panic(None, |_t: TestApp| async {})));
+    assert_eq!(quiet, "test did not panic as expected");
+    let other = message(Box::new(|| run_test_should_panic(Some("boom"), |_t: TestApp| async { panic!("bang") })));
+    assert!(other.contains("panic did not contain expected string"), "{other}");
+    run_test_should_panic(Some("boo"), |_t: TestApp| async { panic!("boom") });
+}
+
 #[test]
 #[should_panic(expected = "got an error that isn't a user error: boom")]
 fn assert_user_error_panics_on_other_errors() {

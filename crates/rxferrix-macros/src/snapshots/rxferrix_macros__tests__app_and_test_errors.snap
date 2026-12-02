@@ -10,3 +10,7 @@ expression: "cases.join(\"\\n\")"
 #[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
 #[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
 #[rxferrix::test] goes on `async fn name(t: TestApp)`, with no generics
+#[rxferrix::test] checks #[should_panic] itself, so it can't be inside a `cfg_attr`: write it directly
+a #[should_panic] test returns `()`
+expected `#[should_panic]` or `#[should_panic(expected = "..")]`
+#[should_panic] given twice

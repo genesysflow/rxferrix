@@ -53,7 +53,7 @@ async fn adding_a_task(t: TestApp) {
 }
 ```
 
-`#[rxferrix::test]` makes a test that runs on its own runtime: the app needs no Tokio dependency. A test may return `rxferrix::Result<()>` to use `?`, and `#[ignore]` and `#[should_panic]` work as usual. `.assert_user_error("code")` checks that a call failed with that [user error](/guide/functions) and returns it; it fails the test on success, on another code, or on any other error.
+`#[rxferrix::test]` makes a test that runs on its own runtime: the app needs no Tokio dependency. A test may return `rxferrix::Result<()>` to use `?`, and `#[ignore]` and `#[should_panic]` work as usual (a panic while setting up the app still fails a `#[should_panic]` test: only the body's panic counts). `.assert_user_error("code")` checks that a call failed with that [user error](/guide/functions) and returns it; it fails the test on success, on another code, or on any other error.
 
 This uses the generated starter's no-argument `list`. If you added the guide's optional filter argument, pass `None::<bool>` instead of `()`.
 

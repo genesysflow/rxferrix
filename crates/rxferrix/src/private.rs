@@ -159,34 +159,54 @@ pub struct AppDef {
 }
 
 /// The body of an `#[rxferrix::test]`: runs `body` on a current-thread runtime with a test app built from the
-/// `#[rxferrix::app]` function. Panics when there is none, or more than one, or the app doesn't open; for a
-/// `#[should_panic]` test (`expects_panic`), such a failure aborts the test binary instead, so it can't pass the test.
-pub fn run_test<F, Fut, R>(expects_panic: bool, body: F) -> R
+/// `#[rxferrix::app]` function. Panics when there is none, or more than one, or the app doesn't open.
+pub fn run_test<F, Fut, R>(body: F) -> R
 where
     F: FnOnce(crate::testing::TestApp) -> Fut,
     Fut: std::future::Future<Output = R>,
 {
+    let (runtime, app) = test_setup();
+    runtime.block_on(body(app))
+}
+
+/// [`run_test`] for a `#[should_panic]` test: only a panic of the body counts (with `expected` in its message, when
+/// given); one while setting up the app fails the test, as the body never ran.
+pub fn run_test_should_panic<F, Fut>(expected: Option<&str>, body: F)
+where
+    F: FnOnce(crate::testing::TestApp) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (runtime, app) = test_setup();
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(body(app))));
+    let payload = match run {
+        Ok(()) => panic!("test did not panic as expected"),
+        Err(payload) => payload,
+    };
+    let message =
+        payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+    if let Some(expected) = expected {
+        match message {
+            Some(message) if message.contains(expected) => {}
+            Some(message) => panic!(
+                "panic did not contain expected string\n      panic message: {message:?}\n expected substring: {expected:?}"
+            ),
+            None => panic!(
+                "expected panic with string value,\n found non-string value\n     expected substring: {expected:?}"
+            ),
+        }
+    }
+}
+
+/// The runtime and app of an `#[rxferrix::test]`. `configure()` runs outside the runtime, as `main` runs it before
+/// `RxFerrix::run` starts one.
+fn test_setup() -> (tokio::runtime::Runtime, crate::testing::TestApp) {
+    let builder = configured_app();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("#[rxferrix::test]: building the tokio runtime");
-    // `configure()` runs outside the runtime, as `main` runs it before `RxFerrix::run` starts one.
-    let setup = || runtime.block_on(open_test_app(configured_app()));
-    let app = if expects_panic {
-        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(setup));
-        match setup {
-            Ok(app) => app,
-            Err(_) => {
-                eprintln!(
-                    "#[rxferrix::test]: setting up the test app failed (above) in a #[should_panic] test: aborting"
-                );
-                std::process::abort();
-            }
-        }
-    } else {
-        setup()
-    };
-    runtime.block_on(body(app))
+    let app = runtime.block_on(open_test_app(builder));
+    (runtime, app)
 }
 
 /// The `#[rxferrix::app]` function's builder, or a panic.

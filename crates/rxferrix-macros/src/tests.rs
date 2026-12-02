@@ -868,7 +868,14 @@ fn attr_test_with_should_panic_marks_its_setup() {
         )
         .unwrap(),
     );
-    assert!(out.contains("run_test(true, __rxferrix_test_body)"), "{out}");
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    assert!(flat(&out).contains(&flat("run_test_should_panic(::core::option::Option::None, __rxferrix_test_body")));
+    assert!(!out.contains("#[should_panic]"), "the harness doesn't see it: {out}");
+    for attr in [quote!(#[should_panic = "bo"]), quote!(#[should_panic(expected = "bo")])] {
+        let out = pretty(expand_test(quote!(), quote!(#attr async fn boom(t: TestApp) { panic!("boom") })).unwrap());
+        let call = "run_test_should_panic(::core::option::Option::Some(\"bo\"), __rxferrix_test_body";
+        assert!(flat(&out).contains(&flat(call)), "{out}");
+    }
 }
 
 #[test]
@@ -928,6 +935,37 @@ fn app_and_test_errors() {
             quote!(),
             quote!(
                 async fn generic<T>(t: TestApp) {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                #[cfg_attr(unix, should_panic)]
+                async fn c(t: TestApp) {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                #[should_panic]
+                async fn r(t: TestApp) -> Result<()> {
+                    Ok(())
+                }
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                #[should_panic(because = "x")]
+                async fn b(t: TestApp) {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                #[should_panic]
+                #[should_panic]
+                async fn d(t: TestApp) {}
             ),
         )),
     ];

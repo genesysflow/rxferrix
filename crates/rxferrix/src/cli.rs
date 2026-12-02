@@ -534,12 +534,20 @@ impl RxFerrix {
     }
 
     /// `base` with what this builder configures that a [`crate::testing::TestApp`] takes: auth, the scheduler (crons,
-    /// intervals, workpools), the guard, and the storage limits. Storage itself stays in the test's temp directory
-    /// (the backend is reset to `<data dir>/storage`), and the web files and `on_start` hooks are left out.
+    /// intervals, workpools), the guard, and the storage limits. Nothing leaves the test: no email goes out (the SMTP
+    /// server and custom mailer are dropped, so the dev mailer gets it: `dev_mailer` when set, else the log), and
+    /// files stay in the temp directory (the backend is reset to `<data dir>/storage`, without a URL signer). The web
+    /// files and `on_start` hooks are left out.
     pub(crate) fn into_test_options(self, base: AppOptions) -> AppOptions {
-        let storage =
-            crate::storage::StorageConfig { backend: crate::storage::StorageBackend::Local(None), ..self.storage };
-        AppOptions { auth: self.auth, storage, scheduler: self.scheduler, guard: self.guard, ..base }
+        let mut auth = self.auth;
+        auth.smtp = None;
+        auth.mailer = None;
+        let storage = crate::storage::StorageConfig {
+            backend: crate::storage::StorageBackend::Local(None),
+            signer: None,
+            ..self.storage
+        };
+        AppOptions { auth, storage, scheduler: self.scheduler, guard: self.guard, ..base }
     }
 
     /// Parse the command line and run it. Builds its own tokio runtime.

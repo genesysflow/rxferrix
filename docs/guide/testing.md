@@ -4,7 +4,7 @@
 
 ## Configure the app in one place
 
-Put the app's configuration in a function marked `#[rxferrix::app]`. `main` runs it, and every test gets an app built from it, with the same auth methods, crons, guard and storage limits:
+Put the app's configuration in a function marked `#[rxferrix::app]`. `main` runs it, and every test gets an app built from it, with the same auth methods, crons, guard and storage limits. Nothing leaves a test: emails go to the dev mailer (`AuthConfig::dev_mailer` when set, else the log) instead of a configured SMTP server or mailer, and files stay in the test's temporary directory:
 
 ```rust
 // src/app.rs

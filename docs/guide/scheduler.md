@@ -37,7 +37,7 @@ Authorize the request in the public function, then pass the user ID and other ne
 
 ## Add recurring work
 
-Register recurring jobs in the `RxFerrix` builder. For an internal `maintenance::purge` mutation:
+Register recurring jobs in the `RxFerrix` builder, in the app's `configure` function (`src/app.rs`), so [tests](/guide/testing) run them too. For an internal `maintenance::purge` mutation:
 
 ```rust
 rxferrix::RxFerrix::new()
@@ -65,7 +65,7 @@ Give retryable external calls an idempotency key or another duplicate-handling s
 
 ## Limit concurrency with a workpool
 
-Register a pool in `main.rs`:
+Register a pool in the app's `configure` function:
 
 ```rust
 use rxferrix::scheduler::Workpool;

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rxferrix::auth::AuthConfig;
+use rxferrix::auth::{AuthConfig, Mailer, MemoryMailer, SmtpConfig};
 use rxferrix::testing::*;
 use rxferrix::{Identity, RxFerrix, UserError};
 
@@ -40,19 +40,25 @@ pub mod counter {
     }
 }
 
+/// The test app's dev mailer.
+static INBOX: std::sync::LazyLock<std::sync::Arc<MemoryMailer>> = std::sync::LazyLock::new(MemoryMailer::new);
+
 #[rxferrix::app]
 pub fn configure() -> RxFerrix {
     // Runs outside the test's runtime, as in `main`: it may start one of its own (e.g. to load settings).
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     assert_eq!(rt.block_on(async { 1 }), 1);
-    RxFerrix::new().auth(AuthConfig::password().signups(false)).cron::<counter::tick>("tick", "0 * * * * *", ()).guard(
-        |_ctx, function| async move {
-            if function.is::<counter::closed>() {
-                return Err(UserError::new("closed", "Closed for the test").into());
-            }
-            Ok(())
-        },
-    )
+    // A real mail server (unreachable here): a test app must not use it.
+    let auth = AuthConfig::password()
+        .signups(false)
+        .smtp(SmtpConfig::new("smtp://mail.invalid:25", "app <app@example.com>"))
+        .dev_mailer(INBOX.clone());
+    RxFerrix::new().auth(auth).cron::<counter::tick>("tick", "0 * * * * *", ()).guard(|_ctx, function| async move {
+        if function.is::<counter::closed>() {
+            return Err(UserError::new("closed", "Closed for the test").into());
+        }
+        Ok(())
+    })
 }
 
 #[rxferrix::test]
@@ -63,8 +69,11 @@ async fn the_test_app_is_configured_by_the_app_function(t: TestApp) {
     assert!(t.query::<counter::ticks>(()).await.unwrap() >= 1);
     // The guard, for calls made as a caller.
     t.query_as::<counter::closed>(&Identity::anonymous(), ()).await.assert_user_error("closed");
-    // The auth configuration.
+    // The auth configuration, minus its way out: the dev mailer replaces the configured SMTP server.
     assert!(!t.app().auth().signups_allowed());
+    let mailer = t.app().auth().mailer().expect("a test app has a mailer");
+    let inbox: std::sync::Arc<dyn Mailer> = INBOX.clone();
+    assert!(std::ptr::addr_eq(std::sync::Arc::as_ptr(&mailer), std::sync::Arc::as_ptr(&inbox)));
 }
 
 #[rxferrix::test]

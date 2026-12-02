@@ -135,7 +135,7 @@ pub fn internal_action(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Marks the app's configuration function, which `main` runs and `#[rxferrix::test]` builds its test apps from. One per
-/// binary. See `docs/CONTRACT.md` §3.6.
+/// binary. See `docs/CONTRACT.md` §3.5.
 ///
 /// ```ignore
 /// #[rxferrix::app]
@@ -153,7 +153,7 @@ pub fn app(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// A test that gets a fresh `TestApp`, configured by the `#[rxferrix::app]` function (auth, crons, guard, ...; see
 /// `TestApp::configured`). It runs on its own tokio runtime; the return type, `#[ignore]` and `#[should_panic]` work as
-/// on a `#[test]`. See `docs/CONTRACT.md` §3.6.
+/// on a `#[test]`. See `docs/CONTRACT.md` §3.5.
 ///
 /// ```ignore
 /// use rxferrix::testing::*;

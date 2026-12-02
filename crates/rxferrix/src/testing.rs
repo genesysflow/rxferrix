@@ -67,8 +67,9 @@ impl TestApp {
     }
 
     /// An app configured like `serve` runs it: `TestApp::configured(app::configure()).await`. Takes the builder's
-    /// auth, crons, intervals, workpools, guard and storage limits; the files stay in the temp directory, and the web
-    /// files and `on_start` hooks are left out. `#[rxferrix::test]` builds its app this way from the
+    /// auth, crons, intervals, workpools, guard and storage limits. Nothing leaves the test: emails go to the dev
+    /// mailer (`AuthConfig::dev_mailer`, else the log) instead of a configured SMTP server or mailer, files stay in the
+    /// temp directory; the web files and `on_start` hooks are left out. `#[rxferrix::test]` builds its app this way from the
     /// `#[rxferrix::app]` function.
     pub async fn configured(app: RxFerrix) -> crate::Result<TestApp> {
         Self::with_options(app.into_test_options(test_options())).await

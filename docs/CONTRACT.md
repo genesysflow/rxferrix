@@ -1960,14 +1960,16 @@ async fn adding_needs_text(t: TestApp) {
 
 - `#[rxferrix::test]` on `async fn name(<pattern>: TestApp) [-> R]`: a `#[test]` that runs the body on its own
   current-thread tokio runtime (the app needs no tokio dependency) with a fresh `TestApp::configured(configure())`.
-  Other attributes (`#[ignore]`, `#[should_panic]`, docs) and the return type (`-> Result<()>`, for `?`) are kept.
+  Other attributes (`#[ignore]`, docs, lints) and the return type (`-> Result<()>`, for `?`) are kept.
   It panics when the binary has no `#[rxferrix::app]` function, or more than one. `#[should_panic]` is checked around
   the body only, so a failed setup fails such a test too; it can't sit in a `cfg_attr`, and the test returns `()`. Neither macro is in the prelude
   (a glob-imported `test` would replace the built-in `#[test]`).
 - `TestApp::configured(builder: RxFerrix) -> Result<TestApp>`: a test app (dev mode, the determinism check, no fsync,
   as `TestApp::new`) with the builder's auth, scheduler (crons, intervals, workpools, `SchedulerOptions`), guard and
-  storage limits. The storage backend is reset to `<data dir>/storage` in the temp directory; the web files
-  (`static_dir`, `embed_static`, routes) and the `on_start` hooks are left out. `restart()` keeps the configuration.
+  storage limits. Nothing leaves the test: the auth config's SMTP server and custom mailer are dropped, so emails go to
+  the dev mailer (`AuthConfig::dev_mailer` when set, else the log), and the storage backend is reset to
+  `<data dir>/storage` in the temp directory, without a URL signer. The web files (`static_dir`, `embed_static`,
+  routes) and the `on_start` hooks are left out. `restart()` keeps the configuration.
 - `TestApp::new()` is a bare app (no auth configuration, crons or guard); `with_auth`, `with_options` as before.
 - `AssertUserError::assert_user_error(self, code: &str) -> UserError` on `Result<T>` (`#[track_caller]`): the
   `UserError` with that code (from `UserError::of`), else a panic: "expected the user error `code`, but the call
@@ -2404,7 +2406,8 @@ fn's `#[cfg]` attributes are copied onto the static; a return type other than `R
 #[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
 #[linkme(crate = ::rxferrix::__private::linkme)]
 #[allow(non_upper_case_globals)]
-static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef   // the name without `r#`, uppercased = ::rxferrix::__private::AppDef {
+// the static is named after the fn: without `r#`, uppercased
+static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__private::AppDef {
     module_path: ::core::module_path!(),
     name: "configure",
     configure: configure,

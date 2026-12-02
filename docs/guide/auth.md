@@ -1,20 +1,24 @@
 # Authentication and authorization
 
-Authentication identifies the caller. Authorization decides which data that caller may use. Configure sign-in methods in `main.rs`, then enforce access in your public queries, mutations, and actions.
+Authentication identifies the caller. Authorization decides which data that caller may use. Configure sign-in methods in the app's `configure` function (`src/app.rs`), then enforce access in your public queries, mutations, and actions.
 
 ## Enable sign-in
 
 ```rust
+// src/app.rs
+use rxferrix::RxFerrix;
 use rxferrix::auth::AuthConfig;
 
-fn main() -> rxferrix::Result<()> {
-    rxferrix::RxFerrix::new()
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new()
         .auth(AuthConfig::password()
             .magic_link()
             .redirect_url("http://localhost:5173"))
-        .run()
 }
 ```
+
+`main` runs it with `app::configure().run()`, and [tests](/guide/testing) get the same configuration.
 
 `password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. The redirect URL is the frontend users return to after following a link or completing OAuth.
 

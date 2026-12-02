@@ -1,5 +1,5 @@
 //! `#[rxferrix::app]` (registers the app's configuration function) and `#[rxferrix::test]` (a test that takes a
-//! `TestApp` built from it). See `docs/CONTRACT.md` §3.6.
+//! `TestApp` built from it). See `docs/CONTRACT.md` §3.5.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
@@ -93,7 +93,11 @@ pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
             kept.push(attr);
         }
     }
-    if expected_panic.is_some() && !matches!(sig.output, ReturnType::Default) {
+    let returns_unit = match &sig.output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Tuple(t) if t.elems.is_empty()),
+    };
+    if expected_panic.is_some() && !returns_unit {
         return Err(syn::Error::new(sig.output.span(), "a #[should_panic] test returns `()`"));
     }
     // The body in an inner `async fn` with the declared return type, so `?` and `return` work as written; a parameter

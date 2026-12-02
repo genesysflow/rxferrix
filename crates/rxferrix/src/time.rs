@@ -22,9 +22,9 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeSpan(Duration);
 
-const fn times(n: u64, unit_ms: u64) -> TimeSpan {
-    match n.checked_mul(unit_ms) {
-        Some(ms) => TimeSpan(Duration::from_millis(ms)),
+const fn times(n: u64, unit_secs: u64) -> TimeSpan {
+    match n.checked_mul(unit_secs) {
+        Some(secs) => TimeSpan(Duration::from_secs(secs)),
         None => panic!("time span too long"),
     }
 }
@@ -36,19 +36,19 @@ impl TimeSpan {
         TimeSpan(Duration::from_millis(n))
     }
     pub const fn seconds(n: u64) -> TimeSpan {
-        times(n, 1000)
+        TimeSpan(Duration::from_secs(n))
     }
     pub const fn minutes(n: u64) -> TimeSpan {
-        times(n, 60_000)
+        times(n, 60)
     }
     pub const fn hours(n: u64) -> TimeSpan {
-        times(n, 3_600_000)
+        times(n, 3_600)
     }
     pub const fn days(n: u64) -> TimeSpan {
-        times(n, 86_400_000)
+        times(n, 86_400)
     }
     pub const fn weeks(n: u64) -> TimeSpan {
-        times(n, 604_800_000)
+        times(n, 604_800)
     }
     pub const fn from_duration(duration: Duration) -> TimeSpan {
         TimeSpan(duration)
@@ -186,6 +186,12 @@ mod tests {
     #[should_panic(expected = "a time span can't be negative: -1.days()")]
     fn negative() {
         let _ = (-1).days();
+    }
+
+    #[test]
+    fn as_long_as_a_duration() {
+        assert_eq!(Duration::from(TimeSpan::seconds(u64::MAX)), Duration::from_secs(u64::MAX));
+        assert_eq!(Duration::from((u64::MAX / 604_800).weeks()), Duration::from_secs(u64::MAX / 604_800 * 604_800));
     }
 
     #[test]

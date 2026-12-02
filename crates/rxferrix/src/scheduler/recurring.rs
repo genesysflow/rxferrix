@@ -115,8 +115,8 @@ pub struct Scheduled<'a> {
 }
 
 impl Scheduled<'_> {
-    /// The cron's name (default: the function's path, `todos:purge_completed`). Renaming a cron starts it over:
-    /// `_crons` keys its state by name.
+    /// The cron's name (default: the function's path, `todos:purge_completed`, without a leading `_`, which is
+    /// reserved for rxferrix's own crons). Renaming a cron starts it over: `_crons` keys its state by name.
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -214,9 +214,19 @@ impl Scheduled<'_> {
     }
 
     fn push(self, kind: Result<ScheduleKind, String>) {
-        let name = self.name.unwrap_or_else(|| self.path.clone());
+        // A leading `_` is reserved for rxferrix's own crons: a default name drops it (a crate-root `_cleanup` is
+        // `cleanup`), an explicit `.named("_x")` is still refused.
+        let name = self.name.unwrap_or_else(|| default_name(&self.path));
         let spec = CronSpec::scheduled(name, kind, self.path, self.args, self.timezone);
         self.schedule.crons.push(spec);
+    }
+}
+
+/// A cron's default name: the function's path, without a leading `_`.
+fn default_name(path: &str) -> String {
+    match path.trim_start_matches('_') {
+        "" => path.to_string(),
+        name => name.to_string(),
     }
 }
 
@@ -224,8 +234,15 @@ impl Scheduled<'_> {
 fn time_of_day(time: &str) -> Result<(u32, u32), &'static str> {
     let bad = "expected a time of day as \"HH:MM\" (24-hour clock)";
     let (hour, minute) = time.trim().split_once(':').ok_or(bad)?;
-    let (hour, minute): (u32, u32) = (hour.parse().map_err(|_| bad)?, minute.parse().map_err(|_| bad)?);
-    if hour > 23 || minute > 59 || time.trim().len() > 5 {
+    let digits = |s: &str, len: std::ops::RangeInclusive<usize>| {
+        if len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u32>().map_err(|_| bad)
+        } else {
+            Err(bad)
+        }
+    };
+    let (hour, minute) = (digits(hour, 1..=2)?, digits(minute, 2..=2)?);
+    if hour > 23 || minute > 59 {
         return Err(bad);
     }
     Ok((hour, minute))
@@ -248,9 +265,16 @@ mod tests {
         assert_eq!(time_of_day("09:30"), Ok((9, 30)));
         assert_eq!(time_of_day("9:05"), Ok((9, 5)));
         assert_eq!(time_of_day("23:59"), Ok((23, 59)));
-        for bad in ["24:00", "12:60", "noon", "12", "12:3:4", "-1:00", "012:00"] {
+        assert_eq!(time_of_day(" 0:00 "), Ok((0, 0)));
+        for bad in [
+            "24:00", "12:60", "noon", "12", "12:3:4", "-1:00", "012:00", "09:5", "9:+5", "+9:05", "09:050", ":05",
+            "9: 05",
+        ] {
             assert!(time_of_day(bad).is_err(), "{bad}");
         }
+        assert_eq!(default_name("todos:purge"), "todos:purge");
+        assert_eq!(default_name("_cleanup"), "cleanup");
+        assert_eq!(default_name("__cleanup"), "cleanup");
         assert_eq!(weekday("monday"), Some("Mon"));
         assert_eq!(weekday("SUN"), Some("Sun"));
         assert_eq!(weekday("Mo"), None);

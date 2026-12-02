@@ -74,6 +74,8 @@ export async function check(client: RxFerrixClient, taskId: Id<"tasks">, noteId:
       | "ops_mixed"
       | "ops_pairs"
       | "page_messages"
+      | "patch_items"
+      | "patch_open_items"
       | "pitr_notes"
       | "pool_events"
       | "posts"

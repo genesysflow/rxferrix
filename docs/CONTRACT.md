@@ -1142,7 +1142,9 @@ in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
 with `_` (reserved for system crons), a zero interval, or args that don't serialize.
-- **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form.
+- **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
+  compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
+  `next_run` is recomputed, and a run that fell due while the app was down is not made up.
   ```rust
   impl Schedule {
       pub fn mutation<F: MutationFunction + SchedulableFunction>(&mut self) -> Scheduled<'_> where (): Into<F::Args>;

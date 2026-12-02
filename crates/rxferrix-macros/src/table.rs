@@ -94,7 +94,7 @@ struct FieldInfo<'a> {
     ty: &'a syn::Type,
     json_name: String,
     /// `#[serde(with = "module")]` / `serialize_with = "path"`: how the struct serializes the field.
-    serialize_with: Option<syn::Path>,
+    serialize_with: Option<syn::ExprPath>,
     /// Not under its own key in the stored JSON (`#[serde(skip)]`, `skip_serializing` or `flatten`): no index can
     /// read it.
     unstored: Option<&'static str>,
@@ -252,21 +252,14 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
                         Some("skip") => unstored = Some("skip"),
                         Some("skip_serializing") => unstored = Some("skip_serializing"),
                         Some("flatten") => unstored = Some("flatten"),
+                        // Parsed as serde does (an expression path, so `<Codec as Encode>::serialize` works too).
+                        // A string that isn't one is left alone: serde's own error says what is wrong.
                         Some(key @ ("with" | "serialize_with")) => {
-                            let path = item.str_value().and_then(|v| v.parse::<syn::Path>().ok());
-                            match path {
-                                Some(mut path) => {
-                                    if key == "with" {
-                                        path.segments.push(syn::parse_quote!(serialize));
-                                    }
-                                    serialize_with = Some(path);
+                            if let Some(mut path) = item.str_value().and_then(|v| v.parse::<syn::ExprPath>().ok()) {
+                                if key == "with" {
+                                    path.path.segments.push(syn::parse_quote!(serialize));
                                 }
-                                None => errors.error(
-                                    &item.tokens,
-                                    format_args!(
-                                        "#[table] only supports the `{key} = \"path\"` form of #[serde({key})]"
-                                    ),
-                                ),
+                                serialize_with = Some(path);
                             }
                         }
                         _ => {}

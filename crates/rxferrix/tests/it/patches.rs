@@ -20,6 +20,42 @@ pub mod items {
         }
     }
 
+    /// A type with no `Serialize` / `Deserialize` of its own: only its codec module stores it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Celsius(pub i32);
+
+    pub mod celsius {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(value: &super::Celsius, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&format!("{}C", value.0))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<super::Celsius, D::Error> {
+            let text = String::deserialize(d)?;
+            let degrees = text.strip_suffix('C').and_then(|n| n.parse().ok());
+            degrees.map(super::Celsius).ok_or_else(|| serde::de::Error::custom("not a temperature"))
+        }
+    }
+
+    /// A codec reached through a qualified path, which serde accepts in `serialize_with`.
+    pub trait Codec {
+        fn serialize<S: serde::Serializer>(value: &u32, s: S) -> Result<S::Ok, S::Error>;
+    }
+
+    pub struct Hex;
+
+    impl Codec for Hex {
+        fn serialize<S: serde::Serializer>(value: &u32, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&format!("{value:x}"))
+        }
+    }
+
+    pub fn from_hex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(d)?;
+        u32::from_str_radix(&text, 16).map_err(serde::de::Error::custom)
+    }
+
     #[table(name = "patch_items")]
     pub struct Item {
         pub title: String,
@@ -35,6 +71,12 @@ pub mod items {
         // ts-rs doesn't parse `serialize_with` (it warns): leave the field out of the TS type.
         #[ts(skip)]
         pub rank: u32,
+        #[serde(with = "celsius")]
+        #[ts(type = "string")]
+        pub temperature: Celsius,
+        #[serde(serialize_with = "<Hex as Codec>::serialize", deserialize_with = "from_hex")]
+        #[ts(skip)]
+        pub code: u32,
     }
 
     /// Extra keys live in a flattened map: the shape is open, so a patch's keys aren't checked against the fields.
@@ -60,7 +102,18 @@ pub mod items {
 
     #[mutation]
     pub async fn add(ctx: &MutationCtx, title: String) -> Result<Id<Item>> {
-        ctx.db.insert(Item { title, done: false, completed_at: None, tag: None, count: 0, limit: None, rank: 0 }).await
+        let item = Item {
+            title,
+            done: false,
+            completed_at: None,
+            tag: None,
+            count: 0,
+            limit: None,
+            rank: 0,
+            temperature: Celsius(20),
+            code: 0,
+        };
+        ctx.db.insert(item).await
     }
 
     /// Shorthand (`done`), an `Option` set from a plain value and from an `Option`, a renamed field.
@@ -85,7 +138,7 @@ pub mod items {
     /// Integer literals infer the field's type.
     #[mutation]
     pub async fn reset(ctx: &MutationCtx, id: Id<Item>) -> Result<()> {
-        ctx.db.patch(id, patch!(Item { count: 7, limit: 3, rank: 2 })).await
+        ctx.db.patch(id, patch!(Item { count: 7, limit: 3, rank: 2, temperature: Celsius(-4), code: 255 })).await
     }
 
     /// The builder form, and an empty patch.
@@ -126,7 +179,7 @@ async fn typed_patches_write_json_names_and_typed_values() {
         raw().await,
         json!({
             "title": "milk", "done": true, "completedAt": 1234.5, "label": "finished", "count": "0", "limit": null,
-            "rank": "0"
+            "rank": "0", "temperature": "20C", "code": "0"
         })
     );
 
@@ -135,7 +188,7 @@ async fn typed_patches_write_json_names_and_typed_values() {
         raw().await,
         json!({
             "title": "milk", "done": false, "completedAt": null, "label": null, "count": "0", "limit": null,
-            "rank": "0"
+            "rank": "0", "temperature": "20C", "code": "0"
         })
     );
 
@@ -149,6 +202,10 @@ async fn typed_patches_write_json_names_and_typed_values() {
     t.mutation::<items::reset>(id).await.unwrap();
     let raw_now = raw().await;
     assert_eq!((&raw_now["count"], &raw_now["limit"], &raw_now["rank"]), (&json!("7"), &json!(3), &json!("2")));
+    // A type that is only serializable through its codec, and a codec named by a qualified path.
+    assert_eq!((&raw_now["temperature"], &raw_now["code"]), (&json!("-4C"), &json!("ff")));
+    let item = t.query::<items::get>(id).await.unwrap().unwrap();
+    assert_eq!((item.temperature, item.code), (items::Celsius(-4), 255));
 
     t.mutation::<items::rename>((id, Some("eggs".to_string()))).await.unwrap();
     t.mutation::<items::rename>((id, None)).await.unwrap();
@@ -163,4 +220,13 @@ async fn a_flattened_field_cannot_be_patched() {
     let message = format!("{err:#}");
     assert!(message.contains("field `extra` has #[serde(flatten)]"), "{message}");
     assert!(message.contains("nothing was written"), "{message}");
+}
+
+#[test]
+fn a_patch_with_a_failed_field_is_not_empty() {
+    use rxferrix::Patch;
+    let patch = Patch::<items::OpenItem>::new();
+    assert!(patch.is_empty());
+    let patch = patch.set(items::OpenItem::extra, std::collections::BTreeMap::new());
+    assert!(!patch.is_empty(), "the failed `set` must still reach ctx.db.patch");
 }

@@ -248,7 +248,8 @@ pub struct IndexDef {
 /// type-check their values.
 pub struct Field<T, V> {
     name: &'static str,
-    /// How the table serializes the field, when not with `V`'s `Serialize` (`#[serde(with = "...")]`).
+    /// How the table serializes the field: `V`'s `Serialize`, or its `#[serde(with = "...")]`. `None` for a field
+    /// that isn't stored under its own key.
     serializer: Option<FieldSerializer<V>>,
     /// `Some("flatten")` etc. when the field isn't stored under its own key (see [`Field::unstored`]).
     unstored: Option<&'static str>,
@@ -259,8 +260,12 @@ pub struct Field<T, V> {
 pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
 
 impl<T, V> Field<T, V> {
-    pub const fn new(name: &'static str) -> Self {
-        Field { name, serializer: None, unstored: None, _p: PhantomData }
+    /// A field stored with `V`'s `Serialize` impl.
+    pub const fn new(name: &'static str) -> Self
+    where
+        V: serde::Serialize,
+    {
+        Field { name, serializer: Some(serialize_value::<V>), unstored: None, _p: PhantomData }
     }
     /// A field whose table serializes it with `serializer` rather than `V`'s `Serialize` impl
     /// (`#[serde(with = "...")]` / `serialize_with`), so that a patch writes what an insert would.
@@ -280,16 +285,21 @@ impl<T, V> Field<T, V> {
     pub fn name(&self) -> &'static str {
         self.name
     }
-    /// `value` as the table stores it in this field.
-    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value>
-    where
-        V: serde::Serialize,
-    {
+    /// `value` as the table stores it in this field. An error for a field not stored under its own key.
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> {
         match self.serializer {
             Some(serialize) => serialize(value),
-            None => serde_json::to_value(value),
+            None => Err(serde::ser::Error::custom(format_args!(
+                "field `{}` has #[serde({})], so it isn't stored under its own key",
+                self.name,
+                self.unstored.unwrap_or("skip")
+            ))),
         }
     }
+}
+
+fn serialize_value<V: serde::Serialize>(value: &V) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(value)
 }
 
 impl<T, V> Clone for Field<T, V> {

@@ -162,12 +162,12 @@ pub struct VectorIndexDef {
 pub struct Field<T, V> { /* name: &'static str, serializer: Option<FieldSerializer<V>>, PhantomData<fn() -> (T, V)> */ }
 pub type FieldSerializer<V> = fn(&V) -> serde_json::Result<serde_json::Value>;
 impl<T, V> Field<T, V> {
-    pub const fn new(name: &'static str) -> Self;
+    pub const fn new(name: &'static str) -> Self where V: Serialize;       // stored with V's Serialize
     pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self; // #[table] uses it for #[serde(with | serialize_with)] fields
     pub const fn unstored(name: &'static str, attr: &'static str) -> Self;  // #[table] uses it for flatten / skip / skip_serializing fields
     pub fn unstored_attr(&self) -> Option<&'static str>;
     pub fn name(&self) -> &'static str;
-    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> where V: Serialize; // as the table stores it
+    pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value>; // as the table stores it; Err for an unstored field
 }
 // Copy + Clone regardless of T, V (implement manually).
 
@@ -271,12 +271,12 @@ impl MutationDb {   // MutationDb: Deref<Target = QueryDb>, so reads work identi
 //
 // IntoPatch<T> is implemented by serde_json::Value (an object), serde_json::Map, and Patch<T>, the typed patch:
 //   patch!(Todo { done, completed_at: None })   // = Patch::<Todo>::new().set(Todo::done, done).set(Todo::completed_at, None)
-//   impl<T> Patch<T> { pub fn new() -> Self; pub fn set<V: Serialize>(self, field: Field<T, V>, value: impl PatchValue<V>) -> Self; }
+//   impl<T> Patch<T> { pub fn new() -> Self; pub fn set<V>(self, field: Field<T, V>, value: impl PatchValue<V>) -> Self; }
 //   PatchValue<V>: V itself, V for Option<V> (Some implied), &str for String and Option<String>. Narrower than Into
 //   so that an integer literal takes the field's type (`patch!(Counter { n: 0 })` on a u32 field).
 // Field names resolve to the table's field handles (`Todo::done`), so an unknown field, a value of another type, or
 // a patch of another table is a compile error. Each value is serialized as the struct serializes that field (a field
-// with #[serde(with = "m")] / serialize_with goes through it) under its JSON name. A field not stored under its own
+// with #[serde(with = "m")] / serialize_with goes through it, so its type needn't be Serialize) under its JSON name. A field not stored under its own
 // key (#[serde(flatten)], skip, skip_serializing) can't be patched: the patch fails with
 // "the patch could not be serialized (field `<name>` has #[serde(flatten)], ...); nothing was written".
 impl<'a, T: Table> Query<'a, T> {

@@ -10,7 +10,6 @@
 
 use std::marker::PhantomData;
 
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::schema::Field;
@@ -31,27 +30,27 @@ impl<T> Patch<T> {
 
     /// Sets `field` to `value`. `None` sets an `Option` field to null; a plain value is accepted for an `Option`
     /// field too (`Some` is implied), and a `&str` for a `String` field (see [`PatchValue`]).
-    pub fn set<V: Serialize>(mut self, field: Field<T, V>, value: impl PatchValue<V>) -> Self {
-        if let Some(attr) = field.unstored_attr() {
-            self.error.get_or_insert_with(|| {
-                format!("field `{}` has #[serde({attr})], so it isn't stored under its own key", field.name())
-            });
-            return self;
-        }
+    pub fn set<V>(mut self, field: Field<T, V>, value: impl PatchValue<V>) -> Self {
+        // Serialized the way the table stores the field (its `#[serde(with)]` too); a field that isn't stored under
+        // its own key (`#[serde(flatten)]`, `skip`) has no serializer and fails here.
         match field.serialize(&value.into_field_value()) {
             Ok(value) => {
                 self.fields.insert(field.name().to_owned(), value);
             }
             Err(e) => {
-                self.error.get_or_insert_with(|| format!("field `{}`: {e}", field.name()));
+                // An unstored field's error already names it.
+                self.error.get_or_insert_with(|| match field.unstored_attr() {
+                    Some(_) => e.to_string(),
+                    None => format!("field `{}`: {e}", field.name()),
+                });
             }
         }
         self
     }
 
-    /// Whether the patch changes no field.
+    /// Whether the patch changes no field (and no `set` failed: a failed one surfaces in `ctx.db.patch`).
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+        self.fields.is_empty() && self.error.is_none()
     }
 }
 

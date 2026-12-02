@@ -447,11 +447,18 @@ impl RxFerrix {
         self
     }
 
-    /// Run `F` with `args` every `every`: `.interval::<sync>("sync", Duration::from_secs(300), ())`.
+    /// Declare the app's recurring jobs: `.schedule(|s| { s.mutation::<todos::purge>().hourly(); })`. Each is a cron
+    /// like [`RxFerrix::cron`]'s; see [`crate::scheduler::Schedule`] for the frequencies, names and time zones.
+    pub fn schedule(mut self, declare: impl FnOnce(&mut crate::scheduler::Schedule)) -> Self {
+        self.scheduler = self.scheduler.schedule(declare);
+        self
+    }
+
+    /// Run `F` with `args` every `every`: `.interval::<sync>("sync", 5.minutes(), ())`.
     pub fn interval<F: SchedulableFunction>(
         mut self,
         name: impl Into<String>,
-        every: Duration,
+        every: impl Into<Duration>,
         args: impl Into<F::Args>,
     ) -> Self {
         self.scheduler = self.scheduler.interval::<F>(name, every, args);

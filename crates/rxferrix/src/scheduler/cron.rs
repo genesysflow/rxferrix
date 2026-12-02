@@ -38,10 +38,18 @@ pub struct CronSpec {
     system: bool,
 }
 
+/// What a [`super::Schedule`] entry runs on.
+pub(crate) enum ScheduleKind {
+    Expr(String),
+    Interval(Duration),
+}
+
 #[derive(Debug, Clone)]
 enum Every {
     Expr(String),
     Interval(Duration),
+    /// A schedule built with [`super::Schedule`] from a bad value (`daily_at("25:00")`): fails `App::open` with this.
+    Invalid(String),
 }
 
 impl CronSpec {
@@ -70,10 +78,10 @@ impl CronSpec {
     /// Run `F` with `args` every `every`, the first time `every` after startup.
     pub fn interval<F: SchedulableFunction>(
         name: impl Into<String>,
-        every: Duration,
+        every: impl Into<Duration>,
         args: impl Into<F::Args>,
     ) -> Self {
-        CronSpec::new::<F>(name.into(), Every::Interval(every), args.into())
+        CronSpec::new::<F>(name.into(), Every::Interval(every.into()), args.into())
     }
 
     /// Evaluate the expression in the IANA time zone `tz` (e.g. `"Europe/Bucharest"`, `"America/New_York"`; `"UTC"`
@@ -89,6 +97,22 @@ impl CronSpec {
     pub fn timezone(mut self, tz: impl Into<String>) -> Self {
         self.timezone = Some(tz.into());
         self
+    }
+
+    /// From [`super::Schedule`]: a cron expression, an interval, or why the schedule is invalid.
+    pub(crate) fn scheduled(
+        name: String,
+        schedule: Result<ScheduleKind, String>,
+        path: String,
+        args: Result<Value, String>,
+        timezone: Option<String>,
+    ) -> Self {
+        let schedule = match schedule {
+            Ok(ScheduleKind::Expr(expr)) => Every::Expr(expr),
+            Ok(ScheduleKind::Interval(every)) => Every::Interval(every),
+            Err(why) => Every::Invalid(why),
+        };
+        CronSpec { name, schedule, path, args, timezone, system: false }
     }
 
     fn new<F: SchedulableFunction>(name: String, schedule: Every, args: F::Args) -> Self {
@@ -115,7 +139,7 @@ impl CronSpec {
     pub(crate) fn interval_secs(&self) -> Option<u64> {
         match self.schedule {
             Every::Interval(d) => Some(d.as_secs()),
-            Every::Expr(_) => None,
+            Every::Expr(_) | Every::Invalid(_) => None,
         }
     }
 }
@@ -268,6 +292,7 @@ pub(crate) fn parse_all(specs: &[CronSpec]) -> crate::Result<Vec<ParsedCron>> {
                 let timezone = tz.map(|tz| tz.name().to_string());
                 (Parsed::Expr { schedule: Box::new(schedule), tz }, expr.to_string(), timezone)
             }
+            Every::Invalid(why) => bail!("cron `{name}`: {why}"),
             Every::Interval(every) => {
                 if every.is_zero() {
                     bail!("cron `{name}`: the interval must be longer than zero");

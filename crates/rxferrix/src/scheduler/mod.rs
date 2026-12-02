@@ -21,6 +21,7 @@ pub mod cancellation;
 pub mod context;
 pub mod cron;
 pub mod history;
+pub mod recurring;
 pub mod runner;
 pub mod store;
 pub mod tables;
@@ -34,6 +35,7 @@ pub use cancellation::ActionAborted;
 pub use context::{ScheduleWith, Scheduler};
 pub use cron::{CronSpec, SWEEP_CRON};
 pub use history::HistoryFilter;
+pub use recurring::{Schedule, Scheduled};
 pub use runner::SchedulerState;
 pub use store::{CancelOutcome, WorkResult};
 pub use tables::{Backoff, Cron, JobKind, JobState, OnComplete, ScheduledJob};
@@ -107,8 +109,8 @@ impl Workpool {
     }
 
     /// Wait `initial` before the first retry, then `base` times longer before each further one (at most an hour).
-    pub fn backoff(mut self, initial: Duration, base: f64) -> Workpool {
-        self.backoff = Some(Backoff { initial_ms: initial.as_secs_f64() * 1000.0, base });
+    pub fn backoff(mut self, initial: impl Into<Duration>, base: f64) -> Workpool {
+        self.backoff = Some(Backoff { initial_ms: initial.into().as_secs_f64() * 1000.0, base });
         self
     }
 
@@ -156,6 +158,14 @@ impl Default for SchedulerOptions {
 }
 
 impl SchedulerOptions {
+    /// Declare recurring jobs in code: `.schedule(|s| { s.mutation::<purge>().hourly(); })`. See [`Schedule`].
+    pub fn schedule(mut self, declare: impl FnOnce(&mut Schedule)) -> Self {
+        let mut schedule = Schedule::default();
+        declare(&mut schedule);
+        self.crons.extend(schedule.into_crons());
+        self
+    }
+
     /// Declare a cron: see [`CronSpec::cron`].
     pub fn cron<F: SchedulableFunction>(
         mut self,
@@ -189,7 +199,7 @@ impl SchedulerOptions {
     pub fn interval<F: SchedulableFunction>(
         mut self,
         name: impl Into<String>,
-        every: Duration,
+        every: impl Into<Duration>,
         args: impl Into<F::Args>,
     ) -> Self {
         self.crons.push(CronSpec::interval::<F>(name, every, args));

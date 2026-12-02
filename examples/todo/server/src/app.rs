@@ -13,9 +13,10 @@ struct Web;
 
 #[rxferrix::app]
 pub fn configure() -> RxFerrix {
-    let mut app = RxFerrix::new()
+    let mut app = RxFerrix::new().schedule(|s| {
         // Every hour, on the hour (UTC): delete todos completed more than a day ago.
-        .cron::<todos::purge_completed>("purge-completed", "0 0 * * * *", ());
+        s.mutation::<todos::purge_completed>().named("purge-completed").hourly();
+    });
     if Web::get("index.html").is_some() {
         app = app.embed_static::<Web>();
     }

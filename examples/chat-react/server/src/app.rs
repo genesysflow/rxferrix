@@ -15,10 +15,10 @@ pub fn configure() -> RxFerrix {
         .redirect_url(app_url)
         // In --dev without SMTP: emails are logged and kept for `dev:last_code` (the e2e test reads codes there).
         .dev_mailer(dev::inbox());
-    let mut app = RxFerrix::new()
-        .auth(auth)
+    let mut app = RxFerrix::new().auth(auth).schedule(|s| {
         // Every hour, on the hour (UTC): sweep typing rows whose expiry job didn't delete them.
-        .cron::<typing::prune>("prune-typing", "0 0 * * * *", ());
+        s.mutation::<typing::prune>().named("prune-typing").hourly();
+    });
     // CHAT_WEB_DIR=examples/chat-react/web/dist: serve the built app too, so app, API and dashboard share one origin
     // (instead of Vite proxying /api in development).
     if let Some(dir) = std::env::var_os("CHAT_WEB_DIR").filter(|d| !d.is_empty()) {

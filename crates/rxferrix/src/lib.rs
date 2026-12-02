@@ -59,6 +59,7 @@ pub mod shape;
 pub mod storage;
 pub mod sync;
 pub mod testing;
+pub mod time;
 pub mod workflow;
 pub mod writelog;
 
@@ -93,7 +94,7 @@ pub use rxferrix_macros::{
     action, app, internal_action, internal_mutation, internal_query, migration, mutation, object, query, table, test,
     workflow,
 };
-pub use scheduler::{CronSpec, ScheduledJob, Scheduler, SchedulerOptions};
+pub use scheduler::{CronSpec, Schedule, ScheduledJob, Scheduler, SchedulerOptions};
 pub use schema::{
     Aggregate, AggregateDef, Doc, Field, HnswParams, Index, IndexDef, IndexPrefix, Order, SearchIndex, SearchIndexDef,
     Table, TableDef, Tokenizer, TokenizerKind, VectorIndex, VectorIndexDef, VectorIndexKind,
@@ -139,6 +140,7 @@ pub trait SchedulableFunction: FunctionRef {}
 pub mod prelude {
     pub use crate::auth::SignedIn;
     pub use crate::migrations::DocChange;
+    pub use crate::time::{TimeSpan, TimeUnits};
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{
         ActionCtx, Bytes, Doc, Error, Field, Id, Index, MutationCtx, OrUserError, Order, Patch, QueryCtx, Result,

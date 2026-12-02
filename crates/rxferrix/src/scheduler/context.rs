@@ -89,7 +89,7 @@ impl Scheduler {
     /// Returns the job's id (for [`Scheduler::cancel`]).
     pub async fn run_after<F: SchedulableFunction>(
         &self,
-        delay: Duration,
+        delay: impl Into<Duration>,
         args: impl Into<F::Args>,
     ) -> crate::Result<Id<ScheduledJob>> {
         self.options().run_after::<F>(delay, args).await
@@ -250,8 +250,8 @@ impl<'a> ScheduleWith<'a> {
 
     /// Wait `initial` before the first retry, then `base` times longer before each further one (at most an hour).
     /// Overrides the pool's and the scheduler's backoff.
-    pub fn backoff(mut self, initial: Duration, base: f64) -> Self {
-        self.backoff = Some(Backoff { initial_ms: initial.as_secs_f64() * 1000.0, base });
+    pub fn backoff(mut self, initial: impl Into<Duration>, base: f64) -> Self {
+        self.backoff = Some(Backoff { initial_ms: initial.into().as_secs_f64() * 1000.0, base });
         self
     }
 
@@ -281,12 +281,12 @@ impl<'a> ScheduleWith<'a> {
 
     pub async fn run_after<F: SchedulableFunction>(
         self,
-        delay: Duration,
+        delay: impl Into<Duration>,
         args: impl Into<F::Args>,
     ) -> crate::Result<Id<ScheduledJob>> {
         let args = serde_json::to_value(args.into())?;
         let (scheduler, options) = self.split();
-        scheduler.schedule(F::path(), args, When::After(delay), options).await
+        scheduler.schedule(F::path(), args, When::After(delay.into()), options).await
     }
 
     pub async fn run_at<F: SchedulableFunction>(

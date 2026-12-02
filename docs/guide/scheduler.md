@@ -9,7 +9,6 @@ Queries cannot be scheduled. Mutations and actions can schedule mutations or act
 In a module containing the `add` mutation from [Functions and data](/guide/functions):
 
 ```rust
-use std::time::Duration;
 use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;
 
@@ -18,14 +17,13 @@ pub async fn add_later(ctx: &MutationCtx, text: String, delay_seconds: u32)
     -> Result<Id<ScheduledJob>>
 {
     ensure_user!(!text.trim().is_empty(), "empty_text", "A task needs some text");
-    ctx.scheduler.run_after::<add>(
-        Duration::from_secs(delay_seconds.into()),
-        (text,),
-    ).await
+    ctx.scheduler.run_after::<add>(delay_seconds.seconds(), (text,)).await
 }
 ```
 
 Scheduling inside a mutation commits with that mutation: a rollback creates no job. Scheduling inside an action takes effect immediately in a separate transaction.
+
+Lengths of time read as units: `5.minutes()`, `1.days()`, `1.5.hours()` (`TimeUnits`, in the prelude). They go wherever rxferrix takes a duration, and move a timestamp, which stays milliseconds since the epoch: `ctx.now() - 1.days()` is a day ago. For a constant, `const TTL: TimeSpan = TimeSpan::seconds(4);`.
 
 Use `run_at::<f>(at_ms, args)` for an absolute time in milliseconds since the Unix epoch. A time in the past means as soon as the scheduler can run it. Save the returned job ID if you need to cancel it.
 
@@ -40,14 +38,16 @@ Authorize the request in the public function, then pass the user ID and other ne
 Register recurring jobs in the `RxFerrix` builder, in the app's `configure` function (`src/app.rs`), so [tests](/guide/testing) run them too. For an internal `maintenance::purge` mutation:
 
 ```rust
-rxferrix::RxFerrix::new()
-    .cron::<maintenance::purge>("purge", "0 0 * * * *", ())
-    .run()
+RxFerrix::new().schedule(|s| {
+    s.mutation::<maintenance::purge>().named("purge").hourly();
+    s.action::<reports::digest>().named("digest").timezone("Europe/Bucharest").weekdays_at("09:00");
+    s.mutation_with::<feeds::sync>("eu".to_string()).named("sync-eu").every(5.minutes());
+})
 ```
 
-Cron expressions have six fields: **second, minute, hour, day, month, weekday**. This example runs hourly in UTC.
+Each line is a cron: `hourly()` is the cron expression `0 0 * * * *`, evaluated in UTC unless a `timezone` is given. The frequencies are `every_minute()`, `every_minutes(n)`, `hourly()`, `hourly_at(minute)`, `daily()`, `daily_at("HH:MM")`, `weekdays_at("HH:MM")`, `weekly_on("Mon", "HH:MM")`, `monthly_on(day, "HH:MM")`, `cron("<expression>")`, and `every(duration)`, a fixed interval counted from startup. Use `mutation` / `action` for a function without arguments and `mutation_with` / `action_with` to pass them. `named(..)` sets the cron's name, which `_crons` and the dashboard show and which keeps its state across restarts; without it, the name is the function's path, so renaming the function starts the cron over. A bad value, such as `daily_at("25:00")`, stops the app from starting.
 
-Use `.cron_tz::<f>(name, expression, "Europe/Bucharest", args)` for local time, or `.interval::<f>(name, duration, args)` for a fixed interval. A spring-forward time that does not exist runs later by the gap; a repeated fall-back time runs once.
+Cron expressions have six fields: **second, minute, hour, day, month, weekday**. The builder also takes them directly: `.cron::<f>(name, "0 0 * * * *", args)`, `.cron_tz::<f>(name, expression, "Europe/Bucharest", args)` for local time, and `.interval::<f>(name, duration, args)`. A spring-forward time that does not exist runs later by the gap; a repeated fall-back time runs once.
 
 Missed runs are coalesced into one run on startup. A cron skips a run if its previous job is still running. Administrators can use **Scheduler → Run now**.
 

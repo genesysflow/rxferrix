@@ -117,8 +117,8 @@ impl TestApp {
 
     /// Move the app's clock forward by `by` (as seen by `ctx.now()` in mutations, `run_after` and the scheduler),
     /// then run whatever became due. Returns how many jobs ran.
-    pub async fn advance_time(&self, by: Duration) -> crate::Result<usize> {
-        self.app.db().clock().advance(by);
+    pub async fn advance_time(&self, by: impl Into<Duration>) -> crate::Result<usize> {
+        self.app.db().clock().advance(by.into());
         self.app.scheduler_state().notify();
         self.run_due_jobs().await
     }

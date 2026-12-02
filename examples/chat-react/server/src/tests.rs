@@ -1,8 +1,6 @@
 //! Backend tests: authorization, unread counts, typing expiry and reminders. Each `#[rxferrix::test]` gets a fresh
 //! `TestApp` configured by `app::configure` (the auth methods and the cron `main` serves with).
 
-use std::time::Duration;
-
 use rxferrix::auth::User;
 use rxferrix::prelude::*;
 use rxferrix::testing::*;
@@ -88,7 +86,7 @@ async fn unread_counts_and_newest_first_pages(t: TestApp) {
     assert_eq!(unread[0].count, 3);
     assert!(as_ann.query::<channels::unread>(()).await.unwrap().is_empty(), "own messages are read");
 
-    t.advance_time(Duration::from_millis(5)).await.unwrap();
+    t.advance_time(5.millis()).await.unwrap();
     as_bob.mutation::<channels::mark_read>((general,)).await.unwrap();
     assert!(as_bob.query::<channels::unread>(()).await.unwrap().is_empty());
 
@@ -125,11 +123,11 @@ async fn typing_rows_expire_on_schedule(t: TestApp) {
     assert!(as_ann.query::<typing::list>((general,)).await.unwrap().is_empty(), "not shown to the typist");
 
     // Typing again extends it: the first job reschedules itself instead of deleting the row.
-    t.advance_time(Duration::from_secs(2)).await.unwrap();
+    t.advance_time(2.seconds()).await.unwrap();
     as_ann.mutation::<typing::start>((general,)).await.unwrap();
-    t.advance_time(Duration::from_secs(3)).await.unwrap();
+    t.advance_time(3.seconds()).await.unwrap();
     assert_eq!(as_bob.query::<typing::list>((general,)).await.unwrap().len(), 1);
-    t.advance_time(Duration::from_secs(2)).await.unwrap();
+    t.advance_time(2.seconds()).await.unwrap();
     assert!(as_bob.query::<typing::list>((general,)).await.unwrap().is_empty());
 
     // Sending clears it right away.
@@ -148,9 +146,9 @@ async fn remind_posts_later(t: TestApp) {
     assert_eq!(sent.notice.as_deref(), Some("Okay, I'll remind you in 2 minutes: stretch"));
     as_ann.mutation::<messages::send>((general, "/nope".to_string(), None)).await.assert_user_error("unknown_command");
 
-    t.advance_time(Duration::from_secs(60)).await.unwrap();
+    t.advance_time(60.seconds()).await.unwrap();
     assert!(as_ann.query::<messages::list>((general, PaginationOpts::first(5))).await.unwrap().page.is_empty());
-    t.advance_time(Duration::from_secs(61)).await.unwrap();
+    t.advance_time(61.seconds()).await.unwrap();
     let page = as_ann.query::<messages::list>((general, PaginationOpts::first(5))).await.unwrap();
     assert_eq!((page.page[0].message.body.as_str(), page.page[0].message.kind.as_str()), ("stretch", "reminder"));
 }

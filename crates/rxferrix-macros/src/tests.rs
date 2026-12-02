@@ -4,6 +4,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use crate::app::{expand_app, expand_test};
 use crate::function::{FnKind, expand_function};
 use crate::object::expand_object;
 use crate::table::expand_table;
@@ -791,4 +792,109 @@ fn function_signed_in_parameter() {
             pub async fn mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32, #[allow(unused)] _again: rxferrix::auth::SignedIn) -> Result<Vec<u32>> { BODY }
         }
     ));
+}
+
+// ----------------------------------------------------------------------------------------- #[app] / #[test]
+
+fn errors(result: syn::Result<TokenStream>) -> String {
+    let err = result.expect_err("expansion fails");
+    err.into_iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn app_registers_the_configuration_function() {
+    insta::assert_snapshot!(pretty(
+        expand_app(
+            quote!(),
+            quote! {
+                /// The app.
+                #[cfg(not(miri))]
+                pub fn configure() -> RxFerrix {
+                    RxFerrix::new().auth(AuthConfig::password())
+                }
+            }
+        )
+        .expect("expansion succeeds")
+    ));
+}
+
+#[test]
+fn attr_test_runs_the_body_with_a_configured_app() {
+    insta::assert_snapshot!(pretty(
+        expand_test(
+            quote!(),
+            quote! {
+                /// Adds a task.
+                #[ignore]
+                async fn adds_a_task(mut t: TestApp) -> Result<()> {
+                    t.mutation::<add>("hi".to_string()).await?;
+                    Ok(())
+                }
+            }
+        )
+        .expect("expansion succeeds")
+    ));
+}
+
+#[test]
+fn app_and_test_errors() {
+    let cases = [
+        errors(expand_app(
+            quote!(x),
+            quote!(
+                fn configure() -> RxFerrix {
+                    RxFerrix::new()
+                }
+            ),
+        )),
+        errors(expand_app(
+            quote!(),
+            quote!(
+                async fn configure() -> RxFerrix {
+                    RxFerrix::new()
+                }
+            ),
+        )),
+        errors(expand_app(
+            quote!(),
+            quote!(
+                fn configure(x: u32) -> RxFerrix {
+                    RxFerrix::new()
+                }
+            ),
+        )),
+        errors(expand_app(
+            quote!(),
+            quote!(
+                fn configure<T>() -> RxFerrix {
+                    RxFerrix::new()
+                }
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                fn sync_test(t: TestApp) {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                async fn no_app() {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                async fn two(t: TestApp, u: TestApp) {}
+            ),
+        )),
+        errors(expand_test(
+            quote!(),
+            quote!(
+                async fn generic<T>(t: TestApp) {}
+            ),
+        )),
+    ];
+    insta::assert_snapshot!(cases.join("\n"));
 }

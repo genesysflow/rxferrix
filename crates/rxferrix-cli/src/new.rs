@@ -240,15 +240,18 @@ pub fn render(
             fill(include_str!("../templates/server/Cargo.toml.template")).replace("{{rxferrix_dep}}", &rxferrix_dep),
         ),
         ("src/tasks.rs", include_str!("../templates/server/src/tasks.rs").to_string()),
+        ("src/tests.rs", include_str!("../templates/server/src/tests.rs").to_string()),
     ];
     let mut readme = fill(include_str!("../templates/README.md"));
     if web == Web::None {
         files.push((".cargo/config.toml", CARGO_CONFIG.to_string()));
         files.push(("src/main.rs", fill(include_str!("../templates/server/src/main.rs"))));
+        files.push(("src/app.rs", include_str!("../templates/server/src/app.rs").to_string()));
         readme = readme.replace("{{web_blurb}}", "").replace("{{web_steps}}", "").replace("{{build_steps}}", "");
     } else {
         files.push((".cargo/config.toml", format!("{CARGO_CONFIG}{CARGO_CONFIG_WEB}")));
         files.push(("src/main.rs", fill(include_str!("../templates/server/src/main_web.rs"))));
+        files.push(("src/app.rs", include_str!("../templates/server/src/app_web.rs").to_string()));
         let mut steps = include_str!("../templates/README_web.md").to_string();
         if let (Source::Checkout(root), Some(_)) = (source, packed) {
             let _ = write!(

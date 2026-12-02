@@ -144,6 +144,52 @@ impl WorkflowDef {
     }
 }
 
+/// `#[rxferrix::app]` registers the app's configuration function here: what `#[rxferrix::test]` builds its test app
+/// from.
+#[linkme::distributed_slice]
+pub static APPS: [AppDef];
+
+/// An `#[rxferrix::app]` function.
+pub struct AppDef {
+    /// `module_path!()` at the definition site.
+    pub module_path: &'static str,
+    /// The Rust fn name.
+    pub name: &'static str,
+    pub configure: fn() -> crate::RxFerrix,
+}
+
+/// The body of an `#[rxferrix::test]`: runs `body` on a current-thread runtime with a test app built from the
+/// `#[rxferrix::app]` function. Panics when there is none, or more than one.
+pub fn run_test<F, Fut, R>(body: F) -> R
+where
+    F: FnOnce(crate::testing::TestApp) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    let configure = match &APPS[..] {
+        [app] => app.configure,
+        [] => panic!(
+            "#[rxferrix::test] builds its app from the `#[rxferrix::app]` function, and this binary has none: add \
+             `#[rxferrix::app] pub fn configure() -> RxFerrix {{ .. }}` (and call it from `main`), or write a \
+             `#[tokio::test]` with `TestApp::new()`"
+        ),
+        apps => {
+            let names: Vec<String> = apps.iter().map(|a| format!("{}::{}", a.module_path, a.name)).collect();
+            panic!("more than one `#[rxferrix::app]` function: {}", names.join(", "))
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("#[rxferrix::test]: building the tokio runtime");
+    runtime.block_on(async move {
+        let app = match crate::testing::TestApp::configured(configure()).await {
+            Ok(app) => app,
+            Err(e) => panic!("#[rxferrix::test]: opening the test app: {e:#}"),
+        };
+        body(app).await
+    })
+}
+
 /// Every `#[migration]` registers a definition here (`crate::migrations`).
 #[linkme::distributed_slice]
 pub static MIGRATIONS: [MigrationDef];

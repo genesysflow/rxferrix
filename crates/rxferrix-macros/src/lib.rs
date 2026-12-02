@@ -1,5 +1,5 @@
 //! Procedural macros for rxferrix: `#[table]`, `#[object]`, `#[query]`, `#[mutation]`, `#[action]`, the `internal_*`
-//! variants, `#[workflow]`, and `#[migration]`.
+//! variants, `#[workflow]`, `#[migration]`, and `#[app]` / `#[test]` for tests.
 //!
 //! The expansions are specified normatively in `docs/CONTRACT.md` §3. Every path the expansions use is fully
 //! qualified (`::core::..`, `::std::..`, `::rxferrix::..`), so `use` items in user code cannot change their meaning.
@@ -13,6 +13,7 @@
 use proc_macro::TokenStream;
 
 mod aggregate;
+mod app;
 mod function;
 mod migration;
 mod object;
@@ -131,4 +132,38 @@ pub fn internal_mutation(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn internal_action(attr: TokenStream, item: TokenStream) -> TokenStream {
     into_tokens(expand_function(FnKind::Action, true, attr.into(), item.into()))
+}
+
+/// Marks the app's configuration function, which `main` runs and `#[rxferrix::test]` builds its test apps from. One per
+/// binary. See `docs/CONTRACT.md` §3.6.
+///
+/// ```ignore
+/// #[rxferrix::app]
+/// pub fn configure() -> RxFerrix {
+///     RxFerrix::new().auth(AuthConfig::password()).cron::<todos::purge>("purge", "0 0 * * * *", ())
+/// }
+/// fn main() -> rxferrix::Result<()> {
+///     configure().run()
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn app(attr: TokenStream, item: TokenStream) -> TokenStream {
+    into_tokens(app::expand_app(attr.into(), item.into()))
+}
+
+/// A test that gets a fresh `TestApp`, configured by the `#[rxferrix::app]` function (auth, crons, guard, ...; see
+/// `TestApp::configured`). It runs on its own tokio runtime; the return type, `#[ignore]` and `#[should_panic]` work as
+/// on a `#[test]`. See `docs/CONTRACT.md` §3.6.
+///
+/// ```ignore
+/// use rxferrix::testing::*;
+///
+/// #[rxferrix::test]
+/// async fn adding_needs_text(t: TestApp) {
+///     t.mutation::<tasks::add>(String::new()).await.assert_user_error("empty_text");
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
+    into_tokens(app::expand_test(attr.into(), item.into()))
 }

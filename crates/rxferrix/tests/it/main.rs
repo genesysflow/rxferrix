@@ -56,6 +56,7 @@ mod signed_in;
 mod stemming;
 mod storage;
 mod takeover;
+mod test_attr;
 mod vector_queries;
 mod websocket;
 mod workflow;

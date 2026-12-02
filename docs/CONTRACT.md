@@ -17,6 +17,7 @@ The public API describes what an app can call. The internal sections define the 
 | Search and data transformation | [Search](#_1-8-search-full-text-fts5-and-vector-sqlite-vec), [migrations](#_1-9-migrations) |
 | Reports and live totals | [Analytics](#_1-11-analytics-olap), [aggregates](#_1-12-live-aggregates) |
 | Runtime app variables | [Environment](#_1-13-environment-variables) |
+| Tests | [Testing](#_1-14-testing) |
 | Macro/runtime compatibility | [Internal exports](#_2-rxferrix-private-items-used-only-by-macro-output), [macro expansions](#_3-macro-expansions-normative) |
 | Admin integrations and recovery | [System APIs](#_4-built-in-system-tables-and-functions) |
 
@@ -69,7 +70,8 @@ pub async fn add_many(ctx: &ActionCtx, n: u32) -> Result<()> {
 }
 
 fn main() -> rxferrix::Result<()> {
-    RxFerrix::new().run()        // tables and functions are discovered automatically (linkme)
+    RxFerrix::new().run()        // tables and functions are discovered automatically (linkme); an app that tests with
+                                 // #[rxferrix::test] builds this in an #[rxferrix::app] fn (§1.14)
 }
 ```
 
@@ -1936,6 +1938,40 @@ impl Env {
   `_system/env:put`, so the write is audited (with no administrator) like a dashboard edit.
 - `std::env::var` is unaffected: process environment variables are fixed at startup and not tracked.
 
+### 1.14 Testing
+
+`rxferrix::testing` (`use rxferrix::testing::*;`): `TestApp`, `TestUser` and `AssertUserError`. The app's configuration
+is one function marked `#[rxferrix::app]`, which `main` runs and `#[rxferrix::test]` builds its test apps from:
+
+```rust
+// src/app.rs
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new().auth(AuthConfig::password()).cron::<todos::purge>("purge", "0 0 * * * *", ())
+}
+// src/main.rs
+fn main() -> rxferrix::Result<()> { app::configure().run() }
+// src/tests.rs
+#[rxferrix::test]
+async fn adding_needs_text(t: TestApp) {
+    t.mutation::<todos::add>(String::new()).await.assert_user_error("empty_text");
+}
+```
+
+- `#[rxferrix::test]` on `async fn name(<pattern>: TestApp) [-> R]`: a `#[test]` that runs the body on its own
+  current-thread tokio runtime (the app needs no tokio dependency) with a fresh `TestApp::configured(configure())`.
+  Other attributes (`#[ignore]`, `#[should_panic]`, docs) and the return type (`-> Result<()>`, for `?`) are kept.
+  It panics when the binary has no `#[rxferrix::app]` function, or more than one. Neither macro is in the prelude
+  (a glob-imported `test` would replace the built-in `#[test]`).
+- `TestApp::configured(builder: RxFerrix) -> Result<TestApp>`: a test app (dev mode, the determinism check, no fsync,
+  as `TestApp::new`) with the builder's auth, scheduler (crons, intervals, workpools, `SchedulerOptions`), guard and
+  storage limits. The storage backend is reset to `<data dir>/storage` in the temp directory; the web files
+  (`static_dir`, `embed_static`, routes) and the `on_start` hooks are left out. `restart()` keeps the configuration.
+- `TestApp::new()` is a bare app (no auth configuration, crons or guard); `with_auth`, `with_options` as before.
+- `AssertUserError::assert_user_error(self, code: &str) -> UserError` on `Result<T>` (`#[track_caller]`): the
+  `UserError` with that code (from `UserError::of`), else a panic: "expected the user error `code`, but the call
+  succeeded", "... got `other`: message", or "... got an error that isn't a user error: {err:#}".
+
 ## 2. `::rxferrix::__private` items (used ONLY by macro output)
 
 This section is for runtime and macro maintainers. App code should use the public types above. Changes here must stay compatible with every macro expansion using these paths.
@@ -1986,6 +2022,13 @@ pub fn ts_output<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::name(cfg)
                                                                  // name (codegen declares them and their dependencies)
 /// `TableDef::validate` of a table: Ok iff `doc` deserializes as `Doc<T>`; Err = the serde error message.
 pub fn validate_doc<T: Table>(doc: &serde_json::Value) -> Result<(), String>;
+#[linkme::distributed_slice] pub static APPS: [AppDef];   // #[rxferrix::app] (§3.5)
+pub struct AppDef { pub module_path: &'static str, pub name: &'static str, pub configure: fn() -> RxFerrix }
+/// #[rxferrix::test]'s body: a current-thread runtime, TestApp::configured(the one APPS entry's configure()), then
+/// body(app). Panics with no APPS entry ("... add `#[rxferrix::app] pub fn configure() ...`, or write a
+/// `#[tokio::test]` with `TestApp::new()`"), with several ("more than one `#[rxferrix::app]` function: a::configure,
+/// b::configure"), or when the app doesn't open.
+pub fn run_test<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(body: F) -> R;
 #[linkme::distributed_slice] pub static WORKFLOWS: [WorkflowDef];
 pub type WorkflowHandler = fn(WorkflowCtx, serde_json::Value) -> BoxFuture<'static, Result<serde_json::Value>>;
 pub struct WorkflowDef { pub module_path: &'static str, pub name: &'static str, pub handler: WorkflowHandler }
@@ -2347,6 +2390,39 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
   ts-rs' `inline_flattened`, so the TS type is `{ authorName: string, … } & Doc<"messages">`. Field names must not
   clash with the table's (rename the view's field, e.g. `file` next to the document's `attachment`).
 - Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen").
+
+### 3.5 `#[rxferrix::app]` / `#[rxferrix::test]`
+
+`#[rxferrix::app]` (no arguments) on a non-async, non-generic fn with no parameters keeps it and registers it (the
+fn's `#[cfg]` attributes are copied onto the static; a return type other than `RxFerrix` is a type error there):
+
+```rust
+#[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
+#[linkme(crate = ::rxferrix::__private::linkme)]
+#[allow(non_upper_case_globals)]
+static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__private::AppDef {
+    module_path: ::core::module_path!(),
+    name: "configure",
+    configure: configure,
+};
+```
+
+`#[rxferrix::test]` (no arguments) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with exactly one
+parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
+
+```rust
+/// Adds a task.                     // the fn's attributes, kept
+#[ignore]
+#[::core::prelude::v1::test]
+fn adds_a_task() -> Result<()> {
+    async fn __rxferrix_test_body(mut t: TestApp) -> Result<()> { /* the body, as written */ }
+    ::rxferrix::__private::run_test(__rxferrix_test_body)
+}
+```
+
+Compile errors: arguments to either attribute; `#[rxferrix::app]` on an async fn, or one with generics or
+parameters; `#[rxferrix::test]` on a fn that isn't async, a method, or a fn with generics or not exactly one
+parameter.
 
 ---
 
@@ -2959,7 +3035,7 @@ address as RxFerrix records it (from the trusted proxy headers: the last `X-Forw
 else the `trustedProxy` setting (§4.1.4); otherwise the peer). `RxFerrix::guard(|ctx, function| async { .. })` sets
 `AppOptions::guard` (§1.4). `RxFerrix::on_start(|app: App| async { .. -> Result<()> })` (repeatable, in order) runs in
 `serve` once the app is open, before the scheduler starts and before the server listens; an error stops `serve`
-(`an on_start hook failed: ..`, exit code 1). Other commands and `TestApp` don't run it. Services started from it run
+(`an on_start hook failed: ..`, exit code 1). Other commands and `TestApp` (`TestApp::configured` too) don't run it. Services started from it run
 as `App::spawn(future)`: a tracked task that should end when `App::closed()` resolves; on shutdown `serve` waits up to
 10 s for these tasks (after `begin_close`, before the replication flush and the seal, so they may still run functions),
 then drops the rest, so what they hold (a port) is released before the lock is. With `--takeover` the new process

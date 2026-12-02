@@ -1,6 +1,6 @@
 //! `rxferrix new`, end to end: creates an app of each kind from this checkout, builds it with cargo, checks that its
-//! SQLite is built for parallel readers (no startup warning), and for web apps lets `serve --dev` write the generated
-//! API, then installs, typechecks and builds the web app with bun.
+//! SQLite is built for parallel readers (no startup warning) and that its tests pass, and for web apps lets
+//! `serve --dev` write the generated API, then installs, typechecks and builds the web app with bun.
 //!
 //! Ignored by default (it builds whole apps, and bun downloads packages):
 //!
@@ -57,6 +57,8 @@ fn build_and_check_sqlite(app: &Path) {
     let output = cargo(app).args(["run", "-q", "--", "migrate", "status", "--dir"]).arg(app.join("fx_test")).output();
     let log = ok("cargo run -- migrate status", output.unwrap());
     assert!(!log.contains("ENABLE_MEMORY_MANAGEMENT"), "SQLite built without the app's flags:\n{log}");
+    // The template's tests (`#[rxferrix::test]` with the app's configuration) pass.
+    ok("cargo test", cargo(app).args(["test", "-q"]).output().unwrap());
 }
 
 /// Runs `cargo run -- serve --dev` until it has written `web/src/rxferrix` (through `RXFERRIX_CODEGEN_OUT` in the app's

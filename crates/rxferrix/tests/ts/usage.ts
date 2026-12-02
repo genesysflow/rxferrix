@@ -86,6 +86,7 @@ export async function check(client: RxFerrixClient, taskId: Id<"tasks">, noteId:
       | "search_vectors"
       | "stem_docs"
       | "tasks"
+      | "test_attr_ticks"
       | "todos"
       | "tok_docs"
       | "vq_ann"

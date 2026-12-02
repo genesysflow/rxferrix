@@ -1,0 +1,109 @@
+//! `#[rxferrix::app]` and `#[rxferrix::test]`: tests get a `TestApp` configured by the app's own function. This is
+//! the one `#[rxferrix::app]` of the test binary.
+
+use std::time::Duration;
+
+use rxferrix::auth::AuthConfig;
+use rxferrix::testing::*;
+use rxferrix::{Identity, RxFerrix, UserError};
+
+pub mod counter {
+    use rxferrix::prelude::*;
+
+    #[table(name = "test_attr_ticks")]
+    pub struct Tick {
+        pub n: u32,
+    }
+
+    /// Run by the configured cron.
+    #[internal_mutation]
+    pub async fn tick(ctx: &MutationCtx) -> Result<()> {
+        ctx.db.insert(Tick { n: 1 }).await?;
+        Ok(())
+    }
+
+    #[query]
+    pub async fn ticks(ctx: &QueryCtx) -> Result<usize> {
+        Ok(ctx.db.query::<Tick>().collect().await?.len())
+    }
+
+    /// Refused by the configured guard.
+    #[query]
+    pub async fn closed(_ctx: &QueryCtx) -> Result<()> {
+        Ok(())
+    }
+
+    #[mutation]
+    pub async fn add(_ctx: &MutationCtx, text: String) -> Result<String> {
+        ensure_user!(!text.is_empty(), "empty_text", "A task needs some text");
+        Ok(text)
+    }
+}
+
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new().auth(AuthConfig::password().signups(false)).cron::<counter::tick>("tick", "0 * * * * *", ()).guard(
+        |_ctx, function| async move {
+            if function.is::<counter::closed>() {
+                return Err(UserError::new("closed", "Closed for the test").into());
+            }
+            Ok(())
+        },
+    )
+}
+
+#[rxferrix::test]
+async fn the_test_app_is_configured_by_the_app_function(t: TestApp) {
+    // The cron: due every minute.
+    assert_eq!(t.query::<counter::ticks>(()).await.unwrap(), 0);
+    t.advance_time(Duration::from_secs(61)).await.unwrap();
+    assert!(t.query::<counter::ticks>(()).await.unwrap() >= 1);
+    // The guard, for calls made as a caller.
+    t.query_as::<counter::closed>(&Identity::anonymous(), ()).await.assert_user_error("closed");
+    // The auth configuration.
+    assert!(!t.app().auth().signups_allowed());
+}
+
+#[rxferrix::test]
+async fn a_test_may_return_a_result(mut t: TestApp) -> rxferrix::Result<()> {
+    let text = t.mutation::<counter::add>("hi".to_string()).await?;
+    assert_eq!(text, "hi");
+    t = t.restart().await?;
+    assert_eq!(t.query::<counter::ticks>(()).await?, 0);
+    Ok(())
+}
+
+#[rxferrix::test]
+async fn assert_user_error_returns_the_error(t: TestApp) {
+    let err = t.mutation::<counter::add>(String::new()).await.assert_user_error("empty_text");
+    assert_eq!(err.message, "A task needs some text");
+}
+
+#[rxferrix::test]
+#[should_panic(expected = "expected the user error `empty_text`, but the call succeeded")]
+async fn assert_user_error_panics_on_success(t: TestApp) {
+    t.mutation::<counter::add>("hi".to_string()).await.assert_user_error("empty_text");
+}
+
+#[rxferrix::test]
+#[should_panic(expected = "expected the user error `other`, got `empty_text`: A task needs some text")]
+async fn assert_user_error_panics_on_another_code(t: TestApp) {
+    t.mutation::<counter::add>(String::new()).await.assert_user_error("other");
+}
+
+#[test]
+#[should_panic(expected = "got an error that isn't a user error: boom")]
+fn assert_user_error_panics_on_other_errors() {
+    let result: rxferrix::Result<()> = Err(anyhow::anyhow!("boom"));
+    result.assert_user_error("empty_text");
+}
+
+/// The bare app has none of the configuration.
+#[tokio::test]
+async fn test_app_new_is_bare() {
+    let t = TestApp::new().await.unwrap();
+    t.query_as::<counter::closed>(&Identity::anonymous(), ()).await.unwrap();
+    t.advance_time(Duration::from_secs(61)).await.unwrap();
+    assert_eq!(t.query::<counter::ticks>(()).await.unwrap(), 0);
+    assert!(t.app().auth().signups_allowed());
+}

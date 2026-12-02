@@ -1,0 +1,18 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "pretty(expand_app(quote!(), quote!\n{\n    #[doc = r\" The app.\"] #[cfg(not(miri))] pub fn configure() -> RxFerrix\n    { RxFerrix::new().auth(AuthConfig::password()) }\n}).expect(\"expansion succeeds\"))"
+---
+/// The app.
+#[cfg(not(miri))]
+pub fn configure() -> RxFerrix {
+    RxFerrix::new().auth(AuthConfig::password())
+}
+#[cfg(not(miri))]
+#[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
+#[linkme(crate = ::rxferrix::__private::linkme)]
+#[allow(non_upper_case_globals)]
+static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__private::AppDef {
+    module_path: ::core::module_path!(),
+    name: "configure",
+    configure: configure,
+};

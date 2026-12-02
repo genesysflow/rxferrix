@@ -104,7 +104,7 @@ rxferrix::RxFerrix::new()
 
 The callback can also read access data through `ctx.db` or exempt selected functions with `function.is::<module::function>()`. Its reads use the call's snapshot/transaction and participate in query invalidation.
 
-Guards apply to client calls to app public functions. Internal functions, built-in `_system/*` functions, scheduled jobs, action-to-function calls, trusted `App` calls, and the admin function runner bypass them. Keep document-specific checks in the functions that need them. In tests, set `AppOptions::guard` with `Guard::new(...)`; `TestApp::as_user` exercises client access checks.
+Guards apply to client calls to app public functions. Internal functions, built-in `_system/*` functions, scheduled jobs, action-to-function calls, trusted `App` calls, and the admin function runner bypass them. Keep document-specific checks in the functions that need them. In a `#[rxferrix::test]`, the guard from the app's `#[rxferrix::app]` function applies ([Testing](/guide/testing)); a hand-built `TestApp` sets `AppOptions::guard` with `Guard::new(...)`. `TestApp::as_user` exercises client access checks.
 
 ## Add OAuth
 

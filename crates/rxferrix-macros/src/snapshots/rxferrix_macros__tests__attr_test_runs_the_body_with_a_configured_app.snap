@@ -1,0 +1,14 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "pretty(expand_test(quote!(), quote!\n{\n    #[doc = r\" Adds a task.\"] #[ignore] async fn adds_a_task(mut t: TestApp)\n    -> Result<()> { t.mutation::<add>(\"hi\".to_string()).await?; Ok(()) }\n}).expect(\"expansion succeeds\"))"
+---
+/// Adds a task.
+#[ignore]
+#[::core::prelude::v1::test]
+fn adds_a_task() -> Result<()> {
+    async fn __rxferrix_test_body(mut t: TestApp) -> Result<()> {
+        t.mutation::<add>("hi".to_string()).await?;
+        Ok(())
+    }
+    ::rxferrix::__private::run_test(__rxferrix_test_body)
+}

@@ -1,0 +1,12 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "cases.join(\"\\n\")"
+---
+#[rxferrix::app] takes no arguments
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, not an async fn
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, with no parameters
+#[rxferrix::app] goes on the app's configuration function: `pub fn configure() -> RxFerrix`, with no generics
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: add `async`
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
+#[rxferrix::test] goes on `async fn name(t: TestApp)`: one parameter, the test app
+#[rxferrix::test] goes on `async fn name(t: TestApp)`, with no generics

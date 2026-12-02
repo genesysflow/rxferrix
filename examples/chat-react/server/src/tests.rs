@@ -1,27 +1,20 @@
-//! Backend tests with `TestApp`: authorization, unread counts, typing expiry and reminders.
+//! Backend tests: authorization, unread counts, typing expiry and reminders. Each `#[rxferrix::test]` gets a fresh
+//! `TestApp` configured by `app::configure` (the auth methods and the cron `main` serves with).
 
 use std::time::Duration;
 
 use rxferrix::auth::User;
 use rxferrix::prelude::*;
-use rxferrix::testing::TestApp;
+use rxferrix::testing::*;
 
 use crate::model::Channel;
 use crate::{channels, messages, profiles, reactions, typing};
-
-async fn app() -> TestApp {
-    TestApp::new().await.unwrap()
-}
 
 /// Creates the user `email` and their profile (which joins #general).
 async fn user(t: &TestApp, email: &str) -> Id<User> {
     let id = t.create_user(email, Some("correct horse battery")).await.unwrap();
     t.as_user(id).mutation::<profiles::ensure>(()).await.unwrap();
     id
-}
-
-fn code(err: rxferrix::Error) -> String {
-    err.downcast_ref::<UserError>().map(|e| e.code.clone()).unwrap_or_else(|| format!("not a user error: {err:#}"))
 }
 
 async fn send(t: &TestApp, who: Id<User>, channel: Id<Channel>, body: &str) -> messages::SendResult {
@@ -32,9 +25,8 @@ async fn general(t: &TestApp, who: Id<User>) -> Id<Channel> {
     t.as_user(who).query::<channels::list>(()).await.unwrap()[0].channel.id
 }
 
-#[tokio::test]
-async fn private_channels_need_membership() {
-    let t = app().await;
+#[rxferrix::test]
+async fn private_channels_need_membership(t: TestApp) {
     let (ann, bob) = (user(&t, "ann@example.com").await, user(&t, "bob@example.com").await);
     let (as_ann, as_bob) = (t.as_user(ann), t.as_user(bob));
     let secret = as_ann.mutation::<channels::create>(("secret".to_string(), None, true)).await.unwrap();
@@ -44,17 +36,14 @@ async fn private_channels_need_membership() {
     let listed = as_bob.query::<channels::list>(()).await.unwrap();
     assert!(listed.iter().all(|c| c.channel.id != secret));
     let page = PaginationOpts::first(10);
-    assert_eq!(code(as_bob.query::<messages::list>((secret, page)).await.unwrap_err()), "not_a_member");
-    assert_eq!(code(as_bob.query::<channels::get>((secret,)).await.unwrap_err()), "not_a_member");
-    assert_eq!(code(as_bob.mutation::<channels::join>((secret,)).await.unwrap_err()), "private_channel");
-    let err = as_bob.mutation::<messages::send>((secret, "hi".to_string(), None)).await.unwrap_err();
-    assert_eq!(code(err), "not_a_member");
-    let err = as_bob.query::<messages::search>((secret, "members".to_string())).await.unwrap_err();
-    assert_eq!(code(err), "not_a_member");
+    as_bob.query::<messages::list>((secret, page)).await.assert_user_error("not_a_member");
+    as_bob.query::<channels::get>((secret,)).await.assert_user_error("not_a_member");
+    as_bob.mutation::<channels::join>((secret,)).await.assert_user_error("private_channel");
+    as_bob.mutation::<messages::send>((secret, "hi".to_string(), None)).await.assert_user_error("not_a_member");
+    as_bob.query::<messages::search>((secret, "members".to_string())).await.assert_user_error("not_a_member");
 
     // Signed out: unauthenticated.
-    let err = t.query::<channels::list>(()).await.unwrap_err();
-    assert_eq!(code(err), "unauthenticated");
+    t.query::<channels::list>(()).await.assert_user_error("unauthenticated");
 
     // An invitation lets him in.
     as_ann.mutation::<channels::invite>((secret, "BOB@example.com".to_string())).await.unwrap();
@@ -63,17 +52,15 @@ async fn private_channels_need_membership() {
     assert_eq!(page.page[0].author_name, "ann");
 }
 
-#[tokio::test]
-async fn only_authors_edit_and_delete() {
-    let t = app().await;
+#[rxferrix::test]
+async fn only_authors_edit_and_delete(t: TestApp) {
     let (ann, bob) = (user(&t, "ann@example.com").await, user(&t, "bob@example.com").await);
     let (as_ann, as_bob) = (t.as_user(ann), t.as_user(bob));
     let general = general(&t, ann).await;
     let id = send(&t, ann, general, "hello").await.message.unwrap();
 
-    let err = as_bob.mutation::<messages::edit>((id, "hacked".to_string())).await.unwrap_err();
-    assert_eq!(code(err), "forbidden");
-    assert_eq!(code(as_bob.mutation::<messages::remove>((id,)).await.unwrap_err()), "forbidden");
+    as_bob.mutation::<messages::edit>((id, "hacked".to_string())).await.assert_user_error("forbidden");
+    as_bob.mutation::<messages::remove>((id,)).await.assert_user_error("forbidden");
 
     as_ann.mutation::<messages::edit>((id, "hello, world".to_string())).await.unwrap();
     assert!(as_bob.mutation::<reactions::toggle>((id, "🎉".to_string())).await.unwrap());
@@ -87,9 +74,8 @@ async fn only_authors_edit_and_delete() {
     assert!(page.page.is_empty());
 }
 
-#[tokio::test]
-async fn unread_counts_and_newest_first_pages() {
-    let t = app().await;
+#[rxferrix::test]
+async fn unread_counts_and_newest_first_pages(t: TestApp) {
     let (ann, bob) = (user(&t, "ann@example.com").await, user(&t, "bob@example.com").await);
     let (as_ann, as_bob) = (t.as_user(ann), t.as_user(bob));
     let general = general(&t, ann).await;
@@ -126,9 +112,8 @@ async fn unread_counts_and_newest_first_pages() {
     assert_eq!(all[120..], ["m2", "m1", "m0"]);
 }
 
-#[tokio::test]
-async fn typing_rows_expire_on_schedule() {
-    let t = app().await;
+#[rxferrix::test]
+async fn typing_rows_expire_on_schedule(t: TestApp) {
     let (ann, bob) = (user(&t, "ann@example.com").await, user(&t, "bob@example.com").await);
     let (as_ann, as_bob) = (t.as_user(ann), t.as_user(bob));
     let general = general(&t, ann).await;
@@ -153,17 +138,15 @@ async fn typing_rows_expire_on_schedule() {
     assert!(as_bob.query::<typing::list>((general,)).await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn remind_posts_later() {
-    let t = app().await;
+#[rxferrix::test]
+async fn remind_posts_later(t: TestApp) {
     let ann = user(&t, "ann@example.com").await;
     let as_ann = t.as_user(ann);
     let general = general(&t, ann).await;
     let sent = send(&t, ann, general, "/remind me in 2 minutes to stretch").await;
     assert_eq!(sent.message, None);
     assert_eq!(sent.notice.as_deref(), Some("Okay, I'll remind you in 2 minutes: stretch"));
-    let err = as_ann.mutation::<messages::send>((general, "/nope".to_string(), None)).await.unwrap_err();
-    assert_eq!(code(err), "unknown_command");
+    as_ann.mutation::<messages::send>((general, "/nope".to_string(), None)).await.assert_user_error("unknown_command");
 
     t.advance_time(Duration::from_secs(60)).await.unwrap();
     assert!(as_ann.query::<messages::list>((general, PaginationOpts::first(5))).await.unwrap().page.is_empty());
@@ -172,10 +155,9 @@ async fn remind_posts_later() {
     assert_eq!((page.page[0].message.body.as_str(), page.page[0].message.kind.as_str()), ("stretch", "reminder"));
 }
 
-#[tokio::test]
-async fn the_dev_inbox_is_dev_only() {
-    // `TestApp` runs in dev mode: the action works (and finds nothing for an unknown address).
-    let t = app().await;
+#[rxferrix::test]
+async fn the_dev_inbox_is_dev_only(t: TestApp) {
+    // A test app runs in dev mode: the action works (and finds nothing for an unknown address).
     assert_eq!(t.action::<crate::dev::last_code>(("nobody@example.com".to_string(),)).await.unwrap(), None);
     // Outside --dev it is refused.
     let prod = TestApp::with_options(rxferrix::AppOptions::default()).await.unwrap();

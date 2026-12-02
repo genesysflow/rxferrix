@@ -170,8 +170,10 @@ where
         .enable_all()
         .build()
         .expect("#[rxferrix::test]: building the tokio runtime");
+    // `configure()` runs outside the runtime, as `main` runs it before `RxFerrix::run` starts one.
+    let setup = || runtime.block_on(open_test_app(configured_app()));
     let app = if expects_panic {
-        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test_app())));
+        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(setup));
         match setup {
             Ok(app) => app,
             Err(_) => {
@@ -182,13 +184,13 @@ where
             }
         }
     } else {
-        runtime.block_on(test_app())
+        setup()
     };
     runtime.block_on(body(app))
 }
 
-/// The test app of an `#[rxferrix::test]`, or a panic.
-async fn test_app() -> crate::testing::TestApp {
+/// The `#[rxferrix::app]` function's builder, or a panic.
+fn configured_app() -> crate::RxFerrix {
     let configure = match &APPS[..] {
         [app] => app.configure,
         [] => panic!(
@@ -201,7 +203,12 @@ async fn test_app() -> crate::testing::TestApp {
             panic!("more than one `#[rxferrix::app]` function: {}", names.join(", "))
         }
     };
-    match crate::testing::TestApp::configured(configure()).await {
+    configure()
+}
+
+/// The test app of an `#[rxferrix::test]`, or a panic.
+async fn open_test_app(builder: crate::RxFerrix) -> crate::testing::TestApp {
+    match crate::testing::TestApp::configured(builder).await {
         Ok(app) => app,
         Err(e) => panic!("#[rxferrix::test]: opening the test app: {e:#}"),
     }

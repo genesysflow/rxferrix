@@ -42,6 +42,9 @@ pub mod counter {
 
 #[rxferrix::app]
 pub fn configure() -> RxFerrix {
+    // Runs outside the test's runtime, as in `main`: it may start one of its own (e.g. to load settings).
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    assert_eq!(rt.block_on(async { 1 }), 1);
     RxFerrix::new().auth(AuthConfig::password().signups(false)).cron::<counter::tick>("tick", "0 * * * * *", ()).guard(
         |_ctx, function| async move {
             if function.is::<counter::closed>() {

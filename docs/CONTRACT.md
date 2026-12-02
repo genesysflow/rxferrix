@@ -2025,8 +2025,8 @@ pub fn ts_output<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::name(cfg)
 pub fn validate_doc<T: Table>(doc: &serde_json::Value) -> Result<(), String>;
 #[linkme::distributed_slice] pub static APPS: [AppDef];   // #[rxferrix::app] (§3.5)
 pub struct AppDef { pub module_path: &'static str, pub name: &'static str, pub configure: fn() -> RxFerrix }
-/// #[rxferrix::test]'s body: a current-thread runtime, TestApp::configured(the one APPS entry's configure()), then
-/// body(app). Panics with no APPS entry ("... add `#[rxferrix::app] pub fn configure() ...`, or write a
+/// #[rxferrix::test]'s body: the one APPS entry's configure() (outside any runtime, as in main), then on a
+/// current-thread runtime TestApp::configured(builder) and body(app). Panics with no APPS entry ("... add `#[rxferrix::app] pub fn configure() ...`, or write a
 /// `#[tokio::test]` with `TestApp::new()`"), with several ("more than one `#[rxferrix::app]` function: a::configure,
 /// b::configure"), or when the app doesn't open. With expects_panic (the test has #[should_panic]), such a failure
 /// aborts the test binary instead of panicking, so it can't pass for the expected panic.

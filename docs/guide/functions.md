@@ -168,7 +168,7 @@ A failed rule is a user error with the code `invalid_argument`, a message such a
 name: String,
 ```
 
-The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. Calling the function directly as a Rust function skips them. Checks that need the database, such as a name already being taken, stay in the body.
+The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. Calling the function directly as a Rust function skips them, and a `#[workflow]` doesn't take them: check its arguments in the function that starts it. Checks that need the database, such as a name already being taken, stay in the body.
 
 ## Return useful errors
 

@@ -102,7 +102,7 @@ static __RXFERRIX_FN_create: ::rxferrix::__private::FunctionDef = ::rxferrix::__
         )?;
         {
             static __RXFERRIX_PATTERN: ::rxferrix::__private::validate::Pattern = ::rxferrix::__private::validate::Pattern::new(
-                "(?x)[a-z]+",
+                "(?x) [a-z]+  # lowercase",
             );
             ::rxferrix::__private::validate::pattern(
                 &__rxferrix_decoded.tag,

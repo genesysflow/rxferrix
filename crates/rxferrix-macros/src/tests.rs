@@ -847,6 +847,14 @@ fn validate_errors() {
             err(quote!(#[validate(length(1..=32, non_empty))] x: String)),
             err(quote!(#[validate(trim, code = "a", code = "b")] x: String)),
             err(quote!(#[validate(trim)] SignedIn(user): SignedIn)),
+            expand_function(
+                FnKind::Workflow,
+                false,
+                quote!(),
+                quote! { async fn w(ctx: &WorkflowCtx, #[validate(non_empty)] x: String) -> Result<()> {} },
+            )
+            .expect_err("expansion fails")
+            .to_string(),
         ]
         .join("\n")
     );

@@ -79,17 +79,10 @@ fn parse_one(attr: &syn::Attribute, errors: &mut Errors) -> Option<Validation> {
             }
             "pattern" => {
                 let lit: syn::LitStr = meta.value()?.parse()?;
-                let invalid = |e: &dyn std::fmt::Display| {
-                    syn::Error::new(lit.span(), format_args!("not a valid regular expression: {e}"))
-                };
-                // Parsed on its own (an unbalanced `)` would otherwise pair with the anchoring group) and printed
-                // back without comments and free-spacing whitespace (a trailing `# comment` would swallow the anchor),
-                // then compiled as the runtime compiles it, with the same size limits.
-                let ast = regex_syntax::ast::parse::Parser::new().parse(&lit.value()).map_err(|e| invalid(&e))?;
-                let mut source = String::new();
-                regex_syntax::ast::print::Printer::new().print(&ast, &mut source).map_err(|e| invalid(&e))?;
-                regex::Regex::new(&format!(r"\A(?:{source})\z")).map_err(|e| invalid(&e))?;
-                v.checks.push((Check::Pattern(syn::LitStr::new(&source, lit.span())), span));
+                if let Err(e) = whole_value_regex(&lit.value()) {
+                    return Err(syn::Error::new(lit.span(), format_args!("not a valid regular expression: {e}")));
+                }
+                v.checks.push((Check::Pattern(lit), span));
             }
             "code" | "message" => {
                 let lit: syn::LitStr = meta.value()?.parse()?;
@@ -111,6 +104,24 @@ fn parse_one(attr: &syn::Attribute, errors: &mut Errors) -> Option<Validation> {
         return None;
     }
     Some(v)
+}
+
+/// As `rxferrix::__private::validate::whole_value_regex` compiles a pattern at run time (keep the two the same): the
+/// parsed expression anchored at both ends, so the size limit and any error are the same.
+fn whole_value_regex(source: &str) -> Result<(), String> {
+    use regex_syntax::hir::{Hir, Look};
+    let hir = regex_syntax::Parser::new().parse(source).map_err(|e| e.to_string())?;
+    let anchored = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
+    regex_automata::meta::Regex::builder().build_from_hir(&anchored).map(drop).map_err(|e| {
+        // "error building NFA", then the reason ("exceeded size limit").
+        let mut message = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            message = format!("{message}: {cause}");
+            source = cause.source();
+        }
+        message
+    })
 }
 
 /// A number literal, possibly negative (`3`, `-5`, `1.5`).

@@ -87,7 +87,8 @@ Function declaration rules:
   it isn't in the args struct, its `From` tuple or the generated TS. Not available in a `#[workflow]` (compile
   error). Any other path (`models::SignedIn`, `crate::auth::SignedIn`) names an app type: an ordinary argument.
 - `#[validate(..)]` on an argument: rules applied after the args are decoded (after any `SignedIn`), before the fn
-  runs, on every call: clients, `ctx.run_*`, `TestApp`, scheduled jobs, crons and workflow starts. Not on a direct
+  runs, on every call: clients, `ctx.run_*`, `TestApp`, scheduled jobs and crons. Not on a `#[workflow]`'s arguments
+  (compile error: they are decoded only once the workflow runs, after its start committed). Not on a direct
   Rust call of the fn, and not inside an object argument's fields. The rules, in the order written:
   - `trim` removes leading and trailing whitespace (a `String` or `Option<String>`).
   - `non_empty`: at least one character or item.
@@ -96,14 +97,15 @@ Function declaration rules:
   - `range(1..=100)`: a number.
   - `pattern = "[a-z0-9-]+"`: a regular expression (`regex` syntax) that must match the **whole** value; checked at
     compile time.
-  `None` passes every rule. Several `#[validate]` attributes may sit on one argument; arguments are checked in order
+  `None` passes every rule. The pattern is anchored as a parsed expression (`\A` and `\z` around it), not as text,
+  so `(?x)` comments and alternations keep their meaning. Several `#[validate]` attributes may sit on one argument; arguments are checked in order
   and the first failing rule is the error: the `UserError` `"invalid_argument"` with a message naming the argument
   (`"displayName must have 1 to 32 characters"`) and data `{ "argument": "displayName" }` (the client's name for it).
   `code = ".."` and `message = ".."` replace the code and message for the rules of that attribute:
   `#[validate(trim, length(1..=40), code = "invalid_name", message = "A name has 1 to 40 characters")] name: String`.
   A rule on a type it doesn't apply to, an unknown rule, a range written with literals that is empty (`length(5..=1)`,
   `length(..0)`; bounds given by consts or other expressions are only evaluated at run time) and a bad pattern are
-  compile errors. Job, cron and workflow args stored before a rule was added are checked when they run.
+  compile errors. Job and cron args stored before a rule was added are checked when they run.
 - The return type must be `rxferrix::Result<T>` (written `Result<T>` with the prelude), where
   `T: Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`.
 - Every arg type must be `Serialize + DeserializeOwned + ts_rs::TS + Send + 'static`. For types that are not tables
@@ -2100,7 +2102,8 @@ pub mod validate {
     pub fn non_empty<V: Length>(value: &V, rule: &Rule) -> Result<()>;
     pub fn length<V: Length>(value: &V, range: impl RangeBounds<usize>, rule: &Rule) -> Result<()>;
     pub fn range<V: Bounded>(value: &V, range: impl RangeBounds<V::Num>, rule: &Rule) -> Result<()>;
-    pub struct Pattern;   // const fn new(source: &'static str); compiled on first use as \A(?:source)\z
+    pub struct Pattern;   // const fn new(source: &'static str); compiled on first use by whole_value_regex
+    pub fn whole_value_regex(source: &str) -> Result<regex_automata::meta::Regex, String>;   // parsed, then anchored
     pub fn pattern<V: Text>(value: &V, pattern: &Pattern, rule: &Rule) -> Result<()>;
 }
 

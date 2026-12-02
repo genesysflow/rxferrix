@@ -232,11 +232,30 @@ impl<T: Text> Text for Option<T> {
     }
 }
 
-/// A `pattern`'s regular expression, compiled on first use: the macro has compiled it already, and passes it printed
-/// back without comments, so anchoring it here can't change its meaning. It must match the whole value.
+/// A `pattern`'s regular expression, compiled on first use (the macro has compiled it already, the same way). It must
+/// match the whole value.
 pub struct Pattern {
     source: &'static str,
-    regex: OnceLock<regex::Regex>,
+    regex: OnceLock<regex_automata::meta::Regex>,
+}
+
+/// `source` as a regular expression that matches whole values: parsed, then anchored at both ends as a parsed
+/// expression, so no text of the pattern (an unbalanced `)`, a trailing `# comment` in `(?x)` mode) can interact with
+/// the anchors. The same parser, defaults and size limit as `regex::Regex::new`.
+pub fn whole_value_regex(source: &str) -> Result<regex_automata::meta::Regex, String> {
+    use regex_syntax::hir::{Hir, Look};
+    let hir = regex_syntax::Parser::new().parse(source).map_err(|e| e.to_string())?;
+    let anchored = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
+    regex_automata::meta::Regex::builder().build_from_hir(&anchored).map_err(|e| {
+        // "error building NFA", then the reason ("exceeded size limit").
+        let mut message = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            message = format!("{message}: {cause}");
+            source = cause.source();
+        }
+        message
+    })
 }
 
 impl Pattern {
@@ -246,8 +265,7 @@ impl Pattern {
 
     fn is_match(&self, text: &str) -> bool {
         let regex = self.regex.get_or_init(|| {
-            regex::Regex::new(&format!(r"\A(?:{})\z", self.source))
-                .unwrap_or_else(|e| panic!("#[validate(pattern = {:?})]: {e}", self.source))
+            whole_value_regex(self.source).unwrap_or_else(|e| panic!("#[validate(pattern = {:?})]: {e}", self.source))
         });
         regex.is_match(text)
     }
@@ -323,6 +341,10 @@ mod tests {
         assert!(pattern(&None::<String>, &SLUG, &RULE).is_ok());
         static EITHER: Pattern = Pattern::new("a|b");
         assert!(pattern(&"ab".to_string(), &EITHER, &RULE).is_err(), "the alternation is grouped before anchoring");
+        // Free-spacing mode: a trailing comment, and literals that only stay apart with their space between them.
+        static SPACED: Pattern = Pattern::new("(?x)[a& &b]+  # a, & or b");
+        assert!(pattern(&"a&b".to_string(), &SPACED, &RULE).is_ok());
+        assert!(pattern(&"a&c".to_string(), &SPACED, &RULE).is_err());
         let custom = Rule { argument: "name", code: Some("bad_slug"), message: Some("Use a-z, 0-9 and dashes") };
         let (code, msg, _) = message(pattern(&"A".to_string(), &SLUG, &custom));
         assert_eq!((code.as_str(), msg.as_str()), ("bad_slug", "Use a-z, 0-9 and dashes"));

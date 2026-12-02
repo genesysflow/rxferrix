@@ -379,6 +379,16 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             );
         }
         let validations = validate::parse(&pt.attrs, &mut errors);
+        if kind == FnKind::Workflow
+            && let Some(a) = pt.attrs.iter().find(|a| is_validate_attr(a))
+        {
+            // A workflow's arguments are decoded when it first runs, after the start has committed: the caller
+            // couldn't see the error.
+            errors.error(
+                a,
+                "#[validate] isn't available on a workflow's arguments (they are only read once the workflow runs): check them in the function that starts it",
+            );
+        }
         // The name a client sends, for validation errors: a `#[serde(rename)]` of the parameter wins.
         let json = serde_rename(&field_attrs).unwrap_or(json);
         params.push(Param::Arg(ident.clone()));

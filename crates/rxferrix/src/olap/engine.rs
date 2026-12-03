@@ -918,25 +918,16 @@ fn run_export(
                     .build();
                 let mut writer =
                     parquet::arrow::ArrowWriter::try_new(file, schema, Some(props)).map_err(anyhow::Error::from)?;
-                // The iterator panics when DuckDB fails to fetch a chunk (an interrupt, for one).
-                let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> crate::Result<u64> {
-                    let mut count = 0u64;
-                    for batch in batches {
-                        count += batch.num_rows() as u64;
-                        if count > max_rows {
-                            return Err(too_many());
-                        }
-                        writer.write(&batch).map_err(anyhow::Error::from)?;
+                let mut count = 0u64;
+                for batch in batches {
+                    // A chunk DuckDB failed to fetch (an interrupt, for one) is an error item.
+                    let batch = batch.map_err(query_failed)?;
+                    count += batch.num_rows() as u64;
+                    if count > max_rows {
+                        return Err(too_many());
                     }
-                    Ok(count)
-                }));
-                let count = match written {
-                    Ok(r) => r?,
-                    Err(panic) => {
-                        let msg = panic.downcast_ref::<String>().cloned().unwrap_or_default();
-                        return Err(anyhow::anyhow!("fetching the result failed: {msg}"));
-                    }
-                };
+                    writer.write(&batch).map_err(anyhow::Error::from)?;
+                }
                 writer.close().map_err(anyhow::Error::from)?;
                 Ok(OlapExport { rows: count, columns, as_of_ts: as_of })
             }

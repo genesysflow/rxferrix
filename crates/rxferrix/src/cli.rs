@@ -1005,8 +1005,8 @@ fn serve(
             // `cargo run` sets the variable from the app's `.cargo/config.toml`; a binary started directly doesn't
             // read that file, so the web app would keep the TypeScript API of an older build.
             None => tracing::info!(
-                "codegen: not writing the TypeScript API (no --codegen-out or {CODEGEN_OUT_ENV}; `cargo run` sets it \
-                 from .cargo/config.toml, a binary started directly does not)"
+                "codegen: not writing the TypeScript API (no --codegen-out or {CODEGEN_OUT_ENV}; an app made with a \
+                 web app sets it in .cargo/config.toml, which only `cargo run` reads)"
             ),
         }
     }

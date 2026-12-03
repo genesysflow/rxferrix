@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

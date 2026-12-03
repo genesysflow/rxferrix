@@ -376,17 +376,29 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
         if report.blobs_restored > 0 {
             println!("Restored {} file blob(s).", report.blobs_restored);
         }
-        warn_if_no_secret(&args.dir);
+        warn_about_secret(&args.dir, &report);
         Ok(())
     })
 }
 
-/// A restored database without the server secret it was written with: the server creates a new one at startup, so
-/// the backup's sessions and signed URLs stop working and the secrets saved in the dashboard settings (SMTP password,
-/// OAuth client secrets) can't be decrypted.
-fn warn_if_no_secret(dir: &std::path::Path) {
+/// After a restore that didn't bring the server secret (an archive made without `--include-secret`, or a replica):
+/// without one the server creates a new key at startup, so the restored sessions and signed URLs stop working and the
+/// secrets saved in the dashboard settings (SMTP password, OAuth client secrets) can't be decrypted. A key already in
+/// the directory stays, which is right only if the backup was made with it.
+fn warn_about_secret(dir: &std::path::Path, restored: &backup::RestoreReport) {
+    if restored.manifest.files.iter().any(|f| f.path == crate::auth::tokens::SECRET_FILE) {
+        return;
+    }
     let secret = dir.join(crate::auth::tokens::SECRET_FILE);
-    if !secret.exists() {
+    if secret.exists() {
+        eprintln!(
+            "note: kept the existing {}: the backup has no auth_secret.key (backups have it only with \
+             --include-secret, replicas never). If it isn't the key the backup was made with, copy the original over \
+             it (mode 0600) before starting the server, or the restored sessions and the secrets saved in the \
+             dashboard settings won't work.",
+            secret.display()
+        );
+    } else {
         eprintln!(
             "warning: {} has no auth_secret.key (backups have it only with --include-secret, replicas never). The \
              server will create a new one: the restored sessions and signed URLs stop working, and SMTP or OAuth \
@@ -450,7 +462,7 @@ async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreO
     if let Some(previous) = report.previous {
         println!("The previous database files are in {} (delete them once you're happy).", previous.display());
     }
-    warn_if_no_secret(&args.dir);
+    warn_about_secret(&args.dir, &report);
     Ok(())
 }
 

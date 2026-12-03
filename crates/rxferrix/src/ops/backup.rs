@@ -869,7 +869,7 @@ pub async fn prepare(archive: &Path, staging: &Path, skip_verify: bool) -> crate
 /// (`auth::tokens::Keys::load`): the archive's own mode is not applied to anything extracted.
 fn create_staged(dest: &Path, secret: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     if secret {
         use std::os::unix::fs::OpenOptionsExt;

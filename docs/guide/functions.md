@@ -170,6 +170,8 @@ name: String,
 
 The checks run for every call through rxferrix: clients, `ctx.run_mutation`, scheduled jobs and tests. A scheduled job's arguments are checked when the job runs, so a bad value fails the job rather than the call that scheduled it: check them there too if the caller should hear about it. Calling the function directly as a Rust function skips them, and a `#[workflow]` doesn't take them: check its arguments in the function that starts it. Checks that need the database, such as a name already being taken, stay in the body.
 
+Arguments that don't decode at all, such as a missing one, a number sent for a string, or an unknown enum value, fail the same way before any rule runs: `invalid_argument` with the argument's name as data (null when the arguments aren't an object), and a message from the decoder.
+
 ## Return useful errors
 
 A `UserError` reaches clients with its code, message, and optional data. Use it for expected failures:

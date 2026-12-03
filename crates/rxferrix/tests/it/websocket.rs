@@ -290,7 +290,7 @@ async fn mutation_user_error_and_bad_messages() {
     );
     let (resp, _) = a.mutate(10, &todos::add::path(), json!({ "text": 5 }), &mut Vec::new()).await;
     assert!(resp["errorMessage"].as_str().unwrap().starts_with("Invalid args for add: "), "{resp}");
-    assert_eq!(resp["errorData"], Value::Null);
+    assert_eq!(resp["errorData"], json!({ "code": "invalid_argument", "data": { "argument": "text" } }));
 
     // Authenticate bumps the identity version; a stale baseVersion is fatal. (Real tokens: tests/it/auth.rs.)
     a.subscribe(0, 1, &todos::list::path(), json!({})).await;
@@ -415,6 +415,8 @@ async fn http_fallback_endpoints() {
         http(addr, "POST", "/api/mutation", Some(json!({ "path": todos::add::path(), "args": {} }))).await;
     assert_eq!(status, 400);
     assert!(body["errorMessage"].as_str().unwrap().starts_with("Invalid args for add: "));
+    // The argument that's missing, as for one of the wrong type.
+    assert_eq!(body["errorData"], json!({ "code": "invalid_argument", "data": { "argument": "text" } }));
     // Unknown and internal functions: 404.
     let (status, _) = http(addr, "POST", "/api/query", Some(json!({ "path": "nope:x", "args": {} }))).await;
     assert_eq!(status, 404);

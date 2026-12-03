@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Changed
+
+- Arguments that don't decode (a missing one, a wrong type, an unknown enum value) now come with `errorData = { "code": "invalid_argument", "data": { "argument": "<name>" } }`, the code a failed `#[validate]` rule uses, instead of `errorData = null`, so a client can tell them apart and point at the field without parsing the message. The message and the 400 status are unchanged. A replayed mutation response (the same `requestId` after a reconnect) carries the same data. rxferrix now depends on `serde_path_to_error` directly (axum already used it).
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

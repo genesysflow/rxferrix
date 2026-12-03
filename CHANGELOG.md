@@ -4,10 +4,18 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Changed
+
+- `QueryDb` and `MutationDb` are in the prelude, for helpers shared by queries and mutations (`async fn require_member(db: &QueryDb, ..)`); the functions guide has a section on them. (#132)
+
+- Messages that told you to run `rxferrix migrate` (the schema check's error and warnings), `rxferrix backup` or `rxferrix restore` name the app's own command instead (`cargo run -- migrate` in development): the `rxferrix` command only creates and runs projects. `serve --dev` says when it doesn't write the TypeScript API because no output directory is set, as happens when the binary is started directly instead of with `cargo run`. (#132)
+
 ### Fixed
 
 - The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error. (#129)
+
 - `restore` wrote `auth_secret.key` from an archive made with `--include-secret` with the default file mode (usually 0644, readable by every user of the machine) instead of 0600. A restore, also one from a replica, that leaves the data directory without a key now warns that the server will create a new one, which signs everyone out and makes the secrets saved in the dashboard settings unreadable, and one that keeps a key already there notes that it must be the key the backup was made with. A key restored by an earlier version keeps its mode: `chmod 600 <dir>/auth_secret.key` (the server warns about it at startup). (#130)
+
 - An id of another table, sent where a function takes an `Id<T>`, was a server error: a 500 with the message `Server Error` outside `--dev`, logged as a failure of the function. It is now the user error `invalid_id` (a 400 with `{ "id", "table" }` as data), from `ctx.db.get`, `replace`, `patch` and `delete`, and from the `_raw` forms for an id of no table or a malformed one. (#131)
 
 ## 0.18.0 - 2026-12-03

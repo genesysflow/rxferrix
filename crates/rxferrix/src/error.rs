@@ -88,6 +88,8 @@ impl std::error::Error for UserError {}
 pub(crate) struct InvalidArgs {
     pub message: String,
     pub argument: Option<String>,
+    /// A response recorded before these errors had a code (`db::dedup`), replayed as it was sent: `errorData = null`.
+    pub uncoded: bool,
 }
 
 impl std::fmt::Display for InvalidArgs {
@@ -183,11 +185,9 @@ impl ClientError {
                 };
             }
             if let Some(a) = cause.downcast_ref::<InvalidArgs>() {
-                return ClientError {
-                    kind: ErrorKind::InvalidArgs,
-                    message: a.message.clone(),
-                    data: Some(serde_json::json!({ "code": "invalid_argument", "data": { "argument": a.argument } })),
-                };
+                let data = (!a.uncoded)
+                    .then(|| serde_json::json!({ "code": "invalid_argument", "data": { "argument": a.argument } }));
+                return ClientError { kind: ErrorKind::InvalidArgs, message: a.message.clone(), data };
             }
             if let Some(nf) = cause.downcast_ref::<FunctionNotFound>() {
                 return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data: None };

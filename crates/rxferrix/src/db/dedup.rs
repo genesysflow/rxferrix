@@ -104,8 +104,9 @@ impl StoredResponse {
             StoredResponse::Error { kind, message, code, data } => Err(match kind {
                 StoredErrorKind::User => UserError::new(code.unwrap_or_default(), message).with_data(data).into(),
                 StoredErrorKind::InvalidArgs => {
+                    // Recorded before 0.18.1 without a code: replayed as sent then.
                     let argument = data.get("argument").and_then(Value::as_str).map(str::to_string);
-                    InvalidArgs { message, argument }.into()
+                    InvalidArgs { message, argument, uncoded: code.is_none() }.into()
                 }
                 StoredErrorKind::NotFound => FunctionNotFound(message).into(),
                 StoredErrorKind::Server => anyhow::anyhow!(message),
@@ -743,8 +744,9 @@ mod tests {
     fn errors_round_trip_with_their_classification() {
         let cases: Vec<Error> = vec![
             UserError::new("empty", "text is empty").with_data(serde_json::json!({ "min": 1 })).into(),
-            InvalidArgs { message: "Invalid args for add: x".into(), argument: Some("text".into()) }.into(),
-            InvalidArgs { message: "Invalid args for add: y".into(), argument: None }.into(),
+            InvalidArgs { message: "Invalid args for add: x".into(), argument: Some("text".into()), uncoded: false }
+                .into(),
+            InvalidArgs { message: "Invalid args for add: y".into(), argument: None, uncoded: false }.into(),
             FunctionNotFound("Could not find public function for 'x'".into()).into(),
             anyhow::anyhow!("inner").context("outer"),
         ];
@@ -757,6 +759,18 @@ mod tests {
                 assert_eq!(ClientError::from_anyhow(&replayed, dev), ClientError::from_anyhow(&e, dev), "{e:#}");
             }
         }
+        // An args error recorded by a version that gave them no code is replayed as it was sent: no data.
+        let old = StoredResponse::Error {
+            kind: StoredErrorKind::InvalidArgs,
+            message: "Invalid args for add: x".into(),
+            code: None,
+            data: Value::Null,
+        };
+        let replayed = ClientError::from_anyhow(&old.into_result().unwrap_err(), false);
+        assert_eq!(
+            (replayed.kind, replayed.message.as_str(), replayed.data),
+            (ErrorKind::InvalidArgs, "Invalid args for add: x", None)
+        );
     }
 
     fn key(session_id: &str, request_id: u64) -> IdempotencyKey {

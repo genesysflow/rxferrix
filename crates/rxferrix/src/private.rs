@@ -420,14 +420,13 @@ pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> 
             Some(serde_path_to_error::Segment::Map { key }) => Some(key.clone()),
             _ => missing_field(&e.inner().to_string()),
         };
-        InvalidArgs { message: format!("Invalid args for {name}: {}", e.inner()), argument }.into()
+        InvalidArgs { message: format!("Invalid args for {name}: {}", e.inner()), argument, uncoded: false }.into()
     })
 }
 
 /// The field named by serde's "missing field `x`" error.
 fn missing_field(message: &str) -> Option<String> {
-    let rest = message.strip_prefix("missing field `")?;
-    Some(rest[..rest.find('`')?].to_string())
+    Some(message.strip_prefix("missing field `")?.strip_suffix('`')?.to_string())
 }
 
 pub fn encode_output<O: Serialize>(out: O) -> crate::Result<serde_json::Value> {

@@ -169,7 +169,8 @@ pub enum ErrorKind {
 pub struct ClientError {
     pub kind: ErrorKind,
     pub message: String,
-    /// `{ code, data }` for user errors, `None` (JSON null) otherwise.
+    /// `{ code, data }` for user errors and for args that don't decode (`invalid_argument`), `None` (JSON null)
+    /// otherwise.
     pub data: Option<Value>,
 }
 

@@ -3,8 +3,9 @@ import type { ErrorData } from "./protocol.js";
 /**
  * An error raised by a RxFerrix function or by the client itself.
  *
- * For a server `UserError`, `code` and `data` carry the error's `errorData` (`{ code, data }`). For any other server
- * error, `code` and `data` are undefined and `message` is the server's `errorMessage` (`"Server Error"` outside
+ * For a server `UserError`, `code` and `data` carry the error's `errorData` (`{ code, data }`); arguments that don't
+ * decode have the code `invalid_argument` and `{ argument }` as data. For any other server error, `code` and `data`
+ * are undefined and `message` is the server's `errorMessage` (`"Server Error"` outside
  * `--dev`).
  */
 export class RxFerrixError extends Error {

@@ -118,7 +118,7 @@ process rather than being refused.
 6. A **user error** (`UserError` in Rust) puts `errorData = { "code": string, "data": any }` and
    `errorMessage = message`. Arguments that don't decode (a missing one, a wrong type, an unknown enum value) give
    `errorData = { "code": "invalid_argument", "data": { "argument": <its name, or null> } }`, the code a failed
-   `#[validate]` rule uses. Any other error gives `errorData = null`. Its message is the real error text for invalid
+   `#[validate]` rule uses (a mutation recorded before this code existed replays with `errorData = null`). Any other error gives `errorData = null`. Its message is the real error text for invalid
    args and unknown functions, and for every error in `--dev`; otherwise it is `"Server Error"`. A mutation that exceeds the server's mutation timeout (default 5s) is rolled
    back and fails with such a server error.
 7. **Mutations are idempotent per `(sessionId, requestId)`.** The server records each mutation's response (the

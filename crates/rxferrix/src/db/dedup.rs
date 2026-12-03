@@ -104,7 +104,7 @@ impl StoredResponse {
             StoredResponse::Error { kind, message, code, data } => Err(match kind {
                 StoredErrorKind::User => UserError::new(code.unwrap_or_default(), message).with_data(data).into(),
                 StoredErrorKind::InvalidArgs => {
-                    // Recorded before 0.18.1 without a code: replayed as sent then.
+                    // Recorded before these errors had a code (#135): replayed as sent then.
                     let argument = data.get("argument").and_then(Value::as_str).map(str::to_string);
                     InvalidArgs { message, argument, uncoded: code.is_none() }.into()
                 }

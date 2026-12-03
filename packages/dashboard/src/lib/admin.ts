@@ -8,6 +8,7 @@ import type {
   BackupInfo,
   BackupListing,
   ClientIp,
+  CommitReruns,
   ExportFormat,
   Impersonation,
   ImportMode,
@@ -18,11 +19,13 @@ import type {
   LogFilter,
   OlapResult,
   OlapStatus,
+  PhaseSeries,
   ReplicationSnapshot,
   ReplicationStatus,
   ScheduledJob,
   Stats,
   Timeseries,
+  WriterHolder,
 } from "./api.js";
 import { readSse } from "./sse.js";
 
@@ -56,6 +59,18 @@ export async function adminFetch(auth: RxFerrixAuth, path: string, init: Request
 export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<LogEntry[]> {
   const res = await adminFetch(auth, `/api/admin/logs${filterQuery(filter)}`);
   return ((await res.json()) as { entries: LogEntry[] }).entries;
+}
+
+/** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */
+export async function fetchTrace(auth: RxFerrixAuth, traceId: number): Promise<LogEntry[]> {
+  const res = await adminFetch(auth, `/api/admin/logs/trace/${traceId}`);
+  return ((await res.json()) as { entries: LogEntry[] }).entries;
+}
+
+/** `GET /api/admin/reruns`: the subscription queries the commit at `ts` made run again. */
+export async function fetchReruns(auth: RxFerrixAuth, ts: number): Promise<CommitReruns> {
+  const res = await adminFetch(auth, `/api/admin/reruns?ts=${ts}`);
+  return (await res.json()) as CommitReruns;
 }
 
 /** `GET /api/admin/job-history`: finished jobs moved out of `_scheduled_jobs`, most recently finished first. */
@@ -149,6 +164,22 @@ export async function fetchTimeseries(auth: RxFerrixAuth, opts: TimeseriesOption
   if (opts.excludeBackground) p.set("excludeBackground", "true");
   const res = await adminFetch(auth, `/api/admin/stats/timeseries?${p}`);
   return (await res.json()) as Timeseries;
+}
+
+/** `GET /api/admin/stats/phases`: one function's time by phase (`path` required). */
+export async function fetchPhases(auth: RxFerrixAuth, opts: TimeseriesOptions & { path: string }): Promise<PhaseSeries> {
+  const p = new URLSearchParams({ path: opts.path, bucket: String(opts.bucket), since: String(Math.floor(opts.since)) });
+  if (opts.until !== undefined) p.set("until", String(Math.ceil(opts.until)));
+  if (opts.excludeBackground) p.set("excludeBackground", "true");
+  const res = await adminFetch(auth, `/api/admin/stats/phases?${p}`);
+  return (await res.json()) as PhaseSeries;
+}
+
+/** `GET /api/admin/stats/writer`: the functions whose mutations held the writer longest in `[since, until)`. */
+export async function fetchWriterHolders(auth: RxFerrixAuth, since: number, until: number, limit = 3): Promise<WriterHolder[]> {
+  const p = new URLSearchParams({ since: String(Math.floor(since)), until: String(Math.ceil(until)), limit: String(limit) });
+  const res = await adminFetch(auth, `/api/admin/stats/writer?${p}`);
+  return ((await res.json()) as { holders: WriterHolder[] }).holders;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

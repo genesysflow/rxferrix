@@ -4,18 +4,24 @@
   import { dashboardContext } from "../lib/context.js";
   import { FLASH_MS, flash } from "../lib/flash.js";
   import { formatClock, formatDuration, formatTime, prettyArgs } from "../lib/format.js";
+  import { hasTrace, nestedCalls } from "../lib/trace.js";
   import Empty from "./Empty.svelte";
+  import TraceView from "./TraceView.svelte";
+  import CommitReruns from "./CommitReruns.svelte";
 
   /**
    * Function executions matching `filter`, newest first: the recent history, then the live tail (entries that arrive
-   * slide in, tinted by outcome). Click a row for its args, error and log lines; "Load older" pages back. Used by the
-   * Logs page and, for one function, the function view.
+   * slide in, tinted by outcome). Click a row for its args, error and log lines, and its trace when it has one (nested
+   * calls, timed steps, a mutation's writer wait and commit); "Load older" pages back. With `grouped`, an expanded
+   * row lists its nested calls under it (the filter should then leave nested executions out: `topLevel`). Used by
+   * the Logs page and, for one function, the function view.
    */
   let {
     filter,
     paused = false,
     pageSize = 100,
     showPath = true,
+    grouped = false,
     status = $bindable<"connecting" | "live" | "error">("connecting"),
     statusError = $bindable<string | null>(null),
     lagged = $bindable(0),
@@ -26,6 +32,8 @@
     pageSize?: number;
     /** The Function column (off when every entry is the same function). */
     showPath?: boolean;
+    /** List an expanded execution's nested calls under it. */
+    grouped?: boolean;
     status?: "connecting" | "live" | "error";
     statusError?: string | null;
     lagged?: number;
@@ -115,6 +123,10 @@
     merge(older);
   }
 
+  /** The detail tab of each expanded entry that has a trace: by default the trace when it has steps (nested calls,
+   *  timed steps), else its args and log lines. */
+  let tabs = $state<Record<number, "trace" | "reruns" | "details">>({});
+
   function toggle(id: number) {
     const next = new Set(expanded);
     if (next.has(id)) next.delete(id);
@@ -149,6 +161,7 @@
     <tbody>
       {#each entries as e (e.id)}
         {@const at = arrived.get(e.id)}
+        {@const calls = nestedCalls(e)}
         <tr
           onclick={() => toggle(e.id)}
           class:selected={expanded.has(e.id)}
@@ -157,19 +170,57 @@
         >
           <td class="mono" title={formatTime(e.timestamp)}>{formatClock(e.timestamp)}</td>
           <td><span class="badge {e.kind}">{e.kind}</span></td>
-          {#if showPath}<td class="mono">{e.path}</td>{/if}
+          {#if showPath}<td class="mono"
+              >{#if e.parentId}<span class="faint" title="Called by another function">↳ </span>{/if}{e.path}{#if calls.length}<span
+                  class="nested">{calls.length} nested</span
+                >{/if}</td
+            >{/if}
           <td><span class="badge {e.outcome}">{e.outcome}</span></td>
           <td class="num">{formatDuration(e.durationUs)}</td>
           <td class="mono faint">{e.identity ?? "anonymous"}</td>
         </tr>
         {#if expanded.has(e.id)}
+          {@const traced = hasTrace(e)}
+          {@const committed = e.commitTs != null}
+          {@const tab = tabs[e.id] ?? (traced && e.steps?.length ? "trace" : "details")}
+          {#if grouped}
+            {#each calls as c, i (i)}
+              <tr class="child">
+                <td></td>
+                <td><span class="badge {c.kind}">{c.kind}</span></td>
+                {#if showPath}<td class="mono"><span class="faint">{i === calls.length - 1 ? "└─" : "├─"}</span> {c.name}</td>{/if}
+                <td>{#if c.outcome}<span class="badge {c.outcome}">{c.outcome}</span>{/if}</td>
+                <td class="num">{formatDuration(c.durationUs)}</td>
+                <td></td>
+              </tr>
+            {/each}
+          {/if}
           <tr class="detail">
             <td colspan={columns}>
               {#if e.error}<h3>Error</h3><pre class="err">{e.error}</pre>{/if}
-              <h3>Args{e.argsTruncated ? " (truncated)" : ""}</h3>
-              <pre>{prettyArgs(e.args)}</pre>
-              <h3>Log lines</h3>
-              {#if e.logLines.length === 0}<p class="faint">None.</p>{:else}<pre>{e.logLines.join("\n")}</pre>{/if}
+              {#if traced || committed}
+                <div class="segmented tabs" role="group" aria-label="Detail">
+                  {#if traced}<button class:active={tab === "trace"} aria-pressed={tab === "trace"} onclick={() => (tabs[e.id] = "trace")}
+                      >Trace</button
+                    >{/if}
+                  {#if committed}<button class:active={tab === "reruns"} aria-pressed={tab === "reruns"} onclick={() => (tabs[e.id] = "reruns")}
+                      >Reruns</button
+                    >{/if}
+                  <button class:active={tab === "details"} aria-pressed={tab === "details"} onclick={() => (tabs[e.id] = "details")}
+                    >Args and log lines</button
+                  >
+                </div>
+              {/if}
+              {#if tab === "trace" && traced}
+                <TraceView entry={e} />
+              {:else if tab === "reruns" && committed}
+                <CommitReruns entry={e} />
+              {:else}
+                <h3>Args{e.argsTruncated ? " (truncated)" : ""}</h3>
+                <pre>{prettyArgs(e.args)}</pre>
+                <h3>Log lines</h3>
+                {#if e.logLines.length === 0}<p class="faint">None.</p>{:else}<pre>{e.logLines.join("\n")}</pre>{/if}
+              {/if}
             </td>
           </tr>
         {/if}
@@ -202,6 +253,22 @@
   }
   pre.err {
     color: var(--err);
+  }
+  tr.child {
+    cursor: default;
+    background: color-mix(in srgb, var(--selected) 50%, var(--panel));
+  }
+  tr.child:hover {
+    background: color-mix(in srgb, var(--selected) 50%, var(--panel)) !important;
+  }
+  .nested {
+    margin-left: 8px;
+    font-family: var(--sans);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .tabs {
+    margin: 10px 0 12px;
   }
   .more {
     padding: 12px 20px;

@@ -3,6 +3,7 @@
   import { formatTime, pretty, prettyArgs } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
   import IdLink from "./IdLink.svelte";
+  import JobRuns from "./JobRuns.svelte";
 
   /** A scheduled job's args, outcome and timeline. `inHistory`: the job is in the job history, not a document. */
   let { job, inHistory = false }: { job: ScheduledJob; inHistory?: boolean } = $props();
@@ -47,6 +48,7 @@
     <a href={href("logs")} onclick={link}>Execution logs</a>
   </div>
 </div>
+<JobRuns {job} />
 
 <style>
   .detail-grid {

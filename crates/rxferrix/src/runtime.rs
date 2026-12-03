@@ -17,7 +17,7 @@ use crate::db::query::{MutationDb, QueryDb, Source};
 use crate::db::readset::ReadSet;
 use crate::db::{Database, Snapshot};
 use crate::error::{FunctionNotFound, MutationTimeout, QueryTimeout};
-use crate::exec_log::{LogRetention, Logs};
+use crate::exec_log::{ExecTrace, LogRetention, Logs, StepKind, TraceStep};
 use crate::guard::{Guard, GuardCtx, GuardedFunction, Origin};
 use crate::private::{FUNCTIONS, FunctionDef, FunctionKind, Handler, QueryHandler, TABLES, Visibility};
 use crate::sync::subscriptions::{SubscriptionManager, SubscriptionStats};
@@ -152,7 +152,7 @@ impl ActionCtx {
         let mailer = self.mailer().ok_or_else(|| {
             crate::Error::from(crate::UserError::new("email_not_configured", "Email is not configured on this server"))
         })?;
-        mailer.send(email).await
+        crate::log::step("send email", mailer.send(email)).await
     }
 }
 
@@ -997,8 +997,9 @@ impl App {
         let check = self.inner.determinism.as_ref().filter(|c| c.due(path));
         let rerun_args = check.map(|_| args.clone());
         let guarded = self.guarded_query(guard.clone(), &ctx);
-        let (result, mut log_lines) =
-            crate::log::capture(self.run_query_handler(handler, ctx, args, path, guarded)).await;
+        let (result, crate::log::Captured { lines: mut log_lines, trace }) =
+            crate::log::capture(exec.started, exec.system(), self.run_query_handler(handler, ctx, args, path, guarded))
+                .await;
         let elapsed = exec.started.elapsed();
         let read_set = std::mem::take(&mut *read_set.lock().unwrap_or_else(|e| e.into_inner()));
         if let (Some(check), Some(args)) = (check, rerun_args)
@@ -1016,7 +1017,7 @@ impl App {
                 log_lines.push(format!("[WARN] {warning}"));
             }
         }
-        exec.finish_timed(self, &result, &log_lines, elapsed);
+        exec.finish_timed(self, &result, &log_lines, trace, elapsed);
         QueryRun { result, read_set, ts, log_lines, auth_deps: auth_access.deps() }
     }
 
@@ -1081,6 +1082,7 @@ impl App {
         let idempotency_key = scoped_key.as_ref();
         // The log's copy of the arguments, made before taking the writer lock (every other mutation waits for it).
         let logged_args = Execution::logged_args(path, &args);
+        let queued = Instant::now();
         let txn = match self.db().begin_write_as(path).await {
             Ok(t) => t,
             Err(e) => return not_run(e),
@@ -1130,7 +1132,9 @@ impl App {
             (guard, GuardCtx { db: ctx.db.share(), auth: ctx.auth.clone(), env }, function)
         });
         let timeout = self.options().mutation_timeout;
-        let exec = Execution::start_with(path, FunctionKind::Mutation, identity, logged_args);
+        let mut exec = Execution::start_with(path, FunctionKind::Mutation, identity, logged_args);
+        exec.wait = Some(exec.started.saturating_duration_since(queued));
+        // Returns the result and, if it committed, when the commit began.
         let run = async {
             let handled = catch_panics(after_guard(guard, handler(ctx, args)));
             let mut result = match tokio::time::timeout(timeout, handled).await {
@@ -1142,15 +1146,17 @@ impl App {
             {
                 result = Err(e);
             }
-            match result {
+            let result = match result {
                 // A dry run (`crate::migrations`): the handler succeeded, but nothing is kept.
                 Ok(value) if hook.is_some_and(|h| !h.commit()) => {
                     txn.rollback();
                     Ok((value, self.db().write_log().latest()))
                 }
                 Ok(value) => {
-                    let ts = txn.commit_recording(idempotency_key, &value).await.context("commit failed")?;
-                    Ok((value, ts))
+                    let committing = Instant::now();
+                    let writes = txn.bumps_ts();
+                    let committed = txn.commit_recording(idempotency_key, &value).await;
+                    return (committed.context("commit failed").map(|ts| (value, ts)), Some((committing, writes)));
                 }
                 Err(e) => {
                     match idempotency_key {
@@ -1166,10 +1172,18 @@ impl App {
                     }
                     Err(e)
                 }
-            }
+            };
+            (result, None)
         };
-        let (result, log_lines) = crate::log::capture(run).await;
-        exec.finish(self, &result, &log_lines);
+        let ((result, committing), crate::log::Captured { lines: log_lines, trace }) =
+            crate::log::capture(exec.started, exec.system(), run).await;
+        exec.committing = committing.map(|(at, _)| at);
+        // The ts its writes committed at: the subscription reruns it caused are recorded under it.
+        exec.commit_ts = match (&result, committing) {
+            (Ok((_, ts)), Some((_, true))) => Some(*ts),
+            _ => None,
+        };
+        exec.finish(self, &result, &log_lines, trace);
         MutationRun { result, log_lines }
     }
 
@@ -1209,8 +1223,9 @@ impl App {
         };
         // Inside a scheduled job that gets canceled, the handler is dropped after the grace period.
         let run = crate::scheduler::cancellation::abortable(catch_panics(handled));
-        let (result, log_lines) = crate::log::capture(run).await;
-        exec.finish(self, &result, &log_lines);
+        let (result, crate::log::Captured { lines: log_lines, trace }) =
+            crate::log::capture(exec.started, exec.system(), run).await;
+        exec.finish(self, &result, &log_lines, trace);
         ActionRun { result, log_lines }
     }
 }
@@ -1258,6 +1273,13 @@ struct Execution {
     kind: FunctionKind,
     identity: Option<String>,
     args: (String, bool),
+    /// A mutation: how long it waited for the writer before `started`.
+    wait: Option<Duration>,
+    /// A mutation whose handler succeeded: when its commit began (it lasts until the end of its duration, failed or
+    /// not).
+    committing: Option<Instant>,
+    /// A mutation that committed writes: the ts they committed at.
+    commit_ts: Option<u64>,
 }
 
 impl Execution {
@@ -1274,7 +1296,15 @@ impl Execution {
             kind,
             identity: identity_summary(identity),
             args,
+            wait: None,
+            committing: None,
+            commit_ts: None,
         }
+    }
+
+    /// Whether this is a system function (`_system/...`): what it calls is not linked to it ([`crate::log::capture`]).
+    fn system(&self) -> bool {
+        crate::private::is_system_path(&self.path)
     }
 
     /// The arguments as logged. System functions' secret arguments (settings passwords, ...) are masked
@@ -1283,16 +1313,50 @@ impl Execution {
         crate::exec_log::truncate_args(&crate::settings::redact_args(path, args))
     }
 
-    fn finish<T>(self, app: &App, result: &crate::Result<T>, log_lines: &[String]) {
-        let elapsed = self.started.elapsed();
-        self.finish_timed(app, result, log_lines, elapsed);
+    fn finish<T>(self, app: &App, result: &crate::Result<T>, log_lines: &[String], mut trace: ExecTrace) {
+        let now = Instant::now();
+        trace.commit_us = self.committing.map(|c| crate::log::micros(now.saturating_duration_since(c)));
+        trace.commit_ts = self.commit_ts;
+        let elapsed = now.saturating_duration_since(self.started);
+        self.finish_timed(app, result, log_lines, trace, elapsed);
     }
 
     /// [`Execution::finish`] with the duration measured by the caller (a query's, without its determinism check).
-    fn finish_timed<T>(self, app: &App, result: &crate::Result<T>, log_lines: &[String], elapsed: Duration) {
+    /// Called once the execution's own capture has ended: a nested execution is recorded as a step of its caller
+    /// (whose capture is the active one again).
+    fn finish_timed<T>(
+        self,
+        app: &App,
+        result: &crate::Result<T>,
+        log_lines: &[String],
+        mut trace: ExecTrace,
+        elapsed: Duration,
+    ) {
         let (args, args_truncated) = self.args;
         let outcome = crate::exec_log::LogOutcome::of(result);
         crate::ops::metrics::record_execution(app, &self.path, self.kind, outcome, elapsed);
+        let wait = self.wait.unwrap_or_default();
+        trace.wait_us = self.wait.map(crate::log::micros);
+        if trace.parent_id.is_some() {
+            let kind = match self.kind {
+                FunctionKind::Query => StepKind::Query,
+                FunctionKind::Mutation => StepKind::Mutation,
+                FunctionKind::Action => StepKind::Action,
+            };
+            crate::log::record_call(
+                self.started - wait,
+                TraceStep {
+                    kind,
+                    name: self.path.clone(),
+                    start_us: 0,
+                    duration_us: crate::log::micros(wait + elapsed),
+                    span_id: trace.span_id,
+                    outcome: Some(outcome),
+                    wait_us: trace.wait_us,
+                    commit_us: trace.commit_us,
+                },
+            );
+        }
         app.logs().record(crate::exec_log::LogEntry {
             id: 0,
             timestamp: self.timestamp,
@@ -1305,6 +1369,7 @@ impl Execution {
             log_lines: log_lines.to_vec(),
             args,
             args_truncated,
+            trace,
         });
     }
 }

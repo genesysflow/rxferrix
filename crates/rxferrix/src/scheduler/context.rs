@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::Workpool;
 use super::store::{self, NewJob};
-use super::tables::{Backoff, JobKind, OnComplete, ScheduledJob};
+use super::tables::{Backoff, JobKind, OnComplete, OriginSpan, ScheduledJob};
 use crate::db::WriteTxn;
 use crate::db::query::MutationDb;
 use crate::id::Id;
@@ -199,17 +199,32 @@ impl Scheduler {
             None => None,
         };
         let origin = Some(self.origin.clone());
+        // The function scheduling it (read here: from an action, the insert runs in a system mutation of its own).
+        let origin_span = crate::log::current_span().map(|(trace_id, span_id)| OriginSpan { trace_id, span_id });
         match &self.target {
             Target::Mutation(txn) => {
                 let now = txn.now();
                 let run_at = when.resolve(now);
                 let pool = with.pool;
-                let job = NewJob { path, kind, args, run_at, max_attempts, origin, pool, on_complete, backoff, jitter };
+                let job = NewJob {
+                    path,
+                    kind,
+                    args,
+                    run_at,
+                    max_attempts,
+                    origin,
+                    pool,
+                    on_complete,
+                    backoff,
+                    jitter,
+                    origin_span,
+                };
                 store::insert(&MutationDb::new(txn.clone()), job, now).await
             }
             Target::Action { app, identity } => {
                 let run_at = when.resolve(app.db().clock().now_ms());
-                let args = (path, args, run_at, max_attempts, origin, with.pool, on_complete, backoff, jitter);
+                let args =
+                    (path, args, run_at, max_attempts, origin, with.pool, on_complete, backoff, jitter, origin_span);
                 Ok(app.typed_mutation::<super::schedule>(args.into(), identity).await?.0)
             }
         }

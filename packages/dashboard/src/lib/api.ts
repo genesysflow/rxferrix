@@ -251,6 +251,8 @@ export interface ScheduledJob {
   backoff: { initialMs: number; base: number } | null;
   /** How much of each retry delay is random (0 to 1); null for the scheduler's. */
   jitter: number | null;
+  /** The execution that scheduled it, in the execution log (absent on jobs from older versions). */
+  originSpan?: { traceId: number; spanId: number } | null;
 }
 
 /** `GET /api/admin/job-history` (lib/admin.ts): finished jobs moved from `_scheduled_jobs` to `aux.db`. */
@@ -743,6 +745,44 @@ export interface LogEntry {
   logLines: string[];
   args: string;
   argsTruncated: boolean;
+  /** Its span id: set on nested executions, and on a top-level one that made nested calls. */
+  spanId?: number;
+  /** A nested execution: the span id of the execution that called it. */
+  parentId?: number;
+  /** The span id of the trace's top-level execution, on every execution of a trace with nested calls. */
+  traceId?: number;
+  /** A mutation: µs it waited for the writer before it began (not part of `durationUs`). */
+  waitUs?: number;
+  /** A mutation whose handler succeeded: µs its commit (or failed attempt) took, the end of `durationUs`. */
+  commitUs?: number;
+  /** Its nested calls and timed steps (`log::step`), in the order they ended. */
+  steps?: TraceStep[];
+  /** Steps left out past the limit per execution. */
+  stepsDropped?: number;
+  /** A query or mutation: µs spent in the database (the commit excepted), part of `durationUs`. */
+  dbUs?: number;
+  /** A scheduled job's run (one per attempt): the job's id. */
+  jobId?: string;
+  /** A mutation that committed writes: its commit ts. */
+  commitTs?: number;
+}
+
+/** A nested call or a timed step of an execution (`TraceStep` in Rust). */
+export interface TraceStep {
+  kind: "query" | "mutation" | "action" | "step";
+  /** The function's path, or the step's name. */
+  name: string;
+  /** µs after the execution began (a nested mutation: before it waited for the writer). */
+  startUs: number;
+  /** µs it took (a nested mutation: its wait for the writer included). */
+  durationUs: number;
+  /** A nested call: its own execution's span id. */
+  spanId?: number;
+  outcome?: LogEntry["outcome"];
+  /** A nested mutation: µs it waited for the writer (the start of `durationUs`). */
+  waitUs?: number;
+  /** A nested mutation: µs its commit took (the end of `durationUs`). */
+  commitUs?: number;
 }
 
 export interface LogFilter {
@@ -757,6 +797,10 @@ export interface LogFilter {
   excludeSystem?: boolean;
   /** Leave out scheduled jobs (crons and workflow steps included) and the functions they call. */
   excludeBackground?: boolean;
+  /** Leave out nested executions (`ctx.run_*` calls), which their caller's trace shows. */
+  topLevel?: boolean;
+  /** Only the runs (attempts) of this scheduled job. */
+  jobId?: string;
   limit?: number;
   beforeId?: number;
 }
@@ -879,6 +923,98 @@ export interface Timeseries {
   until: number;
   /** Oldest first; only buckets with executions. */
   points: TimePoint[];
+}
+
+/** Where executions' time went, µs per execution on average (`Phases` in exec_log.rs). */
+export interface Phases {
+  /** A mutation waiting for the writer, before it began. */
+  waitUs: number;
+  commitUs: number;
+  /** Reading and writing documents. */
+  dbUs: number;
+  /** Nested `ctx.run_*` calls. */
+  callsUs: number;
+  /** Steps timed with `log::step`. */
+  stepsUs: number;
+  /** The rest: the function's own code, and decoding its args and encoding its result. */
+  ownUs: number;
+}
+
+export interface PhasePoint {
+  /** The bucket's start (ms since the epoch). */
+  t: number;
+  calls: number;
+  avg: Phases;
+  /** The average of the slowest 5%. */
+  slow: Phases;
+}
+
+/** `GET /api/admin/stats/phases`: one function's time by phase. */
+export interface PhaseSeries {
+  path: string;
+  bucket: number;
+  since: number;
+  until: number;
+  /** Executions with phases recorded (older versions recorded none). */
+  calls: number;
+  p50Us: number;
+  p95Us: number;
+  /** The average of the executions around the median (40th to 60th percentile). */
+  typical: Phases;
+  slow: Phases;
+  /** Oldest first; only buckets with executions. */
+  points: PhasePoint[];
+}
+
+/** `GET /api/admin/stats/writer`: one function's mutations, by the time they held the writer. */
+/** `CommitReruns` (crates/rxferrix/src/sync/subscriptions/reruns.rs): the subscription queries one commit made run
+ *  again, as far as the subscription manager could tell (a query already in flight is credited to the commit that put
+ *  it there). */
+export interface CommitReruns {
+  ts: number;
+  /** Reruns credited to it; at most 200 are listed. */
+  total: number;
+  /** Some were dropped since to make room for newer ones (the last 5000 are kept). */
+  partial: boolean;
+  reruns: Rerun[];
+  /** For each query listed, its reruns and changes in all the reruns kept, over the last `historyMs`. */
+  history: QueryHistory[];
+  historyMs: number;
+}
+
+export interface Rerun {
+  path: string;
+  /** Canonical arguments JSON, cut past 300 characters. */
+  args: string;
+  /** `table.index` whose written key invalidated it. */
+  index: string;
+  subscribers: number;
+  /** Its result differs from the one before: its subscribers were sent an update. */
+  changed: boolean;
+  failed: boolean;
+  /** Runs it took to be up to date (more than one when commits invalidated it again while it ran). */
+  runs: number;
+  /** µs from the commit to when it was queued, its last run started, and that run ended. */
+  queuedUs: number;
+  startedUs: number;
+  finishedUs: number;
+}
+
+export interface QueryHistory {
+  path: string;
+  args: string;
+  reruns: number;
+  changed: number;
+}
+
+export interface WriterHolder {
+  path: string;
+  calls: number;
+  totalUs: number;
+  p95Us: number;
+  maxUs: number;
+  /** Of `calls`, those run by scheduled jobs or the functions they called. */
+  backgroundCalls: number;
 }
 
 /** `BackupInfo` (crates/rxferrix/src/ops/backup.rs). */

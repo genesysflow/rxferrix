@@ -65,11 +65,12 @@ impl QueryDb {
         self.read_set.clone()
     }
 
+    /// Run `f` on the connection, its time counted as the execution's database time.
     pub(super) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
-        match &self.source {
+        crate::log::timed_db(|| match &self.source {
             Source::Snapshot(s) => s.with_conn(f),
             Source::Write(t) => t.with_state(|s| f(s.conn())),
-        }
+        })
     }
 
     pub(super) fn record(&self, index_id: crate::db::catalog::IndexId, range: KeyRange) {
@@ -165,7 +166,13 @@ impl QueryDb {
     }
 }
 
+/// Decode a stored document into `T`. Counted as database time ([`crate::log::timed_db`]): reading a document is
+/// fetching its JSON and decoding it, and for a list of documents the decoding is most of it.
 pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
+    crate::log::timed_db(|| decode_doc(json))
+}
+
+fn decode_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
     match serde_json::from_str(json) {
         Ok(doc) => Ok(doc),
         Err(e) => {
@@ -181,9 +188,10 @@ pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
     }
 }
 
-/// Row decoder of the untyped API: the stored JSON as is.
+/// Row decoder of the untyped API: the stored JSON as is. Database time, as [`parse_doc`].
 pub(super) fn parse_value(table: &TableInfo, json: &str) -> anyhow::Result<Value> {
-    serde_json::from_str(json).with_context(|| format!("corrupt document in table `{}`", table.name))
+    crate::log::timed_db(|| serde_json::from_str(json))
+        .with_context(|| format!("corrupt document in table `{}`", table.name))
 }
 
 /// Read-write access for mutations. Derefs to [`QueryDb`]; reads see the mutation's own writes.
@@ -246,13 +254,18 @@ impl MutationDb {
         &self.txn
     }
 
+    /// Write through the transaction, the time counted as the execution's database time.
+    fn write<R>(&self, f: impl FnOnce(&mut crate::db::WriteState) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        crate::log::timed_db(|| self.txn.with_state(f))
+    }
+
     /// Insert a document. The stored JSON must round-trip: it is checked to deserialize back as `Doc<T>` (a
     /// `Serialize` impl that doesn't match its `Deserialize`, e.g. `#[serde(skip_serializing)]` on a required
     /// field, is rejected here rather than breaking every later read).
     pub async fn insert<T: Table>(&self, value: T) -> crate::Result<Id<T>> {
         let table = self.table::<T>()?.clone();
         let fields = to_fields(&value)?;
-        let id = self.txn.with_state(|s| s.insert(&table, fields, |doc| check_doc::<T>(doc, "inserted")))?;
+        let id = self.write(|s| s.insert(&table, fields, |doc| check_doc::<T>(doc, "inserted")))?;
         Ok(Id::from_doc_id(id))
     }
 
@@ -261,7 +274,7 @@ impl MutationDb {
         let table = self.table::<T>()?.clone();
         self.check_id(&table, id)?;
         let fields = to_fields(&value)?;
-        self.txn.with_state(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
+        self.write(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
     }
 
     /// Shallow-merge `patch` into the document: a typed [`patch!`](crate::patch!) (`patch!(Todo { done: true })`),
@@ -274,13 +287,13 @@ impl MutationDb {
         self.check_id(&table, id)?;
         let patch = patch.into_patch()?;
         check_patch_keys(&table, &patch)?;
-        self.txn.with_state(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
+        self.write(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
     }
 
     pub async fn delete<T: Table>(&self, id: Id<T>) -> crate::Result<()> {
         let table = self.table::<T>()?.clone();
         self.check_id(&table, id)?;
-        self.txn.with_state(|s| s.delete(&table, id.doc_id()))
+        self.write(|s| s.delete(&table, id.doc_id()))
     }
 
     /// Untyped [`MutationDb::insert`]: insert the JSON object `fields` (no system fields) into the table named
@@ -290,8 +303,7 @@ impl MutationDb {
         let table = self.catalog().table(table)?.clone();
         let validate = raw_validator(&table)?;
         let Value::Object(fields) = fields else { bail!("a document must be a JSON object") };
-        let id =
-            self.txn.with_state(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
+        let id = self.write(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
         Ok(id.encode())
     }
 
@@ -300,7 +312,7 @@ impl MutationDb {
         let (table, id) = self.resolve_raw_id(id)?;
         let validate = raw_validator(&table)?;
         let Value::Object(fields) = fields else { bail!("a document must be a JSON object") };
-        self.txn.with_state(|s| s.replace(&table, id, fields, |doc| check_raw(&table, validate, doc, "replaced")))
+        self.write(|s| s.replace(&table, id, fields, |doc| check_raw(&table, validate, doc, "replaced")))
     }
 
     /// Untyped [`MutationDb::patch`]: shallow-merge the JSON object `patch` into the document `id` (any table). Keys
@@ -318,13 +330,13 @@ impl MutationDb {
         if check_keys {
             check_patch_keys(&table, &patch)?;
         }
-        self.txn.with_state(|s| s.patch(&table, id, patch, |doc| check_raw(&table, validate, doc, "patched")))
+        self.write(|s| s.patch(&table, id, patch, |doc| check_raw(&table, validate, doc, "patched")))
     }
 
     /// Untyped [`MutationDb::delete`]: delete the document `id` (any table). Errors if it doesn't exist.
     pub async fn delete_raw(&self, id: &str) -> crate::Result<()> {
         let (table, id) = self.resolve_raw_id(id)?;
-        self.txn.with_state(|s| s.delete(&table, id))
+        self.write(|s| s.delete(&table, id))
     }
 }
 

@@ -528,6 +528,29 @@ filtered by `RUST_LOG`.
 also uses the `log` crate or `#[macro_use] extern crate log`, so the prelude leaves them out and the explicit
 `use rxferrix::log;` (which shadows the `log` crate cleanly in that file) is the one import to add.
 
+**Traces.** The same task-local buffer records each execution's trace, stored with its execution log entry
+(`LogEntry::trace`) and shown in the dashboard's Logs: the nested `ctx.run_*` calls it made (path, start, duration,
+outcome; a nested mutation's writer wait and commit), the steps it timed, and for a mutation how long it waited for the
+writer (`wait_us`, before and outside its `duration_us`) and how long its commit took (`commit_us`, the end of its
+duration). Calls a system function (`_system/...`) makes are not linked to it: the dashboard's function runner runs a function as
+a top-level call. `log::step(name, future)` times `future` as a step: `log::step("POST api.stripe.com", charge(&order)).await`.
+It is for the slow parts a function waits on outside rxferrix (HTTP requests, other services); `ctx.send_email` is
+timed as `send email`. Outside a function the future just runs. At most `log::MAX_STEPS` (64) steps per execution
+(the rest are counted, `steps_dropped`), names cut to `log::MAX_STEP_NAME_BYTES` (200). A nested execution and its
+caller are linked by span ids: random integers below 2^53, made only for executions that are part of a trace with nested
+calls (a top-level execution gets one when it makes its first nested call), so a plain execution stores no ids and no
+steps. Recording is plain data in that buffer (no `tracing` span, no allocation for a plain execution); traces are
+admin-only data, never sent to clients. The buffer also sums the time an execution spent in the database (`db_us`:
+reading documents (fetching and decoding them) and writing them, timed around each `ctx.db` call and each document
+decoded with the CPU's cycle counter, so it costs a few nanoseconds each), which the trace then splits out of the
+function's own time.
+
+A scheduled job's attempts are each a top-level execution with the job's id (`job_id`), in a trace of their own: the
+retries and the `onComplete` mutation are linked to the attempt that led to them, and the job row keeps the execution
+that scheduled it (`ScheduledJob::origin_span`, its trace and span id). A mutation that committed writes records its
+commit ts (`commit_ts`), under which the subscription manager lists the queries that commit made run again
+([`Reruns`](#reruns), `GET /api/admin/reruns`).
+
 Capture uses a tracing layer, `rxferrix::log::layer()`, plus a task-local buffer. `rxferrix serve` installs stdout output (`--log-format json|pretty|compact`, §4.4)
 and the layer, each with its own filter. If no global subscriber is set when an `App` opens, rxferrix installs one
 with just the layer. An app that installs its own subscriber should add `rxferrix::log::layer()` to it, and do so
@@ -639,6 +662,10 @@ impl Logs {
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<LogEntry>;   // live tail, after each entry is written
     pub async fn stats(&self, since_ms: i64, exclude_background: bool) -> Result<Vec<FunctionStats>>;  // per path, sorted
     pub async fn timeseries(&self, spec: TimeseriesSpec) -> Result<Vec<TimePoint>>;  // per time bucket, oldest first
+    pub async fn trace(&self, trace_id: u64) -> Result<Vec<LogEntry>>;       // every execution of a trace, oldest first
+    pub async fn phases(&self, spec: TimeseriesSpec) -> Result<PhaseSeries>; // one function's time by phase (path required)
+    pub async fn writer_holders(&self, since: i64, until: i64, limit: usize) -> Result<Vec<WriterHolder>>;
+                                                                              // mutations by time holding the writer, most first
     pub fn dropped(&self) -> u64;                                             // entries dropped since startup
     pub async fn flush(&self) -> Result<()>;                                  // wait until queued entries are written
     pub async fn trim_now(&self) -> Result<()>;                               // apply retention now
@@ -658,6 +685,8 @@ pub struct LogFilter {
     pub exclude_system: bool,             // leave out `_system/…` functions (e.g. the dashboard's own queries)
     pub exclude_background: bool,         // leave out background work: identity "scheduler" (scheduled jobs, crons,
                                           // workflow steps, and the functions they call); what is left clients ran
+    pub top_level: bool,                  // leave out nested executions (parent_id set): their caller's trace shows them
+    pub job_id: Option<String>,           // the attempts of one scheduled job (ExecTrace::job_id)
 }
 impl LogFilter { pub fn matches(&self, entry: &LogEntry) -> bool; }   // same conditions, for the live tail
 
@@ -674,6 +703,30 @@ pub struct LogEntry {
     pub log_lines: Vec<String>,
     pub args: String,                 // JSON, cut to at most 2048 bytes (then possibly not valid JSON)
     pub args_truncated: bool,
+    #[serde(flatten)] pub trace: ExecTrace,
+}
+#[derive(Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase", default)]  // empty parts are left out of the JSON
+pub struct ExecTrace {
+    pub span_id: Option<u64>,         // set on nested executions, and on a top-level one that made nested calls
+    pub parent_id: Option<u64>,       // a nested execution: its caller's span id
+    pub trace_id: Option<u64>,        // the top-level execution's span id, on every execution of a trace with nested calls
+    pub wait_us: Option<u64>,         // a mutation: waiting for the writer, before (and not part of) duration_us
+    pub commit_us: Option<u64>,       // a mutation whose handler succeeded: its commit (or failed attempt), the end of duration_us
+    pub steps: Vec<TraceStep>,        // nested calls and log::step timings, in the order they ended (at most 64)
+    pub steps_dropped: u32,
+    pub db_us: Option<u64>,           // time in ctx.db calls (reads and writes); set when non-zero
+    pub job_id: Option<String>,       // an attempt of a scheduled job: the job's id
+    pub commit_ts: Option<u64>,       // a mutation that committed writes: its commit ts
+}
+#[derive(Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
+pub struct TraceStep {
+    pub kind: StepKind,               // JSON: "query" | "mutation" | "action" (nested calls) | "step" (log::step)
+    pub name: String,                 // the function's path, or the step's name
+    pub start_us: u64,                // after the execution began (a nested mutation: before its writer wait)
+    pub duration_us: u64,             // a nested mutation's includes its writer wait
+    pub span_id: Option<u64>,         // a nested call: its own entry's span id
+    pub outcome: Option<LogOutcome>,  // a nested call
+    pub wait_us: Option<u64>, pub commit_us: Option<u64>,  // a nested mutation
 }
 pub enum LogOutcome { Success, UserError /* UserError, invalid args, not found */, ServerError /* bugs, panics, timeouts */ }
 
@@ -693,6 +746,54 @@ pub struct TimeseriesSpec {                // executions of `path` (None: every 
 pub struct TimePoint {                     // only buckets with executions
     pub t: i64, pub calls: u64, pub errors: u64, pub user_errors: u64, pub server_errors: u64,
     pub p50_us: u64, pub p95_us: u64, pub max_us: u64,
+}
+
+// Logs::phases: only executions recorded with their phases (a mutation, an action, or anything with db time) count.
+pub struct Phases {                        // µs per execution; they add up to the time from the call to the end
+    pub wait_us: u64, pub commit_us: u64,  // a mutation's writer wait (before duration_us) and commit
+    pub db_us: u64, pub calls_us: u64, pub steps_us: u64,
+    pub own_us: u64,                       // the rest: the function's own code
+}
+pub struct PhasePoint { pub t: i64, pub calls: u64, pub avg: Phases, pub slow: Phases /* the slowest 5% */ }
+pub struct PhaseSeries {
+    pub calls: u64, pub p50_us: u64, pub p95_us: u64, // from the call to the end, writer wait included
+    pub typical: Phases,                   // the executions from the 40th to the 60th percentile
+    pub slow: Phases,                      // the slowest 5%
+    pub points: Vec<PhasePoint>,           // oldest first, only buckets with executions
+}
+pub struct WriterHolder {                  // one function's mutations in the window
+    pub path: String, pub calls: u64,
+    pub total_us: u64, pub p95_us: u64, pub max_us: u64, // how long they held the writer: their durations without
+                                           // their commits (the writer is free again while a batch commits)
+    pub background_calls: u64,             // of calls, those run by scheduled jobs or what they called
+}
+```
+
+#### Reruns
+
+`app.subscriptions().reruns()` (`rxferrix::sync::subscriptions::Reruns`) keeps, in memory, the last 5000 subscription
+query reruns and the commit that caused each: when a commit writes into a current query's read set, the query is
+credited to that commit (the first one, if several land in one generation), and recorded once a run brings it up to
+date (`runs` counts the runs that took: commits that invalidate it again while it runs are not credited). A query
+already in flight is credited to the commit that put it there, and commits read while the write log was trimmed are
+credited nothing, so this is what the subscription manager could attribute, not an exact count. At most 200 reruns of
+one commit are kept (the rest are counted in `total`). Recording is a mutex-guarded push per rerun on the manager's task.
+
+```rust
+impl Reruns { pub fn of_commit(&self, ts: u64, index_name: impl Fn(IndexId) -> Option<String>) -> CommitReruns; }
+pub struct CommitReruns {
+    pub ts: u64, pub total: u32,
+    pub partial: bool,                     // older reruns were dropped to make room: `reruns` may miss some, or all
+    pub reruns: Vec<Rerun>,                // in the order they finished, at most 200
+    pub history: Vec<QueryHistory>,        // each query listed: { path, args, reruns, changed } over all the kept
+    pub history_ms: u64,                   // reruns, which go back this far
+}
+pub struct Rerun {
+    pub path: String, pub args: String,    // canonical args JSON, cut past 300 characters
+    pub index: String,                     // "table.index" whose written key invalidated it
+    pub subscribers: u32, pub changed: bool /* its result differs: subscribers were sent it */, pub failed: bool,
+    pub runs: u32,
+    pub queued_us: u64, pub started_us: u64, pub finished_us: u64, // after the commit reached the write log
 }
 ```
 
@@ -1104,7 +1205,7 @@ impl ActionCtx {
 - **In a mutation** the job row is written in the mutation's transaction: it exists only if the mutation commits.
   `run_after` counts from `ctx.now()`. `cancel` is just as atomic.
 - **In an action** scheduling and canceling take effect immediately: they run the internal system mutations
-  `_system/scheduler:schedule { path, args, runAt, maxAttempts, origin, pool?, onComplete?, backoff?, jitter? }`,
+  `_system/scheduler:schedule { path, args, runAt, maxAttempts, origin, pool?, onComplete?, backoff?, jitter?, originSpan? }`,
   `_system/scheduler:cancel { id, reason? }` and `_system/scheduler:cancel_pool { pool, reason }`.
 - Args are serialized when scheduling (at most 1 MiB of JSON). `run_at` in the past means "as soon as possible".
 - `cancel`: a pending job, or an action in progress, becomes `canceled` with `completedAt` and the reason in `error`
@@ -2627,14 +2728,16 @@ scheduledAt]`, `by_completed_at = [completedAt]`, `by_kind_state_run_at = [kind,
 dispatcher's mutations) and `by_kind_pool_state_run_at = [kind, pool, state, runAt, scheduledAt]` (each pool's
 actions). Mutation jobs never show `inProgress`. Workpools (§1.7) add `pool: string | null`, `onComplete: { path,
 context } | null`, `backoff: { initialMs, base } | null` and `jitter: number | null`; `origin` can also be `"onComplete:<job id>"` or
-`"workflow:<id>"`.
+`"workflow:<id>"`. `originSpan: { traceId, spanId } | null` is the execution that scheduled it (its log entry: `GET
+/api/admin/logs/trace/{traceId}`, the entry with that `spanId`); null for crons, reruns from the dashboard and rows
+written before it existed.
 
 **`_crons`** (`Cron`): `{ name, schedule (the expression, or "every 5m"), timezone (IANA name, null for UTC), path,
 args, lastRun, nextRun, lastJob }`, indexes `by_name` and `by_next_run`. Names starting with `_` are system crons.
 
 | Path `_system/scheduler:…` | Kind | Args → result |
 |---|---|---|
-| `schedule` | internal mutation | `{ path, args, runAt, maxAttempts, origin?, pool?, onComplete?, backoff?, jitter? }` → job id. `ctx.scheduler` in actions. |
+| `schedule` | internal mutation | `{ path, args, runAt, maxAttempts, origin?, pool?, onComplete?, backoff?, jitter?, originSpan? }` → job id. `ctx.scheduler` in actions. |
 | `cancel_pool` | internal mutation | `{ pool, reason }` → how many were canceled. `ctx.scheduler.cancel_pool` in actions. |
 | `cancel` | internal mutation | `{ id, reason? }` → `"canceled" \| "alreadyFinished"`. `ctx.scheduler.cancel` in actions. |
 | `jobs` | query (admin) | `{ state?, paginationOpts }` → `PaginationResult<Doc<"_scheduled_jobs">>`. With `state`: that state through `by_state_run_at`, pending/in-progress soonest first, finished ones most recent first; without: newest first. Live. Finished jobs are listed until they move to the job history (§1.7; `GET /api/admin/job-history`, §4.2). |
@@ -2857,13 +2960,17 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
-| `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind`, `outcome`, `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call). 400 `invalid_request` for malformed ones. |
+| `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind`, `outcome`, `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
+| `GET /api/admin/logs/trace/{traceId}` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |
 | `GET /api/admin/logs/stream?<LogFilter>` | `text/event-stream`: `event: ready` once, then `event: log` (`data`: a `LogEntry` as JSON) for each new matching entry, `event: lagged` (`data`: how many entries were skipped because the client fell behind), keep-alive comments every 15s, `event: expired` right before the stream ends when the access token expires (reconnect with a fresh token), and `event: revoked` (`data`: `session has ended`) when it ends because the admin's session ended (sign-out, revocation). |
 | `POST /api/admin/impersonate` | Body `{ user, ttlSeconds?, redirectTo? }` → `{ accessToken, refreshToken, expiresIn, userId, sessionId, expiresAt, url }`. Mints a session of `user` (default 15 minutes, 1–3600 s, 400 `invalid_request` otherwise) marked `impersonatedBy` the admin, with a fixed expiry (refreshing never extends it; access tokens never outlive it), audited as `impersonate` in the same transaction. With `redirectTo` (checked against the redirect allowlist, 400 `invalid_redirect`), `url` is that app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, which `handleRedirectCallback()` consumes: open it in a private window. 404 `not_found` for an unknown user (400 `invalid_id` for a malformed one), 403 `impersonation_disabled` with `AuthConfig::impersonation(false)`. |
 | `GET /api/admin/stats?since=<ms>&excludeBackground=<bool>` | `{ since, functions: FunctionStats[], olap: OlapStatus \| null, overview: { now, startedAt, version, dev, ts, commitTime, tables, documents, registeredFunctions, sockets, subscriptions, sharedQueries, droppedLogEntries, files: [{ name, bytes }], commitsPerSecond, queueDepth, runningJobs, subscriptionRounds, queryReruns, cachedQueries, cacheBytes, cacheHits, cacheMisses, metricsEnabled } }`. With `excludeBackground`, `functions` leaves out background work, as for the logs. `subscriptions` counts (socket, queryId) pairs, `sharedQueries` the distinct queries the server actually reruns; `cachedQueries` / `cacheBytes` describe the cache of unwatched query results; `cacheHits` / `cacheMisses` count new subscriptions, HTTP queries and `ctx.run_query` calls answered from a current result (live or unwatched), or not. `olap` is as for `GET /api/admin/olap` (null without `--olap`). `since` defaults to 24 hours ago; `files` are `data.db`, `aux.db` and their WAL files. `commitsPerSecond` is over the last 10 seconds; `queueDepth` / `runningJobs` count pending scheduled jobs and actions in progress; `subscriptionRounds` / `queryReruns` are totals since startup (rate them between polls); all are available without `--metrics` (`metricsEnabled` says whether `/metrics` is served). |
 | `GET /api/admin/stats/timeseries?path=&bucket=&since=&until=&excludeBackground=` | `{ path, bucket, since, until, points: TimePoint[] }`: the executions of `path` (every app function, system ones excluded, without it; background work excluded with `excludeBackground`, as for the logs) that started in `[since, until)`, in buckets of `bucket` (ms, or `30s` / `1m` / `15m` / `1h` / `1d`; default `1m`), oldest first, only buckets with executions. `TimePoint` = `{ t (bucket start), calls, errors, userErrors, serverErrors, p50Us, p95Us, maxUs }` (nearest-rank percentiles). `since` is rounded down to a multiple of `bucket` (the returned `since`); defaults: `until` now, `since` an hour before. At most 1500 buckets, else 400 `invalid_request` (also for a malformed bucket or `until <= since`). From the execution log (`Logs::timeseries`), so only as far back as its retention. For the Functions page's charts. |
+| `GET /api/admin/stats/phases?path=&bucket=&since=&until=&excludeBackground=` | `PhaseSeries` with `{ path, bucket, since, until }` (§1.4, `Logs::phases`): where one function's time went, per bucket (the average execution and the average of its slowest 5%) and over the window (the executions around the median, and the slowest 5%). Parameters as for `timeseries`; `path` is required (400 `invalid_request` without it). For the Functions page's "where the time goes". |
+| `GET /api/admin/stats/writer?since=&until=&limit=` | `{ holders: WriterHolder[] }` (`Logs::writer_holders`): the functions whose mutations held the writer longest in `[since, until)` (default: the last hour), longest first, at most `limit` (default 5, at most 50). Explains a writer-wait spike. |
+| `GET /api/admin/reruns?ts=` | `CommitReruns` (§1.4, Reruns): the subscription queries the mutation that committed at `ts` (its log entry's `commitTs`) made run again, from the subscription manager's memory of the last 5000 reruns. 400 `invalid_request` without a numeric `ts`. |
 | `GET /api/admin/client-ip` | `{ ip, header, peer, proxyHeaders: { name, value }[] }`: the caller's IP as RxFerrix resolves it with the trusted proxy headers in effect (`trustedProxy`), to check them from the dashboard. `header`: the trusted header it came from (null: the peer address); `proxyHeaders`: the well-known client IP headers (`cf-connecting-ip`, `true-client-ip`, `fly-client-ip`, `fastly-client-ip`, `x-real-ip`, `x-client-ip`, `x-cluster-client-ip`, `x-envoy-external-address`, `x-forwarded-for`, `forwarded`) and trusted ones present on the request, as received (lines joined with `, `). |
 
 **Why bearer auth for SSE too**: `EventSource` can't send headers, but a token in the URL would end up in proxy and

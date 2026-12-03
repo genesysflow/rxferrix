@@ -629,36 +629,41 @@ async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<b
     let hook = JobTxn { id: job.id, clock: app.db().clock() };
     let identity = Identity::anonymous();
     let started = app.db().clock().now_ms();
+    let span = crate::log::new_job_span();
     let call = app.call_mutation_hooked(&job.path, job.args.clone(), &identity, Origin::Server, None, Some(&hook));
-    let run = IN_JOB.scope((), call).await;
+    let run = crate::log::job_run(job.id.to_string(), span, false, IN_JOB.scope((), call)).await;
     match run.result {
         Ok(_) => Ok(true),
         Err(e) if e.is::<NotPending>() => Ok(false),
         Err(e) => {
-            let error = store::truncate(format!("{e:#}"));
-            let failed = error.clone();
-            let recorded = store::write(app, |db| async move {
-                let Some(current) = db.get(job.id).await? else { return Ok(false) };
-                if current.state != JobState::Pending {
-                    return Ok(false);
+            crate::log::job_run(job.id.to_string(), span, true, async {
+                let error = store::truncate(format!("{e:#}"));
+                let failed = error.clone();
+                let recorded = store::write(app, |db| async move {
+                    let Some(current) = db.get(job.id).await? else { return Ok(false) };
+                    if current.state != JobState::Pending {
+                        return Ok(false);
+                    }
+                    let mut value = current.value;
+                    let now = app.db().clock().now_ms();
+                    value.state = JobState::Failed;
+                    value.attempts += 1;
+                    value.started_at = Some(started);
+                    value.completed_at = Some(now);
+                    value.error = Some(error.clone());
+                    store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
+                    db.replace(job.id, value).await?;
+                    Ok(true)
+                })
+                .await?;
+                // In a transaction of its own: if ending the workflow fails too, the job stays failed (logged).
+                if recorded && let Err(e) = crate::workflow::engine_job_failed(app, &job.path, &job.args, &failed).await
+                {
+                    tracing::error!(job = %job.id, "could not end the workflow of a failed engine job: {e:#}");
                 }
-                let mut value = current.value;
-                let now = app.db().clock().now_ms();
-                value.state = JobState::Failed;
-                value.attempts += 1;
-                value.started_at = Some(started);
-                value.completed_at = Some(now);
-                value.error = Some(error.clone());
-                store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
-                db.replace(job.id, value).await?;
-                Ok(true)
+                Ok(recorded)
             })
-            .await?;
-            // In a transaction of its own: if ending the workflow fails too, the job stays failed (logged).
-            if recorded && let Err(e) = crate::workflow::engine_job_failed(app, &job.path, &job.args, &failed).await {
-                tracing::error!(job = %job.id, "could not end the workflow of a failed engine job: {e:#}");
-            }
-            Ok(recorded)
+            .await
         }
     }
 }
@@ -713,10 +718,12 @@ async fn claim_actions(app: &App, ids: Vec<Id<ScheduledJob>>) -> crate::Result<V
 fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit, registration: Registration) {
     let app = app.clone();
     let signal = registration.signal.clone();
+    let (id, span) = (job.id.to_string(), crate::log::new_job_span());
     tokio::spawn(IN_JOB.scope(
         (),
         cancel::scope(signal, async move {
-            run_action_job(&app, job, &registration).await;
+            // The outcome's bookkeeping too: an `onComplete` it schedules is linked to this run.
+            crate::log::job_run(id, span, false, run_action_job(&app, job, &registration)).await;
             drop(registration);
             drop(permit);
             // A slot is free: its pool's next due action can start.

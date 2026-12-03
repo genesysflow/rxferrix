@@ -8,6 +8,7 @@
 //! cargo test --release -p rxferrix --test it bench_log_stats -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_filtered_first -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_scheduler -- --ignored --nocapture
+//! cargo test --release -p rxferrix --test it bench_db_calls -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_writes -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_backup -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_freshness -- --ignored --nocapture
@@ -29,6 +30,8 @@
 //! first match is the 1st (or 8th) document of the range.
 //! `bench_scheduler`: `BENCH_JOBS` (5000) mutations, then as many actions, scheduled to run at once by one mutation
 //! each: how long the scheduler takes to run them all.
+//! `bench_db_calls`: queries of 1 and 200 point reads and mutations of 1 and 50 patches, back to back for
+//! `BENCH_SECS` (2) each: the cost of each database call.
 //! `bench_olap_writes`: inserts with and without `--olap` (the copy following in the background).
 //! `bench_backup`: a backup of `BENCH_DOCS` (200k) documents while the change journal holds a few commits (as with
 //! `--olap` or replication running): how long it takes and how big the archive is.
@@ -214,6 +217,31 @@ pub mod fns {
     pub async fn insert_plains(ctx: &MutationCtx, from: i64, n: i64) -> Result<()> {
         for i in from..from + n {
             ctx.db.insert(Plain { group: format!("g{}", i % 100), amount: i as f64, quantity: i }).await?;
+        }
+        Ok(())
+    }
+
+    /// The ids of the first `n` plain rows.
+    #[internal_query]
+    pub async fn plain_ids(ctx: &QueryCtx, n: u32) -> Result<Vec<Id<Plain>>> {
+        Ok(ctx.db.query::<Plain>().take(n as usize).await?.into_iter().map(|d| d.id).collect())
+    }
+
+    /// `n` point reads, round robin over `ids`.
+    #[internal_query]
+    pub async fn get_plains(ctx: &QueryCtx, ids: Vec<Id<Plain>>, n: u32) -> Result<i64> {
+        let mut sum = 0;
+        for i in 0..n as usize {
+            sum += ctx.db.get(ids[i % ids.len()]).await?.map_or(0, |d| d.value.quantity);
+        }
+        Ok(sum)
+    }
+
+    /// `n` patches, round robin over `ids`.
+    #[internal_mutation]
+    pub async fn patch_plains(ctx: &MutationCtx, ids: Vec<Id<Plain>>, n: u32, amount: f64) -> Result<()> {
+        for i in 0..n as usize {
+            ctx.db.patch(ids[i % ids.len()], json!({ "amount": amount })).await?;
         }
         Ok(())
     }
@@ -449,6 +477,7 @@ async fn bench_log_stats() {
             log_lines: vec!["[INFO] hello".into()],
             args: format!("{{\"text\":\"{}\"}}", "x".repeat(300)),
             args_truncated: false,
+            trace: Default::default(),
         });
         // The log's queue is bounded (it drops entries when full): let the writer keep up.
         if i % 1000 == 999 {
@@ -464,6 +493,39 @@ async fn bench_log_stats() {
         assert_eq!(stats.len(), 40);
     }
     println!("log stats over {rows} rows of 40 functions: {:>9.1?} per call", started.elapsed() / runs);
+}
+
+/// Many database calls per function, back to back on one task: what each call costs, the function's own overhead
+/// divided over many calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
+async fn bench_db_calls() {
+    let t = TestApp::with_options(AppOptions::default()).await.unwrap();
+    t.mutation::<fns::insert_plains>((0, 1000)).await.unwrap();
+    let ids = t.query_run::<fns::plain_ids>((1000u32,)).await.unwrap().result.unwrap();
+    let ids: Vec<rxferrix::Id<fns::Plain>> = serde_json::from_value(ids).unwrap();
+    let secs = std::env::var("BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    for n in [1u32, 200] {
+        let (started, mut runs) = (Instant::now(), 0u32);
+        while started.elapsed().as_secs_f64() < secs {
+            t.query_run::<fns::get_plains>((ids.clone(), n)).await.unwrap().result.unwrap();
+            runs += 1;
+        }
+        let per = started.elapsed() / runs;
+        println!("db calls: get x{n:<3} {per:>9.2?} per query, {:>7.0}ns per get", per.as_nanos() as f64 / n as f64);
+    }
+    for n in [1u32, 50] {
+        let (started, mut runs) = (Instant::now(), 0u32);
+        while started.elapsed().as_secs_f64() < secs {
+            t.mutation::<fns::patch_plains>((ids.clone(), n, runs as f64)).await.unwrap();
+            runs += 1;
+        }
+        let per = started.elapsed() / runs;
+        println!(
+            "db calls: patch x{n:<3} {per:>9.2?} per mutation, {:>7.0}ns per patch",
+            per.as_nanos() as f64 / n as f64
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

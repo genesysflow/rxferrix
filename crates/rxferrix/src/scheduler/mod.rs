@@ -38,7 +38,7 @@ pub use history::HistoryFilter;
 pub use recurring::{Schedule, Scheduled};
 pub use runner::SchedulerState;
 pub use store::{CancelOutcome, WorkResult};
-pub use tables::{Backoff, Cron, JobKind, JobState, OnComplete, ScheduledJob};
+pub use tables::{Backoff, Cron, JobKind, JobState, OnComplete, OriginSpan, ScheduledJob};
 
 use crate::SchedulableFunction;
 use crate::prelude::*;
@@ -244,10 +244,12 @@ pub async fn schedule(
     on_complete: Option<OnComplete>,
     backoff: Option<Backoff>,
     jitter: Option<f64>,
+    origin_span: Option<OriginSpan>,
 ) -> Result<Id<ScheduledJob>> {
     let kind = store::kind_of(&path)?;
     let max_attempts = if kind == JobKind::Action { max_attempts.max(1) } else { 1 };
-    let job = NewJob { path, kind, args, run_at, max_attempts, origin, pool, on_complete, backoff, jitter };
+    let job =
+        NewJob { path, kind, args, run_at, max_attempts, origin, pool, on_complete, backoff, jitter, origin_span };
     store::insert(&ctx.db, job, ctx.now()).await
 }
 
@@ -338,6 +340,7 @@ pub(crate) fn rerun(job: ScheduledJob, now: f64) -> Result<NewJob> {
         on_complete: job.on_complete,
         backoff: job.backoff,
         jitter: job.jitter,
+        origin_span: None,
     })
 }
 

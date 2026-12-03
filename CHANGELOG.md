@@ -4,6 +4,22 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Added
+
+- **Traces of a call in the dashboard's Logs.** An expanded call shows where its time went: a bar splitting it between the steps it timed, the functions it called (`ctx.run_*`), waiting for the writer, the commit, and the rest of the function, then a timeline of each, with a selected nested call's own args, error and log lines. Calls made by another function are listed under it (the new **group nested calls** switch shows them as rows of their own). `log::step("POST api.stripe.com", fut).await` times a part of a function, such as a request to another service; `ctx.send_email` is timed as `send email`. Each execution log entry now carries its trace (`LogEntry::trace`: span ids linking a nested call to its caller, its steps, and a mutation's writer wait and commit); `LogFilter::top_level` leaves nested calls out, `Logs::trace` and `GET /api/admin/logs/trace/{traceId}` read one trace. Recording is plain data in the per-call log buffer: a plain call makes no ids and stores no steps. The time a call spends in the database (`ctx.db` reads and writes, decoding the documents it reads included, `ExecTrace::db_us`) is split out of the function's own time; it is timed with the CPU's cycle counter, which the benchmarks don't tell apart from not timing it.
+
+- **Where a function's time goes, on the Functions page.** For the selected function and range: the average call per time bucket split into writer wait, commit, database, nested calls, timed steps and the function itself (or the slowest 5% of calls), a typical call next to a slow one with what makes the slow ones slow, and, when the writer wait spikes, when it did and which functions' mutations held the writer longest then. `Logs::phases` / `GET /api/admin/stats/phases` and `Logs::writer_holders` / `GET /api/admin/stats/writer` serve it.
+
+- **Scheduled jobs linked to what scheduled them.** A job in the dashboard's Scheduler shows the execution that scheduled it (its trace on a click), the job and its `onComplete` mutation, then each attempt with where its time went. Each attempt is a top-level call with the job's id (`ExecTrace::job_id`, `LogFilter::job_id`, `jobId` on `/api/admin/logs`); a job row keeps the execution that scheduled it as `originSpan: { traceId, spanId } | null` (`ScheduledJob::origin_span`), also for a job scheduled from an action and for an `onComplete` mutation (the attempt it followed).
+
+- **What a mutation made rerun.** A mutation that wrote something has a **Reruns** tab in the Logs: the subscription queries its commit made run again, on a timeline from the commit, with their subscribers, whether their result changed, and the index whose written key invalidated them; a query that reruns often for nothing is pointed out. The subscription manager keeps the last 5000 reruns in memory, each credited to the first commit that invalidated its query (`SubscriptionManager::reruns`, `GET /api/admin/reruns?ts=`); the commit's ts is on the mutation's log entry (`ExecTrace::commit_ts`).
+
+### Changed: check these when upgrading
+
+- `LogEntry` has a new public field, `trace: ExecTrace` (`Default` for an entry built by hand: `trace: Default::default()`), and `LogFilter` two new ones, `top_level` and `job_id`. `aux.db` gets nine nullable columns and two partial indexes the first time the new version opens it; an older binary still reads and writes the table.
+- `ScheduledJob` has a new public field, `origin_span: Option<OriginSpan>`, and the generated `_scheduled_jobs` type a new `originSpan` (null in rows written before).
+- A mutation's `duration_us` is unchanged: it doesn't include the time it waited for the writer, now recorded apart as `wait_us`.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

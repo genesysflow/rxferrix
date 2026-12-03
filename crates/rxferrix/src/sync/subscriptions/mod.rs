@@ -129,12 +129,14 @@ use crate::writelog::WriteLog;
 mod cache;
 mod mailbox;
 mod manager;
+mod reruns;
 #[cfg(test)]
 mod tests;
 
 pub use cache::{CacheHit, QueryCache};
 pub use mailbox::{Mailbox, Update};
 use manager::Manager;
+pub use reruns::{CommitReruns, QueryHistory, Rerun, Reruns};
 
 /// Identifies one connection (socket) to the manager.
 pub type ConnId = u64;
@@ -255,6 +257,7 @@ pub struct SubscriptionManager {
     tx: mpsc::Sender<Command>,
     next_conn: Arc<AtomicU64>,
     cache: Arc<QueryCache>,
+    reruns: Arc<Reruns>,
 }
 
 /// The manager is gone (the app is shutting down).
@@ -272,14 +275,20 @@ impl SubscriptionManager {
     pub(crate) fn spawn(app: &App, metrics: Arc<Metrics>) -> SubscriptionManager {
         let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
         let cache = Arc::new(QueryCache::new(app.options().query_cache.max_bytes > 0));
-        let manager = Manager::new(app, metrics, rx, cache.clone());
+        let reruns = Arc::new(Reruns::default());
+        let manager = Manager::new(app, metrics, rx, cache.clone(), reruns.clone());
         tokio::spawn(manager.run());
-        SubscriptionManager { tx, next_conn: Arc::new(AtomicU64::new(0)), cache }
+        SubscriptionManager { tx, next_conn: Arc::new(AtomicU64::new(0)), cache, reruns }
     }
 
     /// The published results of current queries (see the module docs, Query cache).
     pub fn cache(&self) -> &QueryCache {
         &self.cache
+    }
+
+    /// The queries recent commits made run again ([`Reruns`]).
+    pub fn reruns(&self) -> &Reruns {
+        &self.reruns
     }
 
     /// A successful run of `path(args)` for `identity` outside the manager (a cache miss): offered for adoption as an

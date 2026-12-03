@@ -1094,6 +1094,11 @@ impl WriteTxn {
         f(state)
     }
 
+    /// Whether committing now would make a new ts (it wrote something): its writes go to the write log under it.
+    pub(crate) fn bumps_ts(&self) -> bool {
+        self.with_state(|s| Ok(!s.writes.is_empty() || s.force_ts_bump)).unwrap_or(false)
+    }
+
     /// The commit time of this transaction (wall clock at begin, never earlier than the previous commit).
     pub fn now(&self) -> f64 {
         self.with_state(|s| Ok(s.now)).unwrap_or(0.0)

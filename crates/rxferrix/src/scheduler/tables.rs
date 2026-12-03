@@ -60,6 +60,16 @@ pub struct OnComplete {
     pub context: Value,
 }
 
+/// The execution that scheduled a job ([`ScheduledJob::origin_span`]), as the execution log knows it: its trace and
+/// span ids ([`crate::exec_log::ExecTrace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+pub struct OriginSpan {
+    pub trace_id: u64,
+    pub span_id: u64,
+}
+
 /// How long to wait before retrying a failed action: `initial_ms`, then `initial_ms * base`, `* base²`, ... (at most
 /// an hour).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -118,6 +128,10 @@ pub struct ScheduledJob {
     // How much of each retry delay is random, 0 to 1 (`ScheduleWith::jitter`); null for the scheduler's
     // (`SchedulerOptions::retry_jitter`).
     pub jitter: Option<f64>,
+    // The execution that scheduled it, in the execution log: the function that called `ctx.scheduler`, or the run
+    // of the job whose `onComplete` this is. Null for crons, the dashboard and system functions.
+    #[ts(type = "{ traceId: number, spanId: number } | null")]
+    pub origin_span: Option<OriginSpan>,
 }
 
 /// A cron declared with `RxFerrix::cron` / `RxFerrix::cron_tz` / `RxFerrix::interval` (`_crons`), reconciled at startup:

@@ -42,6 +42,20 @@ struct SharedQuery {
     idle: Option<Idle>,
     /// The newest run read the time: its result is neither kept idle nor published.
     reads_clock: bool,
+    /// The commit that invalidated it while it was current, until a run brings it up to date ([`reruns`]).
+    cause: Option<Cause>,
+}
+
+/// What made a query run again, for [`Reruns`].
+struct Cause {
+    commit_ts: u64,
+    index_id: IndexId,
+    /// When the commit's entry was appended to the write log, and when the query was queued.
+    committed: Instant,
+    queued: Instant,
+    /// Runs since, and whether any of them changed its result.
+    runs: u32,
+    changed: bool,
 }
 
 struct Idle {
@@ -133,8 +147,8 @@ impl Conn {
 
 /// What runner tasks (and snapshot requests) report to the manager.
 enum Event {
-    /// Job `seq` ran query `id`, in `elapsed`.
-    Ran { id: SharedId, seq: u64, run: Prepared, elapsed: Duration },
+    /// Job `seq` ran query `id`: it started at `started`, and took `elapsed`.
+    Ran { id: SharedId, seq: u64, run: Prepared, started: Instant, elapsed: Duration },
     /// A runner stopped in the middle of job `seq` (it panicked; user code can't make it, its panics are caught).
     Lost { id: SharedId, seq: u64 },
     /// A runner of generation `generation` and lane `lane` stopped and released its snapshot.
@@ -237,6 +251,8 @@ pub(super) struct Manager {
     idle_bytes: usize,
     idle_ttl: Duration,
     idle_budget: usize,
+
+    reruns: Arc<Reruns>,
 }
 
 /// Estimated memory of an idle query: its result (the JSON text, and the parsed value, about twice as big), its key
@@ -262,6 +278,7 @@ impl Manager {
         metrics: Arc<Metrics>,
         rx: mpsc::Receiver<Command>,
         cache: Arc<QueryCache>,
+        reruns: Arc<Reruns>,
     ) -> Manager {
         let (events_tx, events) = mpsc::unbounded_channel();
         cache.frontier.store(app.db().write_log().latest(), Ordering::Release);
@@ -312,6 +329,7 @@ impl Manager {
             idle_bytes: 0,
             idle_ttl: app.options().query_cache.idle_ttl,
             idle_budget: app.options().query_cache.max_bytes,
+            reruns,
         }
     }
 

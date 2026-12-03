@@ -420,6 +420,7 @@ pub(crate) async fn enqueue_now(
         on_complete: None,
         backoff: None,
         jitter: None,
+        origin_span: None,
         origin: Some(format!("cron:{}", value.name)),
     };
     let id = store::insert(db, job, now).await?;
@@ -474,6 +475,7 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
                         on_complete: None,
                         backoff: None,
                         jitter: None,
+                        origin_span: None,
                         origin: Some(format!("cron:{}", cron.name)),
                     };
                     let id = store::insert(&db, job, now).await?;

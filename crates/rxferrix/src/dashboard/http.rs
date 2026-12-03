@@ -484,7 +484,7 @@ async fn timeseries(
     };
     let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
     // Times before the epoch can't hold executions; clamping also keeps the bucket arithmetic in range.
-    let since = q.since.unwrap_or(until - 3_600_000).max(0);
+    let since = q.since.unwrap_or(until.saturating_sub(3_600_000)).max(0);
     let path = q.path.filter(|p| !p.is_empty());
     let spec = crate::exec_log::TimeseriesSpec {
         path: path.clone(),
@@ -540,7 +540,7 @@ async fn phases(
         return bad_query("`bucket` must be milliseconds or a duration such as 30s, 1m, 15m, 1h or 1d");
     };
     let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
-    let since = q.since.unwrap_or(until - 3_600_000).max(0);
+    let since = q.since.unwrap_or(until.saturating_sub(3_600_000)).max(0);
     if until <= since {
         return bad_query("`until` must be after `since`");
     }
@@ -598,7 +598,7 @@ async fn writer_holders(
         Err(e) => return bad_query(e),
     };
     let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
-    let since = q.since.unwrap_or(until - 3_600_000);
+    let since = q.since.unwrap_or(until.saturating_sub(3_600_000));
     if until <= since {
         return bad_query("`until` must be after `since`");
     }

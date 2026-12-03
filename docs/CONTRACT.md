@@ -536,7 +536,8 @@ open: the wait includes committing a batch that other mutations left open) and h
 commit took (`commit_us`, the end of its duration). Calls a system function (`_system/...`) makes are not linked to it: the dashboard's function runner runs a function as
 a top-level call. `log::step(name, future)` times `future` as a step: `log::step("POST api.stripe.com", charge(&order)).await`.
 It is for the slow parts a function waits on outside rxferrix (HTTP requests, other services); `ctx.send_email` is
-timed as `send email`. Outside a function the future just runs. At most `log::MAX_STEPS` (64) steps per execution
+timed as `send email`. A step the function stops waiting for (its timeout) is recorded up to then. Outside a function
+the future just runs. At most `log::MAX_STEPS` (64) steps per execution
 (the rest are counted, `steps_dropped`), names cut to `log::MAX_STEP_NAME_BYTES` (200). A nested execution and its
 caller are linked by span ids: random integers below 2^53, made only for executions that are part of a trace with nested
 calls (a top-level execution gets one when it makes its first nested call), so a plain execution stores no ids and no
@@ -768,7 +769,8 @@ pub struct WriterHolder {                  // one function's mutations in the wi
     pub path: String, pub calls: u64,
     pub total_us: u64, pub p95_us: u64, pub max_us: u64, // how long they held the writer inside the window: their
                                            // durations without their commits (the writer is free again while a batch
-                                           // commits), only the part inside the window of a hold that straddles it
+                                           // commits; the commit phase begins just before, with the journal entry),
+                                           // only the part inside the window of a hold that straddles it
     pub background_calls: u64,             // of calls, those run by scheduled jobs or what they called
 }
 ```

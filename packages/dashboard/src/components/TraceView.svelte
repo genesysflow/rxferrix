@@ -3,12 +3,13 @@
   import { fetchTrace } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
   import { formatDuration, prettyArgs } from "../lib/format.js";
-  import { layoutTrace, ticks, type TraceRow } from "../lib/trace.js";
+  import { hasTrace, layoutTrace, ticks, type TraceRow } from "../lib/trace.js";
+  import TraceView from "./TraceView.svelte";
 
   /**
    * An execution's trace: where its time went (one bar), its timeline (the execution, a mutation's writer wait and
    * commit, its nested calls and timed steps) and the selected row's details. A nested call's own log entry (args,
-   * error, log lines) is loaded when it is selected.
+   * error, log lines) is loaded when it is selected, and its own trace can be shown below.
    */
   let { entry }: { entry: LogEntry } = $props();
   const ctx = dashboardContext();
@@ -17,6 +18,8 @@
   const tickList = $derived(ticks(layout.totalUs));
   const shown = $derived(layout.breakdown.reduce((sum, s) => sum + s.us, 0));
   let selectedKey = $state<string | null>(null);
+  /** The selected nested call's own trace is shown. */
+  let nestedOpen = $state(false);
   const selected = $derived(layout.rows.find((r) => r.key === selectedKey) ?? null);
 
   /** The other executions of this trace, loaded on first need. */
@@ -60,6 +63,7 @@
   }
   function select(r: TraceRow) {
     selectedKey = selectedKey === r.key ? null : r.key;
+    nestedOpen = false;
   }
 </script>
 
@@ -132,6 +136,11 @@
           <h3>Args{callEntry.argsTruncated ? " (truncated)" : ""}</h3>
           <pre>{prettyArgs(callEntry.args)}</pre>
           {#if callEntry.logLines.length}<h3>Log lines</h3><pre>{callEntry.logLines.join("\n")}</pre>{/if}
+          {#if hasTrace(callEntry)}
+            <button class="small" aria-expanded={nestedOpen} onclick={() => (nestedOpen = !nestedOpen)}>
+              {nestedOpen ? "Hide its trace" : "Show its trace"}
+            </button>
+          {/if}
         {:else if othersError}
           <p class="error-text">{othersError}</p>
         {:else if others}
@@ -141,6 +150,12 @@
         {/if}
       {/if}
     </aside>
+  {/if}
+  {#if nestedOpen && callEntry}
+    <section class="nested" aria-label="Trace of {callEntry.path}">
+      <h3>Trace of <span class="mono">{callEntry.path}</span></h3>
+      <TraceView entry={callEntry} />
+    </section>
   {/if}
 </div>
 
@@ -159,6 +174,13 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 12px 14px;
+  }
+  .nested {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .nested > h3 {
+    margin: 0 0 8px;
   }
   .detail {
     flex: 1 1 240px;

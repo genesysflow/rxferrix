@@ -14,9 +14,12 @@
 
   let data = $state<CommitReruns | null>(null);
   let error = $state<string | null>(null);
+  /** Bumped to fetch again: reruns are recorded as they finish, after the commit. */
+  let attempt = $state(0);
 
   $effect(() => {
     const ts = entry.commitTs;
+    void attempt;
     if (ts == null) return;
     let stopped = false;
     fetchReruns(ctx.auth, ts).then(
@@ -62,8 +65,9 @@
     <p class="faint">
       {data.partial || data.total
         ? "Its reruns are no longer kept: only the last 5000 are."
-        : "It made no subscription query run again: no query that clients watch read what it wrote."}
+        : "No reruns recorded for it: no query that clients watched read what it wrote, its reruns are still running, or it committed before the server last started."}
     </p>
+    <button class="small" onclick={() => attempt++}>Refresh</button>
   {:else}
     <ul class="stats" aria-label="Summary">
       <li>committed <strong class="mono">ts {data.ts}</strong></li>

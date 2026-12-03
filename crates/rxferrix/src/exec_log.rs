@@ -713,7 +713,7 @@ impl Logs {
 
     /// Every execution of the trace `trace_id` (the span id of its top-level execution), oldest first: the
     /// top-level execution and its nested calls, at most [`MAX_QUERY_LIMIT`]. Past that many, the top-level
-    /// execution, the execution `span` and the calls `span` made are always among them.
+    /// execution and the execution `span` are always among them, then as many of the calls `span` made as fit.
     pub async fn trace(&self, trace_id: u64, span: Option<u64>) -> anyhow::Result<Vec<LogEntry>> {
         self.with_reader(move |conn| trace(conn, trace_id, span)).await
     }
@@ -915,11 +915,12 @@ const ENTRY_COLUMNS: &str = "id, timestamp, path, kind, identity, duration_us, o
                              commit_ts";
 
 fn trace(conn: &Connection, trace_id: u64, span: Option<u64>) -> anyhow::Result<Vec<LogEntry>> {
-    // A trace's root is written last (an execution is recorded when it ends): past the limit, the root, `span` and
-    // its direct calls come first, then the oldest of the rest.
+    // A trace's root is written last (an execution is recorded when it ends): past the limit, the root and `span`
+    // come first, then `span`'s direct calls, then the oldest of the rest.
     let sql = format!(
         "SELECT {ENTRY_COLUMNS} FROM _logs WHERE trace_id = ?1
-         ORDER BY (span_id = ?1 OR span_id = ?2 OR parent_id = ?2) DESC, id LIMIT {MAX_QUERY_LIMIT}"
+         ORDER BY CASE WHEN span_id = ?1 OR span_id = ?2 THEN 0 WHEN parent_id = ?2 THEN 1 ELSE 2 END, id
+         LIMIT {MAX_QUERY_LIMIT}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let span = span.unwrap_or(trace_id);
@@ -1220,11 +1221,12 @@ const WRITER_HOLD_LOOKBACK_MS: i64 = 60_000;
 fn writer_holders(conn: &Connection, since: i64, until: i64, limit: usize) -> anyhow::Result<Vec<WriterHolder>> {
     let mut stmt = conn.prepare(
         // A mutation holds the writer from its start (its timestamp: when it got the writer) until its writes join
-        // the commit batch, before the batch commits: its duration without its commit.
+        // the commit batch, before the batch commits: about its duration without its commit (the commit phase begins
+        // just before the writer is handed back, with writing its journal entry and idempotency record).
         "SELECT path, timestamp, max(duration_us - coalesce(commit_us, 0), 0), identity IS 'scheduler' FROM _logs
          WHERE timestamp >= ?1 AND timestamp < ?2 AND kind = 'mutation'",
     )?;
-    let mut rows = stmt.query(params![since - WRITER_HOLD_LOOKBACK_MS, until])?;
+    let mut rows = stmt.query(params![since.saturating_sub(WRITER_HOLD_LOOKBACK_MS), until])?;
     let (from_us, to_us) = (since.saturating_mul(1000), until.saturating_mul(1000));
     let mut by_path: std::collections::HashMap<String, (Vec<u64>, u64)> = Default::default();
     while let Some(r) = rows.next()? {
@@ -1663,6 +1665,38 @@ mod tests {
         assert!(logs.timeseries(TimeseriesSpec { bucket_ms: 0, ..spec.clone() }).await.is_err());
         assert!(logs.timeseries(TimeseriesSpec { until: base, ..spec.clone() }).await.is_err());
         assert!(logs.timeseries(TimeseriesSpec { bucket_ms: 1, ..spec.clone() }).await.is_err(), "too many buckets");
+    }
+
+    /// A trace past the limit keeps its root and the asked span, though they were written after their calls.
+    #[tokio::test]
+    async fn a_capped_trace_keeps_its_root_and_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aux.db");
+        let logs = Logs::open(&path, LogRetention::default()).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let insert = |tx: &rusqlite::Transaction, path: &str, span: i64, parent: i64| {
+            tx.execute(
+                "INSERT INTO _logs (timestamp, path, kind, duration_us, outcome, log_lines, args, args_truncated,
+                                    span_id, parent_id, trace_id)
+                 VALUES (strftime('%s', 'now') * 1000, ?1, 'query', 5, 'success', '[]', '{}', 0, ?2, ?3, 1)",
+                params![path, span, parent],
+            )
+            .unwrap();
+        };
+        // Span 5 (called by the root, span 1) made more calls than a trace returns; each is written before its caller.
+        for i in 0..(MAX_QUERY_LIMIT as i64 + 100) {
+            insert(&tx, "child", 100 + i, 5);
+        }
+        insert(&tx, "span", 5, 1);
+        insert(&tx, "root", 1, 0);
+        tx.commit().unwrap();
+        for span in [None, Some(5)] {
+            let rows = logs.trace(1, span).await.unwrap();
+            assert_eq!(rows.len(), MAX_QUERY_LIMIT);
+            let paths: Vec<&str> = rows.iter().rev().take(2).map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, vec!["root", "span"], "oldest first, the root last");
+        }
     }
 
     /// An `aux.db` written by a version without traces: its rows still read (with an empty trace), the columns are

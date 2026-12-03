@@ -322,24 +322,35 @@ pub(crate) fn record_call(began: Instant, step: TraceStep) {
 ///
 /// Use it for the slow parts a function waits on outside rxferrix (HTTP requests, other services), so its trace
 /// shows where the time went. The name is cut to [`MAX_STEP_NAME_BYTES`]; an execution keeps at most [`MAX_STEPS`]
-/// steps. Outside a function (or in a task it spawned) `fut` simply runs.
+/// steps. Outside a function (or in a task it spawned) `fut` simply runs. A step the function stops waiting for (it
+/// timed out) is recorded up to then.
 pub async fn step<F: Future>(name: impl Into<String>, fut: F) -> F::Output {
     if !capturing() {
         return fut.await;
     }
-    let began = Instant::now();
-    let out = fut.await;
-    let duration = began.elapsed();
-    let _ = CAPTURE.try_with(|buffer| {
-        buffer.push_step(TraceStep {
-            kind: StepKind::Step,
-            name: truncate_name(name.into()),
-            start_us: buffer.offset_us(began),
-            duration_us: duration.as_micros() as u64,
-            ..TraceStep::default()
-        })
-    });
-    out
+    let _timed = TimedStep { name: name.into(), began: Instant::now() };
+    fut.await
+}
+
+/// Records a [`step`] when dropped: once its future is done, or dropped unfinished.
+struct TimedStep {
+    name: String,
+    began: Instant,
+}
+
+impl Drop for TimedStep {
+    fn drop(&mut self) {
+        let duration = self.began.elapsed();
+        let _ = CAPTURE.try_with(|buffer| {
+            buffer.push_step(TraceStep {
+                kind: StepKind::Step,
+                name: truncate_name(std::mem::take(&mut self.name)),
+                start_us: buffer.offset_us(self.began),
+                duration_us: duration.as_micros() as u64,
+                ..TraceStep::default()
+            })
+        });
+    }
 }
 
 fn truncate_name(mut name: String) -> String {
@@ -545,6 +556,18 @@ impl Visit for LineVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_step_cut_short_is_recorded() {
+        let ((), Captured { trace, .. }) = capture(Instant::now(), false, async {
+            step("done", async {}).await;
+            let slow = step("slow", tokio::time::sleep(Duration::from_secs(10)));
+            assert!(tokio::time::timeout(Duration::from_millis(20), slow).await.is_err());
+        })
+        .await;
+        let steps: Vec<(&str, bool)> = trace.steps.iter().map(|s| (s.name.as_str(), s.duration_us >= 20_000)).collect();
+        assert_eq!(steps, vec![("done", false), ("slow", true)]);
+    }
 
     #[tokio::test]
     async fn captures_nested_and_formats() {

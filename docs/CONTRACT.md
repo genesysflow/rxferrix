@@ -148,6 +148,10 @@ impl UserError { pub fn of(err: &Error) -> Option<&UserError>; }  // the UserErr
 pub struct Id<T> { /* raw: [u8; 16], PhantomData<fn() -> T> */ }
 // Copy, Clone, Eq, Ord, Hash, Debug, Display (the string form), FromStr (validates format, not table),
 // Serialize/Deserialize as string, ts_rs::TS => `Id<"<table name>">` (requires T: Table).
+// An id of another table (a caller's mistake: an `Id<T>` argument is checked for its format only) fails where it is
+// used (`ctx.db.get/replace/patch/delete`; the `_raw` forms for a malformed id or one of no table) with the user error
+// `invalid_id`, data `{ "id", "table": <the table it was used with, or null> }`: a 400 for the caller, also outside
+// `--dev`. (Other `invalid_id` errors, from the dashboard or `ctx.scheduler`, have no data.)
 impl<T> Id<T> { pub fn table_number(&self) -> u32; pub fn as_str(&self) -> String; pub fn as_bytes(&self) -> &[u8; 16]; }
 
 /// A stored document: system fields + the user's struct, flattened.

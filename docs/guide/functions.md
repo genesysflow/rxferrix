@@ -138,35 +138,35 @@ pub async fn add_samples(ctx: &ActionCtx, count: u32) -> Result<u32> {
 
 Each `run_mutation` commits independently. If a later call fails, earlier inserts remain. Use `ctx.run_query::<f>(args)` and `ctx.run_action::<f>(args)` in the same way. Arguments are tuples, `()` for none, or the value itself for one parameter.
 
+For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
+
 ## Share code between functions
 
 Queries and mutations share logic through ordinary Rust functions; a direct call creates no transaction of its own. A helper that only reads takes `&QueryDb`, the type of a query's `ctx.db`. A mutation's `ctx.db` (a `MutationDb`) passes as one too, so the same helper serves both. A helper that writes takes `&MutationDb`. Both are in the prelude:
 
 ```rust
-pub async fn require_member(db: &QueryDb, project: Id<Project>, user: Id<User>) -> Result<Doc<Member>> {
-    db.query::<Member>()
-        .by(Member::by_project_user, (project, user))
-        .first()
-        .await?
-        .or_user("not_a_member", "You are not a member of this project")
+use rxferrix::auth::User;
+
+// For a `Task` with an `owner: Id<User>` field, as in the index examples above.
+pub async fn own_task(db: &QueryDb, id: Id<Task>, user: Id<User>) -> Result<Doc<Task>> {
+    let task = db.get(id).await?.or_user("not_found", "No such task")?;
+    ensure_user!(task.owner == user, "forbidden", "This task belongs to someone else");
+    Ok(task)
 }
 
 #[query]
-pub async fn tasks(ctx: &QueryCtx, SignedIn(user): SignedIn, project: Id<Project>) -> Result<Vec<Doc<Task>>> {
-    require_member(&ctx.db, project, user).await?;
-    ctx.db.query::<Task>().by(Task::by_project, project).take(100).await
+pub async fn get(ctx: &QueryCtx, SignedIn(user): SignedIn, id: Id<Task>) -> Result<Doc<Task>> {
+    own_task(&ctx.db, id, user).await
 }
 
 #[mutation]
-pub async fn add_task(ctx: &MutationCtx, SignedIn(user): SignedIn, project: Id<Project>, text: String) -> Result<Id<Task>> {
-    require_member(&ctx.db, project, user).await?;
-    ctx.db.insert(Task { project, text, done: false }).await
+pub async fn rename(ctx: &MutationCtx, SignedIn(user): SignedIn, id: Id<Task>, text: String) -> Result<()> {
+    own_task(&ctx.db, id, user).await?;
+    ctx.db.patch(id, patch!(Task { text })).await
 }
 ```
 
 A helper runs in its caller's transaction and checks nothing on its own: put access checks like this one in a helper and call it at the top of every function that needs them.
-
-For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
 
 ## Validate arguments
 

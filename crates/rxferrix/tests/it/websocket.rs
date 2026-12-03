@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::common::todos;
+use crate::common::{items, todos};
 
 struct Ws {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -358,6 +358,22 @@ async fn server_errors_are_hidden_outside_dev() {
         http(addr, "POST", "/api/query", Some(json!({ "path": todos::server_error::path(), "args": {} }))).await;
     assert_eq!(status, 500);
     assert!(body["errorMessage"].as_str().unwrap().contains("secret internal detail"));
+}
+
+#[tokio::test]
+async fn an_id_of_another_table_is_a_user_error_outside_dev() {
+    let t = TestApp::with_options(AppOptions { dev: false, ..Default::default() }).await.unwrap();
+    let addr = t.serve().await.unwrap();
+    t.mutation::<items::insert>((1, 1, "x".to_string())).await.unwrap();
+    let item_id =
+        t.query::<items::scan>((items::ScanSpec { mode: "collect".into(), ..Default::default() },)).await.unwrap()[0]
+            .id
+            .to_string();
+    let (status, body) =
+        http(addr, "POST", "/api/query", Some(json!({ "path": todos::get::path(), "args": { "id": item_id } }))).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errorData"], json!({ "code": "invalid_id", "data": { "id": item_id, "table": "todos" } }));
+    assert!(body["errorMessage"].as_str().unwrap().contains("belongs to table `items`, not `todos`"), "{body}");
 }
 
 /// A minimal HTTP/1.1 client (no extra dependency): returns (status, JSON body). Anonymous (no Authorization).

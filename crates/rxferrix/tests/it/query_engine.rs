@@ -191,6 +191,9 @@ async fn wrong_table_ids_are_errors() {
     let run = t.app().run_query(&todos::get::path(), json!({ "id": item_id }), &Identity::default()).await;
     let err = run.result.unwrap_err();
     assert!(format!("{err:#}").contains("belongs to table `items`, not `todos`"), "{err:#}");
+    // Bad input, not a server error: the caller gets a code (and a 400 over HTTP, also outside `--dev`).
+    let user = UserError::of(&err).expect("a user error");
+    assert_eq!((user.code.as_str(), &user.data), ("invalid_id", &json!({ "id": item_id, "table": "todos" })));
 
     let err = t
         .app()
@@ -198,6 +201,7 @@ async fn wrong_table_ids_are_errors() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("belongs to table `items`"), "{err:#}");
+    assert_eq!(UserError::of(&err).map(|e| e.code.as_str()), Some("invalid_id"));
 
     // A malformed id is an args error.
     let run = t.app().run_query(&todos::get::path(), json!({ "id": "not-an-id" }), &Identity::default()).await;

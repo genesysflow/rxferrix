@@ -148,18 +148,21 @@ impl QueryDb {
 
     /// Parse a string id and find its table (from the table number inside the id).
     fn resolve_raw_id(&self, id: &str) -> anyhow::Result<(Arc<TableInfo>, DocId)> {
-        let doc_id = DocId::decode(id)?;
-        let table = self
-            .catalog
-            .table_by_number(doc_id.table_number())
-            .with_context(|| format!("id {id} belongs to no table (table number {})", doc_id.table_number()))?;
+        let doc_id = DocId::decode(id).map_err(|e| super::invalid_id(id, None, format!("{e:#}")))?;
+        let table = self.catalog.table_by_number(doc_id.table_number()).ok_or_else(|| {
+            super::invalid_id(id, None, format!("id {id} belongs to no table (table number {})", doc_id.table_number()))
+        })?;
         Ok((table.clone(), doc_id))
     }
 
     fn check_id<T>(&self, table: &TableInfo, id: Id<T>) -> anyhow::Result<()> {
         if id.table_number() != table.number {
             let other = self.catalog.table_by_number(id.table_number()).map(|t| t.name.as_str()).unwrap_or("<unknown>");
-            bail!("id {id} belongs to table `{other}`, not `{}`", table.name);
+            return Err(super::invalid_id(
+                &id.to_string(),
+                Some(&table.name),
+                format!("id {id} belongs to table `{other}`, not `{}`", table.name),
+            ));
         }
         check_table(table, id.doc_id())
     }

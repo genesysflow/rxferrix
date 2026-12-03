@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- An id of another table, sent where a function takes an `Id<T>`, was a server error: a 500 with the message `Server Error` outside `--dev`, logged as a failure of the function. It is now the user error `invalid_id` (a 400 with `{ "id", "table" }` as data), from `ctx.db.get`, `replace`, `patch` and `delete`, and from the `_raw` forms for an id of no table or a malformed one.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

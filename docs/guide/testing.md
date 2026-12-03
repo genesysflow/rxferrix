@@ -90,7 +90,7 @@ t.mutation::<rxferrix::env::put>(("RATES_URL".to_string(), Some(url))).await?;
 
 ## Read sent emails
 
-A test app sends email to the dev mailer: the log, or a mailer set with `AuthConfig::dev_mailer`. A mailer set with `AuthConfig::mailer` or SMTP is dropped. To read emails in tests, give the test build a `MemoryMailer` as its dev mailer:
+Tests send email to the dev mailer (see [above](#configure-the-app-in-one-place)). To read it, give the test build a `MemoryMailer` as its dev mailer:
 
 ```rust
 // src/app.rs
@@ -118,7 +118,7 @@ let email = crate::app::INBOX.last_to("ann@example.com").expect("an email to Ann
 assert_eq!(email.subject, "Your booking");
 ```
 
-An `Email` has `to`, `subject`, `body`, and `html`; `emails()` returns every one sent so far. The inbox is shared by the tests of the binary, which run in parallel, so give each test its own address and look emails up with `last_to`. An action's `ctx.send_email` has sent when the call returns. Auth emails with codes and links go out in the background: poll `last_to` with a short sleep until the email arrives. For an auth-only test, `TestApp::with_auth(AuthConfig::password().mailer(mailer.clone()))` keeps the mailer, but it doesn't run `configure`.
+An `Email` has `to`, `subject`, `body`, and `html`; `emails()` returns every one sent so far. The inbox is shared by the tests of the binary, which run in parallel, so give each test its own address and look emails up with `last_to`. An action's `ctx.send_email` has sent when the call returns. Auth emails with codes and links go out in the background: poll `last_to`, waiting with `tokio::time::sleep(..).await` between tries (a test runs on a single-threaded runtime, so `std::thread::sleep` would keep the email from being sent; add `tokio` with the `time` feature as a development dependency). For an auth-only test, `TestApp::with_auth(AuthConfig::password().mailer(mailer.clone()))` keeps the mailer, but it doesn't run `configure`.
 
 ## Fake an external service
 

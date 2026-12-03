@@ -126,6 +126,8 @@ export function Composer({ channel, me }: { channel: ChannelInfo; me: Profile })
     try {
       const result = await mutate({ channel: channel._id, body, attachment });
       if (result.notice) setNotice(result.notice);
+      // A refused attachment sends nothing: give the text back.
+      if (attachment && !result.message) setText((current) => current || body);
     } catch (err) {
       setError(errorMessage(err));
       setText((current) => current || body);

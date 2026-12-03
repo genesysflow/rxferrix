@@ -376,8 +376,26 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
         if report.blobs_restored > 0 {
             println!("Restored {} file blob(s).", report.blobs_restored);
         }
+        warn_if_no_secret(&args.dir);
         Ok(())
     })
+}
+
+/// A restored database without the server secret it was written with: the server creates a new one at startup, so
+/// the backup's sessions and signed URLs stop working and the secrets saved in the dashboard settings (SMTP password,
+/// OAuth client secrets) can't be decrypted.
+fn warn_if_no_secret(dir: &std::path::Path) {
+    let secret = dir.join(crate::auth::tokens::SECRET_FILE);
+    if !secret.exists() {
+        eprintln!(
+            "warning: {} has no auth_secret.key (the archive was made without --include-secret). The server will create \
+             a new one: sessions and signed URLs from before the backup stop working, and SMTP or OAuth secrets saved \
+             in the dashboard settings can't be decrypted (enter them again). To keep them, copy the original \
+             auth_secret.key to {} (mode 0600) before starting the server.",
+            dir.display(),
+            secret.display()
+        );
+    }
 }
 
 fn time_str(ms: f64) -> String {
@@ -432,6 +450,7 @@ async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreO
     if let Some(previous) = report.previous {
         println!("The previous database files are in {} (delete them once you're happy).", previous.display());
     }
+    warn_if_no_secret(&args.dir);
     Ok(())
 }
 

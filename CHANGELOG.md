@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- `restore` wrote `auth_secret.key` from an archive made with `--include-secret` with the default file mode (usually 0644, readable by every user of the machine) instead of 0600. A restore, also one from a replica, that leaves the data directory without a key now warns that the server will create a new one, which signs everyone out and makes the secrets saved in the dashboard settings unreadable.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

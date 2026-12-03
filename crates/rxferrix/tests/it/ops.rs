@@ -299,6 +299,12 @@ async fn backups_include_files_and_the_secret_only_when_asked() {
         std::fs::read(dest.path().join("auth_secret.key")).unwrap(),
         std::fs::read(t.dir().join("auth_secret.key")).unwrap()
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dest.path().join("auth_secret.key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the restored secret must not be readable by others: {mode:o}");
+    }
     let app = App::open(dest.path(), AppOptions::default()).await.unwrap();
     assert_eq!(app.action::<read_text>((file,)).await.unwrap().as_deref(), Some("blob content"));
 }

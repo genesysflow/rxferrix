@@ -1,6 +1,5 @@
 //! Tables and the access helpers every function uses.
 
-use rxferrix::QueryDb;
 use rxferrix::auth::User;
 use rxferrix::prelude::*;
 use rxferrix::storage::StoredFile;

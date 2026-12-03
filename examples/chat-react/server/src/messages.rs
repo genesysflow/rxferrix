@@ -7,7 +7,6 @@ use rxferrix::auth::User;
 use rxferrix::log;
 use rxferrix::prelude::*;
 use rxferrix::storage::StoredFile;
-use rxferrix::{MutationDb, QueryDb};
 
 use crate::model::{Channel, Member, Message, Reaction, Typing, require_member, require_readable, user_error};
 use crate::profiles::Names;

@@ -148,6 +148,10 @@ impl UserError { pub fn of(err: &Error) -> Option<&UserError>; }  // the UserErr
 pub struct Id<T> { /* raw: [u8; 16], PhantomData<fn() -> T> */ }
 // Copy, Clone, Eq, Ord, Hash, Debug, Display (the string form), FromStr (validates format, not table),
 // Serialize/Deserialize as string, ts_rs::TS => `Id<"<table name>">` (requires T: Table).
+// An id of another table (a caller's mistake: an `Id<T>` argument is checked for its format only) fails where it is
+// used (`ctx.db.get/replace/patch/delete`; the `_raw` forms for a malformed id or one of no table) with the user error
+// `invalid_id`, data `{ "id", "table": <the table it was used with, or null> }`: a 400 for the caller, also outside
+// `--dev`. (Other `invalid_id` errors, from the dashboard or `ctx.scheduler`, have no data.)
 impl<T> Id<T> { pub fn table_number(&self) -> u32; pub fn as_str(&self) -> String; pub fn as_bytes(&self) -> &[u8; 16]; }
 
 /// A stored document: system fields + the user's struct, flattened.
@@ -1734,12 +1738,12 @@ pub struct MigrationReport {   // camelCase JSON
   `name = "..."` or the default function path). The dependencies form a DAG, checked at startup: an unknown name, a
   cycle (a migration after itself included) or a name listed twice is an error naming the migrations involved.
   Migrations run in a **topological order with name order as the tie-break** (Kahn's algorithm, taking the smallest
-  name among the migrations whose dependencies are ordered; without `after` it is plain name order): `rxferrix migrate`,
+  name among the migrations whose dependencies are ordered; without `after` it is plain name order): `<app> migrate`,
   `serve --migrate`, `run_pending_migrations` and `run` without a name, stopping at the first that fails, is
   canceled, or is `blocked` (a dependency not done, e.g. running in another process). Running **one** migration
   whose dependencies aren't all `done` is refused before anything is written, with the user error
   `dependencies_not_done` ("Migration `x` runs after `a` (pending), …"), unless forced (`RunOptions::force`,
-  `rxferrix migrate --name x --force`, `force` in `_system/migrations:run`); the check is in the `start` transaction.
+  `<app> migrate --name x --force`, `force` in `_system/migrations:run`); the check is in the `start` transaction.
   Dry runs are never refused (they write nothing, and see the data without the changes of dependencies that haven't
   run).
 - **Batches.** A run first marks the migration `running` (creating its `_migrations` row). Each batch is one mutation
@@ -1786,9 +1790,9 @@ pub struct MigrationReport {   // camelCase JSON
   Index ranges, search filters and aggregates use the stored values until the migration rewrote a document; a query
   that reads the transformed result depends on the document, so it reruns (with the same result) when the migration
   rewrites it.
-- **Running.** `rxferrix migrate [--name NAME] [--dry-run] [--restart --name NAME] [--force --name NAME] [--dir DIR]`
+- **Running.** `<app> migrate [--name NAME] [--dry-run] [--restart --name NAME] [--force --name NAME] [--dir DIR]`
   runs every migration that isn't done (or one) and prints a report per migration (exit code 1 if one failed or was
-  blocked); `rxferrix migrate status` lists them in run order with their state, progress and dependencies. Both refuse
+  blocked); `<app> migrate status` lists them in run order with their state, progress and dependencies. Both refuse
   while a server holds the data directory (its lock; opening the app writes, and a running server would not see the
   writes in its subscriptions): stop the server first. For a running server use the dashboard functions
   (§4.1.3) or start it with `serve --migrate` (`RXFERRIX_MIGRATE`), which runs pending migrations in the background

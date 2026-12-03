@@ -214,7 +214,7 @@ struct ServeArgs {
     /// sign-in rate limits are off. Only for local development.
     #[arg(long)]
     dev: bool,
-    /// With --dev: run codegen into DIR on startup (like `rxferrix codegen --out DIR`). Defaults to the
+    /// With --dev: run codegen into DIR on startup (like the `codegen --out DIR` command). Defaults to the
     /// RXFERRIX_CODEGEN_OUT environment variable; without either, no codegen runs.
     #[arg(long, value_name = "DIR", requires = "dev")]
     codegen_out: Option<PathBuf>,
@@ -600,7 +600,7 @@ fn print_functions() -> crate::Result<()> {
 
 fn codegen(out: &Path) -> crate::Result<()> {
     let changed = crate::codegen::write(out)?;
-    println!("rxferrix codegen: wrote {} ({} file(s) changed)", out.display(), changed.len());
+    println!("codegen: wrote {} ({} file(s) changed)", out.display(), changed.len());
     Ok(())
 }
 
@@ -746,7 +746,7 @@ fn migrate(
             None => app.run_pending_migrations(options).await?,
         };
         if reports.is_empty() {
-            println!("rxferrix migrate: nothing to do (no migration is pending)");
+            println!("migrate: nothing to do (no migration is pending)");
         }
         let mut failed = false;
         for r in &reports {
@@ -1002,9 +1002,19 @@ fn serve(
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
-        if let Some(out) = out.filter(|o| !o.as_os_str().is_empty()) {
-            let changed = crate::codegen::write(&out)?;
-            tracing::info!("codegen: {} ({} file(s) changed)", out.display(), changed.len());
+        match out.filter(|o| !o.as_os_str().is_empty()) {
+            Some(out) => {
+                let changed = crate::codegen::write(&out)?;
+                tracing::info!("codegen: {} ({} file(s) changed)", out.display(), changed.len());
+            }
+            // `cargo run` sets the variable from the app's `.cargo/config.toml`; a binary started directly doesn't
+            // read that file, so the web app would keep the TypeScript API of an older build. Said only next to a
+            // `web` directory (where `rxferrix new` puts the web app), not on every start of an app without one.
+            None if Path::new("web").is_dir() => tracing::info!(
+                "codegen: not writing the TypeScript API (no --codegen-out or {CODEGEN_OUT_ENV}; an app made with a \
+                 web app sets it in .cargo/config.toml, which only `cargo run` reads)"
+            ),
+            None => {}
         }
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

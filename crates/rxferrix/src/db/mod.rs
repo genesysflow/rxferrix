@@ -1469,7 +1469,9 @@ impl WriteState {
     }
 }
 
-/// Ids carry their table number; using one with the wrong table is an error rather than a silent miss.
+/// Ids carry their table number; using one with the wrong table is an error rather than a silent miss. Callers have
+/// checked the id already (`QueryDb::check_id`, or the table comes from the id), so a mismatch here is a bug: an
+/// internal error, not the caller's `invalid_id`.
 pub(crate) fn check_table(table: &TableInfo, id: DocId) -> anyhow::Result<()> {
     if id.table_number() != table.number {
         bail!(
@@ -1480,6 +1482,13 @@ pub(crate) fn check_table(table: &TableInfo, id: DocId) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The user error for an id that names another table, or no table: bad input from the caller (an `Id<T>` argument
+/// is checked for its format only, CONTRACT.md §1.1), so a 400 with the code `invalid_id` rather than a server error.
+/// `data` is `{ "id": .., "table": <the table it was used with, or null> }`.
+pub(crate) fn invalid_id(id: &str, table: Option<&str>, message: String) -> anyhow::Error {
+    crate::UserError::new("invalid_id", message).with_data(serde_json::json!({ "id": id, "table": table })).into()
 }
 
 fn reject_system_fields(fields: &Map<String, Value>) -> anyhow::Result<()> {

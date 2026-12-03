@@ -376,7 +376,7 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
         if report.blobs_restored > 0 {
             println!("Restored {} file blob(s).", report.blobs_restored);
         }
-        warn_about_secret(&args.dir, &report);
+        warn_about_secret(&args.dir, &report.manifest);
         Ok(())
     })
 }
@@ -385,8 +385,8 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
 /// without one the server creates a new key at startup, so the restored sessions and signed URLs stop working and the
 /// secrets saved in the dashboard settings (SMTP password, OAuth client secrets) can't be decrypted. A key already in
 /// the directory stays, which is right only if the backup was made with it.
-fn warn_about_secret(dir: &std::path::Path, restored: &backup::RestoreReport) {
-    if restored.manifest.files.iter().any(|f| f.path == crate::auth::tokens::SECRET_FILE) {
+fn warn_about_secret(dir: &std::path::Path, restored: &backup::Manifest) {
+    if restored.files.iter().any(|f| f.path == crate::auth::tokens::SECRET_FILE) {
         return;
     }
     let secret = dir.join(crate::auth::tokens::SECRET_FILE);
@@ -462,7 +462,7 @@ async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreO
     if let Some(previous) = report.previous {
         println!("The previous database files are in {} (delete them once you're happy).", previous.display());
     }
-    warn_about_secret(&args.dir, &report);
+    warn_about_secret(&args.dir, &report.manifest);
     Ok(())
 }
 

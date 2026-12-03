@@ -6,7 +6,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Fixed
 
-- The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error.
+- The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error. (#129)
+- `restore` wrote `auth_secret.key` from an archive made with `--include-secret` with the default file mode (usually 0644, readable by every user of the machine) instead of 0600. A restore, also one from a replica, that leaves the data directory without a key now warns that the server will create a new one, which signs everyone out and makes the secrets saved in the dashboard settings unreadable, and one that keeps a key already there notes that it must be the key the backup was made with. A key restored by an earlier version keeps its mode: `chmod 600 <dir>/auth_secret.key` (the server warns about it at startup). (#130)
 
 ## 0.18.0 - 2026-12-03
 

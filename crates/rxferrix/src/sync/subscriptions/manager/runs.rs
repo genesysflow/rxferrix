@@ -452,10 +452,12 @@ impl Manager {
         }
         let cause = q.cause.take().expect("checked");
         let us = |at: Instant| at.saturating_duration_since(cause.committed).as_micros() as u64;
+        let (args, args_hash) = reruns::Record::keep_args(&q.key.args);
         self.reruns.record(reruns::Record {
             commit_ts: cause.commit_ts,
             path: q.key.path.clone(),
-            args: q.key.args.clone(),
+            args,
+            args_hash,
             index_id: cause.index_id,
             subscribers: q.subscribers.len() as u32,
             changed: cause.changed,

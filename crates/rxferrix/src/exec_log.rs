@@ -1100,16 +1100,16 @@ fn timeseries(conn: &Connection, spec: &TimeseriesSpec) -> anyhow::Result<Vec<Ti
 
 /// An execution's phases, from its row's columns (`steps` as stored).
 fn row_phases(duration: u64, wait: u64, commit: u64, db: u64, steps: Option<&str>) -> Phases {
+    // Time covered by nested calls, then the time covered by timed steps and no call: concurrent ones count once.
     let (mut calls, mut timed) = (0u64, 0u64);
     if let Some(stored) = steps.and_then(|s| serde_json::from_str::<StoredSteps>(s).ok()) {
-        for step in &stored.steps {
-            match step.kind {
-                StepKind::Step => timed += step.duration_us,
-                _ => calls += step.duration_us,
-            }
-        }
+        let span = |s: &TraceStep| (s.start_us, s.start_us.saturating_add(s.duration_us));
+        let mut spans: Vec<(u64, u64)> = stored.steps.iter().filter(|s| s.kind != StepKind::Step).map(span).collect();
+        calls = covered_us(&mut spans);
+        spans.extend(stored.steps.iter().filter(|s| s.kind == StepKind::Step).map(span));
+        timed = covered_us(&mut spans) - calls;
     }
-    // Concurrent steps can add up to more than the time they had: scale them down to it.
+    // Steps can still cover more than the time left beside the commit and database: scale them down to it.
     let commit = commit.min(duration);
     let db = db.min(duration - commit);
     let room = duration - commit - db;
@@ -1126,6 +1126,20 @@ fn row_phases(duration: u64, wait: u64, commit: u64, db: u64, steps: Option<&str
         steps_us: timed,
         own_us: room - calls - timed,
     }
+}
+
+/// How much time the `(start, end)` intervals cover, overlaps counted once (sorts them).
+fn covered_us(spans: &mut [(u64, u64)]) -> u64 {
+    spans.sort_unstable();
+    let (mut total, mut reach) = (0u64, 0u64);
+    for &(start, end) in spans.iter() {
+        let start = start.max(reach);
+        if end > start {
+            total += end - start;
+            reach = end;
+        }
+    }
+    total
 }
 
 /// The average of `rows` (none: all zero).
@@ -1281,20 +1295,34 @@ mod tests {
 
     #[test]
     fn phases_of_a_row() {
-        let steps = |list: &[(StepKind, u64)]| {
-            let steps: Vec<TraceStep> =
-                list.iter().map(|&(kind, d)| TraceStep { kind, duration_us: d, ..Default::default() }).collect();
+        let steps = |list: &[(StepKind, u64, u64)]| {
+            let steps: Vec<TraceStep> = list
+                .iter()
+                .map(|&(kind, start_us, duration_us)| TraceStep { kind, start_us, duration_us, ..Default::default() })
+                .collect();
             serde_json::to_string(&StoredStepsRef { steps: &steps, dropped: 0 }).unwrap()
         };
         // A mutation: the wait comes before the duration, the commit and database time are in it.
         let p = row_phases(100, 40, 10, 30, None);
         assert_eq!(p, Phases { wait_us: 40, commit_us: 10, db_us: 30, own_us: 60, ..Default::default() });
         assert_eq!(p.total_us(), 140);
-        // An action: nested calls and timed steps; concurrent ones scaled down to the time there was.
-        let p = row_phases(100, 0, 0, 0, Some(&steps(&[(StepKind::Query, 20), (StepKind::Step, 50)])));
+        // An action: nested calls and timed steps, one after the other.
+        let p = row_phases(100, 0, 0, 0, Some(&steps(&[(StepKind::Query, 0, 20), (StepKind::Step, 20, 50)])));
         assert_eq!((p.calls_us, p.steps_us, p.own_us), (20, 50, 30));
-        let p = row_phases(100, 0, 0, 0, Some(&steps(&[(StepKind::Mutation, 150), (StepKind::Step, 50)])));
-        assert_eq!((p.calls_us, p.steps_us, p.own_us, p.total_us()), (75, 25, 0, 100));
+        // Concurrent calls count the time they cover once; a step's time inside a call is the call's.
+        let p = row_phases(100, 0, 0, 0, Some(&steps(&[(StepKind::Query, 10, 30), (StepKind::Query, 10, 30)])));
+        assert_eq!((p.calls_us, p.steps_us, p.own_us), (30, 0, 70));
+        let p = row_phases(
+            100,
+            0,
+            0,
+            0,
+            Some(&steps(&[(StepKind::Mutation, 0, 40), (StepKind::Step, 20, 40), (StepKind::Query, 50, 10)])),
+        );
+        assert_eq!((p.calls_us, p.steps_us, p.own_us), (50, 10, 40));
+        // Steps that cover more than the time beside the database are scaled down to it.
+        let p = row_phases(100, 0, 0, 60, Some(&steps(&[(StepKind::Mutation, 0, 60), (StepKind::Step, 60, 20)])));
+        assert_eq!((p.calls_us, p.steps_us, p.own_us, p.total_us()), (30, 10, 0, 100));
         // Out-of-range parts are clamped, never underflow.
         assert_eq!(row_phases(10, 0, 20, 30, None).total_us(), 10);
     }

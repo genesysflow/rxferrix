@@ -117,8 +117,18 @@ export function layoutTrace(entry: LogEntry): TraceLayout {
   // timed around a database call would otherwise count it twice).
   const rest = Math.max(0, totalUs - unionUs(Object.values(spans).flat()));
   const db = Math.min(entry.dbUs ?? 0, rest);
-  const breakdown: Segment[] = (["step", "call", "wait", "commit"] as const)
-    .map((phase): Segment => ({ phase, label: LABELS[phase], us: unionUs(spans[phase]) }))
+  // Overlapping phases count once, for the first of them in this order: concurrent calls and steps never add up to
+  // more than the time they cover.
+  const covered: [number, number][] = [];
+  let before = 0;
+  const breakdown: Segment[] = (["wait", "commit", "call", "step"] as const)
+    .map((phase): Segment => {
+      covered.push(...spans[phase]);
+      const upTo = unionUs(covered);
+      const us = upTo - before;
+      before = upTo;
+      return { phase, label: LABELS[phase], us };
+    })
     .concat([
       { phase: "db", label: LABELS.db, us: db },
       { phase: "self", label: LABELS.self, us: rest - db },

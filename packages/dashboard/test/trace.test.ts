@@ -102,6 +102,19 @@ describe("trace layout", () => {
     ]);
   });
 
+  it("counts a step inside a call as the call's time", () => {
+    const t = layoutTrace({
+      ...base,
+      durationUs: 100,
+      steps: [
+        { kind: "query", name: "q", startUs: 0, durationUs: 50, spanId: 2 },
+        { kind: "step", name: "s", startUs: 20, durationUs: 50 },
+      ],
+    });
+    expect(Object.fromEntries(t.breakdown.map((s) => [s.phase, s.us]))).toEqual({ call: 50, step: 20, self: 30 });
+    expect(t.rows).toHaveLength(3);
+  });
+
   it("picks round ticks", () => {
     expect(ticks(842_000)).toEqual([0, 200_000, 400_000, 600_000, 800_000]);
     expect(ticks(0)).toEqual([0]);

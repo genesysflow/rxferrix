@@ -531,7 +531,8 @@ also uses the `log` crate or `#[macro_use] extern crate log`, so the prelude lea
 **Traces.** The same task-local buffer records each execution's trace, stored with its execution log entry
 (`LogEntry::trace`) and shown in the dashboard's Logs: the nested `ctx.run_*` calls it made (path, start, duration,
 outcome; a nested mutation's writer wait and commit), the steps it timed, and for a mutation how long it waited for the
-writer (`wait_us`, before and outside its `duration_us`, which starts once it has the writer) and how long its
+writer (`wait_us`, before and outside its `duration_us`, which starts once it has the writer and its transaction is
+open: the wait includes committing a batch that other mutations left open) and how long its
 commit took (`commit_us`, the end of its duration). Calls a system function (`_system/...`) makes are not linked to it: the dashboard's function runner runs a function as
 a top-level call. `log::step(name, future)` times `future` as a step: `log::step("POST api.stripe.com", charge(&order)).await`.
 It is for the slow parts a function waits on outside rxferrix (HTTP requests, other services); `ctx.send_email` is
@@ -752,7 +753,8 @@ pub struct TimePoint {                     // only buckets with executions
 // Logs::phases: only executions recorded with their phases (a mutation, an action, or anything with db time) count.
 pub struct Phases {                        // µs per execution; they add up to the time from the call to the end
     pub wait_us: u64, pub commit_us: u64,  // a mutation's writer wait (before duration_us) and commit
-    pub db_us: u64, pub calls_us: u64, pub steps_us: u64,
+    pub db_us: u64,
+    pub calls_us: u64, pub steps_us: u64,  // time nested calls cover, then timed steps outside them: concurrent ones count once
     pub own_us: u64,                       // the rest: the function's own code
 }
 pub struct PhasePoint { pub t: i64, pub calls: u64, pub avg: Phases, pub slow: Phases /* the slowest 5% */ }
@@ -787,7 +789,7 @@ pub struct CommitReruns {
     pub ts: u64, pub total: u32,
     pub partial: bool,                     // older reruns were dropped to make room: `reruns` may miss some, or all
     pub reruns: Vec<Rerun>,                // in the order they finished, at most 200
-    pub history: Vec<QueryHistory>,        // each query listed: { path, args, reruns, changed } over all the kept
+    pub history: Vec<QueryHistory>,        // each query listed: { path, args (cut), reruns, changed } over all the kept
     pub history_ms: u64,                   // reruns, which go back this far
 }
 pub struct Rerun {

@@ -10,7 +10,9 @@
 //! Records are kept in memory, newest last, for the last [`MAX_RECORDS`] reruns; at most [`MAX_PER_COMMIT`] of one
 //! commit (the rest are only counted), so a commit that reruns thousands of queries doesn't push out everything else.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,7 +24,7 @@ use crate::db::catalog::IndexId;
 pub const MAX_RECORDS: usize = 5000;
 /// Reruns kept of one commit.
 pub const MAX_PER_COMMIT: u32 = 200;
-/// Arguments longer than this are cut when read.
+/// Arguments longer than this are cut when recorded.
 const MAX_ARGS_CHARS: usize = 300;
 
 /// One query rerun, as the manager records it.
@@ -30,8 +32,10 @@ const MAX_ARGS_CHARS: usize = 300;
 pub(crate) struct Record {
     pub commit_ts: u64,
     pub path: Arc<str>,
-    /// Canonical arguments JSON.
+    /// Canonical arguments JSON, cut past [`MAX_ARGS_CHARS`] ([`Record::keep_args`]).
     pub args: Arc<str>,
+    /// Arguments that were cut: a hash of them in full, which tells apart queries whose cut arguments are the same.
+    pub args_hash: Option<u64>,
     /// The index whose written key invalidated the query (the first one found).
     pub index_id: IndexId,
     pub subscribers: u32,
@@ -49,6 +53,18 @@ pub(crate) struct Record {
     pub committed: Instant,
 }
 
+impl Record {
+    /// What a record keeps of a query's arguments: shared as they are, or (past [`MAX_ARGS_CHARS`]) cut, and a hash
+    /// of them in full. So the records of a query with long arguments don't keep them all in memory.
+    pub(crate) fn keep_args(args: &Arc<str>) -> (Arc<str>, Option<u64>) {
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        match args.char_indices().nth(MAX_ARGS_CHARS) {
+            Some((at, _)) => (format!("{}…", &args[..at]).into(), Some(HASHER.hash_one(&**args))),
+            None => (args.clone(), None),
+        }
+    }
+}
+
 /// The recent reruns, shared by the manager (which records them) and the dashboard (which reads them).
 #[derive(Default)]
 pub struct Reruns {
@@ -58,10 +74,20 @@ pub struct Reruns {
 #[derive(Default)]
 struct Inner {
     records: VecDeque<Record>,
-    /// Reruns of each commit that has records kept, kept or not.
-    counts: BTreeMap<u64, u32>,
-    /// The newest commit some of whose records were dropped for room: what is kept of it and older ones is partial.
+    /// The reruns of each commit that has records kept.
+    counts: HashMap<u64, Count>,
+    /// The newest commit some of whose records were dropped for room.
     dropped_through: u64,
+}
+
+#[derive(Default)]
+struct Count {
+    /// Reruns credited to the commit, kept or not.
+    total: u32,
+    /// Of them, the ones whose records are kept.
+    kept: u32,
+    /// The commit's count began after records of it or newer ones were dropped: some of it may be gone.
+    late: bool,
 }
 
 /// The reruns of one commit ([`Reruns::of_commit`]).
@@ -113,18 +139,24 @@ pub struct Rerun {
 impl Reruns {
     pub(crate) fn record(&self, record: Record) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let count = inner.counts.entry(record.commit_ts).or_default();
-        *count += 1;
-        if *count > MAX_PER_COMMIT {
+        let late = record.commit_ts <= inner.dropped_through;
+        let count = inner.counts.entry(record.commit_ts).or_insert_with(|| Count { late, ..Count::default() });
+        count.total += 1;
+        if count.total > MAX_PER_COMMIT {
             return;
         }
+        count.kept += 1;
         if inner.records.len() >= MAX_RECORDS
             && let Some(old) = inner.records.pop_front()
         {
             inner.dropped_through = inner.dropped_through.max(old.commit_ts);
-            // Counts are only kept for commits that still have records (and the one being dropped from).
-            let oldest = inner.records.front().map_or(record.commit_ts, |r| r.commit_ts).min(old.commit_ts);
-            inner.counts = inner.counts.split_off(&oldest);
+            // A commit's count goes with its last record.
+            if let Some(count) = inner.counts.get_mut(&old.commit_ts) {
+                count.kept -= 1;
+                if count.kept == 0 {
+                    inner.counts.remove(&old.commit_ts);
+                }
+            }
         }
         inner.records.push_back(record);
     }
@@ -132,16 +164,19 @@ impl Reruns {
     /// The reruns credited to the commit at `ts`, oldest first. `index_name` names an index by id.
     pub fn of_commit(&self, ts: u64, index_name: impl Fn(IndexId) -> Option<String>) -> CommitReruns {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let total = inner.counts.get(&ts).copied().unwrap_or(0);
+        let (total, partial) = match inner.counts.get(&ts) {
+            Some(c) => (c.total, c.late || c.kept < c.total.min(MAX_PER_COMMIT)),
+            // None kept: all dropped, if any.
+            None => (0, ts <= inner.dropped_through),
+        };
         // Records are in the order runs finished, which follows commit order only roughly: scan them all (at most
         // MAX_RECORDS, read on a dashboard click).
         let records: Vec<Record> = inner.records.iter().filter(|r| r.commit_ts == ts).cloned().collect();
-        let partial = ts <= inner.dropped_through;
-        let mut history: HashMap<(&str, &str), (u32, u32)> =
-            records.iter().map(|r| ((&*r.path, &*r.args), (0, 0))).collect();
+        let mut history: HashMap<(&str, &str, Option<u64>), (u32, u32)> =
+            records.iter().map(|r| ((&*r.path, &*r.args, r.args_hash), (0, 0))).collect();
         if !history.is_empty() {
             for r in &inner.records {
-                if let Some((reruns, changed)) = history.get_mut(&(&*r.path, &*r.args)) {
+                if let Some((reruns, changed)) = history.get_mut(&(&*r.path, &*r.args, r.args_hash)) {
                     *reruns += 1;
                     *changed += u32::from(r.changed);
                 }
@@ -149,9 +184,9 @@ impl Reruns {
         }
         let mut history: Vec<QueryHistory> = history
             .into_iter()
-            .map(|((path, args), (reruns, changed))| QueryHistory {
+            .map(|((path, args, _), (reruns, changed))| QueryHistory {
                 path: path.to_string(),
-                args: cut(args),
+                args: args.to_string(),
                 reruns,
                 changed,
             })
@@ -162,13 +197,11 @@ impl Reruns {
             .front()
             .map_or(0, |r| Instant::now().saturating_duration_since(r.committed).as_millis() as u64);
         drop(inner);
-        // Records finish out of commit order, so a count can go before the last of its records.
-        let total = total.max(records.len() as u32);
         let reruns = records
             .into_iter()
             .map(|r| Rerun {
                 path: r.path.to_string(),
-                args: cut(&r.args),
+                args: r.args.to_string(),
                 index: index_name(r.index_id).unwrap_or_else(|| format!("index {}", r.index_id)),
                 subscribers: r.subscribers,
                 changed: r.changed,
@@ -183,13 +216,6 @@ impl Reruns {
     }
 }
 
-fn cut(args: &str) -> String {
-    match args.char_indices().nth(MAX_ARGS_CHARS) {
-        Some((at, _)) => format!("{}…", &args[..at]),
-        None => args.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +225,7 @@ mod tests {
             commit_ts,
             path: path.into(),
             args: "{}".into(),
+            args_hash: None,
             index_id: 7,
             subscribers: 1,
             changed: true,
@@ -237,13 +264,54 @@ mod tests {
         assert_eq!((newest.total, newest.reruns.len(), newest.partial), (1, 1, false));
         let inner = reruns.inner.lock().unwrap();
         assert_eq!(inner.records.len(), MAX_RECORDS);
-        assert!(inner.counts.len() <= MAX_RECORDS + 1, "counts are dropped with their records");
+        assert_eq!(inner.counts.len(), MAX_RECORDS, "counts go with their last record");
     }
 
     #[test]
-    fn long_args_are_cut() {
-        assert_eq!(cut("abc"), "abc");
-        let long = "é".repeat(400);
-        assert_eq!(cut(&long).chars().count(), MAX_ARGS_CHARS + 1);
+    fn a_count_is_kept_while_its_commit_has_records() {
+        let reruns = Reruns::default();
+        // Commit 2's records finish before commit 1's: commit 1's first record is dropped, not its count.
+        reruns.record(record(2, "a"));
+        reruns.record(record(1, "b"));
+        reruns.record(record(1, "c"));
+        for ts in 10..(10 + MAX_RECORDS as u64 - 3) {
+            reruns.record(record(ts, "d"));
+        }
+        let one = reruns.of_commit(1, |_| None);
+        assert_eq!((one.total, one.reruns.len(), one.partial), (2, 2, false));
+        reruns.record(record(9000, "e"));
+        let two = reruns.of_commit(2, |_| None);
+        assert_eq!((two.total, two.reruns.len(), two.partial), (0, 0, true));
+        let one = reruns.of_commit(1, |_| None);
+        assert_eq!((one.total, one.reruns.len(), one.partial), (2, 2, false));
+        reruns.record(record(9001, "f"));
+        let one = reruns.of_commit(1, |_| None);
+        assert_eq!((one.total, one.reruns.len(), one.partial), (2, 1, true));
+        // A rerun of a commit after its records were dropped: what it reports may be partial.
+        reruns.record(record(2, "g"));
+        let two = reruns.of_commit(2, |_| None);
+        assert_eq!((two.total, two.reruns.len(), two.partial), (1, 1, true));
+    }
+
+    #[test]
+    fn long_args_are_cut_and_told_apart() {
+        let (short, hash) = Record::keep_args(&Arc::from("abc"));
+        assert_eq!((&*short, hash), ("abc", None));
+        let long = |end: &str| Arc::from(format!("{}{end}", "é".repeat(400)));
+        let (a, a_hash) = Record::keep_args(&long("a"));
+        let (b, b_hash) = Record::keep_args(&long("b"));
+        assert_eq!(a.chars().count(), MAX_ARGS_CHARS + 1);
+        assert_eq!(a, b);
+        assert_ne!(a_hash, b_hash);
+        assert!(a_hash.is_some());
+
+        let reruns = Reruns::default();
+        for (args, args_hash) in [(a.clone(), a_hash), (b, b_hash), (a, a_hash)] {
+            reruns.record(Record { args, args_hash, ..record(1, "q") });
+        }
+        let one = reruns.of_commit(1, |_| None);
+        let mut counts: Vec<u32> = one.history.iter().map(|h| h.reruns).collect();
+        counts.sort();
+        assert_eq!(counts, vec![1, 2]);
     }
 }

@@ -163,7 +163,7 @@ The core client uses a WebSocket even for one-shot `query` calls. For direct HTT
 
 ### Sign in from a script
 
-`getAuth(client)` keeps tokens in `localStorage` or, where there is none (as in Node), in memory. To choose, pass options on the first call; later calls return the same instance and ignore them:
+`getAuth(client)` keeps tokens in `localStorage` where one is available (Node can provide one when configured to), otherwise in memory; `storage: new MemoryAuthStorage()` keeps them in memory either way. To choose, pass options on the first call; later calls return the same instance and ignore them:
 
 ```ts
 import { getAuth, MemoryAuthStorage } from "@rxferrix/client";

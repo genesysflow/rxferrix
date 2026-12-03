@@ -59,7 +59,7 @@ pub async fn set_avatar(ctx: &MutationCtx, SignedIn(user): SignedIn, file: Id<St
 }
 ```
 
-An error rolls back everything the mutation did, `ctx.storage.delete` included. To reject a file and delete it, delete it and return `Ok` with a result the client understands, as above. The other option is to return the error and have the client call a mutation that deletes the upload. The `_storage_sweep` cron does not clean up a rejected file: it removes only blobs without a `_storage` document.
+An error rolls back everything the mutation did, `ctx.storage.delete` included. To reject a file and delete it, delete it and return `Ok` with a result the client understands, as above. Delete only a fresh upload that nothing references yet: if a file can already be attached elsewhere (a user passing the id of their own document attached to another record), check that before deleting it, or leave it in place. The other option is to return the error and have the client call a mutation that deletes the upload. The `_storage_sweep` cron does not clean up a rejected file: it removes only blobs without a `_storage` document.
 
 ## Return a public file URL
 

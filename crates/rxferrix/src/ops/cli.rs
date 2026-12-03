@@ -388,10 +388,10 @@ fn warn_if_no_secret(dir: &std::path::Path) {
     let secret = dir.join(crate::auth::tokens::SECRET_FILE);
     if !secret.exists() {
         eprintln!(
-            "warning: {} has no auth_secret.key (the archive was made without --include-secret). The server will create \
-             a new one: sessions and signed URLs from before the backup stop working, and SMTP or OAuth secrets saved \
-             in the dashboard settings can't be decrypted (enter them again). To keep them, copy the original \
-             auth_secret.key to {} (mode 0600) before starting the server.",
+            "warning: {} has no auth_secret.key (backups have it only with --include-secret, replicas never). The \
+             server will create a new one: the restored sessions and signed URLs stop working, and SMTP or OAuth \
+             secrets saved in the dashboard settings can't be decrypted (enter them again). To keep them, copy the \
+             original auth_secret.key to {} (mode 0600) before starting the server.",
             dir.display(),
             secret.display()
         );

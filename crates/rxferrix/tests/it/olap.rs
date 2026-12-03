@@ -665,3 +665,40 @@ async fn exports_have_their_own_row_cap() {
         .unwrap_err();
     assert_eq!(code(&e), "olap_query_failed");
 }
+
+#[tokio::test]
+async fn an_export_interrupted_mid_stream_times_out() {
+    let mut options = olap(false);
+    options.olap.max_export_rows = u64::MAX;
+    options.olap.export_timeout = Duration::from_millis(300);
+    let t = TestApp::with_options(options).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    let path = t.dir().join("out.parquet");
+    let started = std::time::Instant::now();
+    // Rows stream from the start: the interrupt lands while the Parquet writer is taking batches.
+    let e = olap
+        .export(
+            "SELECT a.range AS a, b.range AS b FROM range(100000000) a, range(1000) b",
+            vec![],
+            rxferrix::olap::OlapExportFormat::Parquet,
+            &path,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "olap_timeout", "{e:#}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(rows(&t, "SELECT 1 AS one").await[0]["one"], 1);
+}
+
+#[tokio::test]
+async fn null_typed_columns_are_null() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let r = rows(&t, "SELECT NULL AS x, [NULL] AS xs").await;
+    assert_eq!((&r[0]["x"], &r[0]["xs"]), (&Value::Null, &json!([null])));
+    let path = t.dir().join("nulls.csv");
+    let olap = t.app().olap().unwrap().clone();
+    let export = olap.export("SELECT NULL AS x", vec![], rxferrix::olap::OlapExportFormat::Csv, &path).await.unwrap();
+    assert_eq!(export.rows, 1);
+}

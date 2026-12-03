@@ -4,6 +4,9 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error. (#129)
 ### Changed
 
 - `QueryDb` and `MutationDb` are in the prelude, for helpers shared by queries and mutations (`async fn require_member(db: &QueryDb, ..)`); the functions guide has a section on them.

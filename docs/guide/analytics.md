@@ -6,7 +6,7 @@ The copy follows committed changes asynchronously. It is usually a little behind
 
 ## Enable both build and runtime support
 
-Enable the `olap` feature on your app's `rxferrix` dependency, then start with `serve --olap`. The Cargo feature compiles DuckDB; the flag starts the copy. The first feature-enabled build can take several minutes.
+Enable the `olap` feature on your app's `rxferrix` dependency, then start with `serve --olap`. The Cargo feature compiles DuckDB; the flag starts the copy. The first feature-enabled build can take several minutes. rxferrix pins the `duckdb` crate to one minor version, since that crate changes its API between minor versions; an app that depends on `duckdb` itself must use the same one (`cargo tree -i duckdb` shows it).
 
 The repository examples forward this feature, so you can run:
 

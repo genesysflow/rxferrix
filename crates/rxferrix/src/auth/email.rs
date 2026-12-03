@@ -98,7 +98,8 @@ impl Mailer for DevLogMailer {
     }
 }
 
-/// Keeps every email in memory. For tests: `AuthConfig::password().mailer(mailer.clone())`, then read
+/// Keeps every email in memory. For tests: `AuthConfig::password().dev_mailer(mailer.clone())` (a `TestApp` built
+/// from the app's configuration drops `mailer`, and `TestApp::with_auth` takes either), then read
 /// [`MemoryMailer::emails`].
 #[derive(Default, Clone)]
 pub struct MemoryMailer {

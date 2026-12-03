@@ -4,6 +4,11 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- The todo example's `set_image` deleted a file that isn't an image and then returned an error, which rolled the deletion back and left the file stored. It now deletes it and returns `false`. The file storage guide shows the pattern, with how to check who uploaded a file and its content type.
+- The guides cover what newcomers had to find in the source: the core client in scripts (`localQueryState()`, signing in, uploads, connection state) and in projects the generator didn't create, environment variables, sent emails, fake HTTP services and migrations in tests, `AuthConfig::passwordless()` and calling a mutation from `on_sign_in`, the derives a table field's type needs, calling HTTP APIs from actions, and the `Order` name. PROTOCOL.md no longer says the email request endpoints always answer `{}`.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

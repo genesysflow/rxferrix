@@ -46,7 +46,7 @@
     try {
       const url = await generateUploadUrl();
       const image = await uploadFile(url, file);
-      await setImage({ id, image });
+      if (!(await setImage({ id, image }))) throw new Error("Only images can be attached");
     } finally {
       uploading = null;
     }

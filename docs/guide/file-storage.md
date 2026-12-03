@@ -35,7 +35,31 @@ The default upload URL is signed, single-use, and valid for one hour. Uploads ar
 
 After uploading, pass `storageId` to your own mutation that attaches it to a note, avatar, or message. In that mutation, check access to the destination document and validate the file metadata, including any ownership, size, and content-type requirements. Uploading a file does not attach it automatically.
 
-See the [todo example](https://github.com/genesysflow/rxferrix/blob/master/examples/todo/server/src/todos.rs) for `set_image` and deletion of a replaced image.
+See the [todo example](https://github.com/genesysflow/rxferrix/blob/master/examples/todo/server/src/todos.rs) for `set_image`, which deletes a replaced image and refuses a file that isn't one.
+
+## Check an upload before attaching it
+
+`ctx.storage.get_metadata(file)` returns the file's `_storage` document: `sha256`, `size` in bytes, `content_type`, `filename`, and `created_by`. `created_by` records who called `generate_upload_url`, as `"user:<id>"` (or `"admin:<id>"`). The content type is the upload's `Content-Type` header as sent, and can carry parameters such as `text/plain; charset=utf-8`, so compare only the part before `;`, ignoring case:
+
+```rust
+use rxferrix::prelude::*;
+use rxferrix::storage::StoredFile;
+
+#[mutation]
+pub async fn set_avatar(ctx: &MutationCtx, SignedIn(user): SignedIn, file: Id<StoredFile>) -> Result<bool> {
+    let meta = ctx.storage.get_metadata(file).await?.or_user("not_found", "The upload does not exist")?;
+    ensure_user!(meta.created_by.as_deref() == Some(format!("user:{user}").as_str()), "forbidden", "Not your upload");
+    let essence = meta.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !matches!(essence.as_str(), "image/png" | "image/jpeg") || meta.size > 2_000_000 {
+        ctx.storage.delete(file).await?;
+        return Ok(false);
+    }
+    // ... store `file` on the user's profile
+    Ok(true)
+}
+```
+
+An error rolls back everything the mutation did, `ctx.storage.delete` included. To reject a file and delete it, delete it and return `Ok` with a result the client understands, as above. The other option is to return the error and have the client call a mutation that deletes the upload. The `_storage_sweep` cron does not clean up a rejected file: it removes only blobs without a `_storage` document.
 
 ## Return a public file URL
 

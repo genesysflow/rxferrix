@@ -36,6 +36,8 @@ pub async fn list(ctx: &QueryCtx, done: Option<bool>) -> Result<Vec<Doc<Task>>> 
 
 `done: None` lists all tasks; `Some(false)` uses the index to list open tasks. `Order::Desc` returns newer documents first within the selected range. Clients call `api.tasks.list` with `{ done: false }` or omit the optional argument.
 
+`Order` comes from the prelude. A table struct of your own named `Order` hides it, and `Order::Desc` then fails to compile; write `rxferrix::Order::Desc`, or import it under another name (`use rxferrix::Order as SortOrder;`).
+
 A query reads one consistent snapshot. Subscriptions rerun when a write touches what the query read. Keep the result deterministic: use tracked context inputs, avoid external I/O, and sort collections whose iteration order may vary.
 
 | Read | Result |
@@ -141,6 +143,17 @@ Each `run_mutation` commits independently. If a later call fails, earlier insert
 Queries and mutations share logic through ordinary Rust helper functions using their existing context. A direct Rust call does not create another transaction or add access checks.
 
 For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
+
+To call an HTTP API, add an async HTTP client such as `reqwest` to your app's dependencies (`reqwest = { version = "0.13", features = ["json"] }`, and `serde_json` for the example below). Read its address and keys from [`ctx.env`](/guide/environment), so they can change without a rebuild and tests can [point them at a fake service](/guide/testing#fake-an-external-service):
+
+```rust
+#[action]
+pub async fn fetch_rate(ctx: &ActionCtx, currency: String) -> Result<f64> {
+    let base = ctx.env.require("RATES_URL").await?;
+    let body: serde_json::Value = reqwest::get(format!("{base}/rates/{currency}")).await?.json().await?;
+    body["rate"].as_f64().or_user("no_rate", "No rate for this currency")
+}
+```
 
 ## Validate arguments
 

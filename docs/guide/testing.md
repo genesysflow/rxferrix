@@ -74,9 +74,89 @@ Test both allowed and refused calls, including signed-out callers and another us
 
 ## Advance jobs without sleeping
 
-The scheduler does not run automatically in a `TestApp`. Crons from `configure` are registered, and run when they become due. `t.run_due_jobs().await?` runs due work; `t.advance_time(Duration::from_secs(60)).await?` advances the test clock and runs work that becomes due.
+The scheduler does not run automatically in a `TestApp`. Crons from `configure` are registered, and run when they become due; a `TestApp::new()` has none. `t.run_due_jobs().await?` runs due work; `t.advance_time(Duration::from_secs(60)).await?` advances the test clock and runs work that becomes due.
 
 Use these helpers for delays, expiry, crons, and retries. For code that truly requires a background scheduler, opt in with `start_scheduler()`.
+
+## Set environment variables
+
+A function that reads [`ctx.env`](/guide/environment) sees nothing in a fresh test app. Set values with `rxferrix::env::put`, the internal mutation behind the `env set` command:
+
+```rust
+t.mutation::<rxferrix::env::put>(("RATES_URL".to_string(), Some(url))).await?;
+```
+
+`None` removes the variable. The call returns whether anything changed.
+
+## Read sent emails
+
+A test app sends email to the dev mailer: the log, or a mailer set with `AuthConfig::dev_mailer`. A mailer set with `AuthConfig::mailer` or SMTP is dropped. To read emails in tests, give the test build a `MemoryMailer` as its dev mailer:
+
+```rust
+// src/app.rs
+use rxferrix::RxFerrix;
+use rxferrix::auth::AuthConfig;
+
+#[cfg(test)]
+pub static INBOX: std::sync::LazyLock<std::sync::Arc<rxferrix::auth::MemoryMailer>> =
+    std::sync::LazyLock::new(rxferrix::auth::MemoryMailer::new);
+
+#[rxferrix::app]
+pub fn configure() -> RxFerrix {
+    let auth = AuthConfig::password().magic_link();
+    #[cfg(test)]
+    let auth = auth.dev_mailer(INBOX.clone());
+    RxFerrix::new().auth(auth)
+}
+```
+
+The `#[cfg(test)]` keeps `serve --dev` printing codes to the log. In a test of the [`send_confirmation` action](/guide/auth#send-email-and-customize-templates):
+
+```rust
+t.action::<crate::emails::send_confirmation>(("ann@example.com".to_string(), "See you at 10".to_string())).await?;
+let email = crate::app::INBOX.last_to("ann@example.com").expect("an email to Ann");
+assert_eq!(email.subject, "Your booking");
+```
+
+An `Email` has `to`, `subject`, `body`, and `html`; `emails()` returns every one sent so far. The inbox is shared by the tests of the binary, which run in parallel, so give each test its own address and look emails up with `last_to`. An action's `ctx.send_email` has sent when the call returns. Auth emails with codes and links go out in the background: poll `last_to` with a short sleep until the email arrives. For an auth-only test, `TestApp::with_auth(AuthConfig::password().mailer(mailer.clone()))` keeps the mailer, but it doesn't run `configure`.
+
+## Fake an external service
+
+Keep the address of a service an action calls in `ctx.env`, as in [Use an action for external work](/guide/functions#use-an-action-for-external-work). A test can then start a small server on a free local port and point the variable at it. This tests the guide's `fetch_rate` action. Add `axum` and `tokio` as development dependencies:
+
+```toml
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["net", "rt"] }
+```
+
+```rust
+#[rxferrix::test]
+async fn reads_the_rate(t: TestApp) -> rxferrix::Result<()> {
+    let service = axum::Router::new()
+        .route("/rates/EUR", axum::routing::get(|| async { r#"{ "rate": 1.08 }"# }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, service).await });
+
+    t.mutation::<rxferrix::env::put>(("RATES_URL".to_string(), Some(url))).await?;
+    assert_eq!(t.action::<crate::rates::fetch_rate>("EUR".to_string()).await?, 1.08);
+    Ok(())
+}
+```
+
+## Test a migration
+
+`t.app().run_migration::<f>(RunOptions::default())` runs a [migration](/guide/migrations) over the test's data and returns a report with `outcome`, `processed`, and `changed`. `RunOptions { dry_run: true, ..Default::default() }` reports without writing. For a migration `add_priority` over the tasks a test created:
+
+```rust
+use rxferrix::migrations::{RunOptions, RunOutcome};
+
+let report = t.app().run_migration::<crate::tasks::add_priority>(RunOptions::default()).await?;
+assert_eq!(report.outcome, RunOutcome::Completed);
+```
+
+Writes are checked against the current table type, so a test can't store documents in an older shape, such as ones missing a field the type now requires. Test that kind of transformation without the database. An `on_read` migration is a plain function of the stored JSON, so call it directly: `tags_from_tag(&json!({ "title": "a", "tag": "x" }))` (declare it `pub(crate)` to reach it from the tests module). For a batch migration, put the transformation in a helper that takes and returns `serde_json::Value`, and test the helper.
 
 ## Exercise restarts and HTTP
 

@@ -138,7 +138,33 @@ pub async fn add_samples(ctx: &ActionCtx, count: u32) -> Result<u32> {
 
 Each `run_mutation` commits independently. If a later call fails, earlier inserts remain. Use `ctx.run_query::<f>(args)` and `ctx.run_action::<f>(args)` in the same way. Arguments are tuples, `()` for none, or the value itself for one parameter.
 
-Queries and mutations share logic through ordinary Rust helper functions using their existing context. A direct Rust call does not create another transaction or add access checks.
+## Share code between functions
+
+Queries and mutations share logic through ordinary Rust functions; a direct call creates no transaction of its own. A helper that only reads takes `&QueryDb`, the type of a query's `ctx.db`. A mutation's `ctx.db` (a `MutationDb`) passes as one too, so the same helper serves both. A helper that writes takes `&MutationDb`. Both are in the prelude:
+
+```rust
+pub async fn require_member(db: &QueryDb, project: Id<Project>, user: Id<User>) -> Result<Doc<Member>> {
+    db.query::<Member>()
+        .by(Member::by_project_user, (project, user))
+        .first()
+        .await?
+        .or_user("not_a_member", "You are not a member of this project")
+}
+
+#[query]
+pub async fn tasks(ctx: &QueryCtx, SignedIn(user): SignedIn, project: Id<Project>) -> Result<Vec<Doc<Task>>> {
+    require_member(&ctx.db, project, user).await?;
+    ctx.db.query::<Task>().by(Task::by_project, project).take(100).await
+}
+
+#[mutation]
+pub async fn add_task(ctx: &MutationCtx, SignedIn(user): SignedIn, project: Id<Project>, text: String) -> Result<Id<Task>> {
+    require_member(&ctx.db, project, user).await?;
+    ctx.db.insert(Task { project, text, done: false }).await
+}
+```
+
+A helper runs in its caller's transaction and checks nothing on its own: put access checks like this one in a helper and call it at the top of every function that needs them.
 
 For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
 

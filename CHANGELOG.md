@@ -4,6 +4,11 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Changed
+
+- `QueryDb` and `MutationDb` are in the prelude, for helpers shared by queries and mutations (`async fn require_member(db: &QueryDb, ..)`); the functions guide has a section on them.
+- Messages that told you to run `rxferrix migrate` (the schema check's error and warnings), `rxferrix backup` or `rxferrix restore` name the app's own command instead (`cargo run -- migrate` in development): the `rxferrix` command only creates and runs projects. `serve --dev` says when it doesn't write the TypeScript API because no output directory is set, as happens when the binary is started directly instead of with `cargo run`.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

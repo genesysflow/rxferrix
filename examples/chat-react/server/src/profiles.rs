@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use rxferrix::QueryDb;
 use rxferrix::auth::User;
 use rxferrix::prelude::*;
 

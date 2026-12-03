@@ -537,7 +537,8 @@ pub(crate) async fn startup(app: &App) -> crate::Result<()> {
         tracing::warn!(
             tables = ?migrating,
             "tables with documents that don't match their type are waiting for their migrations; run them with \
-             the app's `migrate` command (`cargo run -- migrate` in development), `serve --migrate` or the dashboard"
+             `serve --migrate`, the dashboard, or the app's `migrate` command with the server stopped (`cargo run -- \
+             migrate` in development)"
         );
     }
     Ok(())

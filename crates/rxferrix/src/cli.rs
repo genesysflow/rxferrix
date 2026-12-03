@@ -213,7 +213,7 @@ struct ServeArgs {
     /// Development mode: real error messages are sent to clients.
     #[arg(long)]
     dev: bool,
-    /// With --dev: run codegen into DIR on startup (like `rxferrix codegen --out DIR`). Defaults to the
+    /// With --dev: run codegen into DIR on startup (like the `codegen --out DIR` command). Defaults to the
     /// RXFERRIX_CODEGEN_OUT environment variable; without either, no codegen runs.
     #[arg(long, value_name = "DIR", requires = "dev")]
     codegen_out: Option<PathBuf>,
@@ -1003,11 +1003,13 @@ fn serve(
                 tracing::info!("codegen: {} ({} file(s) changed)", out.display(), changed.len());
             }
             // `cargo run` sets the variable from the app's `.cargo/config.toml`; a binary started directly doesn't
-            // read that file, so the web app would keep the TypeScript API of an older build.
-            None => tracing::info!(
+            // read that file, so the web app would keep the TypeScript API of an older build. Said only next to a
+            // `web` directory (where `rxferrix new` puts the web app), not on every start of an app without one.
+            None if Path::new("web").is_dir() => tracing::info!(
                 "codegen: not writing the TypeScript API (no --codegen-out or {CODEGEN_OUT_ENV}; an app made with a \
                  web app sets it in .cargo/config.toml, which only `cargo run` reads)"
             ),
+            None => {}
         }
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

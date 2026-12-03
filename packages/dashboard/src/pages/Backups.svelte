@@ -394,7 +394,7 @@
           A backup is a consistent snapshot taken while the server runs (writes are not blocked). It never contains
           <code>auth_secret.key</code>: settings secrets restore only with the same key file. <strong>Restore</strong>
           checks a backup completely and stages it; it replaces the database when the server starts next (or use
-          <code>rxferrix restore &lt;archive&gt;</code> while the server is stopped).
+          the app's <code>restore &lt;archive&gt;</code> command while the server is stopped).
         </p>
       </details>
       {#if pending}
@@ -422,7 +422,7 @@
               <strong>the next time the server starts</strong>; the current files are kept in
               <code>pre-restore-…/</code>.
               </p>
-              {#if pending.secretIgnored}<div class="faint">The archive's <code>auth_secret.key</code> is not restored (only <code>rxferrix restore</code> restores it).</div>{/if}
+              {#if pending.secretIgnored}<div class="faint">The archive's <code>auth_secret.key</code> is not restored (only the app's <code>restore</code> command restores it).</div>{/if}
               {#if restarting === "waiting"}
                 <div data-testid="restarting">Restarting… this page reloads when the server is back.</div>
               {:else if restarting === "timeout"}
@@ -607,8 +607,8 @@
           <summary>How point-in-time restores work</summary>
           <p>
             Every commit is journaled with the data and shipped in segments; a point is rebuilt from the newest snapshot before
-            it and the journal after it, then checked and staged like a backup. Offline:
-            <code>rxferrix restore --from {r.target} --to-time 2026-10-09T12:00:00Z</code>. The blobs of stored files are not
+            it and the journal after it, then checked and staged like a backup. Offline, with the app's command:
+            <code>restore --from {r.target} --to-time 2026-10-09T12:00:00Z</code>. The blobs of stored files are not
             journaled.
           </p>
         </details>

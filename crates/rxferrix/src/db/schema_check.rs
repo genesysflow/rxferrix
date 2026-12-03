@@ -133,8 +133,9 @@ pub fn run(
                         documents = report.total,
                         pending_migrations = ?names,
                         "documents don't match the table's type, but migrations for it are pending: writes to the \
-                         table are checked leniently until they have run (the app's `migrate` \
-                         command, `cargo run -- migrate` in development; `serve --migrate`; or the dashboard)"
+                         table are checked leniently until they have run (`serve --migrate`, the \
+                         dashboard, or the app's `migrate` command with the server stopped: `cargo run -- migrate` in \
+                         development)"
                     );
                     migrating.push(def.name.to_string());
                 }

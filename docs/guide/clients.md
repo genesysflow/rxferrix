@@ -134,7 +134,7 @@ Loaded pages remain live. `insertAtTop` and `getAllPages` support optimistic cha
 
 ## Use the core client
 
-Without React or Svelte, install `@rxferrix/client`. It also runs outside a browser, in a script or a Node service: it needs a global `fetch` and `WebSocket`, which Node 22 and later provide. On older versions, pass `webSocketConstructor` (for example from the `ws` package) in the client's options.
+Without React or Svelte, install `@rxferrix/client`. It also runs outside a browser, in a script or a Node service: it needs a global `fetch` and `WebSocket`, which Node 22 and later provide. On older versions, pass `webSocketConstructor` (for example from the `ws` package) in the client's options. The generated API is TypeScript with extensionless imports (`./rxferrix` is a folder): run scripts with Bun or `tsx`, or bundle them, rather than with plain `node`.
 
 ```ts
 import { RxFerrixClient } from "@rxferrix/client";

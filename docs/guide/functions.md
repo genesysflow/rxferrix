@@ -150,7 +150,8 @@ To call an HTTP API, add an async HTTP client such as `reqwest` to your app's de
 #[action]
 pub async fn fetch_rate(ctx: &ActionCtx, currency: String) -> Result<f64> {
     let base = ctx.env.require("RATES_URL").await?;
-    let body: serde_json::Value = reqwest::get(format!("{base}/rates/{currency}")).await?.json().await?;
+    let response = reqwest::get(format!("{base}/rates/{currency}")).await?.error_for_status()?;
+    let body: serde_json::Value = response.json().await?;
     body["rate"].as_f64().or_user("no_rate", "No rate for this currency")
 }
 ```

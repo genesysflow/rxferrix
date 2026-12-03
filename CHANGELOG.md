@@ -18,7 +18,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - `LogEntry` has a new public field, `trace: ExecTrace` (`Default` for an entry built by hand: `trace: Default::default()`), and `LogFilter` two new ones, `top_level` and `job_id`. `aux.db` gets nine nullable columns and two partial indexes the first time the new version opens it; an older binary still reads and writes the table.
 - `ScheduledJob` has a new public field, `origin_span: Option<OriginSpan>`, and the generated `_scheduled_jobs` type a new `originSpan` (null in rows written before).
-- A mutation's `duration_us` is unchanged: it doesn't include the time it waited for the writer, now recorded apart as `wait_us`.
+- A mutation's `duration_us` now starts when it gets the writer, so it includes the idempotency check and, for a scheduled job, the job's bookkeeping, both done holding the writer. It still doesn't include the time it waited for the writer, now recorded apart as `wait_us`, and an entry's `timestamp` is when it got the writer.
 
 ## 0.18.0 - 2026-12-03
 

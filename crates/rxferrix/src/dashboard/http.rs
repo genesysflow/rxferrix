@@ -6,9 +6,10 @@
 //!   `event: log` per entry with the `LogEntry` as JSON, `event: lagged` with the number of skipped entries when the
 //!   client fell behind, `event: expired` right before the stream ends at the access token's expiry, and
 //!   `event: revoked` when it ends because the admin's session ended: signed out or revoked).
-//! - `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (a top-level execution and the nested calls it
-//!   made, `traceId` being the top-level one's span id), oldest first: `{ "entries": [LogEntry] }` (empty for an
-//!   unknown or trimmed trace).
+//! - `GET /api/admin/logs/trace/{traceId}?span=<spanId>`: every execution of one trace (a top-level execution and the
+//!   nested calls it made, `traceId` being the top-level one's span id), oldest first: `{ "entries": [LogEntry] }`
+//!   (empty for an unknown or trimmed trace). At most 1000; past that, the top-level execution, `span` and the calls
+//!   `span` made are always included.
 //! - `GET /api/admin/stats?since=<ms>&excludeBackground=<bool>`: per-function stats since `since` (default: the last
 //!   24 hours), an overview, and the analytics copy's status (`olap`, null without `--olap`).
 //! - `GET /api/admin/stats/timeseries?path=<fn>&bucket=<1m|15m|1h|ms>&since=<ms>&until=<ms>&excludeBackground=<bool>`:
@@ -148,10 +149,16 @@ async fn logs(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct TraceQuery {
+    span: Option<u64>,
+}
+
 async fn log_trace(
     State(app): State<App>,
     headers: HeaderMap,
     trace_id: Result<axum::extract::Path<u64>, axum::extract::rejection::PathRejection>,
+    q: Result<Query<TraceQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if let Err(failure) = require_admin(&app, &headers).await {
         return failure.into_response();
@@ -160,7 +167,11 @@ async fn log_trace(
         Ok(id) => id,
         Err(e) => return AuthFailure::new(400, "invalid_request", format!("Invalid trace id: {e}")).into_response(),
     };
-    match app.logs().trace(trace_id).await {
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(e) => return bad_query(e),
+    };
+    match app.logs().trace(trace_id, q.span).await {
         Ok(entries) => (no_store(), axum::Json(json!({ "entries": entries }))).into_response(),
         Err(e) => {
             tracing::error!("admin log trace query failed: {e:#}");

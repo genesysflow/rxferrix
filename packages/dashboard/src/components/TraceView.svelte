@@ -27,7 +27,7 @@
     if (loading || others || !entry.traceId) return;
     loading = true;
     try {
-      others = await fetchTrace(ctx.auth, entry.traceId);
+      others = await fetchTrace(ctx.auth, entry.traceId, entry.spanId);
     } catch (e) {
       othersError = e instanceof Error ? e.message : String(e);
     } finally {

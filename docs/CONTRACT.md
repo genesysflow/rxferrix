@@ -531,8 +531,8 @@ also uses the `log` crate or `#[macro_use] extern crate log`, so the prelude lea
 **Traces.** The same task-local buffer records each execution's trace, stored with its execution log entry
 (`LogEntry::trace`) and shown in the dashboard's Logs: the nested `ctx.run_*` calls it made (path, start, duration,
 outcome; a nested mutation's writer wait and commit), the steps it timed, and for a mutation how long it waited for the
-writer (`wait_us`, before and outside its `duration_us`) and how long its commit took (`commit_us`, the end of its
-duration). Calls a system function (`_system/...`) makes are not linked to it: the dashboard's function runner runs a function as
+writer (`wait_us`, before and outside its `duration_us`, which starts once it has the writer) and how long its
+commit took (`commit_us`, the end of its duration). Calls a system function (`_system/...`) makes are not linked to it: the dashboard's function runner runs a function as
 a top-level call. `log::step(name, future)` times `future` as a step: `log::step("POST api.stripe.com", charge(&order)).await`.
 It is for the slow parts a function waits on outside rxferrix (HTTP requests, other services); `ctx.send_email` is
 timed as `send email`. Outside a function the future just runs. At most `log::MAX_STEPS` (64) steps per execution
@@ -662,7 +662,8 @@ impl Logs {
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<LogEntry>;   // live tail, after each entry is written
     pub async fn stats(&self, since_ms: i64, exclude_background: bool) -> Result<Vec<FunctionStats>>;  // per path, sorted
     pub async fn timeseries(&self, spec: TimeseriesSpec) -> Result<Vec<TimePoint>>;  // per time bucket, oldest first
-    pub async fn trace(&self, trace_id: u64) -> Result<Vec<LogEntry>>;       // every execution of a trace, oldest first
+    pub async fn trace(&self, trace_id: u64, span: Option<u64>) -> Result<Vec<LogEntry>>; // every execution of a trace,
+                                              // oldest first, at most 1000 (the root, `span` and its calls always in)
     pub async fn phases(&self, spec: TimeseriesSpec) -> Result<PhaseSeries>; // one function's time by phase (path required)
     pub async fn writer_holders(&self, since: i64, until: i64, limit: usize) -> Result<Vec<WriterHolder>>;
                                                                               // mutations by time holding the writer, most first
@@ -763,8 +764,9 @@ pub struct PhaseSeries {
 }
 pub struct WriterHolder {                  // one function's mutations in the window
     pub path: String, pub calls: u64,
-    pub total_us: u64, pub p95_us: u64, pub max_us: u64, // how long they held the writer: their durations without
-                                           // their commits (the writer is free again while a batch commits)
+    pub total_us: u64, pub p95_us: u64, pub max_us: u64, // how long they held the writer inside the window: their
+                                           // durations without their commits (the writer is free again while a batch
+                                           // commits), only the part inside the window of a hold that straddles it
     pub background_calls: u64,             // of calls, those run by scheduled jobs or what they called
 }
 ```
@@ -2729,7 +2731,7 @@ dispatcher's mutations) and `by_kind_pool_state_run_at = [kind, pool, state, run
 actions). Mutation jobs never show `inProgress`. Workpools (§1.7) add `pool: string | null`, `onComplete: { path,
 context } | null`, `backoff: { initialMs, base } | null` and `jitter: number | null`; `origin` can also be `"onComplete:<job id>"` or
 `"workflow:<id>"`. `originSpan: { traceId, spanId } | null` is the execution that scheduled it (its log entry: `GET
-/api/admin/logs/trace/{traceId}`, the entry with that `spanId`); null for crons, reruns from the dashboard and rows
+/api/admin/logs/trace/{traceId}?span={spanId}`, the entry with that `spanId`); null for crons, reruns from the dashboard and rows
 written before it existed.
 
 **`_crons`** (`Cron`): `{ name, schedule (the expression, or "every 5m"), timezone (IANA name, null for UTC), path,
@@ -2961,7 +2963,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
 | `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind`, `outcome`, `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
-| `GET /api/admin/logs/trace/{traceId}` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
+| `GET /api/admin/logs/trace/{traceId}?span=` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; past 1000, the top-level execution, the execution `span` (optional) and the calls it made are always included. Empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |
 | `GET /api/admin/logs/stream?<LogFilter>` | `text/event-stream`: `event: ready` once, then `event: log` (`data`: a `LogEntry` as JSON) for each new matching entry, `event: lagged` (`data`: how many entries were skipped because the client fell behind), keep-alive comments every 15s, `event: expired` right before the stream ends when the access token expires (reconnect with a fresh token), and `event: revoked` (`data`: `session has ended`) when it ends because the admin's session ended (sign-out, revocation). |

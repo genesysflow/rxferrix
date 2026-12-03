@@ -37,6 +37,13 @@ mod app {
         ctx.db.query::<DashItem>().collect().await
     }
 
+    /// `all_items` after `ms` of blocking work: a commit can land while it runs.
+    #[query]
+    pub async fn slow_items(ctx: &QueryCtx, ms: u32) -> Result<Vec<Doc<DashItem>>> {
+        std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+        ctx.db.query::<DashItem>().collect().await
+    }
+
     /// Adds an item through a nested mutation: a trace of two executions.
     #[action]
     pub async fn add_traced(ctx: &ActionCtx, title: String) -> Result<Id<DashItem>> {
@@ -420,6 +427,39 @@ async fn a_commit_lists_the_reruns_it_caused() {
     assert_eq!((b["total"].as_u64(), b["reruns"].as_array().map(Vec::len)), (Some(0), Some(0)));
     let (s, _) = http.get("/api/admin/reruns", Some(&admin)).await;
     assert_eq!(s, 400);
+    drop(t);
+}
+
+/// A commit that lands while a query's first run is going on (before the manager knows what it reads) is credited
+/// with the rerun it causes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_during_a_first_run_is_credited() {
+    let (t, http, admin, _, _) = setup().await;
+    let addr: SocketAddr = http.base.trim_start_matches("http://").parse().unwrap();
+    let mut ws = Ws::connect(addr, &admin).await;
+    ws.send(json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
+        { "type": "Add", "queryId": 0, "udfPath": app::slow_items::path(), "args": { "ms": 400 } }
+    ] }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (s, b) =
+        http.call("mutation", &app::add_item::path(), json!({ "title": "x", "category": "c", "rank": 1 }), None).await;
+    assert_eq!(s, 200, "{b}");
+    // The first result may be the run from before the commit; the rerun brings the item.
+    loop {
+        if ws.next_value().await.as_array().is_some_and(|items| items.len() == 1) {
+            break;
+        }
+    }
+    t.app().logs().flush().await.unwrap();
+    let (_, logs) = http.get(&format!("/api/admin/logs?path={}", app::add_item::path()), Some(&admin)).await;
+    let ts = logs["entries"][0]["commitTs"].as_u64().expect("a commit ts");
+    let (_, b) = http.get(&format!("/api/admin/reruns?ts={ts}"), Some(&admin)).await;
+    assert_eq!(b["total"], 1, "{b}");
+    assert_eq!(
+        (b["reruns"][0]["path"].as_str(), b["reruns"][0]["changed"].as_bool()),
+        (Some(&*app::slow_items::path()), Some(true))
+    );
     drop(t);
 }
 

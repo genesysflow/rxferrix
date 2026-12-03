@@ -165,7 +165,7 @@ async fn nested_calls_are_linked_to_their_caller() {
 
     // `Logs::trace` reads the whole trace; `topLevel` leaves the nested executions out.
     t.app().logs().flush().await.unwrap();
-    let whole = t.app().logs().trace(span).await.unwrap();
+    let whole = t.app().logs().trace(span, None).await.unwrap();
     assert_eq!(whole.len(), 6, "{whole:?}");
     assert!(whole.windows(2).all(|w| w[0].id < w[1].id), "oldest first");
     let top = entries(&t, LogFilter { top_level: true, ..Default::default() }).await;

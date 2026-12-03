@@ -19,20 +19,42 @@
   let error = $state<string | null>(null);
   let open = $state<number | null>(null);
 
-  $effect(() => {
-    const [id, , ] = [job._id, job.attempts, job.state];
+  /**
+   * `load` until `complete` says it got everything, a few times over about 15 s: the job's state is published before
+   * the execution log has written the run (or the scheduling call) it reflects.
+   */
+  function untilComplete<T>(load: () => Promise<T>, complete: (r: T) => boolean, show: (r: T) => void, fail: (e: unknown) => void) {
     let stopped = false;
-    fetchLogs(ctx.auth, { jobId: id, limit: 50 }).then(
-      (entries) => {
-        if (!stopped) runs = [...entries].reverse();
-      },
-      (e) => {
-        if (!stopped) error = e instanceof Error ? e.message : String(e);
-      },
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = (n: number) => {
+      load().then(
+        (r) => {
+          if (stopped) return;
+          if (complete(r) || n >= 5) show(r);
+          else timer = setTimeout(() => attempt(n + 1), 500 * 2 ** n);
+        },
+        (e) => {
+          if (!stopped) fail(e);
+        },
+      );
+    };
+    attempt(0);
     return () => {
       stopped = true;
+      clearTimeout(timer);
     };
+  }
+
+  $effect(() => {
+    const [id, attempts, state] = [job._id, job.attempts, job.state];
+    // Attempts that have ended (an action's current one is still running): each has its log entry.
+    const ended = state === "inProgress" ? attempts - 1 : attempts;
+    return untilComplete(
+      () => fetchLogs(ctx.auth, { jobId: id, limit: 50 }),
+      (entries) => entries.length >= ended,
+      (entries) => (runs = [...entries].reverse()),
+      (e) => (error = e instanceof Error ? e.message : String(e)),
+    );
   });
 
   $effect(() => {
@@ -41,18 +63,13 @@
       scheduler = null;
       return;
     }
-    let stopped = false;
-    fetchTrace(ctx.auth, origin.traceId).then(
-      (entries) => {
-        if (!stopped) scheduler = entries.find((e) => e.spanId === origin.spanId) ?? null;
-      },
-      () => {
-        if (!stopped) scheduler = null;
-      },
+    const find = (entries: LogEntry[]) => entries.find((e) => e.spanId === origin.spanId) ?? null;
+    return untilComplete(
+      () => fetchTrace(ctx.auth, origin.traceId, origin.spanId),
+      (entries) => find(entries) !== null,
+      (entries) => (scheduler = find(entries)),
+      () => (scheduler = null),
     );
-    return () => {
-      stopped = true;
-    };
   });
 
   const longest = $derived(Math.max(1, ...(runs ?? []).map((r) => layoutTrace(r).totalUs)));

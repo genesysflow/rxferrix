@@ -49,6 +49,14 @@ impl Prepared {
     }
 }
 
+/// What [`Manager::apply_run`] found.
+pub(super) struct Applied {
+    /// The result differs from the one before.
+    changed: bool,
+    /// The commit (behind the frontier) that already invalidated it, if one did.
+    invalidated_by: Option<Cause>,
+}
+
 impl Manager {
     /// Queue `ids` (those not in flight already) to run at the newest generation. Returns how many were queued.
     pub(super) fn launch(&mut self, ids: impl IntoIterator<Item = SharedId>) -> u64 {
@@ -352,9 +360,16 @@ impl Manager {
             self.retries.remove(&id);
         }
         let failed = run.result.outcome.is_err();
-        let changed = self.apply_run(id, run);
+        let Applied { changed, invalidated_by } = self.apply_run(id, run);
         let stale = self.queries.get(&id).is_some_and(|q| !q.is_current());
         self.record_rerun(id, changed, failed, stale, started, ended);
+        // A commit that landed while it ran (before its read set was known to the generation that saw the commit):
+        // the rerun it causes, queued below, is that commit's, unless an earlier commit's is still going on.
+        if let (Some(cause), Some(q)) = (invalidated_by, self.queries.get_mut(&id))
+            && q.cause.is_none()
+        {
+            q.cause = Some(cause);
+        }
         let mut split = Vec::new();
         self.settle_key(id, &mut split);
         self.sync_published(id);
@@ -454,22 +469,34 @@ impl Manager {
     }
 
     /// Record a run of `id` as its newest version. Its validity ends at the first commit after the run's ts (up to the
-    /// frontier) that wrote a key in its read set. Returns whether its result differs from the one before.
-    pub(super) fn apply_run(&mut self, id: SharedId, run: Prepared) -> bool {
+    /// frontier) that wrote a key in its read set.
+    pub(super) fn apply_run(&mut self, id: SharedId, run: Prepared) -> Applied {
         let frontier = self.ts;
-        let Some(q) = self.queries.get_mut(&id) else { return false };
+        let Some(q) = self.queries.get_mut(&id) else { return Applied { changed: false, invalidated_by: None } };
         let Prepared { ts: _, result, ranges, auth_deps, reads_clock, timed_out: _ } = run;
         let hash = result.hash;
+        let mut invalidated_by = None;
         let through = if run.ts >= frontier {
             OPEN
         } else {
-            match self.write_log.entries_between(run.ts, frontier) {
+            match self.write_log.timed_entries_between(run.ts, frontier) {
                 // Trimmed: all we know is that it is valid at its own ts.
                 None => run.ts,
                 Some(entries) => entries
                     .iter()
-                    .find(|e| e.writes.iter().any(|(index_id, key)| touches(&ranges, *index_id, key)))
-                    .map_or(OPEN, |e| e.ts - 1),
+                    .find_map(|(committed, e)| {
+                        let (index_id, _) = e.writes.iter().find(|(index_id, key)| touches(&ranges, *index_id, key))?;
+                        invalidated_by = Some(Cause {
+                            commit_ts: e.ts,
+                            index_id: *index_id,
+                            committed: *committed,
+                            queued: Instant::now(),
+                            runs: 0,
+                            changed: false,
+                        });
+                        Some(e.ts - 1)
+                    })
+                    .unwrap_or(OPEN),
             }
         };
         if q.versions.back().is_some_and(|v| v.ts == run.ts && v.result.outcome.is_err()) {
@@ -510,7 +537,7 @@ impl Manager {
             }
         }
         self.trim_versions(id);
-        changed
+        Applied { changed, invalidated_by }
     }
 
     /// Drop the versions of `id` no update can use any more: those that end before the oldest job in flight was

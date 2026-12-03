@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
@@ -89,18 +89,30 @@ const TRACE_COLUMNS: &[(&str, &str)] = &[
 const TRACE_DDL: &str = "CREATE INDEX IF NOT EXISTS _logs_by_trace ON _logs (trace_id) WHERE trace_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS _logs_by_job ON _logs (job_id) WHERE job_id IS NOT NULL;";
 
-/// Add the [`TRACE_COLUMNS`] a `_logs` table made by an older version lacks, and their index.
+/// Add the [`TRACE_COLUMNS`] a `_logs` table made by an older version lacks, and their index. When any is added, the
+/// next row's id is kept as `phases_from` in `_logs_meta`: the rows before it were written without phases
+/// ([`Logs::phases`] leaves them out; ids are never reused, the table being `AUTOINCREMENT`).
 fn add_trace_columns(conn: &Connection) -> anyhow::Result<()> {
     let existing: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('_logs')")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    let mut added = false;
     for (name, ty) in TRACE_COLUMNS {
         if !existing.iter().any(|c| c == name) {
             conn.execute_batch(&format!("ALTER TABLE _logs ADD COLUMN {name} {ty}"))?;
+            added = true;
         }
     }
     conn.execute_batch(TRACE_DDL)?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS _logs_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")?;
+    if added {
+        conn.execute(
+            "INSERT OR REPLACE INTO _logs_meta (key, value)
+             VALUES ('phases_from', coalesce((SELECT seq FROM sqlite_sequence WHERE name = '_logs'), 0) + 1)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -544,8 +556,9 @@ pub struct PhaseSeries {
 pub struct WriterHolder {
     pub path: String,
     pub calls: u64,
-    /// How long they held the writer, in all: the sum of their durations without their commits (a mutation lets go of
-    /// the writer when its writes join the commit batch, which other mutations' writes then join while it commits).
+    /// How long they held the writer in the window, in all: the sum of their durations without their commits (a
+    /// mutation lets go of the writer when its writes join the commit batch, which other mutations' writes then join
+    /// while it commits), counting only the part inside the window of one that began before it or ends after it.
     pub total_us: u64,
     pub p95_us: u64,
     pub max_us: u64,
@@ -699,9 +712,10 @@ impl Logs {
     }
 
     /// Every execution of the trace `trace_id` (the span id of its top-level execution), oldest first: the
-    /// top-level execution and its nested calls, at most [`MAX_QUERY_LIMIT`].
-    pub async fn trace(&self, trace_id: u64) -> anyhow::Result<Vec<LogEntry>> {
-        self.with_reader(move |conn| trace(conn, trace_id)).await
+    /// top-level execution and its nested calls, at most [`MAX_QUERY_LIMIT`]. Past that many, the top-level
+    /// execution, the execution `span` and the calls `span` made are always among them.
+    pub async fn trace(&self, trace_id: u64, span: Option<u64>) -> anyhow::Result<Vec<LogEntry>> {
+        self.with_reader(move |conn| trace(conn, trace_id, span)).await
     }
 
     /// Per-function calls, errors and p50/p95/max duration for executions that started at or after `since`
@@ -900,11 +914,19 @@ const ENTRY_COLUMNS: &str = "id, timestamp, path, kind, identity, duration_us, o
                              args_truncated, span_id, parent_id, trace_id, wait_us, commit_us, steps, db_us, job_id, \
                              commit_ts";
 
-fn trace(conn: &Connection, trace_id: u64) -> anyhow::Result<Vec<LogEntry>> {
-    let sql = format!("SELECT {ENTRY_COLUMNS} FROM _logs WHERE trace_id = ?1 ORDER BY id LIMIT {MAX_QUERY_LIMIT}");
+fn trace(conn: &Connection, trace_id: u64, span: Option<u64>) -> anyhow::Result<Vec<LogEntry>> {
+    // A trace's root is written last (an execution is recorded when it ends): past the limit, the root, `span` and
+    // its direct calls come first, then the oldest of the rest.
+    let sql = format!(
+        "SELECT {ENTRY_COLUMNS} FROM _logs WHERE trace_id = ?1
+         ORDER BY (span_id = ?1 OR span_id = ?2 OR parent_id = ?2) DESC, id LIMIT {MAX_QUERY_LIMIT}"
+    );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([trace_id as i64], row_to_entry)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let span = span.unwrap_or(trace_id);
+    let rows = stmt.query_map([trace_id as i64, span as i64], row_to_entry)?;
+    let mut entries: Vec<LogEntry> = rows.collect::<Result<_, _>>()?;
+    entries.sort_unstable_by_key(|e| e.id);
+    Ok(entries)
 }
 
 fn query(conn: &Connection, f: &LogFilter) -> anyhow::Result<Vec<LogEntry>> {
@@ -1076,11 +1098,6 @@ fn timeseries(conn: &Connection, spec: &TimeseriesSpec) -> anyhow::Result<Vec<Ti
         .collect())
 }
 
-/// Nearest-rank percentile of sorted values (0 for none).
-/// Executions that were recorded with their phases: every mutation has a writer wait and a query that read has its
-/// database time; an action's phases are its steps (an older version's rows have none of these).
-const HAS_PHASES: &str = " AND (kind = 'action' OR wait_us IS NOT NULL OR db_us IS NOT NULL)";
-
 /// An execution's phases, from its row's columns (`steps` as stored).
 fn row_phases(duration: u64, wait: u64, commit: u64, db: u64, steps: Option<&str>) -> Phases {
     let (mut calls, mut timed) = (0u64, 0u64);
@@ -1135,16 +1152,21 @@ fn slow_and_typical(rows: &mut [Phases]) -> (Phases, Phases) {
 }
 
 fn phases(conn: &Connection, spec: &TimeseriesSpec) -> anyhow::Result<PhaseSeries> {
-    let mut sql = format!(
+    let mut sql = String::from(
         "SELECT timestamp, duration_us, wait_us, commit_us, db_us, steps FROM _logs
-         WHERE timestamp >= ?1 AND timestamp < ?2 AND path = ?3{HAS_PHASES}"
+         WHERE timestamp >= ?1 AND timestamp < ?2 AND path = ?3 AND id >= ?4",
     );
     if spec.exclude_background {
         sql.push_str(NOT_BACKGROUND);
     }
     let mut stmt = conn.prepare(&sql)?;
     let path = spec.path.clone().unwrap_or_default();
-    let mut rows = stmt.query(params![spec.since, spec.until, path])?;
+    // Rows an older version wrote have no phases: everything in them would look like the function's own time.
+    let phases_from: i64 = conn
+        .query_row("SELECT value FROM _logs_meta WHERE key = 'phases_from'", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    let mut rows = stmt.query(params![spec.since, spec.until, path, phases_from])?;
     let mut buckets: std::collections::BTreeMap<i64, Vec<Phases>> = std::collections::BTreeMap::new();
     let us = |r: &rusqlite::Row<'_>, i: usize| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0).max(0) as u64);
     while let Some(r) = rows.next()? {
@@ -1177,19 +1199,30 @@ fn phases(conn: &Connection, spec: &TimeseriesSpec) -> anyhow::Result<PhaseSerie
     })
 }
 
+/// How long before a window [`writer_holders`] looks for mutations still holding the writer in it: twelve times the
+/// default mutation timeout.
+const WRITER_HOLD_LOOKBACK_MS: i64 = 60_000;
+
 fn writer_holders(conn: &Connection, since: i64, until: i64, limit: usize) -> anyhow::Result<Vec<WriterHolder>> {
     let mut stmt = conn.prepare(
-        // A mutation lets go of the writer when its writes join the commit batch, before the batch commits: the
-        // commit is the end of its duration, not time it held the writer.
-        "SELECT path, max(duration_us - coalesce(commit_us, 0), 0), identity IS 'scheduler' FROM _logs
+        // A mutation holds the writer from its start (its timestamp: when it got the writer) until its writes join
+        // the commit batch, before the batch commits: its duration without its commit.
+        "SELECT path, timestamp, max(duration_us - coalesce(commit_us, 0), 0), identity IS 'scheduler' FROM _logs
          WHERE timestamp >= ?1 AND timestamp < ?2 AND kind = 'mutation'",
     )?;
-    let mut rows = stmt.query(params![since, until])?;
+    let mut rows = stmt.query(params![since - WRITER_HOLD_LOOKBACK_MS, until])?;
+    let (from_us, to_us) = (since.saturating_mul(1000), until.saturating_mul(1000));
     let mut by_path: std::collections::HashMap<String, (Vec<u64>, u64)> = Default::default();
     while let Some(r) = rows.next()? {
         let path = r.get_ref(0)?.as_str()?;
-        let duration = r.get::<_, i64>(1)?.max(0) as u64;
-        let background: bool = r.get(2)?;
+        let start = r.get::<_, i64>(1)?.saturating_mul(1000);
+        let hold = r.get::<_, i64>(2)?.max(0);
+        // Only the part of its hold inside the window: one that began before it still held up the calls in it.
+        let duration = (start.saturating_add(hold).min(to_us) - start.max(from_us)).max(0) as u64;
+        if duration == 0 && !(from_us..to_us).contains(&start) {
+            continue;
+        }
+        let background: bool = r.get(3)?;
         let entry = match by_path.get_mut(path) {
             Some(e) => e,
             None => by_path.entry(path.to_string()).or_default(),
@@ -1216,6 +1249,7 @@ fn writer_holders(conn: &Connection, since: i64, until: i64, limit: usize) -> an
     Ok(out)
 }
 
+/// Nearest-rank percentile of sorted values (0 for none).
 fn percentile(sorted: &[u64], p: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -1274,6 +1308,12 @@ mod tests {
             trace: ExecTrace { wait_us: Some(wait), commit_us: Some(5), db_us: Some(10), ..Default::default() },
             ..entry("m:pay", FunctionKind::Mutation, LogOutcome::Success, duration, timestamp)
         };
+        // An older version's row: written before the columns existed (as if added now), it has no phases.
+        logs.record(entry("m:pay", FunctionKind::Mutation, LogOutcome::Success, 5000, t0 + 1));
+        logs.flush().await.unwrap();
+        let conn = Connection::open(dir.path().join("aux.db")).unwrap();
+        conn.execute("UPDATE _logs_meta SET value = (SELECT max(id) + 1 FROM _logs) WHERE key = 'phases_from'", [])
+            .unwrap();
         // 19 fast calls and a slow one in the first minute; 10 calls that waited for the writer in the second.
         for i in 0..19 {
             logs.record(mutation(20, 2, t0 + i));
@@ -1282,12 +1322,14 @@ mod tests {
         for i in 0..10 {
             logs.record(mutation(20, 500, t0 + 60_000 + i));
         }
-        // An older version's row (no phases) and another function's: neither counts.
-        logs.record(entry("m:pay", FunctionKind::Mutation, LogOutcome::Success, 5000, t0 + 1));
+        // Another function's row doesn't count; a query that read nothing does, all of it its own time.
+        logs.record(entry("q:compute", FunctionKind::Query, LogOutcome::Success, 70, t0 + 3));
         let mut other = mutation(300, 0, t0 + 2);
         other.path = "m:import".into();
         other.identity = Some(SCHEDULER.into());
         logs.record(other);
+        logs.record(entry("m:long", FunctionKind::Mutation, LogOutcome::Success, 5000, t0 - 2));
+        logs.record(entry("m:before", FunctionKind::Mutation, LogOutcome::Success, 1000, t0 - 2));
         logs.flush().await.unwrap();
 
         let spec = TimeseriesSpec {
@@ -1308,14 +1350,20 @@ mod tests {
         assert_eq!((p.typical.wait_us, p.slow.wait_us), (2, 1000));
         assert_eq!((p.p50_us, p.p95_us), (22, 520));
         assert!(logs.phases(TimeseriesSpec { path: None, ..spec.clone() }).await.is_err());
+        let compute = logs.phases(TimeseriesSpec { path: Some("q:compute".into()), ..spec.clone() }).await.unwrap();
+        assert_eq!((compute.calls, compute.typical.own_us), (1, 70));
         let empty = logs.phases(TimeseriesSpec { path: Some("nope".into()), ..spec }).await.unwrap();
         assert_eq!(empty, PhaseSeries::default());
 
         let holders = logs.writer_holders(t0, t0 + 120_000, 5).await.unwrap();
         let summary: Vec<_> =
             holders.iter().map(|h| (h.path.as_str(), h.calls, h.total_us, h.background_calls)).collect();
-        // Without their commits (5 µs each): the writer is free again while a batch commits.
-        assert_eq!(summary, vec![("m:pay", 31, 30 * (20 - 5) + 5000, 0), ("m:import", 1, 300 - 5, 1)]);
+        // Without their commits (5 µs each): the writer is free again while a batch commits. A mutation that began 2 ms
+        // before the window, holding the writer for 5 ms, counts for the 3 ms inside it; one over before it doesn't.
+        assert_eq!(
+            summary,
+            vec![("m:pay", 31, 30 * (20 - 5) + 5000, 0), ("m:long", 1, 3000, 0), ("m:import", 1, 300 - 5, 1)]
+        );
         assert_eq!(logs.writer_holders(t0, t0 + 120_000, 1).await.unwrap().len(), 1);
     }
 
@@ -1639,8 +1687,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].path.as_str(), &rows[0].trace), ("new:fn", &trace));
         assert_eq!((rows[1].path.as_str(), &rows[1].trace), ("old:fn", &ExecTrace::default()));
-        assert_eq!(logs.trace(7).await.unwrap().len(), 1);
-        assert!(logs.trace(8).await.unwrap().is_empty());
+        assert_eq!(logs.trace(7, None).await.unwrap().len(), 1);
+        assert!(logs.trace(8, None).await.unwrap().is_empty());
         let top = logs.query(LogFilter { top_level: true, ..Default::default() }).await.unwrap();
         assert_eq!(top.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["old:fn"]);
         let job = LogFilter { job_id: Some("job1".into()), ..Default::default() };
@@ -1654,8 +1702,19 @@ mod tests {
         let plain = serde_json::to_value(&rows[1]).unwrap();
         assert!(plain.get("spanId").is_none() && plain.get("steps").is_none(), "{plain}");
         assert_eq!(serde_json::from_value::<LogEntry>(json).unwrap(), rows[0]);
+        // Phases only count rows written after the columns were added: the old row is left out of its function's.
+        let spec = |path: &str| TimeseriesSpec {
+            path: Some(path.into()),
+            since: now - 3_600_000,
+            until: now + 1,
+            bucket_ms: 60_000,
+            exclude_background: false,
+        };
+        assert_eq!(logs.phases(spec("old:fn")).await.unwrap().calls, 0);
+        assert_eq!(logs.phases(spec("new:fn")).await.unwrap().calls, 1);
         drop(logs);
-        // Opening again adds nothing twice.
-        Logs::open(&path, LogRetention::default()).unwrap();
+        // Opening again adds nothing twice, and keeps where phases begin.
+        let logs = Logs::open(&path, LogRetention::default()).unwrap();
+        assert_eq!(logs.phases(spec("old:fn")).await.unwrap().calls, 0);
     }
 }

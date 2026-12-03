@@ -1087,6 +1087,10 @@ impl App {
             Ok(t) => t,
             Err(e) => return not_run(e),
         };
+        // It has the writer: the wait ends, and what follows (the idempotency check, a job's bookkeeping in `hook`,
+        // the handler, the commit) is its own time.
+        let mut exec = Execution::start_with(path, FunctionKind::Mutation, identity, logged_args);
+        exec.wait = Some(exec.started.saturating_duration_since(queued));
         // Checked under the writer lock, so a concurrent duplicate waits for the first and then finds its response.
         if let Some(key) = idempotency_key {
             match txn.with_state(|s| s.recorded_response(key)) {
@@ -1132,8 +1136,6 @@ impl App {
             (guard, GuardCtx { db: ctx.db.share(), auth: ctx.auth.clone(), env }, function)
         });
         let timeout = self.options().mutation_timeout;
-        let mut exec = Execution::start_with(path, FunctionKind::Mutation, identity, logged_args);
-        exec.wait = Some(exec.started.saturating_duration_since(queued));
         // Returns the result and, if it committed, when the commit began.
         let run = async {
             let handled = catch_panics(after_guard(guard, handler(ctx, args)));

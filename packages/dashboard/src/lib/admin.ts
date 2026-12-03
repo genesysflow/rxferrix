@@ -62,8 +62,9 @@ export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<
 }
 
 /** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */
-export async function fetchTrace(auth: RxFerrixAuth, traceId: number): Promise<LogEntry[]> {
-  const res = await adminFetch(auth, `/api/admin/logs/trace/${traceId}`);
+export async function fetchTrace(auth: RxFerrixAuth, traceId: number, span?: number): Promise<LogEntry[]> {
+  // Past 1000 executions, the root, `span` and the calls it made are the ones always returned.
+  const res = await adminFetch(auth, `/api/admin/logs/trace/${traceId}${span ? `?span=${span}` : ""}`);
   return ((await res.json()) as { entries: LogEntry[] }).entries;
 }
 

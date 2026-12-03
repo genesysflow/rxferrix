@@ -107,7 +107,11 @@ pub async fn set_image(ctx: &MutationCtx, id: Id<Todo>, image: Option<Id<StoredF
     let todo = ctx.db.get(id).await?.or_user("not_found", "This todo no longer exists")?;
     if let Some(image) = image {
         let file = ctx.storage.get_metadata(image).await?.or_user("not_found", "The uploaded file does not exist")?;
-        if !file.content_type.as_deref().is_some_and(|ct| ct.starts_with("image/")) {
+        // The upload's Content-Type header as sent: compare without parameters and case.
+        let essence = file.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+        if !essence.to_ascii_lowercase().starts_with("image/") {
+            // Storage ids can't be guessed, and this app attaches nothing but images, so a file that isn't one
+            // belongs to no todo: deleting it can't take another todo's image.
             ctx.storage.delete(image).await?;
             return Ok(false);
         }

@@ -9,7 +9,7 @@ export type DataModel = {
 
 /** Built-in rxferrix tables that app documents may reference, e.g. `Id<"_users">`. */
 export type SystemDataModel = {
-  "_scheduled_jobs": { path: string, kind: "mutation" | "action", args: any, runAt: number, state: "pending" | "inProgress" | "success" | "failed" | "canceled", attempts: number, maxAttempts: number, result: string | null, error: string | null, scheduledAt: number, startedAt: number | null, completedAt: number | null, origin: string | null, pool: string | null, onComplete: { path: string, context: any } | null, backoff: { initialMs: number, base: number } | null, };
+  "_scheduled_jobs": { path: string, kind: "mutation" | "action", args: any, runAt: number, state: "pending" | "inProgress" | "success" | "failed" | "canceled", attempts: number, maxAttempts: number, result: string | null, error: string | null, scheduledAt: number, startedAt: number | null, completedAt: number | null, origin: string | null, pool: string | null, onComplete: { path: string, context: any } | null, backoff: { initialMs: number, base: number } | null, jitter: number | null, };
   "_storage": { sha256: string, size: number, contentType: string | null, createdBy: string | null, filename: string | null, };
   "_users": { email: string | null, emailVerified: boolean, name: string | null, image: string | null, };
   "_workflows": { name: string, args: any, state: "running" | "success" | "failed" | "canceled", result: any, error: string | null, steps: number, startedAt: number, completedAt: number | null, origin: string | null, onComplete: { path: string, context: any } | null, events: Array<{ name: string, value: any }>, };

@@ -706,6 +706,7 @@ async fn traces_of_nested_calls() {
     let (t, http, admin, _, _) = setup().await;
     let (s, b) = http.call("action", &app::add_traced::path(), json!({ "title": "t" }), None).await;
     assert_eq!(s, 200, "{b}");
+    t.app().logs().flush().await.unwrap();
     let (s, b) = http.get("/api/admin/logs?topLevel=true&excludeSystem=true", Some(&admin)).await;
     assert_eq!(s, 200, "{b}");
     let entries = b["entries"].as_array().unwrap();

@@ -415,10 +415,12 @@ pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> 
     // A missing body (null) means "no args".
     let args = if args.is_null() { serde_json::Value::Object(Default::default()) } else { args };
     serde_path_to_error::deserialize(args).map_err(|e| {
-        // The argument is the first key on the path to the error; a missing one is reported at the top level.
+        // The argument is the first key on the path to the error; a missing one is reported at the top level. Under
+        // anything else (arguments sent as an array) the name isn't known.
         let argument = match e.path().iter().next() {
             Some(serde_path_to_error::Segment::Map { key }) => Some(key.clone()),
-            _ => missing_field(&e.inner().to_string()),
+            None => missing_field(&e.inner().to_string()),
+            Some(_) => None,
         };
         InvalidArgs { message: format!("Invalid args for {name}: {}", e.inner()), argument, uncoded: false }.into()
     })

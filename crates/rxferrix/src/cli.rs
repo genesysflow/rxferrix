@@ -210,7 +210,8 @@ struct ServeArgs {
     /// Data directory.
     #[arg(long, default_value = "fx_data")]
     dir: PathBuf,
-    /// Development mode: real error messages are sent to clients.
+    /// Development mode: real error messages are sent to clients, development-only functions run, and the default
+    /// sign-in rate limits are off. Only for local development.
     #[arg(long)]
     dev: bool,
     /// With --dev: run codegen into DIR on startup (like `rxferrix codegen --out DIR`). Defaults to the
@@ -1154,6 +1155,13 @@ fn serve(
             args.dir.display(),
             args.dev
         );
+        if args.dev && !server.addr.ip().is_loopback() {
+            tracing::warn!(
+                "--dev on {}, reachable from other machines: clients get real error messages, development-only \
+                 functions run, and the sign-in rate limits are off unless the app sets them. Use --dev only locally",
+                server.addr
+            );
+        }
         if let Some(redirect) = server.redirect_addr {
             tracing::info!("redirecting http://{redirect} to https");
         }

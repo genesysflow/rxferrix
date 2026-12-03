@@ -373,7 +373,7 @@ async fn an_id_of_another_table_is_a_user_error_outside_dev() {
         http(addr, "POST", "/api/query", Some(json!({ "path": todos::get::path(), "args": { "id": item_id } }))).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["errorData"], json!({ "code": "invalid_id", "data": { "id": item_id, "table": "todos" } }));
-    assert!(body["errorMessage"].as_str().unwrap().contains("belongs to table `items`, not `todos`"), "{body}");
+    assert!(body["errorMessage"].as_str().unwrap().contains("belongs to another table, not `todos`"), "{body}");
 }
 
 /// A minimal HTTP/1.1 client (no extra dependency): returns (status, JSON body). Anonymous (no Authorization).

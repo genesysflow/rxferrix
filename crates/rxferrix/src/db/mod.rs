@@ -1469,19 +1469,17 @@ impl WriteState {
     }
 }
 
-/// Ids carry their table number; using one with the wrong table is an error rather than a silent miss.
+/// Ids carry their table number; using one with the wrong table is an error rather than a silent miss. Callers have
+/// checked the id already (`QueryDb::check_id`, or the table comes from the id), so a mismatch here is a bug: an
+/// internal error, not the caller's `invalid_id`.
 pub(crate) fn check_table(table: &TableInfo, id: DocId) -> anyhow::Result<()> {
     if id.table_number() != table.number {
-        return Err(invalid_id(
-            &id.to_string(),
-            Some(&table.name),
-            format!(
-                "id {id} belongs to table number {}, not to table `{}` (number {})",
-                id.table_number(),
-                table.name,
-                table.number
-            ),
-        ));
+        bail!(
+            "id {id} belongs to table number {}, not to table `{}` (number {})",
+            id.table_number(),
+            table.name,
+            table.number
+        );
     }
     Ok(())
 }

@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Changed
+
+- `serve --dev` turns the sign-in rate limits off unless the app sets them with `AuthConfig::rate_limits`: the default 5 emails, then 2 a minute, per address stopped a script signing in more than a few test users. The limits are documented in the auth guide, and a rate-limited auth request now has `{ "retryAfterSecs": n }` as its error data, as the dashboard's rate limits do, besides the `Retry-After` header.
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

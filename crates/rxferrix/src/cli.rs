@@ -933,6 +933,10 @@ fn auth_config(args: &ServeArgs, mut auth: AuthConfig) -> AuthConfig {
     if !args.trust_proxy_from.is_empty() {
         auth.trusted_proxies = args.trust_proxy_from.clone();
     }
+    if args.dev && !auth.rate_limits_set {
+        // Development signs in many test users from one address; an app that sets its limits keeps them.
+        auth.rate_limits = None;
+    }
     auth
 }
 
@@ -1331,6 +1335,20 @@ mod tests {
         let cli = parse(&["serve", "--http", "0.0.0.0:9000"]).unwrap();
         let Some(Command::Serve(args)) = cli.command else { panic!("expected serve") };
         assert_eq!(auth_config(&args, AuthConfig::default()).public_url.as_deref(), Some("http://127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn dev_turns_the_default_auth_rate_limits_off() {
+        let serve = |flags: &[&str]| {
+            let Some(Command::Serve(args)) = parse(flags).unwrap().command else { panic!("expected serve") };
+            args
+        };
+        let (dev, prod) = (serve(&["serve", "--dev"]), serve(&["serve"]));
+        assert_eq!(auth_config(&dev, AuthConfig::password()).rate_limits, None);
+        assert_eq!(auth_config(&prod, AuthConfig::password()).rate_limits, Some(crate::auth::RateLimits::default()));
+        // Limits the app set stay, in development too.
+        let mine = crate::auth::RateLimits { email_burst: 50, ..Default::default() };
+        assert_eq!(auth_config(&dev, AuthConfig::password().rate_limits(Some(mine))).rate_limits, Some(mine));
     }
 
     #[test]

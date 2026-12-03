@@ -1134,6 +1134,7 @@ async fn auth_endpoints_are_rate_limited() {
     assert!(res.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap() >= 1);
     let body: Value = res.json().await.unwrap();
     assert_eq!(code_of(&body), "rate_limited");
+    assert!(body["errorData"]["data"]["retryAfterSecs"].as_u64().unwrap() >= 1, "{body}");
     // Other endpoint groups have their own buckets.
     assert_eq!(http.post("/api/auth/refresh", json!({ "refreshToken": "x" })).await.0, 401);
 }

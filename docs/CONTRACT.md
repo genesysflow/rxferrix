@@ -743,7 +743,8 @@ log lines; `Email { to, subject, body, html: Option<String> }`, built with `Emai
 an HTML version is sent as `multipart/alternative`; apps send their own email through the same mailer with
 `ActionCtx::send_email`), `rate_limits(Option<RateLimits>)` (`credential_*` per client IP and, for password
 sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
-them), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
+them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
+`{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async

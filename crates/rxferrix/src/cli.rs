@@ -757,6 +757,13 @@ fn migrate(
             anyhow::bail!("a migration failed; fix it and run `migrate` again to resume");
         }
         if reports.iter().any(|r| r.outcome == crate::migrations::RunOutcome::Blocked) {
+            if args.dry_run {
+                println!(
+                    "dry run: not conclusive for a migration that runs after others that aren't done (it reads the \
+                     data without their changes); nothing was written"
+                );
+                return Ok(());
+            }
             anyhow::bail!("a migration is waiting for another one that is not done");
         }
         Ok(())

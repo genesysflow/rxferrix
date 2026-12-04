@@ -271,6 +271,29 @@ pub mod m {
     pub async fn dep_m(_ctx: &MutationCtx, doc: Value) -> Result<Option<Value>> {
         Ok(visit(&doc, "m_third"))
     }
+
+    // ---- a chain whose second migration needs what the first one writes (named to run after the others).
+
+    #[table(name = "mig_chain")]
+    pub struct ChainDoc {
+        pub marked: Option<bool>,
+    }
+
+    #[mutation]
+    pub async fn add_chain_doc(ctx: &MutationCtx) -> Result<Id<ChainDoc>> {
+        ctx.db.insert(ChainDoc { marked: None }).await
+    }
+
+    #[migration(table = ChainDoc, name = "zchain/1_mark")]
+    pub async fn chain_mark(_ctx: &MutationCtx, _doc: Value) -> Result<Option<Value>> {
+        Ok(Some(json!({ "marked": true })))
+    }
+
+    #[migration(table = ChainDoc, name = "zchain/2_check", after = ["zchain/1_mark"])]
+    pub async fn chain_check(_ctx: &MutationCtx, doc: Value) -> Result<Option<Value>> {
+        rxferrix::ensure_user!(doc["marked"] == json!(true), "unmarked", "not marked by zchain/1_mark");
+        Ok(None)
+    }
 }
 
 use m::*;
@@ -731,4 +754,35 @@ async fn a_last_migration_that_leaves_an_invalid_document_fails_on_it() {
     assert_eq!(s.state, MigrationState::Failed);
     assert!(s.failed_document.is_some());
     assert!(app.db().catalog().is_migrating("mig_broken"), "still lenient: the table doesn't match yet");
+}
+
+/// A dry run of a chain writes nothing, so a migration that needs what an earlier one writes fails on data the real
+/// run would have changed first: reported as not conclusive (`blocked`, with the failure), not as a failure; once
+/// the dependency is done, its dry run checks it for real.
+#[tokio::test]
+async fn a_dry_run_failure_behind_unmet_dependencies_is_not_conclusive() {
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<add_chain_doc>(()).await.unwrap();
+    let app = t.app();
+
+    let reports = app.run_pending_migrations(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    let chain: Vec<_> = reports.iter().filter(|r| r.name.starts_with("zchain/")).collect();
+    assert_eq!(chain.iter().map(|r| r.outcome).collect::<Vec<_>>(), [RunOutcome::DryRun, RunOutcome::Blocked]);
+    let error = chain[1].error.as_deref().unwrap();
+    assert!(error.contains("not marked by zchain/1_mark"), "{error}");
+    assert!(error.contains("not conclusive: this migration runs after `zchain/1_mark`, which is not done"), "{error}");
+    assert!(chain[1].failed_document.is_some());
+    // Run directly, a dry run reports the same (no `dependencies_not_done` error: it ran).
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Blocked);
+    assert_eq!(summary(app, "zchain/2_check").await.state, MigrationState::Pending, "a dry run records nothing");
+
+    // The real run applies both; with its dependency done, a failing dry run is a failure.
+    assert_eq!(app.run_migration::<chain_mark>(RunOptions::default()).await.unwrap().outcome, RunOutcome::Completed);
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!((r.outcome, r.error), (RunOutcome::DryRun, None));
+    t.mutation::<add_chain_doc>(()).await.unwrap();
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Failed);
+    assert!(!r.error.unwrap().contains("not conclusive"));
 }

@@ -359,7 +359,9 @@ pub enum RunOutcome {
     /// Every document was processed; the migration is done.
     Completed,
     /// Nothing ran: a migration it runs after is not done (e.g. running elsewhere). Only in
-    /// `run_pending_migrations` reports (running one such migration directly is an error unless forced).
+    /// `run_pending_migrations` reports (running one such migration directly is an error unless forced). For a dry
+    /// run: it failed (see `error`) while a migration it runs after is not done, so it read the data without that
+    /// one's changes and the failure may come from that alone.
     Blocked,
     /// It failed on a document (see `error`, `failedDocument`); fix it and run again to resume.
     Failed,

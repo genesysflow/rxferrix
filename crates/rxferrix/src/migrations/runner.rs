@@ -300,7 +300,8 @@ fn failure(e: &anyhow::Error) -> (String, Option<String>) {
 /// `dependencies_not_done` user error.
 pub(super) async fn run(app: &App, name: &str, options: &RunOptions) -> crate::Result<MigrationReport> {
     let rep = run_or_block(app, name, options).await?;
-    if rep.outcome == RunOutcome::Blocked {
+    // (A dry run's `Blocked` is a report: it ran, but its failure may come from dependencies that aren't done.)
+    if rep.outcome == RunOutcome::Blocked && !options.dry_run {
         let def = super::lookup(name)?;
         return Err(blocked_error(name, &unmet(app, def).await?));
     }
@@ -403,9 +404,26 @@ async fn dry_run(app: &App, def: &'static MigrationDef, name: &str) -> crate::Re
             }
             Err(e) => {
                 let (error, document) = failure(&e);
-                rep.outcome = RunOutcome::Failed;
-                rep.error = Some(error);
                 rep.failed_document = document;
+                // A dry run writes nothing, so a migration that runs after others that aren't done sees the data
+                // without their changes (in a chain dry-run together, none of them are applied): a failure may only
+                // mean that, and isn't the migration's to fix (yet).
+                let unmet = unmet(app, def).await?;
+                if unmet.is_empty() {
+                    rep.outcome = RunOutcome::Failed;
+                    rep.error = Some(error);
+                } else {
+                    let list: Vec<String> = unmet.iter().map(|(n, _)| format!("`{n}`")).collect();
+                    rep.outcome = RunOutcome::Blocked;
+                    rep.error = Some(format!(
+                        "{error}\n  (not conclusive: this migration runs after {}, which {} not done, and a dry run \
+                         reads the data without {} changes; dry-run it again once {} run)",
+                        list.join(", "),
+                        if unmet.len() == 1 { "is" } else { "are" },
+                        if unmet.len() == 1 { "its" } else { "their" },
+                        if unmet.len() == 1 { "it has" } else { "they have" },
+                    ));
+                }
                 return Ok(rep);
             }
         }

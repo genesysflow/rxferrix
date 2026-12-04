@@ -484,11 +484,15 @@ async fn cancel_in_mutations_and_actions() {
     assert_eq!(t.advance_time(Duration::from_secs(11)).await.unwrap(), 1);
     assert!(texts(&t.query::<notes>(()).await.unwrap()).contains(&"from action".to_string()));
 
-    // Once deleted (after the retention period), canceling is a `not_found` user error.
+    // An app that saved the id can still cancel by it once the job has moved to the history (after an hour) and
+    // been deleted (after the retention period): nothing to do, as for any finished job.
+    t.advance_time(Duration::from_secs(2 * 3600)).await.unwrap();
+    t.app().cleanup_scheduled_jobs().await.unwrap();
+    assert!(t.query::<get_job>((a,)).await.unwrap().is_none(), "moved to the history");
+    t.mutation::<cancel>((a,)).await.unwrap();
     t.advance_time(Duration::from_secs(8 * 24 * 3600)).await.unwrap();
-    let err = t.mutation::<cancel>((id,)).await.unwrap_err();
-    let user_error = err.downcast_ref::<rxferrix::UserError>().expect("a user error");
-    assert_eq!(user_error.code, "not_found");
+    t.mutation::<cancel>((id,)).await.unwrap();
+    t.action::<act_cancel>((id, "From an action".to_string())).await.unwrap();
 }
 
 #[tokio::test]

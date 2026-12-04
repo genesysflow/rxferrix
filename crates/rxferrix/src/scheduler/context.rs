@@ -135,9 +135,9 @@ impl Scheduler {
     /// Cancel a job. A pending job becomes `canceled` and won't run. An action in progress becomes `canceled` too and
     /// is signaled ([`ActionCtx::is_canceled`](crate::ActionCtx::is_canceled) / `canceled()`); if it hasn't stopped
     /// `SchedulerOptions::cancel_grace` (5s) later, it is aborted at its next `.await` (mutations it already ran stay
-    /// committed). Canceling a finished job does nothing. Fails with the user error `not_found` for an unknown id.
-    /// Inside a mutation, the cancel commits (or rolls back) with it, and a running action is signaled only after the
-    /// commit. The job's `error` records who canceled it (`Canceled by <this function's path>`).
+    /// committed). Canceling a finished job does nothing, also once it has been cleaned up (the id of a job that no
+    /// longer exists). Inside a mutation, the cancel commits (or rolls back) with it, and a running action is signaled
+    /// only after the commit. The job's `error` records who canceled it (`Canceled by <this function's path>`).
     pub async fn cancel(&self, id: Id<ScheduledJob>) -> crate::Result<()> {
         self.cancel_with_reason(id, &format!("Canceled by {}", self.origin)).await
     }

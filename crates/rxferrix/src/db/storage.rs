@@ -41,6 +41,16 @@ pub const META_LAST_CREATION_TIME: &str = "last_creation_time";
 fn apply_pragmas(conn: &Connection) -> anyhow::Result<()> {
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    stable_plans(conn)
+}
+
+/// Plan each statement once, whatever values are bound later. Without this, SQLite (3.53 and later) reads the value
+/// bound to a `LIMIT ?` when it plans the statement and plans it again whenever another value is bound: every run of
+/// a cached `LIMIT ?` statement (index scans, aggregate reads, log and job history pages) was compiled anew, which
+/// made those reads about twice as slow. Nothing here plans better from bound values: no `LIKE ?` and no
+/// `sqlite_stat4` statistics.
+pub(crate) fn stable_plans(conn: &Connection) -> anyhow::Result<()> {
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(())
 }
 
@@ -303,6 +313,21 @@ pub fn scan_index_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_limit_does_not_plan_the_statement_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        let writer = open_writer(&path).unwrap();
+        let reader = open_reader(&path).unwrap();
+        for conn in [&writer, &reader] {
+            let mut stmt = conn.prepare_cached("SELECT id FROM documents ORDER BY id LIMIT ?1").unwrap();
+            for limit in [1i64, 2, 3, 1] {
+                stmt.query_map([limit], |r| r.get::<_, Vec<u8>>(0)).unwrap().for_each(drop);
+            }
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::RePrepare), 0);
+        }
+    }
 
     #[test]
     fn counts_read_the_narrow_index() {

@@ -811,8 +811,15 @@ impl WriterShared {
                 writer.last_commit = started.elapsed();
                 writer.responses.committed(responses);
                 writer.committed_meta = Some((batch.ts, batch.time, batch.last_creation_time));
-                for member in &batch.members {
+                for member in &mut batch.members {
                     self.journal.add_pending_bytes(member.journaled);
+                    // Before the entries are published: a subscriber that reruns on them sees the hooks' effects
+                    // (a migrated table strict again). They're cheap and don't take the writer.
+                    if member.result.is_ok() {
+                        for hook in member.on_commit.drain(..) {
+                            hook();
+                        }
+                    }
                 }
                 self.write_log.append_all(batch.members.iter_mut().filter_map(|m| m.entry.take()));
             }
@@ -1114,7 +1121,8 @@ impl Deadline {
 pub struct WriteTxn {
     state: Mutex<Option<WriteState>>,
     pub(crate) catalog: Arc<Catalog>,
-    /// Run after a successful `COMMIT`, dropped on rollback (see [`WriteTxn::on_commit`]).
+    /// Run after a successful `COMMIT`, before its write-log entries are published; dropped on rollback (see
+    /// [`WriteTxn::on_commit`]).
     on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
     deadline: Mutex<Option<Arc<Deadline>>>,
@@ -1163,7 +1171,8 @@ impl WriteTxn {
 
     /// Run `f` once this transaction has committed (never if it rolls back). Used for side effects outside the
     /// database that must follow the commit, e.g. deleting a stored file's blob. `f` runs synchronously right after
-    /// `COMMIT`, so it should only hand work off (e.g. `tokio::spawn`).
+    /// `COMMIT`, under the writer lock and before the batch's write-log entries are published, so it should only
+    /// update in-memory state or hand work off (e.g. `tokio::spawn`), never wait for the writer.
     pub(crate) fn on_commit(&self, f: impl FnOnce() + Send + 'static) {
         self.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }

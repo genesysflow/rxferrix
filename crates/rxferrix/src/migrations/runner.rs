@@ -136,7 +136,8 @@ pub(super) async fn batch(
         if done {
             // The final schema check may scan the whole table: work of the framework that the batch's size doesn't
             // bound and a smaller batch couldn't split, so not under the mutation timeout (as before it had one that
-            // database calls check). The migration's own work above was.
+            // database calls check). The migration's own work above was, and is checked once more here.
+            ctx.db.txn().check_deadline()?;
             ctx.db.txn().set_deadline(None);
             value.state = MigrationState::Done;
             value.finished_at = Some(ctx.now());

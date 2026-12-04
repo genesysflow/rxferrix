@@ -233,6 +233,24 @@ pub mod m {
         Ok(Some(json!({ "done": true })))
     }
 
+    // ---- stall: a migration that blocks the thread past the mutation timeout, without a database call after it.
+
+    #[table(name = "mig_stall")]
+    pub struct Stall {
+        pub n: i64,
+    }
+
+    #[mutation]
+    pub async fn add_stall(ctx: &MutationCtx) -> Result<Id<Stall>> {
+        ctx.db.insert(Stall { n: 1 }).await
+    }
+
+    #[migration(table = Stall, name = "stall")]
+    pub async fn migrate_stall(_ctx: &MutationCtx, _doc: Value) -> Result<Option<Value>> {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(None)
+    }
+
     // ---- deps: three migrations whose dependency order is the reverse of their name order.
 
     #[table(name = "mig_deps")]
@@ -809,4 +827,17 @@ async fn migrations_of_empty_tables_complete_at_startup() {
         ["dep/z_first", "dep/a_second", "dep/m_third"]
     );
     assert_eq!(summary(t.app(), "dep/z_first").await.state, MigrationState::Pending);
+}
+
+/// A last batch that runs past the mutation timeout fails, though nothing after it awaits the database: the timeout
+/// spares only the final schema check.
+#[tokio::test]
+async fn a_last_batch_past_the_timeout_fails() {
+    let options = rxferrix::AppOptions { mutation_timeout: Duration::from_millis(50), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
+    t.mutation::<add_stall>(()).await.unwrap();
+    let r = t.app().run_migration::<migrate_stall>(RunOptions::default()).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Failed);
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("timed out after 50ms")), "{:?}", r.error);
+    assert_ne!(summary(t.app(), "stall").await.state, MigrationState::Done);
 }

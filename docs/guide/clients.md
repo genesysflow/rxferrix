@@ -192,19 +192,24 @@ await auth.signIn({ email: "ann@example.com", password: "correct horse battery" 
 To keep a script signed in between runs, pass your own `storage`. It implements `AuthStorage`: `getItem(key)`, `setItem(key, value)` and `removeItem(key)`, each either synchronous or returning a promise. `getAuth` reads the stored tokens when it is created and authenticates the client's socket with them, refreshing them as needed and saving each new pair through `setItem`. A file-backed store:
 
 ```ts
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { getAuth, type AuthStorage } from "@rxferrix/client";
 
 const path = "auth.json";
 const read = (): Record<string, string> => {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch { return {}; }
 };
+// Only the owner can read it: it holds a refresh token.
+const write = (data: Record<string, string>) => {
+  writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
+  chmodSync(path, 0o600);
+};
 const fileStorage: AuthStorage = {
   getItem: (key) => read()[key] ?? null,
-  setItem: (key, value) => writeFileSync(path, JSON.stringify({ ...read(), [key]: value })),
+  setItem: (key, value) => write({ ...read(), [key]: value }),
   removeItem: (key) => {
     const { [key]: _, ...rest } = read();
-    writeFileSync(path, JSON.stringify(rest));
+    write(rest);
   },
 };
 

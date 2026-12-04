@@ -100,21 +100,27 @@ pub async fn generate_upload_url(ctx: &MutationCtx) -> Result<String> {
     ctx.storage.generate_upload_url().await
 }
 
-/// Step 2: attach the uploaded image to a todo (`image: null` removes it). The previous image is deleted.
+/// Step 2: attach the uploaded image to a todo (`image: null` removes it). The previous image is deleted. A file that
+/// isn't an image is deleted instead and `false` returned: an error would roll the deletion back with the rest.
 #[mutation]
-pub async fn set_image(ctx: &MutationCtx, id: Id<Todo>, image: Option<Id<StoredFile>>) -> Result<()> {
+pub async fn set_image(ctx: &MutationCtx, id: Id<Todo>, image: Option<Id<StoredFile>>) -> Result<bool> {
     let todo = ctx.db.get(id).await?.or_user("not_found", "This todo no longer exists")?;
     if let Some(image) = image {
         let file = ctx.storage.get_metadata(image).await?.or_user("not_found", "The uploaded file does not exist")?;
-        if !file.content_type.as_deref().is_some_and(|ct| ct.starts_with("image/")) {
+        // The upload's Content-Type header as sent: compare without parameters and case.
+        let essence = file.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+        if !essence.to_ascii_lowercase().starts_with("image/") {
+            // Storage ids can't be guessed, and this app attaches nothing but images, so a file that isn't one
+            // belongs to no todo: deleting it can't take another todo's image.
             ctx.storage.delete(image).await?;
-            bail_user!("not_an_image", "Only images can be attached");
+            return Ok(false);
         }
     }
     if todo.image != image {
         delete_image(ctx, &todo.value).await?;
     }
-    ctx.db.patch(id, patch!(Todo { image })).await
+    ctx.db.patch(id, patch!(Todo { image })).await?;
+    Ok(true)
 }
 
 /// The URL of a todo's image, or `null` once it is deleted (live, like any query).

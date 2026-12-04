@@ -32,8 +32,11 @@ export const api = {
      */
     search: makeFunctionReference<"query", { text: string, done?: boolean | null, }, Array<Doc<"todos">>>("query", "todos:search"),
     set_done: makeFunctionReference<"mutation", { id: Id<"todos">, done: boolean, }, null>("mutation", "todos:set_done"),
-    /** Step 2: attach the uploaded image to a todo (`image: null` removes it). The previous image is deleted. */
-    set_image: makeFunctionReference<"mutation", { id: Id<"todos">, image?: Id<"_storage"> | null, }, null>("mutation", "todos:set_image"),
+    /**
+     * Step 2: attach the uploaded image to a todo (`image: null` removes it). The previous image is deleted. A file that
+     * isn't an image is deleted instead and `false` returned: an error would roll the deletion back with the rest.
+     */
+    set_image: makeFunctionReference<"mutation", { id: Id<"todos">, image?: Id<"_storage"> | null, }, boolean>("mutation", "todos:set_image"),
     /**
      * Todos added and completed per day, in SQL over the analytics copy. Needs `serve --olap` and a binary built with
      * the `olap` feature (`cargo run -p todo-server --features olap -- serve --dev --olap`); fails with

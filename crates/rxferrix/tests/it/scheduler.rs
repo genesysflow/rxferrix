@@ -515,6 +515,14 @@ async fn jobs_due_at_the_same_time_run_in_scheduling_order() {
     t.mutation::<schedule_at>(("early".to_string(), at - 500.0)).await.unwrap();
     t.mutation::<schedule_many>((labels(5..10), at)).await.unwrap();
     t.mutation::<schedule_at>(("late".to_string(), at + 500.0)).await.unwrap();
+    // `scheduledAt` is each job's `_creationTime`: distinct for the jobs of one mutation, the first one included.
+    let jobs = t.query::<all_jobs>(()).await.unwrap();
+    assert_eq!(jobs.len(), 12);
+    assert!(jobs.iter().all(|j| j.scheduled_at == j.creation_time), "{jobs:?}");
+    let mut times: Vec<f64> = jobs.iter().map(|j| j.scheduled_at).collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    assert_eq!(times.len(), 12);
     assert_eq!(t.advance_time(Duration::from_secs(2)).await.unwrap(), 12);
     let mut expected = vec!["early".to_string()];
     expected.extend(labels(0..10));

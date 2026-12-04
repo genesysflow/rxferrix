@@ -134,6 +134,11 @@ pub(super) async fn batch(
         value.processed += processed;
         value.changed += changed;
         if done {
+            // The final schema check may scan the whole table: work of the framework that the batch's size doesn't
+            // bound and a smaller batch couldn't split, so not under the mutation timeout (as before it had one that
+            // database calls check). The migration's own work above was, and is checked once more here.
+            ctx.db.txn().check_deadline()?;
+            ctx.db.txn().set_deadline(None);
             value.state = MigrationState::Done;
             value.finished_at = Some(ctx.now());
             value.schema_check = recheck(ctx, def.table, name, validated).await?;
@@ -210,9 +215,15 @@ async fn recheck(ctx: &MutationCtx, table: &str, name: &str, validated: bool) ->
     }
     let info = catalog.table(table)?.clone();
     let def = info.def.clone().with_context(|| format!("table `{table}` is not defined in code"))?;
+    // Strict again once this transaction commits: if it rolls back (a timeout, a failed commit), the migration
+    // isn't done, and its next run must still write documents leniently.
+    let end_migrating = {
+        let (catalog, table) = (catalog.clone(), table.to_string());
+        move || catalog.set_migrating(&table, false)
+    };
     if validated {
         ctx.db.txn().with_state(|s| schema_check::record_fingerprint(s.conn(), &def))?;
-        catalog.set_migrating(table, false);
+        ctx.db.txn().on_commit(end_migrating);
         tracing::info!(table, "migrations done; every document was checked as it was migrated");
         return Ok(Some("passed".to_string()));
     }
@@ -225,9 +236,7 @@ async fn recheck(ctx: &MutationCtx, table: &str, name: &str, validated: bool) ->
     })?;
     match bad {
         None => {
-            // Before the commit: if it failed, the table would just be checked strictly (and again at the next
-            // start, its fingerprint not being recorded): never less safe.
-            catalog.set_migrating(table, false);
+            ctx.db.txn().on_commit(end_migrating);
             tracing::info!(table, "migrations done; every document matches the table's type again");
             Ok(Some("passed".to_string()))
         }
@@ -300,7 +309,8 @@ fn failure(e: &anyhow::Error) -> (String, Option<String>) {
 /// `dependencies_not_done` user error.
 pub(super) async fn run(app: &App, name: &str, options: &RunOptions) -> crate::Result<MigrationReport> {
     let rep = run_or_block(app, name, options).await?;
-    if rep.outcome == RunOutcome::Blocked {
+    // (A dry run's `Blocked` is a report: it ran, but its failure may come from dependencies that aren't done.)
+    if rep.outcome == RunOutcome::Blocked && !options.dry_run {
         let def = super::lookup(name)?;
         return Err(blocked_error(name, &unmet(app, def).await?));
     }
@@ -403,9 +413,26 @@ async fn dry_run(app: &App, def: &'static MigrationDef, name: &str) -> crate::Re
             }
             Err(e) => {
                 let (error, document) = failure(&e);
-                rep.outcome = RunOutcome::Failed;
-                rep.error = Some(error);
                 rep.failed_document = document;
+                // A dry run writes nothing, so a migration that runs after others that aren't done sees the data
+                // without their changes (in a chain dry-run together, none of them are applied): a failure may only
+                // mean that, and isn't the migration's to fix (yet).
+                let unmet = unmet(app, def).await?;
+                if unmet.is_empty() {
+                    rep.outcome = RunOutcome::Failed;
+                    rep.error = Some(error);
+                } else {
+                    let list: Vec<String> = unmet.iter().map(|(n, _)| format!("`{n}`")).collect();
+                    rep.outcome = RunOutcome::Blocked;
+                    rep.error = Some(format!(
+                        "{error}\n  (not conclusive: this migration runs after {}, which {} not done, and a dry run \
+                         reads the data without {} changes; dry-run it again once {} run)",
+                        list.join(", "),
+                        if unmet.len() == 1 { "is" } else { "are" },
+                        if unmet.len() == 1 { "its" } else { "their" },
+                        if unmet.len() == 1 { "it has" } else { "they have" },
+                    ));
+                }
                 return Ok(rep);
             }
         }

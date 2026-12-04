@@ -54,7 +54,7 @@ The default listener is `127.0.0.1:8090`. Use `--http` to change it. Configure a
 
 `fx_data` is the default relative data directory. Use an explicit production path so commands started from different working directories refer to the same app state.
 
-Create the first dashboard administrator using the setup link in the server log. Configure [auth](/guide/auth), public frontend return URLs, and SMTP for the methods your app uses. Configure [backups](/operations/backups) before relying on the deployment.
+Create the first dashboard administrator using the setup link in the server log. Configure [auth](/guide/auth), public frontend return URLs, and SMTP for the methods your app uses. Email-code sign-in and password resets need SMTP or a custom mailer: without one, `requestMagicLink` fails with `email_not_configured` (only `--dev` falls back to logging codes). Configure [backups](/operations/backups) before relying on the deployment.
 
 ## Serve the frontend
 

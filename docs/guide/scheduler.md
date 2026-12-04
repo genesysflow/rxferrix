@@ -62,6 +62,17 @@ Missed runs are coalesced into one run on startup. A cron skips a run if its pre
 
 Opt into action retries with `ctx.scheduler.with_retries(3).run_after::<f>(delay, args)`. Retries use exponential backoff. Add `.jitter(0.5)` to randomize each delay by up to half, so actions that fail together don't retry at the same moment. Retry options do not make failed mutations retry.
 
+An error that trying again can't fix (a missing setting, a request the remote service refused) shouldn't wait through every backoff. Mark it with `rxferrix::permanent` and the job fails at once, whatever retries remain:
+
+```rust
+let response = http.post(url).body(bytes).send().await?; // can't connect: retried
+if response.status() == 422 {
+    return Err(rxferrix::permanent(UserError::new("unreadable", "The service can't read this receipt")));
+}
+```
+
+The error stays what it was: a `UserError` keeps its code and message, and the job's recorded error reads `not retried: <message>`. Other errors are retried as usual.
+
 Give retryable external calls an idempotency key or another duplicate-handling strategy. A failed or canceled action cannot undo mutations it already committed.
 
 ## Limit concurrency with a workpool
@@ -80,7 +91,7 @@ Enqueue an action with `ctx.scheduler.pool("emails").enqueue::<send_email>((to,)
 
 ## Cancel and inspect jobs
 
-`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work.
+`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Canceling a finished job does nothing, also after it has been cleaned up (moved to the job history after an hour, deleted after the retention), so an app can keep a job ID and cancel by it whenever it likes. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work.
 
 The dashboard shows pending and active jobs in `_scheduled_jobs`. Finished jobs move to history in `aux.db` after one hour by default and are retained for seven days. Tune this through `SchedulerOptions`.
 

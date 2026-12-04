@@ -571,6 +571,7 @@ impl Database {
             state: Mutex::new(Some(state)),
             catalog: self.catalog.clone(),
             on_commit: Mutex::new(Vec::new()),
+            deadline: Mutex::new(None),
         }))
     }
 }
@@ -687,6 +688,9 @@ struct Member {
     result: Result<(), String>,
 }
 
+/// When a slow write was last reported, and how long it held the writer.
+type Reported = (Instant, Duration);
+
 /// The writer lock, and who is waiting for it. Group commit's rule: a holder releasing the lock commits the open batch
 /// unless another write is already waiting for the lock (and the batch is below [`MAX_BATCH`] and younger than
 /// [`BATCH_AGE`], or than [`BATCH_AGE_COMMITS`] times the last commit);
@@ -697,8 +701,8 @@ pub(crate) struct WriterShared {
     /// Tasks between asking for the lock and getting it.
     waiting: AtomicUsize,
     /// Per label: a moving average of how long its write transactions hold the lock (µs), and when one was last
-    /// reported for holding it too long ([`WARN_WRITE`]).
-    durations: Mutex<std::collections::HashMap<String, (f64, Option<Instant>)>>,
+    /// reported for holding it too long ([`WARN_WRITE`]), for how long.
+    durations: Mutex<std::collections::HashMap<String, (f64, Option<Reported>)>>,
     write_log: Arc<WriteLog>,
     journal: Arc<journal::Journal>,
     /// Set by [`Database::seal`]: no write transaction may begin any more.
@@ -718,8 +722,10 @@ impl WriterShared {
         let entry = durations.entry(label.to_string()).or_insert((micros, None));
         // Weighted towards recent runs, so a function that got slow (or fast) is noticed within a few calls.
         entry.0 += (micros - entry.0) / 4.0;
-        if took >= WARN_WRITE && !label.is_empty() && entry.1.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            entry.1 = Some(Instant::now());
+        // Once a minute per label, or sooner for a hold at least twice as long as the one reported.
+        let report = entry.1.is_none_or(|(at, held)| at.elapsed() >= Duration::from_secs(60) || took >= held * 2);
+        if took >= WARN_WRITE && !label.is_empty() && report {
+            entry.1 = Some((Instant::now(), took));
             tracing::warn!(
                 mutation = label,
                 held_ms = took.as_millis() as u64,
@@ -805,8 +811,15 @@ impl WriterShared {
                 writer.last_commit = started.elapsed();
                 writer.responses.committed(responses);
                 writer.committed_meta = Some((batch.ts, batch.time, batch.last_creation_time));
-                for member in &batch.members {
+                for member in &mut batch.members {
                     self.journal.add_pending_bytes(member.journaled);
+                    // Before the entries are published: a subscriber that reruns on them sees the hooks' effects
+                    // (a migrated table strict again). They're cheap and don't take the writer.
+                    if member.result.is_ok() {
+                        for hook in member.on_commit.drain(..) {
+                            hook();
+                        }
+                    }
                 }
                 self.write_log.append_all(batch.members.iter_mut().filter_map(|m| m.entry.take()));
             }
@@ -1064,12 +1077,55 @@ impl Drop for Snapshot {
     }
 }
 
+/// When a function's database calls stop working: the mutation or query timeout. `tokio::time::timeout` alone can't
+/// enforce it, since database calls never suspend (they run on the connection right away): a handler that only
+/// awaits `ctx.db` would never give the timer a chance to fire. So every database call checks the deadline, and the
+/// runtime checks it again after the handler, in case the handler ignored the error and went on, or its last call
+/// ended past the deadline.
+pub(crate) struct Deadline {
+    /// `None`: a timeout too long to represent, i.e. none.
+    at: Option<Instant>,
+    error: fn(&str, Duration) -> anyhow::Error,
+    path: String,
+    timeout: Duration,
+    passed: std::sync::atomic::AtomicBool,
+}
+
+impl Deadline {
+    /// `timeout` from now; `error(path, timeout)` is what database calls fail with after it.
+    pub(crate) fn new(path: &str, timeout: Duration, error: fn(&str, Duration) -> anyhow::Error) -> Arc<Deadline> {
+        Arc::new(Deadline {
+            at: Instant::now().checked_add(timeout),
+            error,
+            path: path.to_string(),
+            timeout,
+            passed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The timeout error once the deadline has passed.
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        if self.passed.load(Ordering::Relaxed) || self.at.is_some_and(|at| Instant::now() >= at) {
+            self.passed.store(true, Ordering::Relaxed);
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn error(&self) -> anyhow::Error {
+        (self.error)(&self.path, self.timeout)
+    }
+}
+
 /// An open write transaction. Shared (via `Arc`) between the runtime and the `MutationCtx` handed to user code.
 pub struct WriteTxn {
     state: Mutex<Option<WriteState>>,
     pub(crate) catalog: Arc<Catalog>,
-    /// Run after a successful `COMMIT`, dropped on rollback (see [`WriteTxn::on_commit`]).
+    /// Run after a successful `COMMIT`, before its write-log entries are published; dropped on rollback (see
+    /// [`WriteTxn::on_commit`]).
     on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
+    deadline: Mutex<Option<Arc<Deadline>>>,
 }
 
 pub(crate) struct WriteState {
@@ -1094,6 +1150,20 @@ impl WriteTxn {
         f(state)
     }
 
+    /// Make the database calls of this transaction fail with `deadline`'s error once it has passed (`None`: stop).
+    /// Set around the mutation's handler only, so what the runtime writes after it (hooks, the commit) still works.
+    pub(crate) fn set_deadline(&self, deadline: Option<Arc<Deadline>>) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+    }
+
+    /// The timeout error, if this transaction's deadline has passed. Checked by every database call of a mutation.
+    pub(crate) fn check_deadline(&self) -> anyhow::Result<()> {
+        match &*self.deadline.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(deadline) => deadline.check(),
+            None => Ok(()),
+        }
+    }
+
     /// The commit time of this transaction (wall clock at begin, never earlier than the previous commit).
     pub fn now(&self) -> f64 {
         self.with_state(|s| Ok(s.now)).unwrap_or(0.0)
@@ -1101,7 +1171,8 @@ impl WriteTxn {
 
     /// Run `f` once this transaction has committed (never if it rolls back). Used for side effects outside the
     /// database that must follow the commit, e.g. deleting a stored file's blob. `f` runs synchronously right after
-    /// `COMMIT`, so it should only hand work off (e.g. `tokio::spawn`).
+    /// `COMMIT`, under the writer lock and before the batch's write-log entries are published, so it should only
+    /// update in-memory state or hand work off (e.g. `tokio::spawn`), never wait for the writer.
     pub(crate) fn on_commit(&self, f: impl FnOnce() + Send + 'static) {
         self.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
@@ -1505,7 +1576,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_mutations_are_reported_once_a_minute() {
+    fn slow_mutations_are_reported_once_a_minute_unless_slower() {
         #[derive(Clone, Default)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
@@ -1524,13 +1595,15 @@ mod tests {
         let subscriber = tracing_subscriber::fmt().with_writer(move || make.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(subscriber, || {
             db.writer.record_duration("app:slow", Duration::from_millis(150));
-            db.writer.record_duration("app:slow", Duration::from_millis(300)); // within the minute: not again
+            db.writer.record_duration("app:slow", Duration::from_millis(250)); // within the minute: not again
+            db.writer.record_duration("app:slow", Duration::from_millis(300)); // but twice as long as reported is
+            db.writer.record_duration("app:slow", Duration::from_millis(500)); // (not twice 300)
             db.writer.record_duration("app:fast", Duration::from_millis(5));
             db.writer.record_duration("", Duration::from_millis(500)); // internal writes have no label
         });
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(out.matches("held the database writer").count(), 1, "{out}");
-        assert!(out.contains("app:slow") && out.contains("150 ms"), "{out}");
+        assert_eq!(out.matches("held the database writer").count(), 2, "{out}");
+        assert!(out.contains("app:slow") && out.contains("150 ms") && out.contains("300 ms"), "{out}");
     }
 
     #[tokio::test]

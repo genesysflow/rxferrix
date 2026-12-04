@@ -27,7 +27,7 @@ pub async fn onboard(step: &WorkflowCtx, user: Id<User>) -> Result<String> {
 }
 ```
 
-The function references use the same typed arguments as actions and tests. A failed step returns an error the body can handle or propagate.
+The function references use the same typed arguments as actions and tests. A failed step returns an error the body can handle or propagate. A workflow that handles a step's failure and returns `Ok` finishes as `success`: the dashboard shows the failure in its steps, not in its state. Return the error, or record the outcome in your own table, when the failure should be visible as such. Mark an action's error with `rxferrix::permanent` when retrying the step can't help ([retries](/guide/scheduler#understand-execution-and-retries)).
 
 ## Start it from app code
 
@@ -53,6 +53,6 @@ Keep in-flight workflows in mind when changing their step order or meaning. Exis
 
 ## Track completion and cancellation
 
-`ctx.workflows.on_complete::<callback>(context).start::<onboard>(args)` schedules a completion mutation. `ctx.workflows.cancel(id)` stops the workflow. `_workflows` stores status, and `_workflow_steps` stores step progress, so you can expose a live progress query. The dashboard's **Workflows** page displays both.
+`ctx.workflows.on_complete::<callback>(context).start::<onboard>(args)` schedules a completion mutation. `ctx.workflows.cancel(id)` stops the workflow; for one that finished, even one deleted after the retention, it does nothing. `_workflows` stores status, and `_workflow_steps` stores step progress, so you can expose a live progress query. The dashboard's **Workflows** page displays both.
 
 Steps can run concurrently with `try_join!` by passing each step's `.into_future()`. See the [workflow reference](/CONTRACT#_1-7-1-workflows) for callback signatures, event behavior, and replay details.

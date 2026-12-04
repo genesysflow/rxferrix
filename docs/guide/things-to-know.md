@@ -10,6 +10,24 @@ The client stops resending after nine minutes or when the caller's identity has 
 
 Actions are not automatically replayed after connection loss. An in-flight action rejects with `ConnectionLost`, and external work it already performed remains. HTTP mutations also have no request deduplication. This is a bounded reconnect guarantee, not universal exactly-once execution.
 
+Where a repeat would do harm, make the mutation idempotent on a key from your domain. A checkout that turns a hold into a booking can record the booking on the hold and return it when the hold was already converted:
+
+```rust
+// `Hold` has a `booking: Option<Id<Booking>>` field.
+#[mutation]
+pub async fn checkout(ctx: &MutationCtx, hold_id: Id<Hold>) -> Result<Id<Booking>> {
+    let hold = ctx.db.get(hold_id).await?.or_user("not_found", "This hold has expired")?;
+    if let Some(booking) = hold.booking {
+        return Ok(booking); // already checked out: a repeat gets the same booking
+    }
+    let booking = ctx.db.insert(Booking { hold: hold_id }).await?;
+    ctx.db.patch(hold_id, patch!(Hold { booking })).await?;
+    Ok(booking)
+}
+```
+
+An HTTP retry, or a new call after `OutcomeUnknown`, then returns the existing booking instead of creating a second. Because mutations run one at a time, two concurrent calls can't both convert the hold either.
+
 The client keeps pending state in memory. A page reload or process restart is not persistent offline recovery.
 
 ## Query results and caching
@@ -24,6 +42,8 @@ Queries must be deterministic. In `--dev` and `TestApp`, the server sometimes re
 
 `ctx.now()` in a query is its snapshot's time. A query reruns when tracked inputs change, not when a minute passes. A signed file URL in a query also does not renew merely because it expires.
 
+`ctx.now()` is milliseconds since the Unix epoch as an `f64`, and can carry a fraction of a millisecond. Use `ctx.now().floor()` when you need whole milliseconds.
+
 For expiry, store state and schedule a mutation to change it. Format relative times such as “five minutes ago” in the client. Request a fresh signed URL when the view needs one.
 
 ## Keep client results immutable
@@ -35,6 +55,8 @@ Changing query arguments normally returns to loading. React's `useQueryKeepingPr
 ## Keep reads narrow and writes small
 
 An ordinary query that read a document can rerun after any write to that document, including a no-op patch. Skip unnecessary writes. Store frequently changing presence or typing data separately from widely read profiles.
+
+A subscribed query reruns in full when a write touches a document or index range it read. It runs once for all its subscribers, and a changed result goes to every one of them. Writes that commit while reruns are still pending are folded into one rerun, and a slow client gets the latest results rather than every intermediate one, so at high write rates subscribers see fewer updates than there were writes. For hot data, subscribe to narrower queries, such as one per section or channel, so a write reruns only the queries whose ranges it touches.
 
 Use equality prefixes, index ranges, and `.take(n)` to bound reads. `.filter(...)` still reads candidates in its range. Prefer `.count()` over collecting documents just to count them, and paginate lists that can keep growing.
 
@@ -48,13 +70,15 @@ One writer serializes all mutations. Avoid external I/O and long CPU work in mut
 | --- | --- |
 | Distinct live queries per connection | 1024; the client rejects the next with `too_many_queries`. |
 | Combined live query arguments per socket | 8 MiB. |
-| WebSocket message / ordinary HTTP API body | 2 MiB; file uploads use a separate limit. |
+| WebSocket message / ordinary HTTP API body sent by a client | 2 MiB; this bounds arguments, not results. File uploads use a separate limit. |
 | Running mutations and actions per socket | 64, with backpressure after that. |
 | Query timeout | 30 seconds (`--query-timeout`). |
 | Mutation timeout | 5 seconds (`--mutation-timeout`). |
 | File upload size | 100 MB (`--max-upload-size`). |
 
-Timeouts and cancellation take effect at await points; they cannot preempt an infinite CPU loop. The protocol also bounds socket silence and outgoing send time. See [protocol limits](/PROTOCOL#limits) for exact behavior.
+There is no limit on how many documents one mutation writes, but a mutation holds the single writer while it runs, so every other write waits for it, and the mutation timeout ends it. Split a large import over several mutations, such as one per batch or section, called in turn from an action or scheduled one after another.
+
+Timeouts and cancellation take effect at await points; a function's timeout also stops it at its next database call. Neither can preempt an infinite CPU loop. The protocol also bounds socket silence and outgoing send time. See [protocol limits](/PROTOCOL#limits) for exact behavior.
 
 ## Jobs have no caller identity
 

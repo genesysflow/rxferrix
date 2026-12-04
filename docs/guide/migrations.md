@@ -30,6 +30,28 @@ Add `serde_json` to your app's dependencies when using its types directly. The r
 
 A typed `Doc<OldType>` is also supported when that type can deserialize the stored shape. Explicit migration names remain stable across function or module renames. Use `after = ["0002_priority"]` on a later migration to declare a dependency on this one.
 
+## Rename or remove a field
+
+A patch is a shallow merge: it can set a key, or set it to `null`, but it can't remove one. To rename or drop a field, edit the raw object and return it whole with `DocChange::Replace`:
+
+```rust
+#[table(name = "tasks")]
+pub struct Task {
+    pub title: String, // was `text`
+    pub done: bool,
+}
+
+#[migration(table = Task, name = "0003_text_to_title")]
+pub async fn text_to_title(_ctx: &MutationCtx, mut doc: serde_json::Value) -> Result<DocChange> {
+    let Some(fields) = doc.as_object_mut() else { return Ok(DocChange::Keep) };
+    let Some(text) = fields.remove("text") else { return Ok(DocChange::Keep) };
+    fields.insert("title".to_string(), text);
+    Ok(DocChange::Replace(doc))
+}
+```
+
+Stored keys are the JSON names, so a field `due_date` is `"dueDate"`. The raw document includes `_id` and `_creationTime`; leave them as they are. To remove a field without a replacement, only `remove` it.
+
 ## Check and run a migration
 
 Use a copy of production data to inspect the result before deploying. From the app project:
@@ -42,6 +64,8 @@ cargo run -- migrate status --dir ./data-copy
 ```
 
 `check` opens a temporary copy as a takeover would. A dry run reports changes without persisting them. Offline `migrate` and `migrate status` refuse to use a directory held by a server. On a running server, use **Dashboard → Migrations**, or start the server with `serve --migrate` to run pending work in the background.
+
+During development, a pending migration that is not `on_read` doesn't stop the server from starting, but typed reads of documents in the old shape fail until it runs. Start with `rxferrix dev -- --migrate` (or `cargo run -- serve --dev --migrate`) to run pending migrations in the background after each start, or run them from the dashboard.
 
 Migrations run in dependency order, then name order. Each batch commits its writes and progress cursor together. After a failure or restart, processing resumes from the recorded cursor. Inspect the failure before restarting or forcing a migration.
 

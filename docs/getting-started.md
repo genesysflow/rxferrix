@@ -23,8 +23,10 @@ The default frontend is React. Choose `--web svelte` for Svelte 5 or `--web none
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.rs` | Declares backend modules and configures `RxFerrix`. |
+| `src/main.rs` | Declares backend modules and runs the app with `app::configure().run()`. |
+| `src/app.rs` | Configures `RxFerrix` in `#[rxferrix::app] fn configure()`: auth, crons, the embedded frontend. Tests use the same configuration. |
 | `src/tasks.rs` | The `Task` table and its list, add, update, and delete functions. |
+| `src/tests.rs` | Tests run by `cargo test`, each with a fresh app. See [Testing](/guide/testing). |
 | `web/src/` | The frontend and client setup. |
 | `web/src/rxferrix/` | Generated function references and data types. |
 | `.cargo/config.toml` | SQLite build flags and, for a web app, the codegen output directory. |

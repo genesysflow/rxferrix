@@ -62,6 +62,32 @@ macro_rules! ensure_user {
     };
 }
 
+/// Mark an action's error as permanent: a scheduled action (a job with retries, a workflow step in a pool with
+/// retries) that fails with it isn't retried, since trying again can't help (a missing setting, a request the remote
+/// service refused). Other errors are retried while attempts remain. The error keeps what it was (a [`UserError`]
+/// stays one, and a client calling the action directly gets it unchanged); the job's recorded error reads
+/// `not retried: <message>`.
+///
+/// ```ignore
+/// let response = http.post(url).body(bytes).send().await?; // can't connect: retried
+/// if response.status() == 422 {
+///     return Err(rxferrix::permanent(UserError::new("unreadable", "The service can't read this receipt")));
+/// }
+/// ```
+pub fn permanent(error: impl Into<Error>) -> Error {
+    error.into().context(Permanent)
+}
+
+/// The marker [`permanent`] adds to an error. `err.downcast_ref::<Permanent>()` tells whether an error is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permanent;
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not retried")
+    }
+}
+
 /// Turn a missing value into a [`UserError`]: `ctx.db.get(id).await?.or_user("not_found", "no such channel")?`.
 pub trait OrUserError<T> {
     fn or_user(self, code: impl Into<String>, message: impl Into<String>) -> Result<T>;
@@ -99,13 +125,25 @@ impl std::fmt::Display for InvalidArgs {
 }
 impl std::error::Error for InvalidArgs {}
 
-/// No (callable) function at this path, or one of the wrong kind. Maps to HTTP 404; the message is always shown.
+/// No (callable) function at this path, or one of the wrong kind, or a dev-only function outside `--dev`. Maps to
+/// HTTP 404; the message is always shown, with `errorData = { code, data: null }`: `function_not_found`, or
+/// `dev_only`.
 #[derive(Debug)]
-pub(crate) struct FunctionNotFound(pub String);
+pub(crate) struct FunctionNotFound {
+    pub message: String,
+    /// `None` for a mutation response recorded before these errors had a code, replayed as sent then.
+    pub code: Option<String>,
+}
+
+impl FunctionNotFound {
+    pub(crate) fn new(code: &str, message: String) -> Self {
+        FunctionNotFound { message, code: Some(code.to_string()) }
+    }
+}
 
 impl std::fmt::Display for FunctionNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for FunctionNotFound {}
@@ -113,8 +151,10 @@ impl std::error::Error for FunctionNotFound {}
 /// A mutation ran longer than `AppOptions::mutation_timeout` and was rolled back. A server error: clients see its
 /// message only in `--dev`; the execution log always has it.
 ///
-/// The timeout can only fire while the mutation is suspended at an `.await`: synchronous code (a busy loop, a
-/// blocking call) inside a mutation is never preempted and keeps holding the writer lock until it yields.
+/// The timeout fires while the mutation is suspended at an `.await`, or at its next database call: those never
+/// suspend, so each checks the deadline, and after it every one fails (a mutation that ignores those errors is rolled
+/// back all the same). Synchronous code between them (a busy loop, a blocking call) is never preempted and keeps
+/// holding the writer lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationTimeout {
     pub path: String,
@@ -134,8 +174,8 @@ impl std::fmt::Display for MutationTimeout {
 
 impl std::error::Error for MutationTimeout {}
 
-/// A query ran longer than `AppOptions::query_timeout`. A server error. Like [`MutationTimeout`], it can only fire at
-/// an `.await`. Without it, a stuck query would hold a reader connection, and the results its connections need, for
+/// A query ran longer than `AppOptions::query_timeout`. A server error. Fires like [`MutationTimeout`]: at an
+/// `.await` that suspends, or at the next database call. Without it, a stuck query would hold a reader connection, and the results its connections need, for
 /// good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTimeout {
@@ -191,7 +231,8 @@ impl ClientError {
                 return ClientError { kind: ErrorKind::InvalidArgs, message: a.message.clone(), data };
             }
             if let Some(nf) = cause.downcast_ref::<FunctionNotFound>() {
-                return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data: None };
+                let data = nf.code.as_ref().map(|code| serde_json::json!({ "code": code, "data": null }));
+                return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data };
             }
         }
         let message = if dev { format!("{err:#}") } else { "Server Error".to_string() };

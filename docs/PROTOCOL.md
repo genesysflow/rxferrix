@@ -118,9 +118,13 @@ process rather than being refused.
 6. A **user error** (`UserError` in Rust) puts `errorData = { "code": string, "data": any }` and
    `errorMessage = message`. Arguments that don't decode (a missing one, a wrong type, an unknown enum value) give
    `errorData = { "code": "invalid_argument", "data": { "argument": <its name, or null> } }`, the code a failed
-   `#[validate]` rule uses (a mutation recorded before this code existed replays with `errorData = null`). Any other error gives `errorData = null`. Its message is the real error text for invalid
-   args and unknown functions, and for every error in `--dev`; otherwise it is `"Server Error"`. A mutation that exceeds the server's mutation timeout (default 5s) is rolled
-   back and fails with such a server error.
+   `#[validate]` rule uses (a mutation recorded before this code existed replays with `errorData = null`). A function
+   that doesn't exist (or isn't public, or is of another kind) gives `errorData = { "code": "function_not_found",
+   "data": null }`, and a dev-only function on a server not started with `--dev` gives `"dev_only"` (a mutation
+   recorded before these codes existed replays with `errorData = null`). Any other error is a server error and gives
+   `errorData = null`. Its message is the real error text for invalid args and unknown functions, and for every
+   error in `--dev`; otherwise it is `"Server Error"`. A mutation that exceeds the server's mutation timeout (default
+   5s) is rolled back and fails with such a server error.
 7. **Mutations are idempotent per `(sessionId, requestId)`.** The server records each mutation's response (the
    result and commit ts, or the error) in the same transaction as the mutation's writes, keyed by the socket's
    `Connect.sessionId` and the message's `requestId`, for about 10 minutes. A `Mutation` with a key already recorded
@@ -255,11 +259,14 @@ These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP muta
 `POST /api/query`, `POST /api/mutation`, `POST /api/action` with body `{ "path": "todos:list", "args": {} }` and an
 optional `Authorization: Bearer <access token>`. Without the header the call is anonymous; with an invalid, expired
 or signed-out token it fails with 401 and `errorData.code = "invalid_token"` (never silently anonymous; in the auth
-endpoints' error shape, without `logLines`).
+endpoints' error shape, without `logLines`). A function that needs a signed-in caller, called without a token, fails
+like any user error: 400 with `errorData.code = "unauthenticated"` (401 is only for a token that was sent and isn't
+valid). Branch on `errorData.code`, not the status.
 
 - Response 200 (success): `{ "status": "success", "value": <result>, "logLines": [] }`.
 - Response 4xx/5xx (error): `{ "status": "error", "errorMessage": "…", "errorData": null | {code, data}, "logLines": [] }`.
-  Status codes: 400 for a user error or bad args, 404 for an unknown function, 500 for anything else; 429
+  Status codes: 400 for a user error or bad args, 404 for an unknown function (`function_not_found`) or a dev-only one
+  (`dev_only`), 500 for anything else; 429
   `rate_limited` with `Retry-After` (and `errorData.data.retryAfterSecs`) over a rate limit set in the dashboard
   (CONTRACT.md §4.1.4, `rateLimits`). Over the WebSocket, a mutation or action over such a limit fails with the same
   `rate_limited` error in its `MutationResponse` / `ActionResponse`.

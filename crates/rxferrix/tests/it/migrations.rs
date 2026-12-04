@@ -233,6 +233,24 @@ pub mod m {
         Ok(Some(json!({ "done": true })))
     }
 
+    // ---- stall: a migration that blocks the thread past the mutation timeout, without a database call after it.
+
+    #[table(name = "mig_stall")]
+    pub struct Stall {
+        pub n: i64,
+    }
+
+    #[mutation]
+    pub async fn add_stall(ctx: &MutationCtx) -> Result<Id<Stall>> {
+        ctx.db.insert(Stall { n: 1 }).await
+    }
+
+    #[migration(table = Stall, name = "stall")]
+    pub async fn migrate_stall(_ctx: &MutationCtx, _doc: Value) -> Result<Option<Value>> {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(None)
+    }
+
     // ---- deps: three migrations whose dependency order is the reverse of their name order.
 
     #[table(name = "mig_deps")]
@@ -270,6 +288,29 @@ pub mod m {
     #[migration(table = DepDoc, name = "dep/m_third", after = ["dep/a_second", "dep/z_first"])]
     pub async fn dep_m(_ctx: &MutationCtx, doc: Value) -> Result<Option<Value>> {
         Ok(visit(&doc, "m_third"))
+    }
+
+    // ---- a chain whose second migration needs what the first one writes (named to run after the others).
+
+    #[table(name = "mig_chain")]
+    pub struct ChainDoc {
+        pub marked: Option<bool>,
+    }
+
+    #[mutation]
+    pub async fn add_chain_doc(ctx: &MutationCtx) -> Result<Id<ChainDoc>> {
+        ctx.db.insert(ChainDoc { marked: None }).await
+    }
+
+    #[migration(table = ChainDoc, name = "zchain/1_mark")]
+    pub async fn chain_mark(_ctx: &MutationCtx, _doc: Value) -> Result<Option<Value>> {
+        Ok(Some(json!({ "marked": true })))
+    }
+
+    #[migration(table = ChainDoc, name = "zchain/2_check", after = ["zchain/1_mark"])]
+    pub async fn chain_check(_ctx: &MutationCtx, doc: Value) -> Result<Option<Value>> {
+        rxferrix::ensure_user!(doc["marked"] == json!(true), "unmarked", "not marked by zchain/1_mark");
+        Ok(None)
     }
 }
 
@@ -512,6 +553,11 @@ async fn old_schema_documents_start_with_the_migration_pending_and_pass_the_chec
     assert_eq!(app.db().catalog().migrating_tables(), vec!["mig_tasks".to_string()]);
     let err = t.query::<tasks>(()).await.unwrap_err();
     assert!(format!("{err:#}").contains("does not match table `mig_tasks`"), "{err:#}");
+    // ...naming the table's migration and how to run it.
+    assert!(
+        format!("{err:#}").contains("if a migration of the table (`0001_task_priority`) hasn't run yet, run it"),
+        "{err:#}"
+    );
 
     // Lenient writes: an old document can still be patched (it stays invalid until migrated)...
     t.mutation::<rename_task>((ids[1], "write more docs".to_string())).await.unwrap();
@@ -731,4 +777,67 @@ async fn a_last_migration_that_leaves_an_invalid_document_fails_on_it() {
     assert_eq!(s.state, MigrationState::Failed);
     assert!(s.failed_document.is_some());
     assert!(app.db().catalog().is_migrating("mig_broken"), "still lenient: the table doesn't match yet");
+}
+
+/// A dry run of a chain writes nothing, so a migration that needs what an earlier one writes fails on data the real
+/// run would have changed first: reported as not conclusive (`blocked`, with the failure), not as a failure; once
+/// the dependency is done, its dry run checks it for real.
+#[tokio::test]
+async fn a_dry_run_failure_behind_unmet_dependencies_is_not_conclusive() {
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<add_chain_doc>(()).await.unwrap();
+    let app = t.app();
+
+    let reports = app.run_pending_migrations(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    let chain: Vec<_> = reports.iter().filter(|r| r.name.starts_with("zchain/")).collect();
+    assert_eq!(chain.iter().map(|r| r.outcome).collect::<Vec<_>>(), [RunOutcome::DryRun, RunOutcome::Blocked]);
+    let error = chain[1].error.as_deref().unwrap();
+    assert!(error.contains("not marked by zchain/1_mark"), "{error}");
+    assert!(error.contains("not conclusive: this migration runs after `zchain/1_mark`, which is not done"), "{error}");
+    assert!(chain[1].failed_document.is_some());
+    // Run directly, a dry run reports the same (no `dependencies_not_done` error: it ran).
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Blocked);
+    assert_eq!(summary(app, "zchain/2_check").await.state, MigrationState::Pending, "a dry run records nothing");
+
+    // The real run applies both; with its dependency done, a failing dry run is a failure.
+    assert_eq!(app.run_migration::<chain_mark>(RunOptions::default()).await.unwrap().outcome, RunOutcome::Completed);
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!((r.outcome, r.error), (RunOutcome::DryRun, None));
+    t.mutation::<add_chain_doc>(()).await.unwrap();
+    let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Failed);
+    assert!(!r.error.unwrap().contains("not conclusive"));
+}
+
+/// A migration of a table with no documents has nothing to change: `complete_empty_migrations` (what `serve` runs at
+/// startup) records it done, after its dependencies, so a new database doesn't start with migrations waiting. Those
+/// of tables with documents stay pending.
+#[tokio::test]
+async fn migrations_of_empty_tables_complete_at_startup() {
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<add_dep_doc>(()).await.unwrap();
+    let pending = t.app().complete_empty_migrations().await.unwrap();
+    for name in ["zchain/1_mark", "zchain/2_check"] {
+        assert_eq!(summary(t.app(), name).await.state, MigrationState::Done, "{name}");
+        assert!(!pending.contains(&name.to_string()));
+    }
+    assert_eq!(
+        pending.iter().filter(|n| n.starts_with("dep/")).collect::<Vec<_>>(),
+        ["dep/z_first", "dep/a_second", "dep/m_third"]
+    );
+    assert_eq!(summary(t.app(), "dep/z_first").await.state, MigrationState::Pending);
+}
+
+/// A last batch that runs past the mutation timeout fails, though nothing after it awaits the database: the timeout
+/// spares only the final schema check.
+#[tokio::test]
+async fn a_last_batch_past_the_timeout_fails() {
+    let options = rxferrix::AppOptions { mutation_timeout: Duration::from_millis(50), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
+    t.mutation::<add_stall>(()).await.unwrap();
+    let r = t.app().run_migration::<migrate_stall>(RunOptions::default()).await.unwrap();
+    assert_eq!(r.outcome, RunOutcome::Failed);
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("timed out after 50ms")), "{:?}", r.error);
+    assert_ne!(summary(t.app(), "stall").await.state, MigrationState::Done);
 }

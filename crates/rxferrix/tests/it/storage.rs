@@ -1721,3 +1721,17 @@ async fn download_urls_fall_back_to_signed_urls_without_a_presigning_backend() {
     // Local storage has no S3 limit: the configured maximum applies (7 days by default).
     s.t.action::<app::download_url_a>((id, 7 * 86_400)).await.unwrap().unwrap();
 }
+
+/// `TestUser::storage` stores a file as that user uploaded it (`createdBy`), `TestApp::storage` as nobody.
+#[tokio::test]
+async fn tests_store_files_as_a_user() {
+    let t = TestApp::new().await.unwrap();
+    let ann = t.create_user("ann@example.com", None).await.unwrap();
+    let id = t.as_user(ann).storage().store(b"png".to_vec(), Some("image/png")).await.unwrap();
+    let meta = t.storage().get_metadata(id).await.unwrap().unwrap();
+    assert_eq!(meta.created_by, Some(format!("user:{ann}")));
+    assert_eq!(meta.content_type.as_deref(), Some("image/png"));
+    assert_eq!(t.storage().get(id).await.unwrap().unwrap().as_ref(), b"png");
+    let id = t.storage().store(b"x".to_vec(), None).await.unwrap();
+    assert_eq!(t.storage().get_metadata(id).await.unwrap().unwrap().created_by, None);
+}

@@ -201,6 +201,7 @@ async fn subscribe_mutate_and_receive_updates() {
         if v["type"] == "ActionResponse" {
             assert_eq!(v["success"], false);
             assert!(v["errorMessage"].as_str().unwrap().contains("Could not find public function"));
+            assert_eq!(v["errorData"], json!({ "code": "function_not_found", "data": null }));
             break;
         }
     }

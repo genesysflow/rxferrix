@@ -644,6 +644,10 @@ fn check(args: CheckArgs) -> crate::Result<()> {
     );
     if !report.migrating.is_empty() {
         println!("migrating (documents waiting for their #[migration]): {}", report.migrating.join(", "));
+        println!(
+            "  until their migrations run (`serve --migrate`, the dashboard, or `migrate`), typed reads of those \
+             documents fail, except through an `on_read` migration"
+        );
     }
     Ok(())
 }
@@ -757,6 +761,13 @@ fn migrate(
             anyhow::bail!("a migration failed; fix it and run `migrate` again to resume");
         }
         if reports.iter().any(|r| r.outcome == crate::migrations::RunOutcome::Blocked) {
+            if args.dry_run {
+                println!(
+                    "dry run: not conclusive for a migration that runs after others that aren't done (it reads the \
+                     data without their changes); nothing was written"
+                );
+                return Ok(());
+            }
             anyhow::bail!("a migration is waiting for another one that is not done");
         }
         Ok(())
@@ -1109,6 +1120,10 @@ fn serve(
         }
         let restart = options.ops.restart.clone();
         let app = App::open(&args.dir, options).await?;
+        crate::auth::warn_without_mailer(&app);
+        // Before anything else writes (on_start hooks, jobs, clients): an empty table stays empty meanwhile, so these
+        // migrations only record themselves done.
+        let pending = if args.migrate { Vec::new() } else { app.complete_empty_migrations().await? };
         for hook in on_start {
             (hook.0)(app.clone()).await.context("an on_start hook failed")?;
         }
@@ -1121,20 +1136,11 @@ fn serve(
                     Err(e) => tracing::error!("running migrations failed: {e:#}"),
                 }
             });
-        } else {
-            let pending: Vec<String> = app
-                .migration_summaries()
-                .await?
-                .into_iter()
-                .filter(|m| m.declared && m.state != crate::migrations::MigrationState::Done)
-                .map(|m| m.name)
-                .collect();
-            if !pending.is_empty() {
-                tracing::warn!(
-                    ?pending,
-                    "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
-                );
-            }
+        } else if !pending.is_empty() {
+            tracing::warn!(
+                ?pending,
+                "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
+            );
         }
         let mut router = crate::ops::web::router(app.clone(), &web);
         if listen.is_tls() && !args.ops.no_hsts {

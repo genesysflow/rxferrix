@@ -190,7 +190,8 @@ impl App {
         };
         if tokio::time::timeout(grace, all).await.is_err() {
             tracing::warn!(
-                "scheduled actions still running {grace:?} after shutdown; they are retried at the next start"
+                "scheduled actions still running {grace:?} after shutdown; at the next start they count as a failed \
+                 attempt: retried if they have retries left, else marked failed"
             );
         }
     }
@@ -214,16 +215,20 @@ impl App {
         }
     }
 
-    /// Startup work, once per `App`: jobs left `inProgress` by a previous process become `failed`, `_crons` is
-    /// reconciled with the declared crons, and old finished jobs are cleaned up.
+    /// Startup work, once per `App`: jobs left `inProgress` by a previous process are retried or become `failed`,
+    /// `_crons` is reconciled with the declared crons, and old finished jobs are cleaned up.
     pub(crate) async fn init_scheduler(&self) -> crate::Result<()> {
         self.scheduler_state()
             .init
             .get_or_try_init(|| async {
                 let now = self.db().clock().now_ms();
-                let recovered = recover_interrupted(self, now).await?;
-                if recovered > 0 {
-                    tracing::warn!("{recovered} scheduled action(s) were interrupted by a restart and marked failed");
+                let (retried, failed) = recover_interrupted(self, now).await?;
+                if retried + failed > 0 {
+                    tracing::warn!(
+                        "{} scheduled action(s) were interrupted by a restart: {retried} will be retried, {failed} \
+                         marked failed (no retries left)",
+                        retried + failed
+                    );
                 }
                 discover_pools(self).await?;
                 cron::reconcile(self, &self.scheduler_state().crons(), now).await?;
@@ -278,7 +283,8 @@ impl App {
 
 /// Jobs left `inProgress` (actions that were running when the process stopped) are retried if they have attempts
 /// left (scheduled `with_retries`, so they are meant to run again after a failure), and become `failed` otherwise.
-async fn recover_interrupted(app: &App, now: f64) -> crate::Result<usize> {
+/// Returns how many will be retried and how many failed.
+async fn recover_interrupted(app: &App, now: f64) -> crate::Result<(usize, usize)> {
     let st = app.scheduler_state();
     store::write(app, |db| async move {
         let running = db
@@ -286,10 +292,12 @@ async fn recover_interrupted(app: &App, now: f64) -> crate::Result<usize> {
             .with_index(ScheduledJob::by_state_run_at, |q| q.eq(ScheduledJob::state, JobState::InProgress))
             .collect()
             .await?;
+        let mut retried = 0;
         for job in &running {
             let mut value = job.value.clone();
             value.error = Some(INTERRUPTED.to_string());
             if value.attempts < value.max_attempts {
+                retried += 1;
                 value.state = JobState::Pending;
                 value.run_at = now + retry_delay(&value, &st.options).as_secs_f64() * 1000.0;
             } else {
@@ -300,7 +308,7 @@ async fn recover_interrupted(app: &App, now: f64) -> crate::Result<usize> {
             }
             db.replace(job.id, value).await?;
         }
-        Ok(running.len())
+        Ok((retried, running.len() - retried))
     })
     .await
 }
@@ -768,7 +776,8 @@ async fn run_action_job(app: &App, job: Doc<ScheduledJob>, registration: &Regist
             Err(e) => {
                 let error = format!("{e:#}");
                 value.error = Some(store::truncate(error.clone()));
-                if value.attempts < value.max_attempts {
+                // (`rxferrix::permanent`: trying again can't help.)
+                if value.attempts < value.max_attempts && e.downcast_ref::<crate::Permanent>().is_none() {
                     value.state = JobState::Pending;
                     value.run_at = now + retry_delay(&value, &st.options).as_secs_f64() * 1000.0;
                 } else {

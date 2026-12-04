@@ -79,7 +79,7 @@ pub use db::pagination::{PaginationOpts, PaginationResult};
 pub use db::patch::{IntoPatch, Patch, PatchValue};
 pub use db::query::{IndexRange, MutationDb, Query, QueryDb, RawIndexRange, RawQuery};
 pub use db::search::{RawSearchQuery, SearchFilter, SearchQuery, VectorFilter, VectorSearchOpts};
-pub use error::{Error, MutationTimeout, OrUserError, QueryTimeout, Result, UserError};
+pub use error::{Error, MutationTimeout, OrUserError, Permanent, QueryTimeout, Result, UserError, permanent};
 pub use exec_log::{FunctionStats, LogEntry, LogFilter, LogOutcome, LogRetention, Logs, TimePoint, TimeseriesSpec};
 pub use guard::{Guard, GuardCtx, GuardedFunction};
 pub use id::Id;

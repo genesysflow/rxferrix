@@ -70,7 +70,19 @@ let result = t.as_user(ann).query::<crate::notes::list>(()).await.unwrap();
 
 `create_user` creates a verified user directly; it does not require a configured sign-in method or email delivery. Pass `Some(password)` when a test needs a password account.
 
+`create_user` and `as_user` don't sign in, so an `on_sign_in` hook doesn't run for them. Test what the hook does by calling the function it calls, with the user it would pass.
+
 Test both allowed and refused calls, including signed-out callers and another user's document IDs. A guard set in `configure` applies to `as_user` calls in a `#[rxferrix::test]`; with `TestApp::with_options`, set `AppOptions::guard`. The [chat example's tests](https://github.com/genesysflow/rxferrix/blob/master/examples/chat-react/server/src/tests.rs) show membership and ownership checks.
+
+## Store files
+
+`t.as_user(ann).storage()` is the file storage an action has, acting as Ann: `store(bytes, Some("image/png"))` stores a file as if she had uploaded it (`createdBy` is `user:<id>`), for testing a function that checks who uploaded a file. `t.storage()` does the same as nobody, and reads files back with `get` and `get_metadata`.
+
+```rust
+let ann = t.create_user("ann@example.com", None).await?;
+let file = t.as_user(ann).storage().store(b"\x89PNG...".to_vec(), Some("image/png")).await?;
+t.as_user(ann).mutation::<crate::profile::set_avatar>(file).await?;
+```
 
 ## Advance jobs without sleeping
 
@@ -156,6 +168,8 @@ let report = t.app().run_migration::<crate::tasks::add_priority>(RunOptions::def
 assert_eq!(report.outcome, RunOutcome::Completed);
 ```
 
+A migration declared `after` others is refused while they aren't done (`dependencies_not_done`), also in a fresh test app: run them first, or all pending ones in order with `t.app().run_pending_migrations(RunOptions::default())`.
+
 Writes are checked against the current table type, so a test can't store documents in an older shape, such as ones missing a field the type now requires. Test that kind of transformation without the database. An `on_read` migration is a plain function of the stored JSON, so call it directly: `tags_from_tag(&json!({ "title": "a", "tag": "x" }))` (declare it `pub(crate)` to reach it from the tests module). For a batch migration, put the transformation in a helper that takes and returns `serde_json::Value`, and test the helper.
 
 ## Exercise restarts and HTTP
@@ -166,7 +180,7 @@ Writes are checked against the current table type, so a test can't store documen
 | `TestApp::with_options(AppOptions { ... })` | Configure runtime options, guards, and services. |
 | `TestApp::with_auth(config)` | Configure sign-in behavior for auth tests. |
 | `t.restart().await?` | Reopen the same data directory and check persisted state. |
-| `t.serve().await?` | Start HTTP and WebSocket handling on an available local port. |
+| `t.serve().await?` | Start HTTP and WebSocket handling on an available local port; returns its `SocketAddr`, for requests to `http://{addr}/api/...`. |
 | `t.query_run::<f>(args)` | Inspect a query run and its tracked reads. |
 | `t.mutation_ts::<f>(args)` | Get a mutation result and commit timestamp. |
 | `t.app()` | Access the lower-level runtime. |

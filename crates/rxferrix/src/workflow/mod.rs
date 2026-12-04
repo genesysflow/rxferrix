@@ -116,7 +116,7 @@ impl Workflows {
 
     /// Cancel a running workflow: it stops where it is (its running steps are canceled; mutations and actions that
     /// already ran stay done), and its `on_complete` runs with `canceled`. Canceling a finished workflow does
-    /// nothing. `not_found` (a user error) for an unknown id.
+    /// nothing, also once it has been deleted after the retention (an id of a workflow that no longer exists).
     pub async fn cancel(&self, id: Id<Workflow>) -> crate::Result<()> {
         match &self.target {
             Target::Mutation { txn, origin, .. } => {

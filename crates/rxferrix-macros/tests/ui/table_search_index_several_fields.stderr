@@ -1,0 +1,5 @@
+error: a search index covers one field (`search = title`); to search several, keep a field that holds them together and index it, or declare one search index per field (see the search guide, "Search several fields")
+ --> tests/ui/table_search_index_several_fields.rs:6:37
+  |
+6 | #[search_index(search_all, search = [title, body])]
+  |                                     ^

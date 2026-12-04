@@ -103,6 +103,29 @@ Every ordinary index ends with `_creationTime` and `_id`. Equal declared fields 
 
 Use `.count()` when you only need a count. Without a filter it counts the index range without deserializing the documents. For frequently displayed grouped counts or sums, use [aggregates](/guide/aggregates).
 
+## Enforce uniqueness
+
+An index has no unique flag. Check for an existing document and insert in the same mutation instead:
+
+```rust
+#[table(name = "channels")]
+#[index(by_name = [name])]
+pub struct Channel {
+    pub name: String,
+}
+
+#[mutation]
+pub async fn add_channel(ctx: &MutationCtx, #[validate(trim, non_empty)] name: String) -> Result<Id<Channel>> {
+    let existing = ctx.db.query::<Channel>().by(Channel::by_name, name.clone()).first().await?;
+    if existing.is_some() {
+        bail_user!("name_taken", "#{name} already exists");
+    }
+    ctx.db.insert(Channel { name }).await
+}
+```
+
+Mutations are serializable: one writer runs them one at a time, so no other write lands between this mutation's lookup and its insert. Two concurrent calls with the same name can't both succeed, and there are no write conflicts or retries to handle. Under heavy write load, mutations queue for the writer, which shows up as latency rather than errors. The check and the insert must be in one mutation: an action that calls `run_query` and then `run_mutation` runs them as separate transactions, so another write can land in between.
+
 ## Paginate a growing list
 
 Use pagination when a list can grow beyond a small fixed result. The argument must be named `pagination_opts` in Rust so clients see `paginationOpts`:
@@ -151,6 +174,15 @@ pub async fn fetch_rate(ctx: &ActionCtx, currency: String) -> Result<f64> {
     let response = reqwest::get(format!("{base}/rates/{currency}")).await?.error_for_status()?;
     let body: serde_json::Value = response.json().await?;
     body["rate"].as_f64().or_user("no_rate", "No rate for this currency")
+}
+```
+
+For a typed response, describe it with `#[object]`, which derives `Deserialize` without a `serde` dependency, and read it with `let body: Rate = response.json().await?;`. `#[object]` expects camelCase keys; for an API that uses snake_case, add `#[serde(rename_all = "snake_case")]` to the struct:
+
+```rust
+#[object]
+pub struct Rate {
+    pub rate: Option<f64>,
 }
 ```
 
@@ -222,6 +254,8 @@ let task = ctx.db.get(id).await?.or_user("not_found", "This task no longer exist
 ```
 
 `bail_user!("locked", "{} is locked", task.text)` returns a user error immediately. Other errors become `"Server Error"` in production; `--dev` exposes their details. Tests can inspect expected failures with `UserError::of(&error)`.
+
+`Error` is `anyhow::Error`, so `?` converts any standard error. For a server error with your own message, return `Err(Error::msg("the rates service sent no body"))`; this needs no `anyhow` dependency. The prelude doesn't include anyhow's `Context` trait: to add context with `.context(...)`, add `anyhow` to your dependencies and `use anyhow::Context;`.
 
 ## Keep server helpers internal
 

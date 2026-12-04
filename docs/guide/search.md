@@ -33,6 +33,30 @@ Search text is treated as literal words, not FTS5 query syntax. All words must m
 
 Results use a per-document BM25 score without corpus statistics. A subscribed search filtered to one channel is invalidated by changes in that channel, rather than every message write.
 
+## Search several fields
+
+A search index covers exactly one field: `search = [title, body]` does not compile. To search several fields, keep a combined field, write it with the others, and index that:
+
+```rust
+#[table(name = "articles")]
+#[search_index(search_all, search = search_text)]
+pub struct Article {
+    pub title: String,
+    pub body: String,
+    pub search_text: String,
+}
+
+#[mutation]
+pub async fn add_article(ctx: &MutationCtx, title: String, body: String) -> Result<Id<Article>> {
+    let search_text = format!("{title}\n{body}");
+    ctx.db.insert(Article { title, body, search_text }).await
+}
+```
+
+Search it with `q.search(Article::search_text, text)`, and update `search_text` in every mutation that changes the title or the body. A search then matches words spread over both fields, and it paginates like any other search.
+
+The alternative is one search index per field: run one search on each in the query and merge the results by ID. That can't match words split across the fields, and it doesn't paginate, so prefer the combined field when you need pages.
+
 ## Choose a tokenizer
 
 | Setting | Use |

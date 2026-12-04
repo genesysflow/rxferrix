@@ -132,6 +132,21 @@ Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryW
 
 Loaded pages remain live. `insertAtTop` and `getAllPages` support optimistic changes to paginated results; the [chat example](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) uses both.
 
+Each loaded page is a separate query in the optimistic store. `getAllPages(store, ref, argsToMatch?)` returns `{ args, value }` for each loaded page whose arguments match, where `value` is the page result with its items in `page`. To change an item wherever it appears, write each page back with `store.setQuery`:
+
+```tsx
+import { getAllPages, useMutation } from "@rxferrix/react";
+
+const setDone = useMutation(api.tasks.set_done).withOptimisticUpdate((store, args) => {
+  for (const { args: pageArgs, value } of getAllPages(store, api.tasks.page)) {
+    const page = value.page.map((task) => (task._id === args.id ? { ...task, done: args.done } : task));
+    store.setQuery(api.tasks.page, pageArgs, { ...value, page });
+  }
+});
+```
+
+For a query with its own arguments, pass them as `argsToMatch` (for example `{ channel }`) to change only those lists.
+
 ## Use the core client
 
 Without React or Svelte, install `@rxferrix/client`. It also runs outside a browser, in a script or a Node service: it needs a global `fetch` and `WebSocket`, which Node 22 and later provide. On older versions, pass `webSocketConstructor` (for example from the `ws` package) in the client's options. The generated API is TypeScript with extensionless imports (`./rxferrix` is a folder): run scripts with Bun or `tsx`, or bundle them, rather than with plain `node`.
@@ -174,6 +189,33 @@ await auth.signIn({ email: "ann@example.com", password: "correct horse battery" 
 
 `signUp({ email, password, name? })` creates a password account and resolves `{ verificationRequired }`. For an email code, `requestMagicLink({ email })` sends one (in `--dev` without SMTP it appears in the backend log), and `verifyCode({ email, code })` signs in. `signIn` and `verifyCode` resolve `{ mfaRequired: false }`, or `{ mfaRequired: true, mfaToken }` for an account with [two-factor authentication](/guide/auth#add-two-factor-authentication). Once signed in, the client's calls run as that user.
 
+To keep a script signed in between runs, pass your own `storage`. It implements `AuthStorage`: `getItem(key)`, `setItem(key, value)` and `removeItem(key)`, each either synchronous or returning a promise. `getAuth` reads the stored tokens when it is created and authenticates the client's socket with them, refreshing them as needed and saving each new pair through `setItem`. A file-backed store:
+
+```ts
+import { readFileSync, writeFileSync } from "node:fs";
+import { getAuth, type AuthStorage } from "@rxferrix/client";
+
+const path = "auth.json";
+const read = (): Record<string, string> => {
+  try { return JSON.parse(readFileSync(path, "utf8")); } catch { return {}; }
+};
+const fileStorage: AuthStorage = {
+  getItem: (key) => read()[key] ?? null,
+  setItem: (key, value) => writeFileSync(path, JSON.stringify({ ...read(), [key]: value })),
+  removeItem: (key) => {
+    const { [key]: _, ...rest } = read();
+    writeFileSync(path, JSON.stringify(rest));
+  },
+};
+
+const auth = getAuth(client, { storage: fileStorage });
+if ((await auth.getAccessToken()) === null) {
+  await auth.signIn({ email: "bot@example.com", password: process.env.BOT_PASSWORD! });
+}
+```
+
+`getAccessToken()` waits for the stored tokens, refreshes them when they are about to expire, and resolves `null` when there is no session. The file holds a refresh token: keep it private.
+
 ### Upload a file from a script
 
 [`uploadFile`](/guide/file-storage) takes any `Blob`. In `--dev`, upload URLs are root-relative (`/api/storage/upload?...`) unless the server has a `--public-url`. A browser resolves them against the page; elsewhere, pass the server's address as `baseUrl`:
@@ -201,7 +243,38 @@ To regenerate on every development start instead, run `cargo run -- serve --dev 
 
 ## Auth, connection state, and retries
 
-React has `useRxFerrixAuth`, `useAuthActions`, and `useCurrentUser`; Svelte has `useAuth` and `useCurrentUser`. See [Auth](/guide/auth) for setup and external token providers.
+React has `useRxFerrixAuth`, `useAuthActions`, and `useCurrentUser`; Svelte has `useAuth` and `useCurrentUser`. See [Auth](/guide/auth) for setup, a React sign-in form, and external token providers.
+
+Svelte's `useAuth()` returns the state fields `isLoading`, `isAuthenticated`, `userId`, and `isAdmin`, which are reactive, together with the auth actions (`signIn`, `signUp`, `signOut`, `requestMagicLink`, `verifyCode`, `verifyMfa`, and the rest) and the underlying manager as `auth`. Call it during component initialization:
+
+```svelte
+<script lang="ts">
+  import { useAuth } from "@rxferrix/svelte";
+
+  const auth = useAuth();
+  let email = $state("");
+  let password = $state("");
+
+  async function signIn(event: SubmitEvent) {
+    event.preventDefault();
+    await auth.signIn({ email, password });
+  }
+</script>
+
+{#if auth.isLoading}
+  <p>Loading…</p>
+{:else if auth.isAuthenticated}
+  <button onclick={() => auth.signOut()}>Sign out</button>
+{:else}
+  <form onsubmit={signIn}>
+    <input type="email" bind:value={email} />
+    <input type="password" bind:value={password} />
+    <button>Sign in</button>
+  </form>
+{/if}
+```
+
+Catch the rejection in `signIn` to show errors such as `invalid_credentials`. `signIn` resolves `{ mfaRequired: true, mfaToken }` instead of signing in for an account with two-factor authentication; finish with `auth.verifyMfa(mfaToken, code)`. Svelte's `useCurrentUser()` returns `{ data, isLoading }`, where `data` is the user's document, or `null` when signed out.
 
 `useConnectionState()` returns connection/request state in React. Svelte returns an object whose `.current` is reactive. Use this to show connection loss or pending work. With the core client, `client.connectionState()` returns the current state, and `client.subscribeToConnectionState(callback)` calls back with each change and returns the unsubscribe function. The state has `isWebSocketConnected`, `hasEverConnected`, `connectionCount`, `connectionRetries`, `hasInflightRequests`, `inflightMutations`, `inflightActions`, `timeOfOldestInflightRequest` (a `Date` or `null`), and `isAuthenticated` (the server accepted the current token).
 

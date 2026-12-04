@@ -22,7 +22,7 @@ pub fn configure() -> RxFerrix {
 
 `password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. For email codes and links only, start from `AuthConfig::passwordless()` instead: the password endpoints then answer 404 `not_enabled`. The redirect URL is the frontend users return to after following a link or completing OAuth.
 
-In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings.
+In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings. Email-code sign-in and password resets need one in production: without a mailer outside `--dev`, `requestMagicLink` and `requestPasswordReset` fail with `email_not_configured`.
 
 Set the backend's `--public-url` in production so email links and OAuth callbacks use its public address. Keep allowed frontend return URLs in `redirect_url(...)`, `--auth-redirect-url`, or dashboard settings.
 
@@ -44,15 +44,51 @@ if (result.mfaRequired) {
 
 | Task | Client method |
 | --- | --- |
-| Create a password account | `signUp({ email, password })` |
+| Create a password account | `signUp({ email, password, name? })` |
 | Sign in | `signIn({ email, password })` |
-| Send and verify an email code | `requestMagicLink(...)`, then `verifyCode(...)` |
+| Send and verify an email code | `requestMagicLink({ email, redirectTo? })`, then `verifyCode({ email, code })` |
 | Start OAuth | `signInWithOAuth("github")` |
 | Sign out | `signOut()` |
 | Change a password while signed in | `changePassword(currentPassword, newPassword)` |
-| Recover a password | `requestPasswordReset(...)`, then `resetPassword(...)` |
+| Recover a password | `requestPasswordReset({ email, redirectTo? })`, then `resetPassword({ email, code }, newPassword)` |
 
-React exposes state through `useRxFerrixAuth()`, actions through `useAuthActions()`, and the user's document through `useCurrentUser()`. Svelte combines state and actions in `useAuth()` and also provides `useCurrentUser()`. See [Clients](/guide/clients).
+`redirectTo` is the page an emailed link returns to; it must be an allowed redirect URL. A wrong or expired code rejects with `invalid_code`. A reset link carries a token instead: `handleRedirectCallback()` returns it, and `resetPassword({ token }, newPassword)` uses it.
+
+React exposes state through `useRxFerrixAuth()`, which returns `{ isLoading, isAuthenticated, userId, isAdmin }`; actions through `useAuthActions()`, an object with the methods above plus `verifyMfa` and the two-factor methods; and the user's document through `useCurrentUser()`, which is `undefined` while loading and `null` when signed out. Svelte combines state and actions in `useAuth()` and also provides `useCurrentUser()`; see [Clients](/guide/clients#auth-connection-state-and-retries).
+
+An email-code sign-in in React:
+
+```tsx
+import { useState, type FormEvent } from "react";
+import { useAuthActions, useRxFerrixAuth } from "@rxferrix/react";
+
+export function SignIn() {
+  const { isLoading, isAuthenticated } = useRxFerrixAuth();
+  const { requestMagicLink, verifyCode, signOut } = useAuthActions();
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (sent) await verifyCode({ email, code });
+    else await requestMagicLink({ email }).then(() => setSent(true));
+  }
+
+  if (isLoading) return <p>Loading…</p>;
+  if (isAuthenticated) return <button onClick={() => signOut()}>Sign out</button>;
+  return (
+    <form onSubmit={submit}>
+      {sent
+        ? <input autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} />
+        : <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />}
+      <button>{sent ? "Sign in" : "Email me a code"}</button>
+    </form>
+  );
+}
+```
+
+Catch the rejections in `submit` to show errors such as `invalid_code`. With two-factor authentication on the account, `verifyCode` resolves `{ mfaRequired: true, mfaToken }` instead of signing in; ask for the authenticator code and call `verifyMfa(mfaToken, code)`.
 
 ## Check access to each document
 
@@ -144,6 +180,14 @@ client.setAuth(({ forceRefresh }) =>
 ```
 
 The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
+
+## Call the app from another server
+
+There are no API keys. A service or script that calls the app can:
+
+- Use tokens from an external issuer it can obtain them from, accepted with `AuthConfig::jwt` as above.
+- Sign in to a password account made for it and stay signed in with stored tokens (see [Sign in from a script](/guide/clients#sign-in-from-a-script)). Refresh tokens rotate on every refresh, so it must save the new one each time, and the session ends after a period without a refresh (30 days by default, `session_ttl`).
+- Call an app route instead of the function API. Add it with `.app_routes(...)`, check a shared secret read from the server's environment in the handler, and call internal functions with `app.mutation::<f>(args)`. See [HTTP routes](/operations/deploying#add-http-routes-or-startup-services).
 
 ## Add two-factor authentication
 

@@ -82,13 +82,19 @@ impl std::fmt::Display for UserError {
 impl std::error::Error for UserError {}
 
 /// Args failed to deserialize. Produced by `__private::decode_args`; maps to HTTP 400 and its message is always
-/// shown to the client.
+/// shown to the client, with `errorData = { code: "invalid_argument", data: { argument } }` (the code `#[validate]`
+/// uses), `argument` being the top-level argument that failed (its name on the wire), or null when that isn't known.
 #[derive(Debug)]
-pub(crate) struct InvalidArgs(pub String);
+pub(crate) struct InvalidArgs {
+    pub message: String,
+    pub argument: Option<String>,
+    /// A response recorded before these errors had a code (`db::dedup`), replayed as it was sent: `errorData = null`.
+    pub uncoded: bool,
+}
 
 impl std::fmt::Display for InvalidArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for InvalidArgs {}
@@ -163,7 +169,8 @@ pub enum ErrorKind {
 pub struct ClientError {
     pub kind: ErrorKind,
     pub message: String,
-    /// `{ code, data }` for user errors, `None` (JSON null) otherwise.
+    /// `{ code, data }` for user errors and for args that don't decode (`invalid_argument`), `None` (JSON null)
+    /// otherwise.
     pub data: Option<Value>,
 }
 
@@ -179,7 +186,9 @@ impl ClientError {
                 };
             }
             if let Some(a) = cause.downcast_ref::<InvalidArgs>() {
-                return ClientError { kind: ErrorKind::InvalidArgs, message: a.0.clone(), data: None };
+                let data = (!a.uncoded)
+                    .then(|| serde_json::json!({ "code": "invalid_argument", "data": { "argument": a.argument } }));
+                return ClientError { kind: ErrorKind::InvalidArgs, message: a.message.clone(), data };
             }
             if let Some(nf) = cause.downcast_ref::<FunctionNotFound>() {
                 return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data: None };

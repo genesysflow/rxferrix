@@ -12,6 +12,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - `serve --dev` turns the sign-in rate limits off unless the app sets them with `AuthConfig::rate_limits`: the default 5 emails, then 2 a minute, per IP and per address, stopped a script signing in more than a few test users. The limits are documented in the auth guide, and a rate-limited auth request now has `{ "retryAfterSecs": n }` as its error data, as the dashboard's rate limits do, besides the `Retry-After` header. (#133)
 
+- Arguments that don't decode (a missing one, a wrong type, an unknown enum value) now come with `errorData = { "code": "invalid_argument", "data": { "argument": "<name>" } }`, the code a failed `#[validate]` rule uses, instead of `errorData = null`, so a client can tell them apart and point at the field without parsing the message. The message and the 400 status are unchanged. A replayed mutation response (the same `requestId` after a reconnect) carries the same data. rxferrix now depends on `serde_path_to_error` directly (axum already used it). (#135)
+
 ### Fixed
 
 - The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error. (#129)

@@ -593,7 +593,8 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   `ctx.storage` and the others write through it): database calls never suspend, so each checks the deadline, and once
   it has passed every one fails. A mutation that ignores those errors and returns `Ok` is rolled back all the same.
   Synchronous code between them (a busy loop, blocking I/O) is never preempted and keeps holding the writer lock.
-  Migration batches run as mutations and get the same timeout.
+  Migration batches run as mutations and get the same timeout, except for the schema check a migration's last batch
+  may run over the whole table. A timeout too long to represent (`Duration::MAX`) is none.
 - **Idempotency.** `App::execute_mutation(path, args, &identity, Some(&IdempotencyKey { session_id, request_id }))`
   runs a mutation at most once per key and replays the recorded response for repeats. The response is recorded in
   the mutation's own write transaction, in the raw table `_mutation_responses` of `data.db` (one row per commit,
@@ -1156,7 +1157,7 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
 - **Actions: at most once per attempt.** The job is committed as `inProgress` (attempts + 1) before the action
   starts; the outcome is recorded afterwards. With `with_retries(n)`, an action that *returns an error* goes back to
   `pending` up to `n` times (not one marked with `rxferrix::permanent(err)`, which fails the job at once, its message
-  prefixed `not retried: `), after `retry_backoff` (1s) doubled per retry (at most 1h), cut by a random share of up to
+  recorded as `not retried: <message>`; a client calling the action directly gets the error unchanged), after `retry_backoff` (1s) doubled per retry (at most 1h), cut by a random share of up to
   `retry_jitter` (0: none). A server that stops (or hands
   over) starts no job once it drains and waits up to 10 s for running actions to finish. At startup, jobs still
   `inProgress` count as an attempt that failed with the error `server restarted while running`: retried like an

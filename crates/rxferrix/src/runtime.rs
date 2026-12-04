@@ -1150,8 +1150,9 @@ impl App {
             txn.set_deadline(Some(deadline.clone()));
             let mut result = match tokio::time::timeout(timeout, handled).await {
                 // A handler that ignored its timed-out database call and went on, or whose last call ended after
-                // the deadline: rolled back all the same.
-                Ok(_) if deadline.check().is_err() => Err(deadline.error()),
+                // the deadline: rolled back all the same. (Through the transaction: framework work at the end of a
+                // handler may unset the deadline, see `crate::migrations`.)
+                Ok(_) if txn.check_deadline().is_err() => Err(deadline.error()),
                 Ok(r) => r,
                 Err(_elapsed) => Err(deadline.error()),
             };

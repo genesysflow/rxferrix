@@ -6,7 +6,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Added
 
-- `rxferrix::permanent(err)` marks an action's error as one trying again can't fix (a missing setting, a request the remote service refused): a scheduled action or workflow step that fails with it isn't retried, whatever retries remain. The error stays what it was (a `UserError` keeps its code), with a `not retried: ` prefix on its message. (#136)
+- `rxferrix::permanent(err)` marks an action's error as one trying again can't fix (a missing setting, a request the remote service refused): a scheduled action or workflow step that fails with it isn't retried, whatever retries remain. The error stays what it was (a `UserError` keeps its code and message for a client); the job's recorded error reads `not retried: <message>`. (#136)
 
 - `TestApp::storage()` and `TestUser::storage()`: the storage API an action has, as nobody or as a test user, so a test can store a file as a user uploaded it (`createdBy` is `user:<id>`) and read files and their metadata back. (#136)
 
@@ -26,7 +26,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Fixed
 
-- The mutation and query timeouts didn't stop a function whose only awaits were database calls: those never suspend, so the timer never got to fire, and a mutation inserting 60 000 documents committed after 6.5 s under the 5 s default, holding the writer throughout. Every database call now checks the deadline and fails with `MutationTimeout` / `QueryTimeout` once it has passed, and a function that ignores those errors and returns `Ok` is rolled back all the same. Migration batches, which run as mutations, are bounded the same way. (#136)
+- The mutation and query timeouts didn't stop a function whose only awaits were database calls: those never suspend, so the timer never got to fire, and a mutation inserting 60 000 documents committed after 6.5 s under the 5 s default, holding the writer throughout. Every database call now checks the deadline and fails with `MutationTimeout` / `QueryTimeout` once it has passed, and a function that ignores those errors and returns `Ok` is rolled back all the same. Migration batches, which run as mutations, are bounded the same way, except for the schema check over the whole table at the end of a migration. (#136)
 
 ## 0.18.1 - 2026-12-04
 

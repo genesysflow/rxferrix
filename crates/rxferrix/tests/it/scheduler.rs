@@ -619,6 +619,10 @@ async fn a_permanent_error_is_not_retried() {
     let err = t.action::<refused>(()).await.unwrap_err();
     assert_eq!(rxferrix::UserError::of(&err).map(|e| e.code.as_str()), Some("refused"));
     assert!(err.downcast_ref::<rxferrix::Permanent>().is_some());
+    // A client calling it directly gets the user error as it was.
+    let client = rxferrix::error::ClientError::from_anyhow(&err, false);
+    assert_eq!(client.message, "The service refused this request");
+    assert_eq!(client.data, Some(json!({ "code": "refused", "data": null })));
 }
 
 #[tokio::test]

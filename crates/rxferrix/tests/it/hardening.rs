@@ -305,6 +305,15 @@ async fn mutation_timeout_stops_a_mutation_that_only_awaits_the_database() {
     assert_eq!(t.mutation::<fns::insert_many>((10, false)).await.unwrap(), 10);
 }
 
+/// A timeout too long to represent is none (it used to be, with only the timer): calls work.
+#[tokio::test]
+async fn an_unrepresentable_timeout_is_none() {
+    let options = AppOptions { mutation_timeout: Duration::MAX, query_timeout: Duration::MAX, ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
+    assert_eq!(t.mutation::<fns::insert_many>((3, false)).await.unwrap(), 3);
+    assert_eq!(t.query::<fns::read_many>((1,)).await.unwrap(), 3);
+}
+
 /// The same for a query that only awaits reads.
 #[tokio::test]
 async fn query_timeout_stops_a_query_that_only_awaits_the_database() {

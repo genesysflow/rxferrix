@@ -71,7 +71,7 @@ if response.status() == 422 {
 }
 ```
 
-The error stays what it was (a `UserError` keeps its code); its message starts with `not retried: `. Other errors are retried as usual.
+The error stays what it was: a `UserError` keeps its code and message, and the job's recorded error reads `not retried: <message>`. Other errors are retried as usual.
 
 Give retryable external calls an idempotency key or another duplicate-handling strategy. A failed or canceled action cannot undo mutations it already committed.
 

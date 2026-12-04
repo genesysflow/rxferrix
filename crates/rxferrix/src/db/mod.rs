@@ -1076,7 +1076,8 @@ impl Drop for Snapshot {
 /// runtime checks it again after the handler, in case the handler ignored the error and went on, or its last call
 /// ended past the deadline.
 pub(crate) struct Deadline {
-    at: Instant,
+    /// `None`: a timeout too long to represent, i.e. none.
+    at: Option<Instant>,
     error: fn(&str, Duration) -> anyhow::Error,
     path: String,
     timeout: Duration,
@@ -1087,7 +1088,7 @@ impl Deadline {
     /// `timeout` from now; `error(path, timeout)` is what database calls fail with after it.
     pub(crate) fn new(path: &str, timeout: Duration, error: fn(&str, Duration) -> anyhow::Error) -> Arc<Deadline> {
         Arc::new(Deadline {
-            at: Instant::now() + timeout,
+            at: Instant::now().checked_add(timeout),
             error,
             path: path.to_string(),
             timeout,
@@ -1097,7 +1098,7 @@ impl Deadline {
 
     /// The timeout error once the deadline has passed.
     pub(crate) fn check(&self) -> anyhow::Result<()> {
-        if self.passed.load(Ordering::Relaxed) || Instant::now() >= self.at {
+        if self.passed.load(Ordering::Relaxed) || self.at.is_some_and(|at| Instant::now() >= at) {
             self.passed.store(true, Ordering::Relaxed);
             return Err(self.error());
         }

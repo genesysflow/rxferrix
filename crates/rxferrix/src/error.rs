@@ -65,7 +65,8 @@ macro_rules! ensure_user {
 /// Mark an action's error as permanent: a scheduled action (a job with retries, a workflow step in a pool with
 /// retries) that fails with it isn't retried, since trying again can't help (a missing setting, a request the remote
 /// service refused). Other errors are retried while attempts remain. The error keeps what it was (a [`UserError`]
-/// stays one); its message gets a `not retried: ` prefix.
+/// stays one, and a client calling the action directly gets it unchanged); the job's recorded error reads
+/// `not retried: <message>`.
 ///
 /// ```ignore
 /// let response = http.post(url).body(bytes).send().await?; // can't connect: retried

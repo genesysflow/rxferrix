@@ -43,6 +43,10 @@ pub const MAX_ARGS_BYTES: usize = 2048;
 const CHANNEL_CAPACITY: usize = 8192;
 /// Entries inserted per transaction at most.
 const BATCH: usize = 512;
+/// How long the writer lets entries gather before it writes a batch that isn't full. It sleeps meanwhile, so the
+/// calls sending entries don't wake it one by one, and a commit writes many entries rather than one or two: inserts
+/// at 1 writer +4.4%, at 64 writers +3.2% (`bench_writes`, 2026-12-04). The live tail sees an entry this much later.
+const GATHER: Duration = Duration::from_millis(5);
 /// The log is also trimmed once this share of `max_rows` has been written since the last trim (and at least
 /// [`BATCH`] rows). Trimming on the timer alone, a server running 50,000 mutations a second deleted up to 3 million
 /// rows once a minute, and the disk was busy with that for 4 to 5 seconds: mutations, which wait for the same disk,
@@ -775,18 +779,36 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let mut want_trim = first.is_none();
+        let mut handle = |msg: Msg, batch: &mut Vec<LogEntry>, replies: &mut Vec<_>| match msg {
+            Msg::Entry(e) => batch.push(*e),
+            Msg::Write(work) => work(&mut conn),
+            Msg::Flush(reply) => replies.push((reply, false)),
+            Msg::Trim(reply) => replies.push((reply, true)),
+        };
         let mut next = first;
         while let Some(msg) = next {
-            match msg {
-                Msg::Entry(e) => batch.push(*e),
-                Msg::Write(work) => work(&mut conn),
-                Msg::Flush(reply) => replies.push((reply, false)),
-                Msg::Trim(reply) => replies.push((reply, true)),
-            }
+            handle(msg, &mut batch, &mut replies);
             if batch.len() >= BATCH {
                 break;
             }
             next = rx.try_recv().ok();
+        }
+        // A batch that isn't full gathers more entries first, unless someone waits for it to be written. Gathering ends
+        // at a flush or trim request, or at work for the connection (job history, retention), which then runs after
+        // the batch is written, not before.
+        let mut after_batch = None;
+        if !batch.is_empty() && batch.len() < BATCH && replies.is_empty() {
+            std::thread::sleep(GATHER);
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Write(work) = msg {
+                    after_batch = Some(work);
+                    break;
+                }
+                handle(msg, &mut batch, &mut replies);
+                if batch.len() >= BATCH || !replies.is_empty() {
+                    break;
+                }
+            }
         }
         if !batch.is_empty() {
             match insert_batch(&mut conn, &mut batch) {
@@ -802,6 +824,9 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
                     batch.clear();
                 }
             }
+        }
+        if let Some(work) = after_batch {
+            work(&mut conn);
         }
         want_trim |= replies.iter().any(|(_, trim)| *trim) || Instant::now() >= next_trim || written >= trim_after;
         if want_trim {

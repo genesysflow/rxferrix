@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.20.1 - 2026-12-04
+
 ### Performance
 
 - Statements with `LIMIT ?` are planned once instead of on every run. SQLite (3.53 and later) planned such a statement again whenever a new limit was bound, and every run binds one: each index scan, aggregate read and log or job history page compiled its SQL anew. Every connection now has query planner stability on. Aggregate reads take about half the time (`get` of a group 17.6 to 7.3 µs), an index equality lookup 29 to 12 µs, fast queries next to a writer go from 190k to 300k/s, patches next to busy readers from 2.6k to 4.0k/s, and reading 100 documents then inserting from 8.8k to 10.5k/s. (#137)

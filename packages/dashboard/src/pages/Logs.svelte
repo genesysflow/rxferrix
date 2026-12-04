@@ -9,7 +9,8 @@
   /**
    * `?fn=<path>`: only that function (the function view links here). `?minUs=<µs>`: only calls at least that slow (the
    * Overview's slowest functions link here). `?outcome=userError|serverError|success`: only those outcomes (the
-   * Overview's error counts link here).
+   * Overview's error counts link here). Nested calls (`ctx.run_*`) are listed under their caller unless "group nested
+   * calls" is off; one function's view lists them all.
    */
   let { route }: { route: Route } = $props();
   const fn = $derived(route.params.get("fn"));
@@ -36,12 +37,32 @@
     minUs = /^\d+$/.test(minParam) ? minParam : "";
   });
   let includeSystem = $state(false);
+  /** Nested calls under their caller (stored per browser), or every execution as its own row. */
+  const GROUPED_KEY = "rxferrix.dashboard.logsFlat";
+  let grouped = $state(readGrouped());
+  function readGrouped(): boolean {
+    try {
+      return localStorage.getItem(GROUPED_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  }
+  function setGrouped(on: boolean) {
+    grouped = on;
+    try {
+      if (on) localStorage.removeItem(GROUPED_KEY);
+      else localStorage.setItem(GROUPED_KEY, "1");
+    } catch {
+      // storage unavailable
+    }
+  }
   let paused = $state(false);
   let status = $state<"connecting" | "live" | "error">("connecting");
   let statusError = $state<string | null>(null);
   let lagged = $state(0);
   let pathInput: HTMLInputElement | undefined = $state();
 
+  const narrowed = $derived(!!fn || !!pathPrefix.trim() || !!kind || !!outcome || !!minUs);
   const filter = $derived<LogFilter>({
     path: fn ?? undefined,
     pathPrefix: fn ? undefined : pathPrefix.trim() || undefined,
@@ -50,6 +71,9 @@
     minDurationUs: minUs ? Number(minUs) : undefined,
     excludeSystem: !includeSystem && !fn,
     excludeBackground: background.hidden,
+    // Grouping only shapes the unfiltered list: one function's view, or a search by path, kind, outcome or duration,
+    // also lists the nested calls that match (they are calls of that function too).
+    topLevel: grouped && !narrowed,
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -94,11 +118,14 @@
       {#if minUs && !THRESHOLDS.some(([us]) => us === minUs)}<option value={minUs}>≥ {formatDuration(Number(minUs))}</option>{/if}
     </select>
     {#if !fn}<label class="inline"><input type="checkbox" bind:checked={includeSystem} /> include system functions</label>{/if}
+    {#if !fn}<label class="inline" title="Show the functions another function ran (ctx.run_*) under it, not as rows of their own"
+        ><input type="checkbox" checked={grouped} onchange={(ev) => setGrouped(ev.currentTarget.checked)} /> group nested calls</label
+      >{/if}
     <BackgroundToggle />
   </div>
 
   <div class="body">
-    <LogTail {filter} {paused} bind:status bind:statusError bind:lagged />
+    <LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged />
   </div>
 </div>
 

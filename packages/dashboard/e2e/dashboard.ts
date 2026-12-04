@@ -335,6 +335,78 @@ try {
     await shot(page, "logs");
   });
 
+  // 5b. An action's trace: its nested calls listed under it, the timeline, a nested call's own args.
+  await step("see a call's trace", async () => {
+    await page.getByLabel("Path prefix").fill("todos:add_samples");
+    await page.locator(".state", { hasText: "live" }).waitFor();
+    const r = await call(base, "action", "todos:add_samples", { count: 2 });
+    if (r.status !== 200) throw new Error(`action failed: ${JSON.stringify(r.body)}`);
+    const logs = page.getByTestId("logs");
+    const row = logs.locator("tbody tr", { hasText: "todos:add_samples" }).first();
+    await row.getByText("2 nested").waitFor({ timeout: 3000 });
+    await row.click();
+    const trace = page.getByTestId("trace");
+    await trace.getByText("Where the time went").waitFor();
+    const children = await logs.locator("tbody tr.child", { hasText: "todos:add" }).count();
+    if (children !== 2) throw new Error(`expected 2 nested calls under the action, got ${children}`);
+    await trace.getByRole("button", { name: /^todos:add\s/ }).first().click();
+    await trace.getByText("Sample todo #1").waitFor({ timeout: 3000 });
+    await shot(page, "logs-trace");
+    await page.getByLabel("Path prefix").fill("");
+  });
+
+  // 5c. What a mutation reran: a client watches two todos queries; the commit's Reruns tab lists both.
+  await step("see what a mutation reran", async () => {
+    const ws = new WebSocket(`${base.replace(/^http/, "ws")}/api/sync`);
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = reject;
+    });
+    let transitions = 0;
+    ws.onmessage = (m) => {
+      if (JSON.parse(String(m.data)).type === "Transition") transitions++;
+    };
+    const waitTransitions = async (n: number) => {
+      for (let i = 0; i < 100 && transitions < n; i++) await new Promise((r) => setTimeout(r, 50));
+      if (transitions < n) throw new Error(`expected ${n} transitions, got ${transitions}`);
+    };
+    try {
+      ws.send(JSON.stringify({ type: "Connect", sessionId: "e2e-reruns", connectionCount: 0, lastCloseReason: null }));
+      ws.send(
+        JSON.stringify({
+          type: "ModifyQuerySet",
+          baseVersion: 0,
+          newVersion: 1,
+          modifications: [
+            { type: "Add", queryId: 0, udfPath: "todos:list", args: {} },
+            { type: "Add", queryId: 1, udfPath: "todos:remaining", args: {} },
+          ],
+        }),
+      );
+      await waitTransitions(1);
+      await page.getByLabel("Path prefix").fill("todos:add");
+      await page.locator(".state", { hasText: "live" }).waitFor();
+      const rows = page.getByTestId("logs").locator("tbody tr");
+      await rows.first().waitFor();
+      const before = await rows.count();
+      const r = await call(base, "mutation", "todos:add", { text: "watched by a client" });
+      if (r.status !== 200) throw new Error(`todos:add failed: ${JSON.stringify(r.body)}`);
+      await waitTransitions(2);
+      await page.waitForFunction((n) => document.querySelectorAll("[data-testid=logs] tbody tr").length > n, before, { timeout: 3000 });
+      await rows.first().click();
+      // Earlier steps left other rows expanded: the new one is first.
+      await page.getByRole("button", { name: "Reruns", exact: true }).first().click();
+      const reruns = page.getByTestId("reruns");
+      await reruns.getByText("queries reran").waitFor({ timeout: 3000 });
+      for (const q of ["todos:list", "todos:remaining"]) await reruns.locator("td", { hasText: q }).first().waitFor();
+      await reruns.getByRole("heading", { name: "After the commit" }).waitFor();
+      await shot(page, "logs-reruns");
+      await page.getByLabel("Path prefix").fill("");
+    } finally {
+      ws.close();
+    }
+  });
+
   // Overview and users, for the screenshots (and to make sure they render).
   await step("overview and users render", async () => {
     await nav(page, "Overview").click();
@@ -438,6 +510,14 @@ try {
     // The detail row shows the args.
     await succeeded.click();
     await jobs.getByText(later).first().waitFor();
+    // ... the mutation that scheduled it, and its run with where the time went.
+    const runs = jobs.getByTestId("job-runs");
+    await runs.getByRole("button", { name: /todos:add_later/ }).waitFor();
+    await runs.getByRole("button", { name: /Attempt 1/ }).click();
+    await runs.getByTestId("trace").waitFor();
+    await runs.scrollIntoViewIfNeeded();
+    await shot(page, "scheduler-job-runs");
+    await runs.getByRole("button", { name: /Attempt 1/ }).click();
 
     // Cancel another one; the "Canceled" filter shows it.
     const r2 = await call(base, "mutation", "todos:add_later", { text: "never", delaySeconds: 3600 });
@@ -755,6 +835,19 @@ try {
     await page.getByTestId("chart-latency").getByRole("status").getByText(/calls/).waitFor();
     await page.getByTestId("activity-totals").scrollIntoViewIfNeeded();
     await shot(page, "functions-chart");
+  });
+
+  // 15b. Where the function's time goes: phases per bucket, typical against slow calls.
+  await step("function time by phase", async () => {
+    const phases = page.getByTestId("phases");
+    await phases.locator("rect.bar.db").first().waitFor();
+    for (const label of ["Database", "Commit", "Waiting for the writer"]) await phases.getByText(label, { exact: true }).first().waitFor();
+    await phases.getByText("Typical call").first().waitFor();
+    await phases.getByRole("button", { name: "Slowest 5%" }).click();
+    await phases.locator("rect.bar.db").first().waitFor();
+    await phases.scrollIntoViewIfNeeded();
+    await shot(page, "functions-phases");
+    await phases.getByRole("button", { name: "Average" }).click();
   });
 
   // 16. "Open app as user": the endpoint, then the button (a new tab at the app with the session in the fragment),

@@ -5,7 +5,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::tables::{Backoff, JobKind, JobState, OnComplete, ScheduledJob};
+use super::tables::{Backoff, JobKind, JobState, OnComplete, OriginSpan, ScheduledJob};
 use crate::UserError;
 use crate::db::query::{MutationDb, QueryDb, Source};
 use crate::id::Id;
@@ -29,6 +29,7 @@ pub(crate) struct NewJob {
     pub on_complete: Option<OnComplete>,
     pub backoff: Option<Backoff>,
     pub jitter: Option<f64>,
+    pub origin_span: Option<OriginSpan>,
 }
 
 impl NewJob {
@@ -46,6 +47,7 @@ impl NewJob {
             on_complete: None,
             backoff: None,
             jitter: None,
+            origin_span: None,
         }
     }
 }
@@ -93,6 +95,7 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
         on_complete: job.on_complete,
         backoff: job.backoff,
         jitter: job.jitter,
+        origin_span: job.origin_span,
     };
     let id = db.insert(value.clone()).await?;
     // `scheduledAt` := the document's `_creationTime`, which is strictly increasing across all inserts (even within
@@ -171,7 +174,10 @@ pub(crate) async fn schedule_on_complete(
         let error = format!("the return value is too large to pass to onComplete ({size} bytes, max {MAX_ARGS_BYTES})");
         args["result"] = serde_json::to_value(WorkResult::<Value>::Failed { error })?;
     }
-    insert(db, NewJob::new(on_complete.path.clone(), JobKind::Mutation, args, now, 1, Some(origin)), now).await?;
+    let mut job = NewJob::new(on_complete.path.clone(), JobKind::Mutation, args, now, 1, Some(origin));
+    // Run by the job's runner: linked to the job's run that just ended.
+    job.origin_span = crate::log::job_run_span().map(|span_id| OriginSpan { trace_id: span_id, span_id });
+    insert(db, job, now).await?;
     Ok(())
 }
 

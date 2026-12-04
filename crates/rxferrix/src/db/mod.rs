@@ -1150,6 +1150,11 @@ impl WriteTxn {
         f(state)
     }
 
+    /// Whether committing now would make a new ts (it wrote something): its writes go to the write log under it.
+    pub(crate) fn bumps_ts(&self) -> bool {
+        self.with_state(|s| Ok(!s.writes.is_empty() || s.force_ts_bump)).unwrap_or(false)
+    }
+
     /// Make the database calls of this transaction fail with `deadline`'s error once it has passed (`None`: stop).
     /// Set around the mutation's handler only, so what the runtime writes after it (hooks, the commit) still works.
     pub(crate) fn set_deadline(&self, deadline: Option<Arc<Deadline>>) {

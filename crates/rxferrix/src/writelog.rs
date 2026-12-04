@@ -124,6 +124,15 @@ impl WriteLog {
     /// The commits with `after < ts <= up_to`, or `None` if some of them were trimmed or are not appended yet (the
     /// caller must then assume everything changed).
     pub fn entries_between(&self, after: u64, up_to: u64) -> Option<Vec<Arc<CommitEntry>>> {
+        self.between(after, up_to, |(_, e)| e.clone())
+    }
+
+    /// [`WriteLog::entries_between`], with when each entry was appended (right after its commit).
+    pub fn timed_entries_between(&self, after: u64, up_to: u64) -> Option<Vec<(Instant, Arc<CommitEntry>)>> {
+        self.between(after, up_to, Clone::clone)
+    }
+
+    fn between<T>(&self, after: u64, up_to: u64, f: impl Fn(&(Instant, Arc<CommitEntry>)) -> T) -> Option<Vec<T>> {
         let inner = self.inner.lock().unwrap();
         if after < inner.complete_after || up_to > inner.latest {
             return None;
@@ -133,7 +142,7 @@ impl WriteLog {
         }
         // Entries are contiguous in ts, so binary search for the first one after `after`.
         let start = inner.entries.partition_point(|(_, e)| e.ts <= after);
-        Some(inner.entries.iter().skip(start).take_while(|(_, e)| e.ts <= up_to).map(|(_, e)| e.clone()).collect())
+        Some(inner.entries.iter().skip(start).take_while(|(_, e)| e.ts <= up_to).map(f).collect())
     }
 }
 

@@ -49,6 +49,14 @@ impl Prepared {
     }
 }
 
+/// What [`Manager::apply_run`] found.
+pub(super) struct Applied {
+    /// The result differs from the one before.
+    changed: bool,
+    /// The commit (behind the frontier) that already invalidated it, if one did.
+    invalidated_by: Option<Cause>,
+}
+
 impl Manager {
     /// Queue `ids` (those not in flight already) to run at the newest generation. Returns how many were queued.
     pub(super) fn launch(&mut self, ids: impl IntoIterator<Item = SharedId>) -> u64 {
@@ -81,13 +89,13 @@ impl Manager {
 
     pub(super) fn event(&mut self, event: Event) {
         match event {
-            Event::Ran { id, seq, run, elapsed } => {
+            Event::Ran { id, seq, run, started, elapsed } => {
                 self.in_flight.remove(&seq);
                 match self.queries.get_mut(&id) {
                     Some(q) => {
                         let us = elapsed.as_micros() as u64;
                         q.cost_us = if q.cost_us == 0 { us } else { (q.cost_us * 3 + us) / 4 };
-                        self.finish_run(id, run);
+                        self.finish_run(id, run, started, started + elapsed);
                     }
                     // Dropped while it ran: its job was marked cancelled, and is done now.
                     None => {
@@ -316,7 +324,7 @@ impl Manager {
                 // Serialized, hashed and its read set sorted here, not on the manager's one task.
                 let run = Prepared::new(run, dev, base.as_ref());
                 guard.job = None;
-                if tx.send(Event::Ran { id, seq, run, elapsed }).is_err() {
+                if tx.send(Event::Ran { id, seq, run, started, elapsed }).is_err() {
                     break;
                 }
                 // Queries rarely suspend; yield so this task neither hogs a thread the manager (or another runner)
@@ -330,9 +338,10 @@ impl Manager {
         });
     }
 
-    /// A run of `id` finished: record its result as the newest version, re-key it, and try to send their update to the
-    /// connections it serves (at the frontier, or at the run's ts). A result that is stale already is queued again.
-    pub(super) fn finish_run(&mut self, id: SharedId, run: Prepared) {
+    /// A run of `id` (from `started` to `ended`) finished: record its result as the newest version, re-key it, and try
+    /// to send their update to the connections it serves (at the frontier, or at the run's ts). A result that is stale
+    /// already is queued again.
+    pub(super) fn finish_run(&mut self, id: SharedId, run: Prepared, started: Instant, ended: Instant) {
         let Some(q) = self.queries.get(&id) else { return }; // dropped meanwhile
         if q.in_flight.is_none() {
             debug_assert!(false, "a result for a query that is not in flight");
@@ -350,8 +359,17 @@ impl Manager {
         } else {
             self.retries.remove(&id);
         }
-        self.apply_run(id, run);
+        let failed = run.result.outcome.is_err();
+        let Applied { changed, invalidated_by } = self.apply_run(id, run);
         let stale = self.queries.get(&id).is_some_and(|q| !q.is_current());
+        self.record_rerun(id, changed, failed, stale, started, ended);
+        // A commit that landed while it ran (before its read set was known to the generation that saw the commit):
+        // the rerun it causes, queued below, is that commit's, unless an earlier commit's is still going on.
+        if let (Some(cause), Some(q)) = (invalidated_by, self.queries.get_mut(&id))
+            && q.cause.is_none()
+        {
+            q.cause = Some(cause);
+        }
         let mut split = Vec::new();
         self.settle_key(id, &mut split);
         self.sync_published(id);
@@ -413,23 +431,74 @@ impl Manager {
         self.launch(launch);
     }
 
+    /// A run of `id` that a commit caused ([`SharedQuery::cause`]) finished: once one leaves it up to date, record the
+    /// rerun. `changed` and `failed` are of this run; it changed if any of its runs did.
+    fn record_rerun(
+        &mut self,
+        id: SharedId,
+        changed: bool,
+        failed: bool,
+        stale: bool,
+        started: Instant,
+        ended: Instant,
+    ) {
+        let Some(q) = self.queries.get_mut(&id) else { return };
+        let Some(cause) = &mut q.cause else { return };
+        cause.runs += 1;
+        cause.changed |= changed;
+        if stale {
+            // Commits invalidated it again while it ran: it is queued again, and recorded when up to date.
+            return;
+        }
+        let cause = q.cause.take().expect("checked");
+        let us = |at: Instant| at.saturating_duration_since(cause.committed).as_micros() as u64;
+        let (args, args_hash) = reruns::Record::keep_args(&q.key.args);
+        self.reruns.record(reruns::Record {
+            commit_ts: cause.commit_ts,
+            path: q.key.path.clone(),
+            args,
+            args_hash,
+            index_id: cause.index_id,
+            subscribers: q.subscribers.len() as u32,
+            changed: cause.changed,
+            failed,
+            runs: cause.runs,
+            queued_us: us(cause.queued),
+            started_us: us(started),
+            finished_us: us(ended),
+            committed: cause.committed,
+        });
+    }
+
     /// Record a run of `id` as its newest version. Its validity ends at the first commit after the run's ts (up to the
     /// frontier) that wrote a key in its read set.
-    pub(super) fn apply_run(&mut self, id: SharedId, run: Prepared) {
+    pub(super) fn apply_run(&mut self, id: SharedId, run: Prepared) -> Applied {
         let frontier = self.ts;
-        let Some(q) = self.queries.get_mut(&id) else { return };
+        let Some(q) = self.queries.get_mut(&id) else { return Applied { changed: false, invalidated_by: None } };
         let Prepared { ts: _, result, ranges, auth_deps, reads_clock, timed_out: _ } = run;
         let hash = result.hash;
+        let mut invalidated_by = None;
         let through = if run.ts >= frontier {
             OPEN
         } else {
-            match self.write_log.entries_between(run.ts, frontier) {
+            match self.write_log.timed_entries_between(run.ts, frontier) {
                 // Trimmed: all we know is that it is valid at its own ts.
                 None => run.ts,
                 Some(entries) => entries
                     .iter()
-                    .find(|e| e.writes.iter().any(|(index_id, key)| touches(&ranges, *index_id, key)))
-                    .map_or(OPEN, |e| e.ts - 1),
+                    .find_map(|(committed, e)| {
+                        let (index_id, _) = e.writes.iter().find(|(index_id, key)| touches(&ranges, *index_id, key))?;
+                        invalidated_by = Some(Cause {
+                            commit_ts: e.ts,
+                            index_id: *index_id,
+                            committed: *committed,
+                            queued: Instant::now(),
+                            runs: 0,
+                            changed: false,
+                        });
+                        Some(e.ts - 1)
+                    })
+                    .unwrap_or(OPEN),
             }
         };
         if q.versions.back().is_some_and(|v| v.ts == run.ts && v.result.outcome.is_err()) {
@@ -470,6 +539,7 @@ impl Manager {
             }
         }
         self.trim_versions(id);
+        Applied { changed, invalidated_by }
     }
 
     /// Drop the versions of `id` no update can use any more: those that end before the oldest job in flight was

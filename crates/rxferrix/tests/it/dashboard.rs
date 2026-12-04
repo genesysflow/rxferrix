@@ -37,6 +37,21 @@ mod app {
         ctx.db.query::<DashItem>().collect().await
     }
 
+    /// `all_items` after `ms` of blocking work: a commit can land while it runs.
+    #[query]
+    pub async fn slow_items(ctx: &QueryCtx, ms: u32) -> Result<Vec<Doc<DashItem>>> {
+        std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+        ctx.db.query::<DashItem>().collect().await
+    }
+
+    /// Adds an item through a nested mutation: a trace of two executions.
+    #[action]
+    pub async fn add_traced(ctx: &ActionCtx, title: String) -> Result<Id<DashItem>> {
+        let id = ctx.run_mutation::<add_item>((title, "traced".to_string(), 0)).await?;
+        log::step("notify", async {}).await;
+        Ok(id)
+    }
+
     /// Internal, so only reachable from the dashboard's runner (or other functions).
     #[internal_mutation]
     pub async fn whoami_logged(ctx: &MutationCtx, greeting: String) -> Result<String> {
@@ -154,7 +169,7 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
         http.ok("query", &path(name), json!({}), &admin).await;
     }
 
-    for endpoint in ["/api/admin/logs", "/api/admin/stats", "/api/admin/logs/stream"] {
+    for endpoint in ["/api/admin/logs", "/api/admin/stats", "/api/admin/logs/stream", "/api/admin/reruns?ts=1"] {
         let (s, b) = http.get(endpoint, None).await;
         assert_eq!((s, code_of(&b)), (401, "unauthenticated"), "{endpoint}");
         let (s, b) = http.get(endpoint, Some(&user)).await;
@@ -367,6 +382,87 @@ async fn documents_subscription_is_live() {
     drop(t);
 }
 
+/// A committed mutation's log entry carries its commit ts, under which the subscription reruns it caused are listed.
+#[tokio::test]
+async fn a_commit_lists_the_reruns_it_caused() {
+    let (t, http, admin, _, _) = setup().await;
+    let addr: SocketAddr = http.base.trim_start_matches("http://").parse().unwrap();
+    let mut ws = Ws::connect(addr, &admin).await;
+    ws.send(json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
+        { "type": "Add", "queryId": 0, "udfPath": app::all_items::path(), "args": {} }
+    ] }))
+    .await;
+    assert_eq!(ws.next_value().await, json!([]));
+
+    let (s, b) =
+        http.call("mutation", &app::add_item::path(), json!({ "title": "x", "category": "c", "rank": 1 }), None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(ws.next_value().await.as_array().unwrap().len(), 1);
+    t.app().logs().flush().await.unwrap();
+    let (_, logs) = http.get(&format!("/api/admin/logs?path={}", app::add_item::path()), Some(&admin)).await;
+    let ts = logs["entries"][0]["commitTs"].as_u64().expect("a commit ts");
+
+    // The rerun is recorded once its run is done, which the update above follows.
+    let (s, b) = http.get(&format!("/api/admin/reruns?ts={ts}"), Some(&admin)).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!((b["ts"].as_u64(), b["total"].as_u64(), b["partial"].as_bool()), (Some(ts), Some(1), Some(false)));
+    let r = &b["reruns"][0];
+    assert_eq!(r["path"], app::all_items::path());
+    assert_eq!(r["args"], "{}");
+    assert_eq!(r["index"], "dash_items.by_creation_time", "{r}");
+    assert_eq!(
+        (r["subscribers"].as_u64(), r["changed"].as_bool(), r["failed"].as_bool()),
+        (Some(1), Some(true), Some(false))
+    );
+    assert_eq!(r["runs"], 1);
+    let us = |k: &str| r[k].as_u64().unwrap();
+    assert!(us("queuedUs") <= us("startedUs") && us("startedUs") <= us("finishedUs"), "{r}");
+    assert_eq!(b["history"], json!([{ "path": app::all_items::path(), "args": "{}", "reruns": 1, "changed": 1 }]));
+
+    // A mutation that wrote nothing has no commit ts; a commit nothing read caused no reruns.
+    let (_, logs) = http.get("/api/admin/logs?limit=500", Some(&admin)).await;
+    let reads = logs["entries"].as_array().unwrap().iter().find(|e| e["kind"] == "query").unwrap().clone();
+    assert!(reads.get("commitTs").is_none_or(Value::is_null), "{reads}");
+    let (_, b) = http.get(&format!("/api/admin/reruns?ts={}", ts + 1000), Some(&admin)).await;
+    assert_eq!((b["total"].as_u64(), b["reruns"].as_array().map(Vec::len)), (Some(0), Some(0)));
+    let (s, _) = http.get("/api/admin/reruns", Some(&admin)).await;
+    assert_eq!(s, 400);
+    drop(t);
+}
+
+/// A commit that lands while a query's first run is going on (before the manager knows what it reads) is credited
+/// with the rerun it causes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_during_a_first_run_is_credited() {
+    let (t, http, admin, _, _) = setup().await;
+    let addr: SocketAddr = http.base.trim_start_matches("http://").parse().unwrap();
+    let mut ws = Ws::connect(addr, &admin).await;
+    ws.send(json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
+        { "type": "Add", "queryId": 0, "udfPath": app::slow_items::path(), "args": { "ms": 400 } }
+    ] }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (s, b) =
+        http.call("mutation", &app::add_item::path(), json!({ "title": "x", "category": "c", "rank": 1 }), None).await;
+    assert_eq!(s, 200, "{b}");
+    // The first result may be the run from before the commit; the rerun brings the item.
+    loop {
+        if ws.next_value().await.as_array().is_some_and(|items| items.len() == 1) {
+            break;
+        }
+    }
+    t.app().logs().flush().await.unwrap();
+    let (_, logs) = http.get(&format!("/api/admin/logs?path={}", app::add_item::path()), Some(&admin)).await;
+    let ts = logs["entries"][0]["commitTs"].as_u64().expect("a commit ts");
+    let (_, b) = http.get(&format!("/api/admin/reruns?ts={ts}"), Some(&admin)).await;
+    assert_eq!(b["total"], 1, "{b}");
+    assert_eq!(
+        (b["reruns"][0]["path"].as_str(), b["reruns"][0]["changed"].as_bool()),
+        (Some(&*app::slow_items::path()), Some(true))
+    );
+    drop(t);
+}
+
 #[tokio::test]
 async fn secrets_are_masked_and_system_tables_protected() {
     let (_t, http, admin, user, user_id) = setup().await;
@@ -576,6 +672,7 @@ async fn background_work_can_be_left_out() {
             log_lines: Vec::new(),
             args: "{}".into(),
             args_truncated: false,
+            trace: Default::default(),
         });
     }
     t.app().logs().flush().await.unwrap();
@@ -601,6 +698,58 @@ async fn background_work_can_be_left_out() {
     assert_eq!(b["points"][0]["calls"], 2);
     let (_, b) = http.get(&series, Some(&admin)).await;
     assert_eq!(b["points"][0]["calls"], 4);
+}
+
+/// `topLevel` leaves nested calls out of the log; `/api/admin/logs/trace/{id}` reads a whole trace.
+#[tokio::test]
+async fn traces_of_nested_calls() {
+    let (t, http, admin, _, _) = setup().await;
+    let (s, b) = http.call("action", &app::add_traced::path(), json!({ "title": "t" }), None).await;
+    assert_eq!(s, 200, "{b}");
+    t.app().logs().flush().await.unwrap();
+    let (s, b) = http.get("/api/admin/logs?topLevel=true&excludeSystem=true", Some(&admin)).await;
+    assert_eq!(s, 200, "{b}");
+    let entries = b["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "the nested mutation is left out: {b}");
+    let root = &entries[0];
+    assert_eq!(root["path"], app::add_traced::path());
+    assert_eq!(root["steps"].as_array().unwrap().len(), 2, "{root}");
+    assert_eq!(
+        (root["steps"][0]["kind"].as_str(), root["steps"][1]["name"].as_str()),
+        (Some("mutation"), Some("notify"))
+    );
+    let span = root["spanId"].as_u64().unwrap();
+    assert_eq!(root["traceId"].as_u64(), Some(span));
+
+    let (_, b) = http.get("/api/admin/logs?excludeSystem=true", Some(&admin)).await;
+    assert_eq!(b["entries"].as_array().unwrap().len(), 2, "both without topLevel: {b}");
+
+    let (s, b) = http.get(&format!("/api/admin/logs/trace/{span}"), Some(&admin)).await;
+    assert_eq!(s, 200, "{b}");
+    let paths: Vec<_> =
+        b["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect();
+    assert_eq!(paths, vec![app::add_item::path(), app::add_traced::path()], "oldest first: the nested call ends first");
+    assert_eq!(b["entries"][0]["parentId"].as_u64(), Some(span));
+    assert!(b["entries"][0]["waitUs"].is_u64() && b["entries"][0]["commitUs"].is_u64(), "{b}");
+
+    // A function the dashboard's runner ran is a top-level call (not hidden under the runner, a system function).
+    let r = http.ok("action", &path("run_function"), json!({ "path": app::all_items::path() }), &admin).await;
+    assert_eq!(r["success"], true, "{r}");
+    t.app().logs().flush().await.unwrap();
+    let logs_of = |top: bool| format!("/api/admin/logs?topLevel={top}&path={}", app::all_items::path());
+    let (_, b) = http.get(&logs_of(false), Some(&admin)).await;
+    let ran = b["entries"].as_array().unwrap();
+    assert_eq!(ran.len(), 1, "{b}");
+    assert!(ran[0].get("parentId").is_none() && ran[0].get("traceId").is_none(), "{b}");
+    let (_, b) = http.get(&logs_of(true), Some(&admin)).await;
+    assert_eq!(b["entries"].as_array().unwrap().len(), 1, "listed as a top-level call: {b}");
+
+    let (s, _) = http.get(&format!("/api/admin/logs/trace/{span}"), None).await;
+    assert_eq!(s, 401);
+    let (s, b) = http.get("/api/admin/logs/trace/abc", Some(&admin)).await;
+    assert_eq!((s, b["errorData"]["code"].as_str()), (400, Some("invalid_request")), "{b}");
+    let (s, b) = http.get("/api/admin/logs/trace/12345", Some(&admin)).await;
+    assert_eq!((s, b["entries"].as_array().map(Vec::len)), (200, Some(0)));
 }
 
 #[tokio::test]

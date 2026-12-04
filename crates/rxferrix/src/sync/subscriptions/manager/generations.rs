@@ -16,7 +16,7 @@ impl Manager {
         let mut stale = Vec::new();
         // Idle queries a commit invalidated: dropped, not run (see the module docs, Query cache).
         let mut dropped = Vec::new();
-        match self.write_log.entries_between(frontier, s) {
+        match self.write_log.timed_entries_between(frontier, s) {
             // Trimmed: we can't tell what changed, so everything did (all we know is that it was valid at the frontier).
             None => {
                 for (id, q) in &mut self.queries {
@@ -32,18 +32,19 @@ impl Manager {
                 // In ts order, so the first hit of a query is the commit that ends its version. One hit per query, and
                 // none for queries no longer current: a burst of writes over a range thousands of queries read would
                 // otherwise collect writes × queries entries.
-                let mut hits: HashMap<SharedId, u64> = HashMap::new();
+                let mut hits: HashMap<SharedId, (usize, IndexId)> = HashMap::new();
                 let queries = &self.queries;
-                for entry in &entries {
+                for (i, (_, entry)) in entries.iter().enumerate() {
                     for (index_id, key) in &entry.writes {
                         self.index.stab(*index_id, key, |id| {
                             if !hits.contains_key(&id) && queries.get(&id).is_some_and(SharedQuery::is_current) {
-                                hits.insert(id, entry.ts);
+                                hits.insert(id, (i, *index_id));
                             }
                         });
                     }
                 }
-                for (id, ts) in hits {
+                let queued = Instant::now();
+                for (id, (i, index_id)) in hits {
                     if let Some(q) = self.queries.get_mut(&id)
                         && q.is_current()
                     {
@@ -51,7 +52,11 @@ impl Manager {
                             dropped.push(id);
                             continue;
                         }
-                        q.versions.back_mut().expect("current").through = ts - 1;
+                        let (committed, entry) = &entries[i];
+                        q.versions.back_mut().expect("current").through = entry.ts - 1;
+                        let commit_ts = entry.ts;
+                        q.cause =
+                            Some(Cause { commit_ts, index_id, committed: *committed, queued, runs: 0, changed: false });
                         stale.push(id);
                     }
                 }

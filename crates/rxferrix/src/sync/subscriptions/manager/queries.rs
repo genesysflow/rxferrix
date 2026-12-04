@@ -232,6 +232,7 @@ impl Manager {
             cost_us: 0,
             idle: None,
             reads_clock: false,
+            cause: None,
         };
         self.queries.insert(id, q);
         id

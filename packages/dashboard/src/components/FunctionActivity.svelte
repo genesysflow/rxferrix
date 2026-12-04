@@ -6,6 +6,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatDuration } from "../lib/format.js";
   import BackgroundToggle from "./BackgroundToggle.svelte";
+  import FunctionPhases from "./FunctionPhases.svelte";
   import TimeChart from "./TimeChart.svelte";
 
   /** Per-function latency (p50/p95) and calls/errors over time, from the execution log; refreshes every 10s. */
@@ -99,6 +100,7 @@
       the execution log (kept 7 days by default). Hover for the values.
     </p>
   {/if}
+  <FunctionPhases {path} rangeMs={range.rangeMs} bucketMs={range.bucketMs} rangeLabel={range.label} excludeBackground={background.hidden} />
 </section>
 
 <style>

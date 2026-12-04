@@ -79,17 +79,18 @@ impl QueryDb {
         self.read_set.clone()
     }
 
+    /// Run `f` on the connection, its time counted as the execution's database time.
     pub(super) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
         match &self.source {
             Source::Snapshot(s) => {
                 if let Some(deadline) = self.deadline.get() {
                     deadline.check()?;
                 }
-                s.with_conn(f)
+                crate::log::timed_db(|| s.with_conn(f))
             }
             Source::Write(t) => {
                 t.check_deadline()?;
-                t.with_state(|s| f(s.conn()))
+                crate::log::timed_db(|| t.with_state(|s| f(s.conn())))
             }
         }
     }
@@ -192,7 +193,13 @@ impl QueryDb {
     }
 }
 
+/// Decode a stored document into `T`. Counted as database time ([`crate::log::timed_db`]): reading a document is
+/// fetching its JSON and decoding it, and for a list of documents the decoding is most of it.
 pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
+    crate::log::timed_db(|| decode_doc(json))
+}
+
+fn decode_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
     match serde_json::from_str(json) {
         Ok(doc) => Ok(doc),
         Err(e) => {
@@ -222,9 +229,10 @@ pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
     }
 }
 
-/// Row decoder of the untyped API: the stored JSON as is.
+/// Row decoder of the untyped API: the stored JSON as is. Database time, as [`parse_doc`].
 pub(super) fn parse_value(table: &TableInfo, json: &str) -> anyhow::Result<Value> {
-    serde_json::from_str(json).with_context(|| format!("corrupt document in table `{}`", table.name))
+    crate::log::timed_db(|| serde_json::from_str(json))
+        .with_context(|| format!("corrupt document in table `{}`", table.name))
 }
 
 /// Read-write access for mutations. Derefs to [`QueryDb`]; reads see the mutation's own writes.
@@ -287,10 +295,11 @@ impl MutationDb {
         &self.txn
     }
 
-    /// Run a write in the transaction, unless the mutation's deadline has passed.
+    /// Write through the transaction, unless the mutation's deadline has passed; the time counted as the execution's
+    /// database time.
     fn write<R>(&self, f: impl FnOnce(&mut crate::db::WriteState) -> anyhow::Result<R>) -> anyhow::Result<R> {
         self.txn.check_deadline()?;
-        self.txn.with_state(f)
+        crate::log::timed_db(|| self.txn.with_state(f))
     }
 
     /// Insert a document. The stored JSON must round-trip: it is checked to deserialize back as `Doc<T>` (a

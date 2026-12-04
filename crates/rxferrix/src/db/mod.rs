@@ -698,8 +698,8 @@ pub(crate) struct WriterShared {
     /// Tasks between asking for the lock and getting it.
     waiting: AtomicUsize,
     /// Per label: a moving average of how long its write transactions hold the lock (µs), and when one was last
-    /// reported for holding it too long ([`WARN_WRITE`]).
-    durations: Mutex<std::collections::HashMap<String, (f64, Option<Instant>)>>,
+    /// reported for holding it too long ([`WARN_WRITE`]), for how long.
+    durations: Mutex<std::collections::HashMap<String, (f64, Option<(Instant, Duration)>)>>,
     write_log: Arc<WriteLog>,
     journal: Arc<journal::Journal>,
     /// Set by [`Database::seal`]: no write transaction may begin any more.
@@ -719,8 +719,10 @@ impl WriterShared {
         let entry = durations.entry(label.to_string()).or_insert((micros, None));
         // Weighted towards recent runs, so a function that got slow (or fast) is noticed within a few calls.
         entry.0 += (micros - entry.0) / 4.0;
-        if took >= WARN_WRITE && !label.is_empty() && entry.1.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            entry.1 = Some(Instant::now());
+        // Once a minute per label, or sooner for a hold at least twice as long as the one reported.
+        let report = entry.1.is_none_or(|(at, held)| at.elapsed() >= Duration::from_secs(60) || took >= held * 2);
+        if took >= WARN_WRITE && !label.is_empty() && report {
+            entry.1 = Some((Instant::now(), took));
             tracing::warn!(
                 mutation = label,
                 held_ms = took.as_millis() as u64,
@@ -1565,7 +1567,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_mutations_are_reported_once_a_minute() {
+    fn slow_mutations_are_reported_once_a_minute_unless_slower() {
         #[derive(Clone, Default)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
@@ -1584,13 +1586,15 @@ mod tests {
         let subscriber = tracing_subscriber::fmt().with_writer(move || make.clone()).with_ansi(false).finish();
         tracing::subscriber::with_default(subscriber, || {
             db.writer.record_duration("app:slow", Duration::from_millis(150));
-            db.writer.record_duration("app:slow", Duration::from_millis(300)); // within the minute: not again
+            db.writer.record_duration("app:slow", Duration::from_millis(250)); // within the minute: not again
+            db.writer.record_duration("app:slow", Duration::from_millis(300)); // but twice as long as reported is
+            db.writer.record_duration("app:slow", Duration::from_millis(500)); // (not twice 300)
             db.writer.record_duration("app:fast", Duration::from_millis(5));
             db.writer.record_duration("", Duration::from_millis(500)); // internal writes have no label
         });
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(out.matches("held the database writer").count(), 1, "{out}");
-        assert!(out.contains("app:slow") && out.contains("150 ms"), "{out}");
+        assert_eq!(out.matches("held the database writer").count(), 2, "{out}");
+        assert!(out.contains("app:slow") && out.contains("150 ms") && out.contains("300 ms"), "{out}");
     }
 
     #[tokio::test]

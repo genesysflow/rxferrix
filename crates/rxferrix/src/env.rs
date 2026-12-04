@@ -136,9 +136,15 @@ pub fn validate_name(name: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
+        // The name as received (cut short): a shell that passed `NAME value` as one argument shows here.
+        let shown: String = name.chars().take(80).collect();
+        let more = if shown.len() < name.len() { "…" } else { "" };
         Err(UserError::new(
             "invalid_name",
-            "A name is 1 to 64 letters, digits and underscores, not starting with a digit (e.g. OPENAI_API_KEY)",
+            format!(
+                "Invalid name `{shown}{more}`: a name is 1 to 64 letters, digits and underscores, not starting with a \
+                 digit (e.g. OPENAI_API_KEY)"
+            ),
         )
         .into())
     }

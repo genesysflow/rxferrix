@@ -75,6 +75,9 @@ async fn variables_are_admin_only_validated_and_reactive() {
     for bad in ["", "1ABC", "has space", "dash-ed", &"X".repeat(65)] {
         assert_eq!(code_of(&set(&http, &admin, bad, "v").await.1), "invalid_name", "{bad:?}");
     }
+    // The message shows the name it got (a shell may have passed `NAME value` as one argument).
+    let body = set(&http, &admin, "OCR_URL http://x", "v").await.1;
+    assert!(body["errorMessage"].as_str().unwrap().starts_with("Invalid name `OCR_URL http://x`: a name is"), "{body}");
     assert_eq!(code_of(&set(&http, &admin, "BIG", &"x".repeat(8 * 1024 + 1)).await.1), "invalid_value");
 
     // Two subscriptions, each reading one variable.

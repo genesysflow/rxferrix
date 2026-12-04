@@ -1120,6 +1120,7 @@ fn serve(
         }
         let restart = options.ops.restart.clone();
         let app = App::open(&args.dir, options).await?;
+        crate::auth::warn_without_mailer(&app);
         for hook in on_start {
             (hook.0)(app.clone()).await.context("an on_start hook failed")?;
         }

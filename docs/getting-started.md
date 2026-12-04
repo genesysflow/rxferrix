@@ -42,7 +42,7 @@ rxferrix dev
 
 Leave it running. The first build can take a while. The server listens on http://127.0.0.1:8090 and writes the TypeScript API to `web/src/rxferrix`.
 
-`rxferrix dev` runs `cargo run -- serve --dev` and rebuilds the app when its Rust code changes. You can run `cargo run -- serve --dev` yourself instead; it doesn't watch files. `--dev` exposes detailed errors, enables development-only functions, and logs auth email codes when SMTP is not configured. Use it for local development.
+`rxferrix dev` runs `cargo run -- serve --dev` and rebuilds the app when its Rust code changes. You can run `cargo run -- serve --dev` yourself instead; it doesn't watch files. `--dev` exposes detailed errors, enables development-only functions, turns off the default sign-in rate limits, and logs auth email codes when SMTP is not configured. Use it for local development.
 
 ## 4. Start the frontend
 

@@ -297,11 +297,12 @@ endpoints' error shape, without `logLines`).
 ### Endpoints
 
 JSON bodies with camelCase keys. Success: the JSON object below. Failure: `{ "status": "error", "errorMessage",
-"errorData": { "code", "data": null } }` with an HTTP status. Responses carry `Cache-Control: no-store`. Endpoints
-that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`
-with `Retry-After`); email
-sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess rate
-spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
+"errorData": { "code", "data": null } }` with an HTTP status; a 429 has `{ "retryAfterSecs": n }` as `data` (whole
+seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Control: no-store`. Endpoints
+that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
+email sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess
+rate spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `serve --dev` turns
+these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
 
 | Endpoint | Body | Response / notes |
 |---|---|---|
@@ -428,7 +429,7 @@ credential, and `createdBy` is whoever generated the URL.
 - **409** `upload_in_progress` (another upload with the same URL is running).
 - **413** `file_too_large`: refused up front when `Content-Length` exceeds the limit (default 100 MiB), otherwise as
   soon as the streamed body does. Nothing is stored and the URL stays usable.
-- **429** `rate_limited` with `Retry-After` (per client IP; default burst 60, 120 per minute).
+- **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }` as data (per client IP; default burst 60, 120 per minute).
 
 Errors use the auth endpoints' shape (`{ "status": "error", "errorMessage", "errorData": { "code", "data" } }`) and
 `Cache-Control: no-store`. A failed upload doesn't use the URL up; it can be retried until it expires.
@@ -475,7 +476,7 @@ same caching and security headers. Generated once, then cached on the server; de
 - **415** `unsupported_image`: not one of the four types (by content type, then by the bytes).
 - **422** `image_too_large`: more than 40 megapixels (refused from the image header, before decoding: decompression
   bombs cost nothing), or a file over 32 MiB; `invalid_image`: the bytes can't be decoded.
-- **429** `rate_limited` with `Retry-After`: variants not yet cached are limited per client IP (default burst 100, 120
+- **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }`: variants not yet cached are limited per client IP (default burst 100, 120
   per minute; `StorageConfig::thumbnail_rate_limit`), so a loop over sizes can't spend the server's CPU and disk.
   Cached variants are served regardless.
 

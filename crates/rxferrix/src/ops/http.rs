@@ -176,7 +176,7 @@ async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) 
         return AuthFailure::new(
             400,
             "invalid_request",
-            "auth_secret.key is never included in backups made over HTTP; use `rxferrix backup --include-secret`",
+            "auth_secret.key is never included in backups made over HTTP; use the app's `backup --include-secret` command",
         )
         .into_response();
     }
@@ -323,7 +323,7 @@ async fn stage_upload(
         size += chunk.len() as u64;
         if size > MAX_RESTORE_UPLOAD_BYTES {
             let message = format!(
-                "uploaded archives are limited to {} GiB; use `rxferrix restore`",
+                "uploaded archives are limited to {} GiB; use the app's `restore` command",
                 MAX_RESTORE_UPLOAD_BYTES >> 30
             );
             return AuthFailure::new(413, "too_large", message).into_response();

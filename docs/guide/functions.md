@@ -140,8 +140,6 @@ pub async fn add_samples(ctx: &ActionCtx, count: u32) -> Result<u32> {
 
 Each `run_mutation` commits independently. If a later call fails, earlier inserts remain. Use `ctx.run_query::<f>(args)` and `ctx.run_action::<f>(args)` in the same way. Arguments are tuples, `()` for none, or the value itself for one parameter.
 
-Queries and mutations share logic through ordinary Rust helper functions using their existing context. A direct Rust call does not create another transaction or add access checks.
-
 For email or network calls that should follow a committed write, schedule an action from the mutation. See [Scheduler](/guide/scheduler).
 
 To call an HTTP API, add an async HTTP client such as `reqwest` to your app's dependencies (`reqwest = { version = "0.13", features = ["json"] }`, and `serde_json` for the example below). Read its address and keys from [`ctx.env`](/guide/environment), so they can change without a rebuild and tests can [point them at a fake service](/guide/testing#fake-an-external-service):
@@ -155,6 +153,34 @@ pub async fn fetch_rate(ctx: &ActionCtx, currency: String) -> Result<f64> {
     body["rate"].as_f64().or_user("no_rate", "No rate for this currency")
 }
 ```
+
+## Share code between functions
+
+Queries and mutations share logic through ordinary Rust functions; a direct call creates no transaction of its own. A helper that only reads takes `&QueryDb`, the type of a query's `ctx.db`. A mutation's `ctx.db` (a `MutationDb`) passes as one too, so the same helper serves both. A helper that writes takes `&MutationDb`. Both are in the prelude:
+
+```rust
+use rxferrix::auth::User;
+
+// For a `Task` with an `owner: Id<User>` field, as in the index examples above.
+pub async fn own_task(db: &QueryDb, id: Id<Task>, user: Id<User>) -> Result<Doc<Task>> {
+    let task = db.get(id).await?.or_user("not_found", "No such task")?;
+    ensure_user!(task.owner == user, "forbidden", "This task belongs to someone else");
+    Ok(task)
+}
+
+#[query]
+pub async fn get(ctx: &QueryCtx, SignedIn(user): SignedIn, id: Id<Task>) -> Result<Doc<Task>> {
+    own_task(&ctx.db, id, user).await
+}
+
+#[mutation]
+pub async fn rename(ctx: &MutationCtx, SignedIn(user): SignedIn, id: Id<Task>, text: String) -> Result<()> {
+    own_task(&ctx.db, id, user).await?;
+    ctx.db.patch(id, patch!(Task { text })).await
+}
+```
+
+A helper runs in its caller's transaction and checks nothing on its own: put access checks like this one in a helper and call it at the top of every function that needs them.
 
 ## Validate arguments
 

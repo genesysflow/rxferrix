@@ -791,19 +791,25 @@ impl App {
             .registry
             .get(path)
             .filter(|d| origin.allows_internal() || d.visibility == Visibility::Public)
-            .ok_or_else(|| FunctionNotFound(format!("Could not find public function for '{path}'")))?;
+            .ok_or_else(|| {
+                FunctionNotFound::new("function_not_found", format!("Could not find public function for '{path}'"))
+            })?;
         if def.dev_only && !self.options().dev {
-            return Err(FunctionNotFound(format!(
-                "'{path}' is a dev-only function: it only runs when the server is started with --dev"
-            ))
+            return Err(FunctionNotFound::new(
+                "dev_only",
+                format!("'{path}' is a dev-only function: it only runs when the server is started with --dev"),
+            )
             .into());
         }
         if def.handler.kind() != kind {
-            return Err(FunctionNotFound(format!(
-                "Trying to execute '{path}' as a {}, but it is defined as a {}",
-                kind.as_str(),
-                def.handler.kind().as_str()
-            ))
+            return Err(FunctionNotFound::new(
+                "function_not_found",
+                format!(
+                    "Trying to execute '{path}' as a {}, but it is defined as a {}",
+                    kind.as_str(),
+                    def.handler.kind().as_str()
+                ),
+            )
             .into());
         }
         Ok(def)

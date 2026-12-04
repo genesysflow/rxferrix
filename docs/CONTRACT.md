@@ -115,7 +115,7 @@ Function declaration rules:
 - `#[query(dev_only)]` (also `mutation`, `action` and the `internal_*` variants): a function for development (seeding,
   reading a dev inbox). It is refused unless the app runs in dev mode (`serve --dev`, `TestApp`), whoever calls it,
   with the not-found error `'<path>' is a dev-only function: it only runs when the server is started with --dev`
-  (clients always see the message), and codegen puts it in a separate `devApi` export instead of `api`.
+  (clients always see the message, with `errorData.code = "dev_only"`), and codegen puts it in a separate `devApi` export instead of `api`.
 - The annotated fn stays a normal, directly callable async fn (useful as a helper). The macro *also* emits a
   **function reference type** with the same name: a braced struct `pub struct list {}`. A braced struct lives only in
   the *type* namespace, so it never clashes with the fn or with local variables named `list`. Call other functions

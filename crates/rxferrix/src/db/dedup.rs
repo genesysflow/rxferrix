@@ -108,7 +108,8 @@ impl StoredResponse {
                     let argument = data.get("argument").and_then(Value::as_str).map(str::to_string);
                     InvalidArgs { message, argument, uncoded: code.is_none() }.into()
                 }
-                StoredErrorKind::NotFound => FunctionNotFound(message).into(),
+                // `code` is `None` if recorded before these errors had one: replayed as sent then.
+                StoredErrorKind::NotFound => FunctionNotFound { message, code }.into(),
                 StoredErrorKind::Server => anyhow::anyhow!(message),
             }),
         }
@@ -747,7 +748,8 @@ mod tests {
             InvalidArgs { message: "Invalid args for add: x".into(), argument: Some("text".into()), uncoded: false }
                 .into(),
             InvalidArgs { message: "Invalid args for add: y".into(), argument: None, uncoded: false }.into(),
-            FunctionNotFound("Could not find public function for 'x'".into()).into(),
+            FunctionNotFound::new("function_not_found", "Could not find public function for 'x'".into()).into(),
+            FunctionNotFound::new("dev_only", "'x' is a dev-only function".into()).into(),
             anyhow::anyhow!("inner").context("outer"),
         ];
         for e in cases {
@@ -771,6 +773,15 @@ mod tests {
             (replayed.kind, replayed.message.as_str(), replayed.data),
             (ErrorKind::InvalidArgs, "Invalid args for add: x", None)
         );
+        // The same for a function that wasn't found.
+        let old = StoredResponse::Error {
+            kind: StoredErrorKind::NotFound,
+            message: "Could not find public function for 'x'".into(),
+            code: None,
+            data: Value::Null,
+        };
+        let replayed = ClientError::from_anyhow(&old.into_result().unwrap_err(), false);
+        assert_eq!((replayed.kind, replayed.data), (ErrorKind::NotFound, None));
     }
 
     fn key(session_id: &str, request_id: u64) -> IdempotencyKey {

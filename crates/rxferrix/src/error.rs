@@ -124,13 +124,25 @@ impl std::fmt::Display for InvalidArgs {
 }
 impl std::error::Error for InvalidArgs {}
 
-/// No (callable) function at this path, or one of the wrong kind. Maps to HTTP 404; the message is always shown.
+/// No (callable) function at this path, or one of the wrong kind, or a dev-only function outside `--dev`. Maps to
+/// HTTP 404; the message is always shown, with `errorData = { code, data: null }`: `function_not_found`, or
+/// `dev_only`.
 #[derive(Debug)]
-pub(crate) struct FunctionNotFound(pub String);
+pub(crate) struct FunctionNotFound {
+    pub message: String,
+    /// `None` for a mutation response recorded before these errors had a code, replayed as sent then.
+    pub code: Option<String>,
+}
+
+impl FunctionNotFound {
+    pub(crate) fn new(code: &str, message: String) -> Self {
+        FunctionNotFound { message, code: Some(code.to_string()) }
+    }
+}
 
 impl std::fmt::Display for FunctionNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for FunctionNotFound {}
@@ -218,7 +230,8 @@ impl ClientError {
                 return ClientError { kind: ErrorKind::InvalidArgs, message: a.message.clone(), data };
             }
             if let Some(nf) = cause.downcast_ref::<FunctionNotFound>() {
-                return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data: None };
+                let data = nf.code.as_ref().map(|code| serde_json::json!({ "code": code, "data": null }));
+                return ClientError { kind: ErrorKind::NotFound, message: nf.to_string(), data };
             }
         }
         let message = if dev { format!("{err:#}") } else { "Server Error".to_string() };

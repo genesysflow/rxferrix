@@ -77,7 +77,7 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
         "args for `{}` are too large to schedule ({size} bytes, max {MAX_ARGS_BYTES})",
         job.path
     );
-    let mut value = ScheduledJob {
+    let value = ScheduledJob {
         path: job.path,
         kind: job.kind,
         args: job.args,
@@ -87,7 +87,7 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
         max_attempts: job.max_attempts.max(1),
         result: None,
         error: None,
-        scheduled_at: now,
+        scheduled_at: now, // the document's `_creationTime`, set below
         started_at: None,
         completed_at: None,
         origin: job.origin,
@@ -97,16 +97,10 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
         jitter: job.jitter,
         origin_span: job.origin_span,
     };
-    let id = db.insert(value.clone()).await?;
     // `scheduledAt` := the document's `_creationTime`, which is strictly increasing across all inserts (even within
     // one transaction, where `now` is fixed). As the last field of the `(state, runAt, scheduledAt)` index it makes
     // jobs due at the same time run in scheduling order (index keys otherwise end in the random `_id`).
-    let created = db.get(id).await?.map(|d| d.creation_time).unwrap_or(now);
-    if created != now {
-        value.scheduled_at = created;
-        db.replace(id, value).await?;
-    }
-    Ok(id)
+    db.insert_stamped(value, "scheduledAt").await
 }
 
 /// How a job ended: the `result` passed to its `on_complete` mutation (`{ workId, context, result }`), as

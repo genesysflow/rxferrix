@@ -312,6 +312,23 @@ impl MutationDb {
         Ok(Id::from_doc_id(id))
     }
 
+    /// [`MutationDb::insert`] with the field `field` (its JSON name) set to the document's `_creationTime`.
+    pub(crate) async fn insert_stamped<T: Table>(&self, value: T, field: &str) -> crate::Result<Id<T>> {
+        let table = self.table::<T>()?.clone();
+        let fields = to_fields(&value)?;
+        let id = self.write(|s| {
+            s.insert_filled(
+                &table,
+                fields,
+                |doc, created| {
+                    doc.insert(field.into(), created.into());
+                },
+                |doc| check_doc::<T>(doc, "inserted"),
+            )
+        })?;
+        Ok(Id::from_doc_id(id))
+    }
+
     /// Replace a document's user fields (system fields are kept). Round-trip checked like [`MutationDb::insert`].
     pub async fn replace<T: Table>(&self, id: Id<T>, value: T) -> crate::Result<()> {
         let table = self.table::<T>()?.clone();

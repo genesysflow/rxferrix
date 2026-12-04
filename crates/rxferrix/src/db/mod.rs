@@ -1418,7 +1418,19 @@ impl WriteState {
         fields: Map<String, Value>,
         validate: impl FnOnce(&Map<String, Value>) -> anyhow::Result<()>,
     ) -> anyhow::Result<DocId> {
-        self.insert_with_id(table, DocId::new_ordered(table.number, self.now), fields, validate)
+        self.insert_filled(table, fields, |_, _| {}, validate)
+    }
+
+    /// [`WriteState::insert`] where `fill` sets user fields from the document's `_creationTime` (the second
+    /// argument) before it is validated and written.
+    pub(crate) fn insert_filled(
+        &mut self,
+        table: &TableInfo,
+        fields: Map<String, Value>,
+        fill: impl FnOnce(&mut Map<String, Value>, f64),
+        validate: impl FnOnce(&Map<String, Value>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<DocId> {
+        self.insert_doc(table, DocId::new_ordered(table.number, self.now), fields, fill, validate)
     }
 
     /// [`WriteState::insert`] with an id chosen by the caller (e.g. a stored file whose id names its blob, which is
@@ -1427,7 +1439,18 @@ impl WriteState {
         &mut self,
         table: &TableInfo,
         id: DocId,
+        fields: Map<String, Value>,
+        validate: impl FnOnce(&Map<String, Value>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<DocId> {
+        self.insert_doc(table, id, fields, |_, _| {}, validate)
+    }
+
+    fn insert_doc(
+        &mut self,
+        table: &TableInfo,
+        id: DocId,
         mut fields: Map<String, Value>,
+        fill: impl FnOnce(&mut Map<String, Value>, f64),
         validate: impl FnOnce(&Map<String, Value>) -> anyhow::Result<()>,
     ) -> anyhow::Result<DocId> {
         reject_system_fields(&fields)?;
@@ -1437,6 +1460,7 @@ impl WriteState {
         let last_creation_time = self.last_creation_time;
         let ct = self.next_creation_time();
         fields.insert(CREATION_TIME_FIELD.into(), serde_json::Number::from_f64(ct).context("bad time")?.into());
+        fill(&mut fields, ct);
         table.floats_as_floats(&mut fields);
         if let Err(e) = validate(&fields) {
             self.last_creation_time = last_creation_time;

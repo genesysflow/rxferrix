@@ -134,7 +134,7 @@ Loaded pages remain live. `insertAtTop` and `getAllPages` support optimistic cha
 
 ## Use the core client
 
-Without React or Svelte, install `@rxferrix/client`:
+Without React or Svelte, install `@rxferrix/client`. It also runs outside a browser, in a script or a Node service: it needs a global `fetch` and `WebSocket`, which Node 22 and later provide. On older versions, pass `webSocketConstructor` (for example from the `ws` package) in the client's options. The generated API is TypeScript with extensionless imports (`./rxferrix` is a folder): run scripts with Bun or `tsx`, or bundle them, rather than with plain `node`.
 
 ```ts
 import { RxFerrixClient } from "@rxferrix/client";
@@ -143,7 +143,9 @@ import { api } from "./rxferrix";
 const client = new RxFerrixClient("http://127.0.0.1:8090");
 const watch = client.watchQuery(api.tasks.list, {});
 const unsubscribe = watch.onUpdate(() => {
-  console.log(watch.localQueryState());
+  const state = watch.localQueryState();
+  if (state.status === "success") console.log(state.value);
+  if (state.status === "error") console.error(state.error.message);
 });
 
 await client.mutation(api.tasks.add, { text: "Buy milk" });
@@ -153,15 +155,55 @@ unsubscribe();
 client.close();
 ```
 
-`watchQuery` starts a subscription when you register a listener. `query` waits for one result and unsubscribes. `localQueryState()` represents loading, success, or error without throwing; `localQueryResult()` returns the current value or throws its error.
+`watchQuery` follows a query: it subscribes when you register a callback with `onUpdate` and stays subscribed while one is registered. `localQueryState()` never throws. It returns `{ status: "loading" }`, `{ status: "success", value }`, or `{ status: "error", error }`, where `error` is an `RxFerrixError`. `localQueryResult()` returns the value, `undefined` while loading, or throws the error. `query` is for a one-off read: it waits for the first result, unsubscribes, and resolves with the value or rejects with the error.
+
+A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore }`. Pages stay subscribed while a callback is registered.
 
 The core client uses a WebSocket even for one-shot `query` calls. For direct HTTP requests, use the [HTTP API reference](/PROTOCOL#http-api-non-realtime).
+
+### Sign in from a script
+
+`getAuth(client)` keeps tokens in `localStorage` where one is available (Node can provide one when configured to), otherwise in memory; `storage: new MemoryAuthStorage()` keeps them in memory either way. To choose, pass options on the first call; later calls return the same instance and ignore them:
+
+```ts
+import { getAuth, MemoryAuthStorage } from "@rxferrix/client";
+
+const auth = getAuth(client, { storage: new MemoryAuthStorage() });
+await auth.signIn({ email: "ann@example.com", password: "correct horse battery" });
+```
+
+`signUp({ email, password, name? })` creates a password account and resolves `{ verificationRequired }`. For an email code, `requestMagicLink({ email })` sends one (in `--dev` without SMTP it appears in the backend log), and `verifyCode({ email, code })` signs in. `signIn` and `verifyCode` resolve `{ mfaRequired: false }`, or `{ mfaRequired: true, mfaToken }` for an account with [two-factor authentication](/guide/auth#add-two-factor-authentication). Once signed in, the client's calls run as that user.
+
+### Upload a file from a script
+
+[`uploadFile`](/guide/file-storage) takes any `Blob`. In `--dev`, upload URLs are root-relative (`/api/storage/upload?...`) unless the server has a `--public-url`. A browser resolves them against the page; elsewhere, pass the server's address as `baseUrl`:
+
+```ts
+import { readFile } from "node:fs/promises";
+import { uploadFile } from "@rxferrix/client";
+
+const url = await client.mutation(api.files.generate_upload_url, {});
+const blob = new Blob([await readFile("photo.png")], { type: "image/png" });
+const storageId = await uploadFile(url, blob, { baseUrl: "http://127.0.0.1:8090", filename: "photo.png" });
+```
+
+A `Blob` has no name, so pass `filename` to store one. Without `XMLHttpRequest`, the upload uses `fetch`, and `onProgress` reports only the start and the end.
+
+## Use the client in another project
+
+The client packages are on npm: `@rxferrix/client`, `@rxferrix/react`, and `@rxferrix/svelte`. The generated API files import from `@rxferrix/client`, so add it to any project that uses them. From the backend's directory, write the generated files into that project:
+
+```sh
+cargo run -- codegen --out ../my-script/src/rxferrix
+```
+
+To regenerate on every development start instead, run `cargo run -- serve --dev --codegen-out DIR`, or set `RXFERRIX_CODEGEN_OUT=DIR`. Without either, `serve --dev` writes no files. A web app made by `rxferrix new` sets `RXFERRIX_CODEGEN_OUT` in its `.cargo/config.toml`, which `cargo run` and `rxferrix dev` apply; a binary started directly does not read that file. `codegen` without `--out` also uses `RXFERRIX_CODEGEN_OUT`, else `rxferrix-generated`.
 
 ## Auth, connection state, and retries
 
 React has `useRxFerrixAuth`, `useAuthActions`, and `useCurrentUser`; Svelte has `useAuth` and `useCurrentUser`. See [Auth](/guide/auth) for setup and external token providers.
 
-`useConnectionState()` returns connection/request state in React. Svelte returns an object whose `.current` is reactive. Use this to show connection loss or pending work.
+`useConnectionState()` returns connection/request state in React. Svelte returns an object whose `.current` is reactive. Use this to show connection loss or pending work. With the core client, `client.connectionState()` returns the current state, and `client.subscribeToConnectionState(callback)` calls back with each change and returns the unsubscribe function. The state has `isWebSocketConnected`, `hasEverConnected`, `connectionCount`, `connectionRetries`, `hasInflightRequests`, `inflightMutations`, `inflightActions`, `timeOfOldestInflightRequest` (a `Date` or `null`), and `isAuthenticated` (the server accepted the current token).
 
 Request failures are `RxFerrixError` objects. Expected server errors preserve the `UserError` code, message, and data. Client errors include `ConnectionLost`, `ClientClosed`, `OutcomeUnknown`, `too_many_queries`, and `args_too_large` (arguments that do not fit in one 2 MiB message; the call is refused before anything is sent).
 

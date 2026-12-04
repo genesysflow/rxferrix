@@ -20,7 +20,7 @@ pub fn configure() -> RxFerrix {
 
 `main` runs it with `app::configure().run()`, and [tests](/guide/testing) get the same configuration.
 
-`password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. The redirect URL is the frontend users return to after following a link or completing OAuth.
+`password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. For email codes and links only, start from `AuthConfig::passwordless()` instead: the password endpoints then answer 404 `not_enabled`. The redirect URL is the frontend users return to after following a link or completing OAuth.
 
 In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings.
 
@@ -166,7 +166,17 @@ Administrators can reset a user's lost factor on **Users**. For an administrator
 
 For invitations or another custom policy, use `before_sign_up(|app, attempt| async move { ... })`. The attempt contains the email, verification state, method, name, and optional frontend return URL. Return `UserError` to reject creation with a code the client can handle. The hook is a check; perform app-side invitation acceptance after sign-in because account creation can still fail after the check passes.
 
-`on_sign_in(|app, sign_in| async move { ... })` runs after a successful session-creating sign-in. It receives the user, session, method, and client information. Keep it short: the response waits for it. Use an internal mutation to record app-side login history.
+`on_sign_in(|app, sign_in| async move { ... })` runs after a successful session-creating sign-in. It receives the user, session, method, and client information. Keep it short: the response waits for it. It can't refuse the sign-in and returns nothing, so it handles its own errors. To change app data, such as recording login history or accepting a pending invitation, call an internal mutation with `app.mutation::<f>(args)`:
+
+```rust
+AuthConfig::passwordless().on_sign_in(|app, sign_in| async move {
+    if let Err(e) = app.mutation::<invites::accept_pending>(sign_in.user).await {
+        eprintln!("accepting invites failed: {e:#}");
+    }
+})
+```
+
+`app.mutation` runs with no signed-in user, so pass `sign_in.user` as an argument rather than taking `SignedIn`. The hook runs on every sign-in, so the mutation must be safe to repeat. `sign_in` has no email address; read the user's document in the mutation if you need it.
 
 ## Send email and customize templates
 
@@ -189,6 +199,8 @@ In **Settings → Email templates**, customize the subject and HTML for verifica
 ## Sessions, settings, and user removal
 
 Built-in access tokens last 15 minutes by default; refresh tokens rotate. Sign-out, session revocation, user deletion, or detected refresh-token reuse revokes affected sockets promptly. A rotated refresh token presented again revokes its session, except for 10 seconds after the rotation (`refresh_reuse_grace`): within that window the same refresh gets the same new refresh token again (with a new access token), so an answer lost on the network or two tabs refreshing at once do not end the session. The client asks again while a refresh is unanswered; an answer that stays lost for longer than the window still ends the session, and the user signs in again. External tokens have no local session row; deleting their provisioned user also revokes their sockets.
+
+The sign-in endpoints are rate limited per client IP: 10 credential checks (sign-in, sign-up, code verification) at once, then 10 a minute; 5 emails (codes, links, resets) at once, then 2 a minute, also per address; 30 token refreshes at once, then 60 a minute. Password guesses are also limited per account, administrators' included, with the credential budget. IPv6 clients are counted by their /64. Over a limit the endpoint answers 429 `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }` as the error's data. `serve --dev` turns these limits off so a script can sign in many test users; change them, also for development, with `AuthConfig::rate_limits(Some(RateLimits { .. }))`, or turn them off with `rate_limits(None)`. They are separate from the per-function [rate limits](/guide/dashboard) set in the dashboard.
 
 The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app.
 

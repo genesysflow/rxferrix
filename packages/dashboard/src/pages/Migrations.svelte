@@ -126,7 +126,7 @@
     {:else if rows.length === 0}
       <Empty
         title="No migrations"
-        hint="Declare one with #[migration(table = …)] on an async fn that returns a patch for each document. It shows here as pending until it runs (serve --migrate, rxferrix migrate, or the Run button)."
+        hint="Declare one with #[migration(table = …)] on an async fn that returns a patch for each document. It shows here as pending until it runs (serve --migrate, the Run button, or the app's migrate command while the server is stopped)."
       />
     {:else}
       <table class="grid" data-testid="migrations">

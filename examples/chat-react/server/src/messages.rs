@@ -7,7 +7,6 @@ use rxferrix::auth::User;
 use rxferrix::log;
 use rxferrix::prelude::*;
 use rxferrix::storage::StoredFile;
-use rxferrix::{MutationDb, QueryDb};
 
 use crate::model::{Channel, Member, Message, Reaction, Typing, require_member, require_readable, user_error};
 use crate::profiles::Names;
@@ -147,8 +146,13 @@ pub async fn send(
     if body.chars().count() > MAX_BODY {
         return Err(user_error("too_long", format!("Messages are limited to {MAX_BODY} characters")));
     }
-    if let Some(file) = attachment {
-        check_image(ctx, file).await?;
+    if let Some(file) = attachment
+        && !is_image(ctx, file).await?
+    {
+        // Refused by returning normally: an error would roll the delete back too. Only images are ever attached, so
+        // this file is no message's attachment.
+        ctx.storage.delete(file).await?;
+        return Ok(SendResult { message: None, notice: Some("Only images can be attached".into()) });
     }
     let id = ctx
         .db
@@ -242,15 +246,13 @@ pub async fn generate_upload_url(ctx: &MutationCtx, _user: SignedIn) -> Result<S
     ctx.storage.generate_upload_url().await
 }
 
-async fn check_image(ctx: &MutationCtx, file: Id<StoredFile>) -> Result<()> {
+/// Whether the upload is an image, by its content type without parameters, ignoring case.
+async fn is_image(ctx: &MutationCtx, file: Id<StoredFile>) -> Result<bool> {
     let Some(meta) = ctx.storage.get_metadata(file).await? else {
         return Err(user_error("not_found", "The uploaded file does not exist"));
     };
-    if !meta.content_type.as_deref().is_some_and(|ct| ct.starts_with("image/")) {
-        ctx.storage.delete(file).await?;
-        return Err(user_error("not_an_image", "Only images can be attached"));
-    }
-    Ok(())
+    let essence = meta.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").trim();
+    Ok(essence.to_ascii_lowercase().starts_with("image/"))
 }
 
 /// The message, if the caller wrote it (`forbidden` otherwise).

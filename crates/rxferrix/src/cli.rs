@@ -210,10 +210,11 @@ struct ServeArgs {
     /// Data directory.
     #[arg(long, default_value = "fx_data")]
     dir: PathBuf,
-    /// Development mode: real error messages are sent to clients.
+    /// Development mode: real error messages are sent to clients, development-only functions run, and the default
+    /// sign-in rate limits are off. Only for local development.
     #[arg(long)]
     dev: bool,
-    /// With --dev: run codegen into DIR on startup (like `rxferrix codegen --out DIR`). Defaults to the
+    /// With --dev: run codegen into DIR on startup (like the `codegen --out DIR` command). Defaults to the
     /// RXFERRIX_CODEGEN_OUT environment variable; without either, no codegen runs.
     #[arg(long, value_name = "DIR", requires = "dev")]
     codegen_out: Option<PathBuf>,
@@ -599,7 +600,7 @@ fn print_functions() -> crate::Result<()> {
 
 fn codegen(out: &Path) -> crate::Result<()> {
     let changed = crate::codegen::write(out)?;
-    println!("rxferrix codegen: wrote {} ({} file(s) changed)", out.display(), changed.len());
+    println!("codegen: wrote {} ({} file(s) changed)", out.display(), changed.len());
     Ok(())
 }
 
@@ -745,7 +746,7 @@ fn migrate(
             None => app.run_pending_migrations(options).await?,
         };
         if reports.is_empty() {
-            println!("rxferrix migrate: nothing to do (no migration is pending)");
+            println!("migrate: nothing to do (no migration is pending)");
         }
         let mut failed = false;
         for r in &reports {
@@ -933,6 +934,10 @@ fn auth_config(args: &ServeArgs, mut auth: AuthConfig) -> AuthConfig {
     if !args.trust_proxy_from.is_empty() {
         auth.trusted_proxies = args.trust_proxy_from.clone();
     }
+    if args.dev && !auth.rate_limits_set {
+        // Development signs in many test users from one address; an app that sets its limits keeps them.
+        auth.rate_limits = None;
+    }
     auth
 }
 
@@ -997,9 +1002,19 @@ fn serve(
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
-        if let Some(out) = out.filter(|o| !o.as_os_str().is_empty()) {
-            let changed = crate::codegen::write(&out)?;
-            tracing::info!("codegen: {} ({} file(s) changed)", out.display(), changed.len());
+        match out.filter(|o| !o.as_os_str().is_empty()) {
+            Some(out) => {
+                let changed = crate::codegen::write(&out)?;
+                tracing::info!("codegen: {} ({} file(s) changed)", out.display(), changed.len());
+            }
+            // `cargo run` sets the variable from the app's `.cargo/config.toml`; a binary started directly doesn't
+            // read that file, so the web app would keep the TypeScript API of an older build. Said only next to a
+            // `web` directory (where `rxferrix new` puts the web app), not on every start of an app without one.
+            None if Path::new("web").is_dir() => tracing::info!(
+                "codegen: not writing the TypeScript API (no --codegen-out or {CODEGEN_OUT_ENV}; an app made with a \
+                 web app sets it in .cargo/config.toml, which only `cargo run` reads)"
+            ),
+            None => {}
         }
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -1150,6 +1165,13 @@ fn serve(
             args.dir.display(),
             args.dev
         );
+        if args.dev && !server.addr.ip().is_loopback() {
+            tracing::warn!(
+                "--dev on {}, reachable from other machines: clients get real error messages, development-only \
+                 functions run, and the sign-in rate limits are off unless the app sets them. Use --dev only locally",
+                server.addr
+            );
+        }
         if let Some(redirect) = server.redirect_addr {
             tracing::info!("redirecting http://{redirect} to https");
         }
@@ -1331,6 +1353,20 @@ mod tests {
         let cli = parse(&["serve", "--http", "0.0.0.0:9000"]).unwrap();
         let Some(Command::Serve(args)) = cli.command else { panic!("expected serve") };
         assert_eq!(auth_config(&args, AuthConfig::default()).public_url.as_deref(), Some("http://127.0.0.1:9000"));
+    }
+
+    #[test]
+    fn dev_turns_the_default_auth_rate_limits_off() {
+        let serve = |flags: &[&str]| {
+            let Some(Command::Serve(args)) = parse(flags).unwrap().command else { panic!("expected serve") };
+            args
+        };
+        let (dev, prod) = (serve(&["serve", "--dev"]), serve(&["serve"]));
+        assert_eq!(auth_config(&dev, AuthConfig::password()).rate_limits, None);
+        assert_eq!(auth_config(&prod, AuthConfig::password()).rate_limits, Some(crate::auth::RateLimits::default()));
+        // Limits the app set stay, in development too.
+        let mine = crate::auth::RateLimits { email_burst: 50, ..Default::default() };
+        assert_eq!(auth_config(&dev, AuthConfig::password().rate_limits(Some(mine))).rate_limits, Some(mine));
     }
 
     #[test]

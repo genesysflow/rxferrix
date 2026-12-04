@@ -54,6 +54,8 @@ pub struct AuthConfig {
     /// Replaces the built-in [`super::DevLogMailer`] in `--dev` when no other mailer is configured.
     pub(crate) dev_mailer: Option<Arc<dyn Mailer>>,
     pub(crate) rate_limits: Option<RateLimits>,
+    /// Whether the app chose its rate limits ([`AuthConfig::rate_limits`]): `serve --dev` turns the default ones off.
+    pub(crate) rate_limits_set: bool,
     pub(crate) trust_proxy: bool,
     /// The proxy's addresses ([`AuthConfig::trusted_proxies`]), checked when the server starts.
     pub(crate) trusted_proxies: Vec<String>,
@@ -102,6 +104,7 @@ impl Default for AuthConfig {
             mailer: None,
             dev_mailer: None,
             rate_limits: Some(RateLimits::default()),
+            rate_limits_set: false,
             trust_proxy: false,
             trusted_proxies: Vec::new(),
             jwt: Vec::new(),
@@ -373,9 +376,12 @@ impl AuthConfig {
         self.require_email_verification || self.has_signup_allowlist()
     }
 
-    /// Rate limits for the auth endpoints; `None` disables rate limiting.
+    /// Rate limits for the auth endpoints; `None` disables rate limiting. Without this call the server uses
+    /// [`RateLimits::default`], except under `serve --dev`, where a script signing in many test users would hit them:
+    /// there they are off unless set here.
     pub fn rate_limits(mut self, limits: Option<RateLimits>) -> Self {
         self.rate_limits = limits;
+        self.rate_limits_set = true;
         self
     }
 

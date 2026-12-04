@@ -526,7 +526,9 @@ impl App {
     /// Run the pending migrations of tables that have no documents (a new database, or a table added together with
     /// its migration): with nothing to change, that only records them done, so they don't wait for `serve --migrate`.
     /// One whose dependencies aren't done stays pending. Returns the migrations still waiting, in run order. `serve`
-    /// does this at startup (without `--migrate`, which runs them all).
+    /// does this right after opening the database, before its `on_start` hooks, jobs and clients can write (without
+    /// `--migrate`, which runs them all). Should a table get documents meanwhile, its migration runs over them as
+    /// usual.
     pub async fn complete_empty_migrations(&self) -> crate::Result<Vec<String>> {
         let summaries = self.migration_summaries().await?;
         let mut done: std::collections::HashSet<String> =

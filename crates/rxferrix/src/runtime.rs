@@ -1052,7 +1052,7 @@ impl App {
         let deadline = crate::db::Deadline::new(path, timeout, query_timeout_error);
         ctx.db.set_deadline(deadline.clone());
         match tokio::time::timeout(timeout, catch_panics(after_guard(guard, handler(ctx, args)))).await {
-            Ok(_) if deadline.passed() => Err(deadline.error()),
+            Ok(_) if deadline.check().is_err() => Err(deadline.error()),
             Ok(result) => result,
             Err(_elapsed) => Err(deadline.error()),
         }
@@ -1149,8 +1149,9 @@ impl App {
             let deadline = crate::db::Deadline::new(path, timeout, mutation_timeout_error);
             txn.set_deadline(Some(deadline.clone()));
             let mut result = match tokio::time::timeout(timeout, handled).await {
-                // A handler that ignored its timed-out database call and went on: rolled back all the same.
-                Ok(_) if deadline.passed() => Err(deadline.error()),
+                // A handler that ignored its timed-out database call and went on, or whose last call ended after
+                // the deadline: rolled back all the same.
+                Ok(_) if deadline.check().is_err() => Err(deadline.error()),
                 Ok(r) => r,
                 Err(_elapsed) => Err(deadline.error()),
             };

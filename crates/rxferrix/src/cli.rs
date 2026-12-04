@@ -1121,6 +1121,9 @@ fn serve(
         let restart = options.ops.restart.clone();
         let app = App::open(&args.dir, options).await?;
         crate::auth::warn_without_mailer(&app);
+        // Before anything else writes (on_start hooks, jobs, clients): an empty table stays empty meanwhile, so these
+        // migrations only record themselves done.
+        let pending = if args.migrate { Vec::new() } else { app.complete_empty_migrations().await? };
         for hook in on_start {
             (hook.0)(app.clone()).await.context("an on_start hook failed")?;
         }
@@ -1133,14 +1136,11 @@ fn serve(
                     Err(e) => tracing::error!("running migrations failed: {e:#}"),
                 }
             });
-        } else {
-            let pending = app.complete_empty_migrations().await?;
-            if !pending.is_empty() {
-                tracing::warn!(
-                    ?pending,
-                    "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
-                );
-            }
+        } else if !pending.is_empty() {
+            tracing::warn!(
+                ?pending,
+                "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
+            );
         }
         let mut router = crate::ops::web::router(app.clone(), &web);
         if listen.is_tls() && !args.ops.no_hsts {

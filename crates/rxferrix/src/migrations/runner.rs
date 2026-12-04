@@ -210,9 +210,15 @@ async fn recheck(ctx: &MutationCtx, table: &str, name: &str, validated: bool) ->
     }
     let info = catalog.table(table)?.clone();
     let def = info.def.clone().with_context(|| format!("table `{table}` is not defined in code"))?;
+    // Strict again once this transaction commits: if it rolls back (a timeout, a failed commit), the migration
+    // isn't done, and its next run must still write documents leniently.
+    let end_migrating = {
+        let (catalog, table) = (catalog.clone(), table.to_string());
+        move || catalog.set_migrating(&table, false)
+    };
     if validated {
         ctx.db.txn().with_state(|s| schema_check::record_fingerprint(s.conn(), &def))?;
-        catalog.set_migrating(table, false);
+        ctx.db.txn().on_commit(end_migrating);
         tracing::info!(table, "migrations done; every document was checked as it was migrated");
         return Ok(Some("passed".to_string()));
     }
@@ -225,9 +231,7 @@ async fn recheck(ctx: &MutationCtx, table: &str, name: &str, validated: bool) ->
     })?;
     match bad {
         None => {
-            // Before the commit: if it failed, the table would just be checked strictly (and again at the next
-            // start, its fingerprint not being recorded): never less safe.
-            catalog.set_migrating(table, false);
+            ctx.db.txn().on_commit(end_migrating);
             tracing::info!(table, "migrations done; every document matches the table's type again");
             Ok(Some("passed".to_string()))
         }

@@ -136,17 +136,17 @@ pub fn validate_name(name: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        // The name as received (cut short): a shell that passed `NAME value` as one argument shows here.
-        let shown: String = name.chars().take(80).collect();
-        let more = if shown.len() < name.len() { "…" } else { "" };
-        Err(UserError::new(
-            "invalid_name",
-            format!(
-                "Invalid name `{shown}{more}`: a name is 1 to 64 letters, digits and underscores, not starting with a \
-                 digit (e.g. OPENAI_API_KEY)"
-            ),
-        )
-        .into())
+        const RULE: &str =
+            "a name is 1 to 64 letters, digits and underscores, not starting with a digit (e.g. OPENAI_API_KEY)";
+        // A space or `=` most likely means a shell passed `NAME value` as one argument: say so without echoing it,
+        // since the value may be a secret.
+        let message = if name.contains(|c: char| c.is_whitespace() || c == '=') {
+            format!("Invalid name: it contains a space or `=`; pass the name and the value separately. {RULE}")
+        } else {
+            let shown: String = name.chars().take(80).collect();
+            format!("Invalid name `{shown}`: {RULE}")
+        };
+        Err(UserError::new("invalid_name", message).into())
     }
 }
 

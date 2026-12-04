@@ -1073,7 +1073,8 @@ impl Drop for Snapshot {
 /// When a function's database calls stop working: the mutation or query timeout. `tokio::time::timeout` alone can't
 /// enforce it, since database calls never suspend (they run on the connection right away): a handler that only
 /// awaits `ctx.db` would never give the timer a chance to fire. So every database call checks the deadline, and the
-/// runtime checks [`Deadline::passed`] after the handler, in case it ignored the error and went on.
+/// runtime checks it again after the handler, in case the handler ignored the error and went on, or its last call
+/// ended past the deadline.
 pub(crate) struct Deadline {
     at: Instant,
     error: fn(&str, Duration) -> anyhow::Error,
@@ -1101,11 +1102,6 @@ impl Deadline {
             return Err(self.error());
         }
         Ok(())
-    }
-
-    /// Whether a database call has failed for this deadline.
-    pub(crate) fn passed(&self) -> bool {
-        self.passed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn error(&self) -> anyhow::Error {

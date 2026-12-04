@@ -71,6 +71,14 @@ pub mod fns {
         Ok(inserted)
     }
 
+    /// Inserts one todo, then blocks the thread for `ms` (never suspending) and returns.
+    #[mutation]
+    pub async fn insert_then_block(ctx: &MutationCtx, ms: u64) -> Result<()> {
+        ctx.db.insert(Todo { text: "late".into(), done: false, created_by: None }).await?;
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        Ok(())
+    }
+
     /// Reads every todo `n` times without suspending.
     #[query]
     pub async fn read_many(ctx: &QueryCtx, n: u32) -> Result<usize> {
@@ -289,6 +297,10 @@ async fn mutation_timeout_stops_a_mutation_that_only_awaits_the_database() {
         assert_eq!(timeout.path, fns::insert_many::path());
         assert_eq!(t.query::<fns::count_todos>(()).await.unwrap(), 0, "rolled back");
     }
+    // One that returns after the deadline without another database call is rolled back too.
+    let err = t.mutation::<fns::insert_then_block>((150,)).await.unwrap_err();
+    assert!(err.downcast_ref::<MutationTimeout>().is_some(), "{err:#}");
+    assert_eq!(t.query::<fns::count_todos>(()).await.unwrap(), 0, "rolled back");
     // The writer is free, the next mutation gets a deadline of its own.
     assert_eq!(t.mutation::<fns::insert_many>((10, false)).await.unwrap(), 10);
 }

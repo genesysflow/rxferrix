@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.18.1 - 2026-12-04
+
 ### Changed
 
 - `QueryDb` and `MutationDb` are in the prelude, for helpers shared by queries and mutations (`async fn require_member(db: &QueryDb, ..)`); the functions guide has a section on them. (#132)

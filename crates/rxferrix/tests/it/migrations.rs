@@ -535,6 +535,11 @@ async fn old_schema_documents_start_with_the_migration_pending_and_pass_the_chec
     assert_eq!(app.db().catalog().migrating_tables(), vec!["mig_tasks".to_string()]);
     let err = t.query::<tasks>(()).await.unwrap_err();
     assert!(format!("{err:#}").contains("does not match table `mig_tasks`"), "{err:#}");
+    // ...naming the table's migration and how to run it.
+    assert!(
+        format!("{err:#}").contains("if a migration of the table (`0001_task_priority`) hasn't run yet, run it"),
+        "{err:#}"
+    );
 
     // Lenient writes: an old document can still be patched (it stays invalid until migrated)...
     t.mutation::<rename_task>((ids[1], "write more docs".to_string())).await.unwrap();
@@ -785,4 +790,20 @@ async fn a_dry_run_failure_behind_unmet_dependencies_is_not_conclusive() {
     let r = app.run_migration::<chain_check>(RunOptions { dry_run: true, ..Default::default() }).await.unwrap();
     assert_eq!(r.outcome, RunOutcome::Failed);
     assert!(!r.error.unwrap().contains("not conclusive"));
+}
+
+/// A migration of a table with no documents has nothing to change: `complete_empty_migrations` (what `serve` runs at
+/// startup) records it done, after its dependencies, so a new database doesn't start with migrations waiting. Those
+/// of tables with documents stay pending.
+#[tokio::test]
+async fn migrations_of_empty_tables_complete_at_startup() {
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<add_dep_doc>(()).await.unwrap();
+    let pending = t.app().complete_empty_migrations().await.unwrap();
+    for name in ["zchain/1_mark", "zchain/2_check"] {
+        assert_eq!(summary(t.app(), name).await.state, MigrationState::Done, "{name}");
+        assert!(!pending.contains(&name.to_string()));
+    }
+    assert_eq!(pending.iter().filter(|n| n.starts_with("dep/")).collect::<Vec<_>>(), ["dep/z_first", "dep/a_second", "dep/m_third"]);
+    assert_eq!(summary(t.app(), "dep/z_first").await.state, MigrationState::Pending);
 }

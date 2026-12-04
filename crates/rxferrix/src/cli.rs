@@ -644,6 +644,10 @@ fn check(args: CheckArgs) -> crate::Result<()> {
     );
     if !report.migrating.is_empty() {
         println!("migrating (documents waiting for their #[migration]): {}", report.migrating.join(", "));
+        println!(
+            "  until their migrations run (`serve --migrate`, the dashboard, or `migrate`), typed reads of those \
+             documents fail, except through an `on_read` migration"
+        );
     }
     Ok(())
 }
@@ -1129,13 +1133,7 @@ fn serve(
                 }
             });
         } else {
-            let pending: Vec<String> = app
-                .migration_summaries()
-                .await?
-                .into_iter()
-                .filter(|m| m.declared && m.state != crate::migrations::MigrationState::Done)
-                .map(|m| m.name)
-                .collect();
+            let pending = app.complete_empty_migrations().await?;
             if !pending.is_empty() {
                 tracing::warn!(
                     ?pending,

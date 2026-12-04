@@ -203,7 +203,21 @@ pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
                     format!("document does not match table `{}`, even after its on-read migrations", T::NAME)
                 });
             }
-            Err(e).with_context(|| format!("document does not match table `{}`", T::NAME))
+            let declared = crate::migrations::declared_for(T::NAME);
+            if declared.is_empty() {
+                return Err(e).with_context(|| format!("document does not match table `{}`", T::NAME));
+            }
+            // Most likely written before a migration of the table that hasn't run yet: say how to run it.
+            let names: Vec<String> = declared.iter().map(|n| format!("`{n}`")).collect();
+            Err(e).with_context(|| {
+                format!(
+                    "document does not match table `{}`: if a migration of the table ({}) hasn't run yet, run it \
+                     (`serve --migrate`, the dashboard's Migrations page, or the app's `migrate` command with the \
+                     server stopped)",
+                    T::NAME,
+                    names.join(", ")
+                )
+            })
         }
     }
 }

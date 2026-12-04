@@ -572,8 +572,10 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   public functions. A query run by server code that skipped the guard is not offered to the query cache (a client's
   call would otherwise be answered without it).
 - **Query timeout.** A query still running after `query_timeout` fails with `rxferrix::QueryTimeout { path, timeout }`
-  (a server error; checked at `.await` points only). A stuck query would otherwise keep a reader connection, and the
-  older results its subscribers' other queries are kept at, for good.
+  (a server error), at its next `.await` that suspends or its next `ctx.db` call (database calls never suspend, so
+  each checks the deadline; once past it, every one fails, and so does the query even if it ignored those errors). A
+  stuck query would otherwise keep a reader connection, and the older results its subscribers' other queries are kept
+  at, for good.
 - **Determinism check.** With `determinism_check: Some(every)`, a query is run a second time in the same snapshot,
   at most once per `every` per path, and a result (or error message) that differs is reported: a `WARN` in the server
   log and a ``[WARN] query `<path>` gave a different result when run again at the same ts …`` line appended to the
@@ -585,9 +587,12 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
 - **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`rxferrix::db::WARN_WRITE`) is
   logged as a warning, at most once a minute per path: every other write waited for it.
 - **Mutation timeout.** A mutation still running after `mutation_timeout` is dropped and rolled back, and fails with
-  `rxferrix::MutationTimeout { path, timeout }`, a server error (its message reaches clients only in `--dev`). It can
-  only fire at an `.await`: synchronous code in a mutation (a busy loop, blocking I/O) is never preempted and keeps
-  holding the writer lock.
+  `rxferrix::MutationTimeout { path, timeout }`, a server error (its message reaches clients only in `--dev`). It
+  fires at the mutation's next `.await` that suspends or its next database call (`ctx.db`, and what `ctx.scheduler`,
+  `ctx.storage` and the others write through it): database calls never suspend, so each checks the deadline, and once
+  it has passed every one fails. A mutation that ignores those errors and returns `Ok` is rolled back all the same.
+  Synchronous code between them (a busy loop, blocking I/O) is never preempted and keeps holding the writer lock.
+  Migration batches run as mutations and get the same timeout.
 - **Idempotency.** `App::execute_mutation(path, args, &identity, Some(&IdempotencyKey { session_id, request_id }))`
   runs a mutation at most once per key and replays the recorded response for repeats. The response is recorded in
   the mutation's own write transaction, in the raw table `_mutation_responses` of `data.db` (one row per commit,

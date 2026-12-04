@@ -55,6 +55,32 @@ pub mod fns {
         Ok(())
     }
 
+    /// Inserts `n` todos without ever suspending (database calls don't): only the deadline checked by each call
+    /// stops it. With `ignore_errors`, it ignores failed inserts and returns Ok.
+    #[mutation]
+    pub async fn insert_many(ctx: &MutationCtx, n: u32, ignore_errors: bool) -> Result<u32> {
+        let mut inserted = 0;
+        for i in 0..n {
+            let r = ctx.db.insert(Todo { text: i.to_string(), done: false, created_by: None }).await;
+            match r {
+                Ok(_) => inserted += 1,
+                Err(_) if ignore_errors => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// Reads every todo `n` times without suspending.
+    #[query]
+    pub async fn read_many(ctx: &QueryCtx, n: u32) -> Result<usize> {
+        let mut total = 0;
+        for _ in 0..n {
+            total += ctx.db.query::<Todo>().take(1000).await?.len();
+        }
+        Ok(total)
+    }
+
     /// Patches `done` with a value of the wrong type.
     #[mutation]
     pub async fn bad_patch(ctx: &MutationCtx, id: Id<Todo>) -> Result<()> {
@@ -245,6 +271,39 @@ async fn mutation_timeout_rolls_back_and_frees_the_writer() {
     assert_eq!(failed.len(), 1);
     assert!(failed[0].error.as_deref().unwrap().contains("timed out"));
     assert!(failed[0].duration_us >= 200_000);
+}
+
+/// A mutation whose only awaits are database calls never suspends, so the timer alone can't stop it: each database
+/// call checks the deadline instead. Rolled back like any timeout, also when the handler ignores the error and
+/// returns Ok.
+#[tokio::test]
+async fn mutation_timeout_stops_a_mutation_that_only_awaits_the_database() {
+    let options = AppOptions { dev: true, mutation_timeout: Duration::from_millis(100), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
+
+    for ignore_errors in [false, true] {
+        let start = Instant::now();
+        let err = t.mutation::<fns::insert_many>((1_000_000, ignore_errors)).await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10), "stopped at the deadline");
+        let timeout = err.downcast_ref::<MutationTimeout>().expect("a MutationTimeout");
+        assert_eq!(timeout.path, fns::insert_many::path());
+        assert_eq!(t.query::<fns::count_todos>(()).await.unwrap(), 0, "rolled back");
+    }
+    // The writer is free, the next mutation gets a deadline of its own.
+    assert_eq!(t.mutation::<fns::insert_many>((10, false)).await.unwrap(), 10);
+}
+
+/// The same for a query that only awaits reads.
+#[tokio::test]
+async fn query_timeout_stops_a_query_that_only_awaits_the_database() {
+    let options = AppOptions { dev: true, query_timeout: Duration::from_millis(100), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
+    t.mutation::<fns::insert_many>((10, false)).await.unwrap();
+    let start = Instant::now();
+    let err = t.query::<fns::read_many>((u32::MAX,)).await.unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(10), "stopped at the deadline");
+    assert!(err.downcast_ref::<rxferrix::QueryTimeout>().is_some(), "{err:#}");
+    assert_eq!(t.query::<fns::read_many>((2,)).await.unwrap(), 20);
 }
 
 #[tokio::test]

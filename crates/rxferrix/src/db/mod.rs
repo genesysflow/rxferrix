@@ -571,6 +571,7 @@ impl Database {
             state: Mutex::new(Some(state)),
             catalog: self.catalog.clone(),
             on_commit: Mutex::new(Vec::new()),
+            deadline: Mutex::new(None),
         }))
     }
 }
@@ -1064,12 +1065,57 @@ impl Drop for Snapshot {
     }
 }
 
+/// When a function's database calls stop working: the mutation or query timeout. `tokio::time::timeout` alone can't
+/// enforce it, since database calls never suspend (they run on the connection right away): a handler that only
+/// awaits `ctx.db` would never give the timer a chance to fire. So every database call checks the deadline, and the
+/// runtime checks [`Deadline::passed`] after the handler, in case it ignored the error and went on.
+pub(crate) struct Deadline {
+    at: Instant,
+    error: fn(&str, Duration) -> anyhow::Error,
+    path: String,
+    timeout: Duration,
+    passed: std::sync::atomic::AtomicBool,
+}
+
+impl Deadline {
+    /// `timeout` from now; `error(path, timeout)` is what database calls fail with after it.
+    pub(crate) fn new(path: &str, timeout: Duration, error: fn(&str, Duration) -> anyhow::Error) -> Arc<Deadline> {
+        Arc::new(Deadline {
+            at: Instant::now() + timeout,
+            error,
+            path: path.to_string(),
+            timeout,
+            passed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The timeout error once the deadline has passed.
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        if self.passed.load(Ordering::Relaxed) || Instant::now() >= self.at {
+            self.passed.store(true, Ordering::Relaxed);
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
+    /// Whether a database call has failed for this deadline.
+    pub(crate) fn passed(&self) -> bool {
+        self.passed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn error(&self) -> anyhow::Error {
+        (self.error)(&self.path, self.timeout)
+    }
+}
+
 /// An open write transaction. Shared (via `Arc`) between the runtime and the `MutationCtx` handed to user code.
 pub struct WriteTxn {
     state: Mutex<Option<WriteState>>,
     pub(crate) catalog: Arc<Catalog>,
     /// Run after a successful `COMMIT`, dropped on rollback (see [`WriteTxn::on_commit`]).
     on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
+    deadline: Mutex<Option<Arc<Deadline>>>,
 }
 
 pub(crate) struct WriteState {
@@ -1092,6 +1138,20 @@ impl WriteTxn {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.as_mut().context("the mutation's transaction has already finished")?;
         f(state)
+    }
+
+    /// Make the database calls of this transaction fail with `deadline`'s error once it has passed (`None`: stop).
+    /// Set around the mutation's handler only, so what the runtime writes after it (hooks, the commit) still works.
+    pub(crate) fn set_deadline(&self, deadline: Option<Arc<Deadline>>) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+    }
+
+    /// The timeout error, if this transaction's deadline has passed. Checked by every database call of a mutation.
+    pub(crate) fn check_deadline(&self) -> anyhow::Result<()> {
+        match &*self.deadline.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(deadline) => deadline.check(),
+            None => Ok(()),
+        }
     }
 
     /// The commit time of this transaction (wall clock at begin, never earlier than the previous commit).

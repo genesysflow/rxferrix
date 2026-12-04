@@ -113,8 +113,10 @@ impl std::error::Error for FunctionNotFound {}
 /// A mutation ran longer than `AppOptions::mutation_timeout` and was rolled back. A server error: clients see its
 /// message only in `--dev`; the execution log always has it.
 ///
-/// The timeout can only fire while the mutation is suspended at an `.await`: synchronous code (a busy loop, a
-/// blocking call) inside a mutation is never preempted and keeps holding the writer lock until it yields.
+/// The timeout fires while the mutation is suspended at an `.await`, or at its next database call: those never
+/// suspend, so each checks the deadline, and after it every one fails (a mutation that ignores those errors is rolled
+/// back all the same). Synchronous code between them (a busy loop, a blocking call) is never preempted and keeps
+/// holding the writer lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationTimeout {
     pub path: String,
@@ -134,8 +136,8 @@ impl std::fmt::Display for MutationTimeout {
 
 impl std::error::Error for MutationTimeout {}
 
-/// A query ran longer than `AppOptions::query_timeout`. A server error. Like [`MutationTimeout`], it can only fire at
-/// an `.await`. Without it, a stuck query would hold a reader connection, and the results its connections need, for
+/// A query ran longer than `AppOptions::query_timeout`. A server error. Fires like [`MutationTimeout`]: at an
+/// `.await` that suspends, or at the next database call. Without it, a stuck query would hold a reader connection, and the results its connections need, for
 /// good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTimeout {

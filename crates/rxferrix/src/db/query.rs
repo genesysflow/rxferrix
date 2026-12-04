@@ -27,7 +27,7 @@ use crate::db::pagination::{PaginationOpts, PaginationResult};
 use crate::db::patch::IntoPatch;
 use crate::db::readset::{KeyRange, ReadSet};
 use crate::db::search::{SearchFilter, SearchQuery};
-use crate::db::{Snapshot, WriteTxn, check_table, storage};
+use crate::db::{Deadline, Snapshot, WriteTxn, check_table, storage};
 use crate::id::{DocId, Id};
 use crate::keys;
 use crate::schema::{BY_CREATION_TIME, Doc, Field, Index, IndexPrefix, Order, SearchIndex, Table};
@@ -46,17 +46,31 @@ pub struct QueryDb {
     source: Source,
     catalog: Arc<Catalog>,
     read_set: Arc<Mutex<ReadSet>>,
+    /// The query timeout, for a query's reads at a snapshot (a mutation's are bounded by its transaction's). Shared
+    /// by every [`QueryDb::share`], like the read set.
+    deadline: Arc<std::sync::OnceLock<Arc<Deadline>>>,
 }
 
 impl QueryDb {
     pub(crate) fn new(source: Source, catalog: Arc<Catalog>) -> Self {
-        QueryDb { source, catalog, read_set: Arc::new(Mutex::new(ReadSet::new())) }
+        QueryDb { source, catalog, read_set: Arc::new(Mutex::new(ReadSet::new())), deadline: Default::default() }
+    }
+
+    /// Reads at a snapshot fail with `deadline`'s error once it has passed (the query timeout), here and in every
+    /// [`QueryDb::share`]. Set once: a later deadline is ignored.
+    pub(crate) fn set_deadline(&self, deadline: Arc<Deadline>) {
+        let _ = self.deadline.set(deadline);
     }
 
     /// Another handle on the same source that records into the same read set (e.g. for `ctx.storage`, whose reads
     /// must invalidate the query like `ctx.db`'s).
     pub(crate) fn share(&self) -> QueryDb {
-        QueryDb { source: self.source.clone(), catalog: self.catalog.clone(), read_set: self.read_set.clone() }
+        QueryDb {
+            source: self.source.clone(),
+            catalog: self.catalog.clone(),
+            read_set: self.read_set.clone(),
+            deadline: self.deadline.clone(),
+        }
     }
 
     /// A handle to this context's read set. The runtime keeps one so it can still read it after the handler (which
@@ -67,8 +81,16 @@ impl QueryDb {
 
     pub(super) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
         match &self.source {
-            Source::Snapshot(s) => s.with_conn(f),
-            Source::Write(t) => t.with_state(|s| f(s.conn())),
+            Source::Snapshot(s) => {
+                if let Some(deadline) = self.deadline.get() {
+                    deadline.check()?;
+                }
+                s.with_conn(f)
+            }
+            Source::Write(t) => {
+                t.check_deadline()?;
+                t.with_state(|s| f(s.conn()))
+            }
         }
     }
 
@@ -251,13 +273,19 @@ impl MutationDb {
         &self.txn
     }
 
+    /// Run a write in the transaction, unless the mutation's deadline has passed.
+    fn write<R>(&self, f: impl FnOnce(&mut crate::db::WriteState) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        self.txn.check_deadline()?;
+        self.txn.with_state(f)
+    }
+
     /// Insert a document. The stored JSON must round-trip: it is checked to deserialize back as `Doc<T>` (a
     /// `Serialize` impl that doesn't match its `Deserialize`, e.g. `#[serde(skip_serializing)]` on a required
     /// field, is rejected here rather than breaking every later read).
     pub async fn insert<T: Table>(&self, value: T) -> crate::Result<Id<T>> {
         let table = self.table::<T>()?.clone();
         let fields = to_fields(&value)?;
-        let id = self.txn.with_state(|s| s.insert(&table, fields, |doc| check_doc::<T>(doc, "inserted")))?;
+        let id = self.write(|s| s.insert(&table, fields, |doc| check_doc::<T>(doc, "inserted")))?;
         Ok(Id::from_doc_id(id))
     }
 
@@ -266,7 +294,7 @@ impl MutationDb {
         let table = self.table::<T>()?.clone();
         self.check_id(&table, id)?;
         let fields = to_fields(&value)?;
-        self.txn.with_state(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
+        self.write(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
     }
 
     /// Shallow-merge `patch` into the document: a typed [`patch!`](crate::patch!) (`patch!(Todo { done: true })`),
@@ -279,13 +307,13 @@ impl MutationDb {
         self.check_id(&table, id)?;
         let patch = patch.into_patch()?;
         check_patch_keys(&table, &patch)?;
-        self.txn.with_state(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
+        self.write(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
     }
 
     pub async fn delete<T: Table>(&self, id: Id<T>) -> crate::Result<()> {
         let table = self.table::<T>()?.clone();
         self.check_id(&table, id)?;
-        self.txn.with_state(|s| s.delete(&table, id.doc_id()))
+        self.write(|s| s.delete(&table, id.doc_id()))
     }
 
     /// Untyped [`MutationDb::insert`]: insert the JSON object `fields` (no system fields) into the table named
@@ -296,7 +324,7 @@ impl MutationDb {
         let validate = raw_validator(&table)?;
         let Value::Object(fields) = fields else { bail!("a document must be a JSON object") };
         let id =
-            self.txn.with_state(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
+            self.write(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
         Ok(id.encode())
     }
 
@@ -305,7 +333,7 @@ impl MutationDb {
         let (table, id) = self.resolve_raw_id(id)?;
         let validate = raw_validator(&table)?;
         let Value::Object(fields) = fields else { bail!("a document must be a JSON object") };
-        self.txn.with_state(|s| s.replace(&table, id, fields, |doc| check_raw(&table, validate, doc, "replaced")))
+        self.write(|s| s.replace(&table, id, fields, |doc| check_raw(&table, validate, doc, "replaced")))
     }
 
     /// Untyped [`MutationDb::patch`]: shallow-merge the JSON object `patch` into the document `id` (any table). Keys
@@ -323,13 +351,13 @@ impl MutationDb {
         if check_keys {
             check_patch_keys(&table, &patch)?;
         }
-        self.txn.with_state(|s| s.patch(&table, id, patch, |doc| check_raw(&table, validate, doc, "patched")))
+        self.write(|s| s.patch(&table, id, patch, |doc| check_raw(&table, validate, doc, "patched")))
     }
 
     /// Untyped [`MutationDb::delete`]: delete the document `id` (any table). Errors if it doesn't exist.
     pub async fn delete_raw(&self, id: &str) -> crate::Result<()> {
         let (table, id) = self.resolve_raw_id(id)?;
-        self.txn.with_state(|s| s.delete(&table, id))
+        self.write(|s| s.delete(&table, id))
     }
 }
 

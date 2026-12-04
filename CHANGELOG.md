@@ -4,6 +4,14 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Performance
+
+- Statements with `LIMIT ?` are planned once instead of on every run. SQLite (3.53 and later) planned such a statement again whenever a new limit was bound, and every run binds one: each index scan, aggregate read and log or job history page compiled its SQL anew. Every connection now has query planner stability on. Aggregate reads take about half the time (`get` of a group 17.6 to 7.3 µs), an index equality lookup 29 to 12 µs, fast queries next to a writer go from 190k to 300k/s, patches next to busy readers from 2.6k to 4.0k/s, and reading 100 documents then inserting from 8.8k to 10.5k/s. (#137)
+
+- Scheduling a job writes it once. It was inserted, read back and replaced to copy its `_creationTime` into `scheduledAt`. Jobs run 17-20% faster in `bench_scheduler` (20,000 mutation jobs 7.2k to 8.7k/s, action jobs 6.2k to 7.3k/s). (#138)
+
+- The execution log's writer lets entries gather for up to 5 ms instead of being woken by every call: inserts +4.4% at one writer, +3.2% at 64. The dashboard's live tail and log queries can see an entry up to 5 ms later. (#139)
+
 ## 0.20.0 - 2026-12-04
 
 ### Added

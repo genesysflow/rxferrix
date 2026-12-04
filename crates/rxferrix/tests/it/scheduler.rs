@@ -190,6 +190,17 @@ mod app {
         ctx.scheduler.with_retries(retries).run_after::<flaky>(Duration::ZERO, ()).await
     }
 
+    /// Fails for good: a user error marked permanent.
+    #[internal_action]
+    pub async fn refused(_ctx: &ActionCtx) -> Result<()> {
+        Err(rxferrix::permanent(UserError::new("refused", "The service refused this request")))
+    }
+
+    #[mutation]
+    pub async fn schedule_refused(ctx: &MutationCtx) -> Result<Id<ScheduledJob>> {
+        ctx.scheduler.with_retries(3).run_after::<refused>(Duration::ZERO, ()).await
+    }
+
     pub static RUNNING: AtomicUsize = AtomicUsize::new(0);
     pub static MAX_RUNNING: AtomicUsize = AtomicUsize::new(0);
 
@@ -592,6 +603,22 @@ async fn actions_can_opt_into_retries_with_backoff() {
     let third = job(&t, id).await;
     assert_eq!((third.state, third.attempts, third.result.as_deref()), (JobState::Success, 3, Some("3")));
     assert!(third.error.is_none());
+}
+
+/// An error marked `rxferrix::permanent` isn't retried, whatever attempts remain; it stays the error it was.
+#[tokio::test]
+async fn a_permanent_error_is_not_retried() {
+    let t = TestApp::new().await.unwrap();
+    let id = t.mutation::<schedule_refused>(()).await.unwrap();
+    assert_eq!(t.run_due_jobs().await.unwrap(), 1);
+    let failed = job(&t, id).await;
+    assert_eq!((failed.state, failed.attempts, failed.max_attempts), (JobState::Failed, 1, 4));
+    assert_eq!(failed.error.as_deref(), Some("not retried: The service refused this request"));
+    assert_eq!(t.advance_time(Duration::from_secs(3600)).await.unwrap(), 0);
+
+    let err = t.action::<refused>(()).await.unwrap_err();
+    assert_eq!(rxferrix::UserError::of(&err).map(|e| e.code.as_str()), Some("refused"));
+    assert!(err.downcast_ref::<rxferrix::Permanent>().is_some());
 }
 
 #[tokio::test]

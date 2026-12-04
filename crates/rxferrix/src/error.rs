@@ -62,6 +62,31 @@ macro_rules! ensure_user {
     };
 }
 
+/// Mark an action's error as permanent: a scheduled action (a job with retries, a workflow step in a pool with
+/// retries) that fails with it isn't retried, since trying again can't help (a missing setting, a request the remote
+/// service refused). Other errors are retried while attempts remain. The error keeps what it was (a [`UserError`]
+/// stays one); its message gets a `not retried: ` prefix.
+///
+/// ```ignore
+/// let response = http.post(url).body(bytes).send().await?; // can't connect: retried
+/// if response.status() == 422 {
+///     return Err(rxferrix::permanent(UserError::new("unreadable", "The service can't read this receipt")));
+/// }
+/// ```
+pub fn permanent(error: impl Into<Error>) -> Error {
+    error.into().context(Permanent)
+}
+
+/// The marker [`permanent`] adds to an error. `err.downcast_ref::<Permanent>()` tells whether an error is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permanent;
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not retried")
+    }
+}
+
 /// Turn a missing value into a [`UserError`]: `ctx.db.get(id).await?.or_user("not_found", "no such channel")?`.
 pub trait OrUserError<T> {
     fn or_user(self, code: impl Into<String>, message: impl Into<String>) -> Result<T>;

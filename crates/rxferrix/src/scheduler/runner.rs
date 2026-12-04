@@ -768,7 +768,8 @@ async fn run_action_job(app: &App, job: Doc<ScheduledJob>, registration: &Regist
             Err(e) => {
                 let error = format!("{e:#}");
                 value.error = Some(store::truncate(error.clone()));
-                if value.attempts < value.max_attempts {
+                // (`rxferrix::permanent`: trying again can't help.)
+                if value.attempts < value.max_attempts && e.downcast_ref::<crate::Permanent>().is_none() {
                     value.state = JobState::Pending;
                     value.run_at = now + retry_delay(&value, &st.options).as_secs_f64() * 1000.0;
                 } else {

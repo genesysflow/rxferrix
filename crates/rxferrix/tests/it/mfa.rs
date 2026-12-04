@@ -275,6 +275,7 @@ async fn wrong_codes_lock_the_factor() {
     assert!(res.headers().get("retry-after").is_some());
     let b: Value = res.json().await.unwrap();
     assert_eq!(code_of(&b), "mfa_locked");
+    assert!(b["errorData"]["data"]["retryAfterSecs"].as_u64().is_some_and(|s| s >= 1), "{b}");
     let (s, b) = http.post("/api/auth/mfa/verify", None, json!({ "mfaToken": mfa_token, "code": recovery[0] })).await;
     assert_eq!((s, code_of(&b)), (429, "mfa_locked"), "{b}");
     // Managing the factor is locked the same way (same code check).

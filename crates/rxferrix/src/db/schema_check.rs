@@ -133,8 +133,9 @@ pub fn run(
                         documents = report.total,
                         pending_migrations = ?names,
                         "documents don't match the table's type, but migrations for it are pending: writes to the \
-                         table are checked leniently until they have run (`rxferrix migrate`, `serve --migrate` or \
-                         the dashboard)"
+                         table are checked leniently until they have run (`serve --migrate`, the \
+                         dashboard, or the app's `migrate` command with the server stopped: `cargo run -- migrate` in \
+                         development)"
                     );
                     migrating.push(def.name.to_string());
                 }
@@ -235,7 +236,7 @@ fn format_report(tables: &[BadTable], migrations: &Migrations) -> String {
          Ok(doc.get(\"newField\").is_none().then(|| json!({{ \"newField\": 0 }})))   // a patch, or None to keep it\n      \
          }}\n\n    \
          While a migration for the table is pending, the server starts (writes to the table are checked leniently); \
-         run it with `rxferrix migrate`, `serve --migrate` or from the dashboard (docs/CONTRACT.md §1.9); or\n  \
+         run it with the app's `migrate` command (`cargo run -- migrate` in development), `serve --migrate` or from the dashboard (docs/CONTRACT.md §1.9); or\n  \
          - fix or delete the listed documents with the previous version of the app; or\n  \
          - start once with `--skip-schema-check` (reads of mismatching documents will then fail at runtime)."
     ));

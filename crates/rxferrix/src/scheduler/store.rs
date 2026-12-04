@@ -193,8 +193,10 @@ pub enum CancelOutcome {
     AlreadyFinished,
 }
 
-/// Cancel a job, in the caller's transaction, recording `reason` in its `error`. `not_found` (a user error) for an
-/// unknown id. Canceling an action in progress also signals it once the transaction commits (`super::cancellation`).
+/// Cancel a job, in the caller's transaction, recording `reason` in its `error`. A job that no longer exists counts
+/// as finished: job ids aren't reused, so it ran and was cleaned up (`SchedulerOptions::history_after`, then the
+/// retention), and an app that saved the id must still be able to cancel by it. Canceling an action in progress also
+/// signals it once the transaction commits (`super::cancellation`).
 pub(crate) async fn cancel(
     db: &MutationDb,
     id: Id<ScheduledJob>,
@@ -202,7 +204,7 @@ pub(crate) async fn cancel(
     reason: &str,
 ) -> crate::Result<CancelOutcome> {
     let Some(job) = db.get(id).await? else {
-        return Err(UserError::new("not_found", format!("Scheduled job {id} does not exist")).into());
+        return Ok(CancelOutcome::AlreadyFinished);
     };
     let running = match job.state {
         JobState::Pending => false,

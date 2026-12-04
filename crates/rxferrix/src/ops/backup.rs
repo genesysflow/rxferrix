@@ -734,7 +734,7 @@ fn extract(archive: &Path, staging: &Path) -> crate::Result<Manifest> {
             bail!("duplicate entry `{name}` in the archive");
         }
         let dest = staging.join(&name);
-        let mut out = std::fs::File::create(&dest)?;
+        let mut out = create_staged(&dest, name == SECRET_FILE)?;
         let mut reader = Hashing { inner: &mut entry, hasher: Sha256::new(), bytes: 0 };
         std::io::copy(&mut reader, &mut out)?;
         out.sync_all()?;
@@ -863,6 +863,21 @@ pub async fn prepare(archive: &Path, staging: &Path, skip_verify: bool) -> crate
     })
     .await??;
     Ok(manifest)
+}
+
+/// Create a file to extract an archive entry into. The server secret gets mode 0600, as the server creates it
+/// (`auth::tokens::Keys::load`): the archive's own mode is not applied to anything extracted.
+fn create_staged(dest: &Path, secret: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    options.open(dest)
 }
 
 /// Move the files [`prepare`] checked in `staging` into the data directory `dir`, the current ones aside into

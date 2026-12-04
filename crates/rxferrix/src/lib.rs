@@ -79,7 +79,7 @@ pub use db::pagination::{PaginationOpts, PaginationResult};
 pub use db::patch::{IntoPatch, Patch, PatchValue};
 pub use db::query::{IndexRange, MutationDb, Query, QueryDb, RawIndexRange, RawQuery};
 pub use db::search::{RawSearchQuery, SearchFilter, SearchQuery, VectorFilter, VectorSearchOpts};
-pub use error::{Error, MutationTimeout, OrUserError, QueryTimeout, Result, UserError};
+pub use error::{Error, MutationTimeout, OrUserError, Permanent, QueryTimeout, Result, UserError, permanent};
 pub use exec_log::{
     ExecTrace, FunctionStats, LogEntry, LogFilter, LogOutcome, LogRetention, Logs, StepKind, TimePoint, TimeseriesSpec,
     TraceStep,
@@ -146,9 +146,9 @@ pub mod prelude {
     pub use crate::time::{TimeSpan, TimeUnits};
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{
-        ActionCtx, Bytes, Doc, Error, Field, Id, Index, MutationCtx, OrUserError, Order, Patch, QueryCtx, Result,
-        RxFerrix, UserError, action, bail_user, ensure_user, internal_action, internal_mutation, internal_query, json,
-        migration, mutation, object, patch, query, table, workflow,
+        ActionCtx, Bytes, Doc, Error, Field, Id, Index, MutationCtx, MutationDb, OrUserError, Order, Patch, QueryCtx,
+        QueryDb, Result, RxFerrix, UserError, action, bail_user, ensure_user, internal_action, internal_mutation,
+        internal_query, json, migration, mutation, object, patch, query, table, workflow,
     };
     pub use crate::{Aggregate, SearchIndex, VectorFilter, VectorIndex, VectorSearchOpts};
     pub use crate::{PaginationOpts, PaginationResult};

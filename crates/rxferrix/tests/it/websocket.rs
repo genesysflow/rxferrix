@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::common::todos;
+use crate::common::{items, todos};
 
 struct Ws {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -201,6 +201,7 @@ async fn subscribe_mutate_and_receive_updates() {
         if v["type"] == "ActionResponse" {
             assert_eq!(v["success"], false);
             assert!(v["errorMessage"].as_str().unwrap().contains("Could not find public function"));
+            assert_eq!(v["errorData"], json!({ "code": "function_not_found", "data": null }));
             break;
         }
     }
@@ -290,7 +291,7 @@ async fn mutation_user_error_and_bad_messages() {
     );
     let (resp, _) = a.mutate(10, &todos::add::path(), json!({ "text": 5 }), &mut Vec::new()).await;
     assert!(resp["errorMessage"].as_str().unwrap().starts_with("Invalid args for add: "), "{resp}");
-    assert_eq!(resp["errorData"], Value::Null);
+    assert_eq!(resp["errorData"], json!({ "code": "invalid_argument", "data": { "argument": "text" } }));
 
     // Authenticate bumps the identity version; a stale baseVersion is fatal. (Real tokens: tests/it/auth.rs.)
     a.subscribe(0, 1, &todos::list::path(), json!({})).await;
@@ -360,6 +361,22 @@ async fn server_errors_are_hidden_outside_dev() {
     assert!(body["errorMessage"].as_str().unwrap().contains("secret internal detail"));
 }
 
+#[tokio::test]
+async fn an_id_of_another_table_is_a_user_error_outside_dev() {
+    let t = TestApp::with_options(AppOptions { dev: false, ..Default::default() }).await.unwrap();
+    let addr = t.serve().await.unwrap();
+    t.mutation::<items::insert>((1, 1, "x".to_string())).await.unwrap();
+    let item_id =
+        t.query::<items::scan>((items::ScanSpec { mode: "collect".into(), ..Default::default() },)).await.unwrap()[0]
+            .id
+            .to_string();
+    let (status, body) =
+        http(addr, "POST", "/api/query", Some(json!({ "path": todos::get::path(), "args": { "id": item_id } }))).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errorData"], json!({ "code": "invalid_id", "data": { "id": item_id, "table": "todos" } }));
+    assert!(body["errorMessage"].as_str().unwrap().contains("belongs to another table, not `todos`"), "{body}");
+}
+
 /// A minimal HTTP/1.1 client (no extra dependency): returns (status, JSON body). Anonymous (no Authorization).
 async fn http(addr: SocketAddr, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -415,6 +432,8 @@ async fn http_fallback_endpoints() {
         http(addr, "POST", "/api/mutation", Some(json!({ "path": todos::add::path(), "args": {} }))).await;
     assert_eq!(status, 400);
     assert!(body["errorMessage"].as_str().unwrap().starts_with("Invalid args for add: "));
+    // The argument that's missing, as for one of the wrong type.
+    assert_eq!(body["errorData"], json!({ "code": "invalid_argument", "data": { "argument": "text" } }));
     // Unknown and internal functions: 404.
     let (status, _) = http(addr, "POST", "/api/query", Some(json!({ "path": "nope:x", "args": {} }))).await;
     assert_eq!(status, 404);

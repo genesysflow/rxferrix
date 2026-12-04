@@ -66,6 +66,8 @@ export async function check(client: RxFerrixClient, taskId: Id<"tasks">, noteId:
       | "mig_dry_log"
       | "mig_flaky"
       | "mig_slow"
+      | "mig_stall"
+      | "mig_chain"
       | "mig_tasks"
       | "mig_notes"
       | "mig_broken"

@@ -169,6 +169,12 @@ try {
   writeFileSync(usersFile, `${JSON.stringify({ email: "ada@example.com", emailVerified: true, name: "Ada", image: null })}\n`);
   const imported = Bun.spawnSync([bin, "import", usersFile, "--table", "_users", "--dir", dir]);
   if (imported.exitCode !== 0) throw new Error(`user import failed: ${imported.stderr.toString()}`);
+  // A todo before the first start keeps the todo migration pending (`serve` completes those of empty tables) for the
+  // Migrations step; it's removed before the todos table is opened.
+  const todosFile = join(dir, "todos.jsonl");
+  writeFileSync(todosFile, `${JSON.stringify({ text: "seeded before start", done: false, image: null, completedAt: null })}\n`);
+  const seeded = Bun.spawnSync([bin, "import", todosFile, "--table", "todos", "--dir", dir]);
+  if (seeded.exitCode !== 0) throw new Error(`todo import failed: ${seeded.stderr.toString()}`);
   // The redirect allowlist comes from the command line, so the Settings page shows it locked (`/api/health` stands
   // in for an app page "open app as user" can land on: the server has no web app); the backup schedule declares the
   // `rxferrix-backup` cron.
@@ -194,6 +200,11 @@ try {
   // 2. Open the todos table; a todo inserted over the HTTP API appears live.
   const first = `e2e todo ${Date.now()}`;
   await step("open todos and see an HTTP insert live", async () => {
+    const before = await call(base, "query", "todos:list", {});
+    for (const todo of before.body.value as { _id: string }[]) {
+      const removed = await call(base, "mutation", "todos:remove", { id: todo._id });
+      if (removed.status !== 200) throw new Error(`todos:remove failed: ${JSON.stringify(removed.body)}`);
+    }
     await nav(page, "Data").click();
     await page.getByRole("link", { name: /^todos/ }).click();
     await page.getByRole("heading", { name: "todos" }).waitFor();

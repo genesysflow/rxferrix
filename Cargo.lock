@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "chat-server"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "rxferrix",
 ]
@@ -1162,9 +1162,9 @@ dependencies = [
 
 [[package]]
 name = "duckdb"
-version = "1.20000.0"
+version = "1.20001.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54411716279c39d685e0f3f10346ff503def53fd9b8aa8fbf4ea1db4499c312a"
+checksum = "eb19e64a2117302336d7e1cc85156b04e7cc2e6fbd974df918cf3b90d35e9f05"
 dependencies = [
  "arrow",
  "cast",
@@ -2182,15 +2182,16 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libduckdb-sys"
-version = "1.20000.0"
+version = "1.20001.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac1dcdcfde48e11bbd46112ed3b0423acd8c644413b3891e7be8104edce7fdda"
+checksum = "d1c27e11ec482b43f1e55c782835ec441b3f188a065bfa0d8962b1ba678711ed"
 dependencies = [
  "cc",
  "flate2",
  "pkg-config",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "ureq",
  "vcpkg",
@@ -3450,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "rxferrix"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3494,6 +3495,7 @@ dependencies = [
  "rxferrix-macros",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha1 0.11.0",
  "sha2",
  "sqlite-vec",
@@ -3513,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "rxferrix-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3525,7 +3527,7 @@ dependencies = [
 
 [[package]]
 name = "rxferrix-macros"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -3544,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "rxferrix-mock"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -3951,7 +3953,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4072,7 +4074,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "todo-server"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "rxferrix",
 ]

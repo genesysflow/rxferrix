@@ -257,6 +257,12 @@ pub fn registry() -> crate::Result<&'static Migrations> {
     REGISTRY.get_or_init(|| Migrations::build(&MIGRATIONS)).as_ref().map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// The migrations declared for `table`, in run order: what a typed read that fails names (one of them may not have
+/// run yet).
+pub(crate) fn declared_for(table: &str) -> Vec<String> {
+    registry().map(|r| r.for_table(table).map(|(name, _)| name.to_string()).collect()).unwrap_or_default()
+}
+
 /// A stored document of `table` that doesn't deserialize as the table's type, brought to the new shape in memory by
 /// the table's `#[migration(on_read)]` migrations, in run order (each one applied to the result of the previous).
 /// `None` when the table has none. Typed reads use it (`QueryDb`) so that, while a migration runs, queries see every
@@ -359,7 +365,9 @@ pub enum RunOutcome {
     /// Every document was processed; the migration is done.
     Completed,
     /// Nothing ran: a migration it runs after is not done (e.g. running elsewhere). Only in
-    /// `run_pending_migrations` reports (running one such migration directly is an error unless forced).
+    /// `run_pending_migrations` reports (running one such migration directly is an error unless forced). For a dry
+    /// run: it failed (see `error`) while a migration it runs after is not done, so it read the data without that
+    /// one's changes and the failure may come from that alone.
     Blocked,
     /// It failed on a document (see `error`, `failedDocument`); fix it and run again to resume.
     Failed,
@@ -515,6 +523,40 @@ impl App {
         runner::run_pending(self, &options).await
     }
 
+    /// Run the pending migrations of tables that have no documents (a new database, or a table added together with
+    /// its migration): with nothing to change, that only records them done, so they don't wait for `serve --migrate`.
+    /// One whose dependencies aren't done stays pending. Returns the migrations still waiting, in run order. `serve`
+    /// does this right after opening the database, before its `on_start` hooks, jobs and clients can write (without
+    /// `--migrate`, which runs them all). Should a table get documents meanwhile, its migration runs over them as
+    /// usual.
+    pub async fn complete_empty_migrations(&self) -> crate::Result<Vec<String>> {
+        let summaries = self.migration_summaries().await?;
+        let mut done: std::collections::HashSet<String> =
+            summaries.iter().filter(|m| m.state == MigrationState::Done).map(|m| m.name.clone()).collect();
+        let mut pending = Vec::new();
+        for m in summaries.into_iter().filter(|m| m.declared && m.state != MigrationState::Done) {
+            if m.state == MigrationState::Pending && m.documents == 0 && m.after.iter().all(|d| done.contains(d)) {
+                match self.run_migration_named(&m.name, RunOptions::default()).await {
+                    Ok(r) if r.outcome == RunOutcome::Completed => {
+                        tracing::info!(
+                            migration = m.name,
+                            table = m.table,
+                            "migration done: its table has no documents"
+                        );
+                        done.insert(m.name);
+                        continue;
+                    }
+                    Ok(r) => {
+                        tracing::warn!(migration = m.name, outcome = ?r.outcome, error = ?r.error, "a migration of an empty table didn't complete")
+                    }
+                    Err(e) => tracing::warn!(migration = m.name, "running a migration of an empty table failed: {e:#}"),
+                }
+            }
+            pending.push(m.name);
+        }
+        Ok(pending)
+    }
+
     /// Every migration with its state, as `_system/migrations:list` returns it.
     pub async fn migration_summaries(&self) -> crate::Result<Vec<MigrationSummary>> {
         let snapshot = self.db().snapshot().await?;
@@ -537,7 +579,8 @@ pub(crate) async fn startup(app: &App) -> crate::Result<()> {
         tracing::warn!(
             tables = ?migrating,
             "tables with documents that don't match their type are waiting for their migrations; run them with \
-             `rxferrix migrate`, `serve --migrate` or the dashboard"
+             `serve --migrate`, the dashboard, or the app's `migrate` command with the server stopped (`cargo run -- \
+             migrate` in development)"
         );
     }
     Ok(())

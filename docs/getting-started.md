@@ -23,8 +23,10 @@ The default frontend is React. Choose `--web svelte` for Svelte 5 or `--web none
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.rs` | Declares backend modules and configures `RxFerrix`. |
+| `src/main.rs` | Declares backend modules and runs the app with `app::configure().run()`. |
+| `src/app.rs` | Configures `RxFerrix` in `#[rxferrix::app] fn configure()`: auth, crons, the embedded frontend. Tests use the same configuration. |
 | `src/tasks.rs` | The `Task` table and its list, add, update, and delete functions. |
+| `src/tests.rs` | Tests run by `cargo test`, each with a fresh app. See [Testing](/guide/testing). |
 | `web/src/` | The frontend and client setup. |
 | `web/src/rxferrix/` | Generated function references and data types. |
 | `.cargo/config.toml` | SQLite build flags and, for a web app, the codegen output directory. |
@@ -42,7 +44,7 @@ rxferrix dev
 
 Leave it running. The first build can take a while. The server listens on http://127.0.0.1:8090 and writes the TypeScript API to `web/src/rxferrix`.
 
-`rxferrix dev` runs `cargo run -- serve --dev` and rebuilds the app when its Rust code changes. You can run `cargo run -- serve --dev` yourself instead; it doesn't watch files. `--dev` exposes detailed errors, enables development-only functions, and logs auth email codes when SMTP is not configured. Use it for local development.
+`rxferrix dev` runs `cargo run -- serve --dev` and rebuilds the app when its Rust code changes. You can run `cargo run -- serve --dev` yourself instead; it doesn't watch files. `--dev` exposes detailed errors, enables development-only functions, turns off the default sign-in rate limits, and logs auth email codes when SMTP is not configured. Use it for local development.
 
 ## 4. Start the frontend
 

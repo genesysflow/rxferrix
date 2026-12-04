@@ -69,14 +69,23 @@ pub(crate) fn setup_page_routes() -> Router<App> {
 impl IntoResponse for AuthFailure {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        // Whole seconds, rounded up: a client waiting that long is let through.
+        let retry_secs = self.retry_after.map(|retry| retry.as_secs_f64().ceil().max(1.0) as u64);
+        let mut data = self.error.data;
+        if let Some(secs) = retry_secs
+            && data.is_null()
+        {
+            // As the dashboard's rate limits answer (docs/PROTOCOL.md): a client sees it without reading headers.
+            data = json!({ "retryAfterSecs": secs });
+        }
         let body = json!({
             "status": "error",
             "errorMessage": self.error.message,
-            "errorData": { "code": self.error.code, "data": self.error.data },
+            "errorData": { "code": self.error.code, "data": data },
         });
         let mut response = (status, no_store(), axum::Json(body)).into_response();
-        if let Some(retry) = self.retry_after
-            && let Ok(v) = HeaderValue::from_str(&retry.as_secs().max(1).to_string())
+        if let Some(secs) = retry_secs
+            && let Ok(v) = HeaderValue::from_str(&secs.to_string())
         {
             response.headers_mut().insert(header::RETRY_AFTER, v);
         }

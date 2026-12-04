@@ -58,8 +58,15 @@ use crate::prelude::*;
 /// Startup work that needs the open database (called by `App::open`): apply the runtime settings from `_settings`
 /// and start the audit log's retention sweep.
 pub(crate) async fn start(app: &crate::App) -> Result<()> {
+    app.auth().reload_settings(app).await?;
+    crate::audit::spawn_retention(app);
+    Ok(())
+}
+
+/// Warn when sign-in methods that send email have no mailer. `serve` calls it: offline commands (`migrate`,
+/// `check`) send no email.
+pub(crate) fn warn_without_mailer(app: &crate::App) {
     let auth = app.auth();
-    auth.reload_settings(app).await?;
     let config = auth.config();
     if auth.current().mailer.is_none() && (config.password || config.magic_link) {
         tracing::warn!(
@@ -67,8 +74,6 @@ pub(crate) async fn start(app: &crate::App) -> Result<()> {
              and magic-link emails can't be sent"
         );
     }
-    crate::audit::spawn_retention(app);
-    Ok(())
 }
 
 /// The signed-in user's document, or `null` when signed out (or signed in as an admin). Reactive: it reruns when

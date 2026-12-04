@@ -539,4 +539,12 @@ async fn the_dashboard_lists_and_cancels_workflows_and_old_ones_are_cleaned_up()
     t.app().cleanup_scheduled_jobs().await.unwrap();
     assert!(t.query::<app::workflow>((id,)).await.unwrap().is_none());
     assert!(t.query::<app::steps>((id,)).await.unwrap().is_empty());
+    // An app that saved the id can still cancel by it: nothing to do, as for any finished workflow.
+    t.mutation::<app::cancel>((id,)).await.unwrap();
+    let (outcome, _) = t
+        .app()
+        .run_mutation("_system/workflow:cancel_workflow", json!({ "id": id.to_string() }), &admin)
+        .await
+        .unwrap();
+    assert_eq!(outcome, json!("alreadyFinished"));
 }

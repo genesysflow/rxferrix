@@ -414,7 +414,21 @@ pub fn is_system_path(path: &str) -> bool {
 pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> crate::Result<A> {
     // A missing body (null) means "no args".
     let args = if args.is_null() { serde_json::Value::Object(Default::default()) } else { args };
-    serde_json::from_value(args).map_err(|e| InvalidArgs(format!("Invalid args for {name}: {e}")).into())
+    serde_path_to_error::deserialize(args).map_err(|e| {
+        // The argument is the first key on the path to the error; a missing one is reported at the top level. Under
+        // anything else (arguments sent as an array) the name isn't known.
+        let argument = match e.path().iter().next() {
+            Some(serde_path_to_error::Segment::Map { key }) => Some(key.clone()),
+            None => missing_field(&e.inner().to_string()),
+            Some(_) => None,
+        };
+        InvalidArgs { message: format!("Invalid args for {name}: {}", e.inner()), argument, uncoded: false }.into()
+    })
+}
+
+/// The field named by serde's "missing field `x`" error.
+fn missing_field(message: &str) -> Option<String> {
+    Some(message.strip_prefix("missing field `")?.strip_suffix('`')?.to_string())
 }
 
 pub fn encode_output<O: Serialize>(out: O) -> crate::Result<serde_json::Value> {
@@ -481,6 +495,10 @@ mod tests {
         }
         let err = decode_args::<A>("list", serde_json::json!({"x": "no"})).unwrap_err();
         assert!(err.to_string().starts_with("Invalid args for list: "), "{err}");
+        let argument = |err: crate::Error| err.downcast_ref::<InvalidArgs>().unwrap().argument.clone();
+        assert_eq!(argument(err), Some("x".into()));
+        assert_eq!(argument(decode_args::<A>("list", serde_json::json!({})).unwrap_err()), Some("x".into()));
+        assert_eq!(argument(decode_args::<A>("list", serde_json::json!(5)).unwrap_err()), None);
         #[derive(serde::Deserialize, Debug)]
         struct Empty {}
         decode_args::<Empty>("f", serde_json::Value::Null).unwrap();

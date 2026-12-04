@@ -58,7 +58,7 @@ pub async fn add(
 }
 ```
 
-Declare `mod tasks;` in `src/main.rs`, then start the framework with `rxferrix::RxFerrix::new().run()`. Compiled modules register their tables and functions automatically.
+Declare `mod tasks;` in `src/main.rs`. The app is configured in `src/app.rs`, whose `#[rxferrix::app] fn configure()` returns `RxFerrix::new()` plus options such as auth; `main` runs it with `app::configure().run()`, and tests get the same configuration. Compiled modules register their tables and functions automatically.
 
 | Function | Use it for |
 | --- | --- |

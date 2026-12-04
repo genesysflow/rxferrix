@@ -315,10 +315,11 @@ pub(crate) async fn finish(db: &MutationDb, now: f64, wf: Doc<Workflow>, ending:
     db.replace(id, value).await
 }
 
-/// Cancel a running workflow (`reason` goes in its `error`). False if it had already finished.
+/// Cancel a running workflow (`reason` goes in its `error`). False if it had already finished, or no longer exists
+/// (deleted after `SchedulerOptions::retention`; ids aren't reused, so it finished).
 pub(crate) async fn cancel(db: &MutationDb, id: Id<Workflow>, now: f64, reason: &str) -> crate::Result<bool> {
     let Some(wf) = db.get(id).await? else {
-        return Err(UserError::new("not_found", format!("Workflow {id} does not exist")).into());
+        return Ok(false);
     };
     if wf.state.is_finished() {
         return Ok(false);

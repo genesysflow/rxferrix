@@ -231,6 +231,13 @@ impl TestApp {
         self.app.action::<F>(args).await
     }
 
+    /// File storage as an action sees it, outside any function: `t.storage().store(bytes, Some("image/png"))`
+    /// stores a file with no creator, `get_metadata` and `get` read one back. For a file a user uploaded, use
+    /// [`TestUser::storage`].
+    pub fn storage(&self) -> crate::storage::ActionStorage {
+        crate::storage::ActionStorage::new(self.app.clone(), Identity::default())
+    }
+
     /// Serve the app on `127.0.0.1:<random port>` in a background task; returns the address.
     pub async fn serve(&self) -> crate::Result<SocketAddr> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -267,6 +274,12 @@ impl TestUser<'_> {
 
     pub async fn action<F: ActionFunction>(&self, args: impl Into<F::Args>) -> crate::Result<F::Output> {
         self.app.action_as::<F>(&self.identity, args).await
+    }
+
+    /// File storage as this user: `t.as_user(ann).storage().store(bytes, Some("image/png"))` stores a file as if
+    /// Ann had uploaded it (`createdBy` is `user:<id>`), for testing a function that checks who uploaded a file.
+    pub fn storage(&self) -> crate::storage::ActionStorage {
+        crate::storage::ActionStorage::new(self.app.app.clone(), self.identity.clone())
     }
 }
 

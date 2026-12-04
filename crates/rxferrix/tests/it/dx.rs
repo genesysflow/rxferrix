@@ -223,6 +223,10 @@ async fn dev_only_functions_are_refused_outside_dev() {
     let client = rxferrix::error::ClientError::from_anyhow(&run.result.unwrap_err(), false);
     assert_eq!(client.kind, rxferrix::error::ErrorKind::NotFound);
     assert!(client.message.contains("dev-only"), "{client:?}");
+    assert_eq!(client.data, Some(json!({ "code": "dev_only", "data": null })), "a code a client can branch on");
+    let run = prod.app().run_query("dx/notes:no_such_function", json!({}), &Identity::default()).await;
+    let client = rxferrix::error::ClientError::from_anyhow(&run.result.unwrap_err(), false);
+    assert_eq!(client.data, Some(json!({ "code": "function_not_found", "data": null })));
 }
 
 /// Keeps every email and forwards it to the built-in dev mailer (which logs it).

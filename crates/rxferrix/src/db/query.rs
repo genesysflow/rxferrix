@@ -27,7 +27,7 @@ use crate::db::pagination::{PaginationOpts, PaginationResult};
 use crate::db::patch::IntoPatch;
 use crate::db::readset::{KeyRange, ReadSet};
 use crate::db::search::{SearchFilter, SearchQuery};
-use crate::db::{Snapshot, WriteTxn, check_table, storage};
+use crate::db::{Deadline, Snapshot, WriteTxn, check_table, storage};
 use crate::id::{DocId, Id};
 use crate::keys;
 use crate::schema::{BY_CREATION_TIME, Doc, Field, Index, IndexPrefix, Order, SearchIndex, Table};
@@ -46,17 +46,31 @@ pub struct QueryDb {
     source: Source,
     catalog: Arc<Catalog>,
     read_set: Arc<Mutex<ReadSet>>,
+    /// The query timeout, for a query's reads at a snapshot (a mutation's are bounded by its transaction's). Shared
+    /// by every [`QueryDb::share`], like the read set.
+    deadline: Arc<std::sync::OnceLock<Arc<Deadline>>>,
 }
 
 impl QueryDb {
     pub(crate) fn new(source: Source, catalog: Arc<Catalog>) -> Self {
-        QueryDb { source, catalog, read_set: Arc::new(Mutex::new(ReadSet::new())) }
+        QueryDb { source, catalog, read_set: Arc::new(Mutex::new(ReadSet::new())), deadline: Default::default() }
+    }
+
+    /// Reads at a snapshot fail with `deadline`'s error once it has passed (the query timeout), here and in every
+    /// [`QueryDb::share`]. Set once: a later deadline is ignored.
+    pub(crate) fn set_deadline(&self, deadline: Arc<Deadline>) {
+        let _ = self.deadline.set(deadline);
     }
 
     /// Another handle on the same source that records into the same read set (e.g. for `ctx.storage`, whose reads
     /// must invalidate the query like `ctx.db`'s).
     pub(crate) fn share(&self) -> QueryDb {
-        QueryDb { source: self.source.clone(), catalog: self.catalog.clone(), read_set: self.read_set.clone() }
+        QueryDb {
+            source: self.source.clone(),
+            catalog: self.catalog.clone(),
+            read_set: self.read_set.clone(),
+            deadline: self.deadline.clone(),
+        }
     }
 
     /// A handle to this context's read set. The runtime keeps one so it can still read it after the handler (which
@@ -67,10 +81,18 @@ impl QueryDb {
 
     /// Run `f` on the connection, its time counted as the execution's database time.
     pub(super) fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
-        crate::log::timed_db(|| match &self.source {
-            Source::Snapshot(s) => s.with_conn(f),
-            Source::Write(t) => t.with_state(|s| f(s.conn())),
-        })
+        match &self.source {
+            Source::Snapshot(s) => {
+                if let Some(deadline) = self.deadline.get() {
+                    deadline.check()?;
+                }
+                crate::log::timed_db(|| s.with_conn(f))
+            }
+            Source::Write(t) => {
+                t.check_deadline()?;
+                crate::log::timed_db(|| t.with_state(|s| f(s.conn())))
+            }
+        }
     }
 
     pub(super) fn record(&self, index_id: crate::db::catalog::IndexId, range: KeyRange) {
@@ -149,18 +171,23 @@ impl QueryDb {
 
     /// Parse a string id and find its table (from the table number inside the id).
     fn resolve_raw_id(&self, id: &str) -> anyhow::Result<(Arc<TableInfo>, DocId)> {
-        let doc_id = DocId::decode(id)?;
+        let doc_id = DocId::decode(id).map_err(|e| super::invalid_id(id, None, format!("{e:#}")))?;
         let table = self
             .catalog
             .table_by_number(doc_id.table_number())
-            .with_context(|| format!("id {id} belongs to no table (table number {})", doc_id.table_number()))?;
+            .ok_or_else(|| super::invalid_id(id, None, format!("id {id} belongs to no table")))?;
         Ok((table.clone(), doc_id))
     }
 
     fn check_id<T>(&self, table: &TableInfo, id: Id<T>) -> anyhow::Result<()> {
         if id.table_number() != table.number {
-            let other = self.catalog.table_by_number(id.table_number()).map(|t| t.name.as_str()).unwrap_or("<unknown>");
-            bail!("id {id} belongs to table `{other}`, not `{}`", table.name);
+            // Not naming the id's table: any table number can be put in an id, so that would list the database's
+            // tables to anyone.
+            return Err(super::invalid_id(
+                &id.to_string(),
+                Some(&table.name),
+                format!("id {id} belongs to another table, not `{}`", table.name),
+            ));
         }
         check_table(table, id.doc_id())
     }
@@ -183,7 +210,21 @@ fn decode_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
                     format!("document does not match table `{}`, even after its on-read migrations", T::NAME)
                 });
             }
-            Err(e).with_context(|| format!("document does not match table `{}`", T::NAME))
+            let declared = crate::migrations::declared_for(T::NAME);
+            if declared.is_empty() {
+                return Err(e).with_context(|| format!("document does not match table `{}`", T::NAME));
+            }
+            // Most likely written before a migration of the table that hasn't run yet: say how to run it.
+            let names: Vec<String> = declared.iter().map(|n| format!("`{n}`")).collect();
+            Err(e).with_context(|| {
+                format!(
+                    "document does not match table `{}`: if a migration of the table ({}) hasn't run yet, run it \
+                     (`serve --migrate`, the dashboard's Migrations page, or the app's `migrate` command with the \
+                     server stopped)",
+                    T::NAME,
+                    names.join(", ")
+                )
+            })
         }
     }
 }
@@ -254,8 +295,10 @@ impl MutationDb {
         &self.txn
     }
 
-    /// Write through the transaction, the time counted as the execution's database time.
+    /// Write through the transaction, unless the mutation's deadline has passed; the time counted as the execution's
+    /// database time.
     fn write<R>(&self, f: impl FnOnce(&mut crate::db::WriteState) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        self.txn.check_deadline()?;
         crate::log::timed_db(|| self.txn.with_state(f))
     }
 

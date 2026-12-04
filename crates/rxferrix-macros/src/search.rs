@@ -147,6 +147,13 @@ impl SpecialIndexSpec {
                 Kind::Vector => "field",
             };
             if key_name == field_key {
+                if kind == Kind::Search && input.peek(syn::token::Bracket) {
+                    return Err(input.error(
+                        "a search index covers one field (`search = title`); to search several, keep a field that \
+                         holds them together and index it, or declare one search index per field (see the search \
+                         guide, \"Search several fields\")",
+                    ));
+                }
                 let f: syn::Ident = input.parse()?;
                 if spec.field.is_some() {
                     spec.errors.push(syn::Error::new(key.span(), format!("duplicate `{field_key}` argument")));

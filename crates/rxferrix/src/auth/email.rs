@@ -98,7 +98,8 @@ impl Mailer for DevLogMailer {
     }
 }
 
-/// Keeps every email in memory. For tests: `AuthConfig::password().mailer(mailer.clone())`, then read
+/// Keeps every email in memory. For tests: `AuthConfig::password().dev_mailer(mailer.clone())` (a `TestApp` built
+/// from the app's configuration drops `mailer`, and `TestApp::with_auth` takes either), then read
 /// [`MemoryMailer::emails`].
 #[derive(Default, Clone)]
 pub struct MemoryMailer {
@@ -195,7 +196,11 @@ impl Purpose {
 
     /// The built-in plain-text email.
     fn render(self, code: &str, link: Option<&str>) -> (String, String) {
-        let (subject, intro, action) = self.texts();
+        let (subject, intro, action) = match (self, link) {
+            // Without a redirect URL there is no link to offer, only the code.
+            (Purpose::SignIn, None) => ("Your sign-in code", "Use this code to sign in.", ""),
+            _ => self.texts(),
+        };
         let mut body = format!("{intro}\n\n");
         if let Some(link) = link {
             body.push_str(&format!("{action}: {link}\n\n"));
@@ -507,6 +512,10 @@ mod tests {
         let built_in = auth_email("a@b.co".into(), Purpose::SignIn, "123456", link, None, "Acme");
         assert_eq!((built_in.subject.as_str(), built_in.html.is_none()), ("Your sign-in link", true));
         assert!(built_in.body.contains("Your code: 123456") && built_in.body.contains("expires in 15 minutes"));
+        // Without a redirect URL there is no link: the email offers only the code.
+        let code_only = auth_email("a@b.co".into(), Purpose::SignIn, "123456", None, None, "Acme");
+        assert_eq!(code_only.subject, "Your sign-in code");
+        assert!(code_only.body.starts_with("Use this code to sign in.\n\nYour code: 123456"), "{}", code_only.body);
 
         let t = EmailTemplate {
             subject: "{app_name}: sign in as {email}".into(),

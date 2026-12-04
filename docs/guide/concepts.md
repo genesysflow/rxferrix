@@ -1,6 +1,6 @@
 # Core concepts
 
-A RxFerrix app is a Rust program. Your program depends on `rxferrix`, defines tables and functions, and starts with `RxFerrix::new().run()`. The compiled binary provides the database, API server, background jobs, and dashboard.
+A RxFerrix app is a Rust program. Your program depends on `rxferrix`, defines tables and functions, and starts with `RxFerrix::new().run()` (a generated app builds it in `src/app.rs` and runs `app::configure().run()`). The compiled binary provides the database, API server, background jobs, and dashboard.
 
 ## Tables describe stored documents
 
@@ -22,7 +22,7 @@ Use the database API, `ctx.auth`, `ctx.env`, and `ctx.now()` for tracked inputs.
 
 A `#[mutation]` reads and writes inside one transaction. Returning an error rolls back its writes. Several reads and writes in one mutation succeed or fail together, including transactional scheduling.
 
-One writer serializes mutations. Keep them short and move network calls or long work into actions. Rust does not sandbox function bodies; avoiding external side effects in a mutation is an application requirement.
+One writer runs mutations one at a time, so they are serializable: there are no write conflicts or retries to handle, and what a mutation read is still true when it writes. Contention shows up as mutations queueing for the writer. Keep them short and move network calls or long work into actions. Rust does not sandbox function bodies; avoiding external side effects in a mutation is an application requirement.
 
 The client resolves a successful mutation once its subscribed results have caught up with that commit. You can update form state after `await add(...)` without manually refetching the list.
 

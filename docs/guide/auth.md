@@ -20,9 +20,9 @@ pub fn configure() -> RxFerrix {
 
 `main` runs it with `app::configure().run()`, and [tests](/guide/testing) get the same configuration.
 
-`password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. The redirect URL is the frontend users return to after following a link or completing OAuth.
+`password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. For email codes and links only, start from `AuthConfig::passwordless()` instead: the password endpoints then answer 404 `not_enabled`. The redirect URL is the frontend users return to after following a link or completing OAuth.
 
-In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings.
+In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings. Email-code sign-in and password resets need one in production: without a mailer outside `--dev`, `requestMagicLink` and `requestPasswordReset` fail with `email_not_configured`.
 
 Set the backend's `--public-url` in production so email links and OAuth callbacks use its public address. Keep allowed frontend return URLs in `redirect_url(...)`, `--auth-redirect-url`, or dashboard settings.
 
@@ -44,15 +44,51 @@ if (result.mfaRequired) {
 
 | Task | Client method |
 | --- | --- |
-| Create a password account | `signUp({ email, password })` |
+| Create a password account | `signUp({ email, password, name? })` |
 | Sign in | `signIn({ email, password })` |
-| Send and verify an email code | `requestMagicLink(...)`, then `verifyCode(...)` |
+| Send and verify an email code | `requestMagicLink({ email, redirectTo? })`, then `verifyCode({ email, code })` |
 | Start OAuth | `signInWithOAuth("github")` |
 | Sign out | `signOut()` |
 | Change a password while signed in | `changePassword(currentPassword, newPassword)` |
-| Recover a password | `requestPasswordReset(...)`, then `resetPassword(...)` |
+| Recover a password | `requestPasswordReset({ email, redirectTo? })`, then `resetPassword({ email, code }, newPassword)` |
 
-React exposes state through `useRxFerrixAuth()`, actions through `useAuthActions()`, and the user's document through `useCurrentUser()`. Svelte combines state and actions in `useAuth()` and also provides `useCurrentUser()`. See [Clients](/guide/clients).
+`redirectTo` is the page an emailed link returns to; it must be an allowed redirect URL. A wrong or expired code rejects with `invalid_code`. A reset link carries a token instead: `handleRedirectCallback()` returns it, and `resetPassword({ token }, newPassword)` uses it.
+
+React exposes state through `useRxFerrixAuth()`, which returns `{ isLoading, isAuthenticated, userId, isAdmin }`; actions through `useAuthActions()`, an object with the methods above plus `verifyMfa` and the two-factor methods; and the user's document through `useCurrentUser()`, which is `undefined` while loading and `null` when signed out. Svelte combines state and actions in `useAuth()` and also provides `useCurrentUser()`; see [Clients](/guide/clients#auth-connection-state-and-retries).
+
+An email-code sign-in in React:
+
+```tsx
+import { useState, type FormEvent } from "react";
+import { useAuthActions, useRxFerrixAuth } from "@rxferrix/react";
+
+export function SignIn() {
+  const { isLoading, isAuthenticated } = useRxFerrixAuth();
+  const { requestMagicLink, verifyCode, signOut } = useAuthActions();
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (sent) await verifyCode({ email, code });
+    else await requestMagicLink({ email }).then(() => setSent(true));
+  }
+
+  if (isLoading) return <p>Loading…</p>;
+  if (isAuthenticated) return <button onClick={() => signOut()}>Sign out</button>;
+  return (
+    <form onSubmit={submit}>
+      {sent
+        ? <input autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} />
+        : <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />}
+      <button>{sent ? "Sign in" : "Email me a code"}</button>
+    </form>
+  );
+}
+```
+
+Catch the rejections in `submit` to show errors such as `invalid_code`. With two-factor authentication on the account, `verifyCode` resolves `{ mfaRequired: true, mfaToken }` instead of signing in; ask for the authenticator code and call `verifyMfa(mfaToken, code)`.
 
 ## Check access to each document
 
@@ -145,6 +181,14 @@ client.setAuth(({ forceRefresh }) =>
 
 The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
 
+## Call the app from another server
+
+There are no API keys. A service or script that calls the app can:
+
+- Use tokens from an external issuer it can obtain them from, accepted with `AuthConfig::jwt` as above.
+- Sign in to a password account made for it and stay signed in with stored tokens (see [Sign in from a script](/guide/clients#sign-in-from-a-script)). Refresh tokens rotate on every refresh, so it must save the new one each time, and the session ends after a period without a refresh (30 days by default, `session_ttl`).
+- Call an app route instead of the function API. Add it with `.app_routes(...)`, check a shared secret read from the server's environment in the handler, and call internal functions with `app.mutation::<f>(args)`. See [HTTP routes](/operations/deploying#add-http-routes-or-startup-services).
+
 ## Add two-factor authentication
 
 Users and administrators can enroll a TOTP authenticator without extra server infrastructure. Accounts with an email address must verify it first. `.totp_issuer("My App")` changes the name shown by authenticator apps.
@@ -166,7 +210,17 @@ Administrators can reset a user's lost factor on **Users**. For an administrator
 
 For invitations or another custom policy, use `before_sign_up(|app, attempt| async move { ... })`. The attempt contains the email, verification state, method, name, and optional frontend return URL. Return `UserError` to reject creation with a code the client can handle. The hook is a check; perform app-side invitation acceptance after sign-in because account creation can still fail after the check passes.
 
-`on_sign_in(|app, sign_in| async move { ... })` runs after a successful session-creating sign-in. It receives the user, session, method, and client information. Keep it short: the response waits for it. Use an internal mutation to record app-side login history.
+`on_sign_in(|app, sign_in| async move { ... })` runs after a successful session-creating sign-in. It receives the user, session, method, and client information. Keep it short: the response waits for it. It can't refuse the sign-in and returns nothing, so it handles its own errors. To change app data, such as recording login history or accepting a pending invitation, call an internal mutation with `app.mutation::<f>(args)`:
+
+```rust
+AuthConfig::passwordless().on_sign_in(|app, sign_in| async move {
+    if let Err(e) = app.mutation::<invites::accept_pending>(sign_in.user).await {
+        eprintln!("accepting invites failed: {e:#}");
+    }
+})
+```
+
+`app.mutation` runs with no signed-in user, so pass `sign_in.user` as an argument rather than taking `SignedIn`. The hook runs on every sign-in, so the mutation must be safe to repeat. `sign_in` has no email address; read the user's document in the mutation if you need it.
 
 ## Send email and customize templates
 
@@ -189,6 +243,8 @@ In **Settings → Email templates**, customize the subject and HTML for verifica
 ## Sessions, settings, and user removal
 
 Built-in access tokens last 15 minutes by default; refresh tokens rotate. Sign-out, session revocation, user deletion, or detected refresh-token reuse revokes affected sockets promptly. A rotated refresh token presented again revokes its session, except for 10 seconds after the rotation (`refresh_reuse_grace`): within that window the same refresh gets the same new refresh token again (with a new access token), so an answer lost on the network or two tabs refreshing at once do not end the session. The client asks again while a refresh is unanswered; an answer that stays lost for longer than the window still ends the session, and the user signs in again. External tokens have no local session row; deleting their provisioned user also revokes their sockets.
+
+The sign-in endpoints are rate limited per client IP: 10 credential checks (sign-in, sign-up, code verification) at once, then 10 a minute; 5 emails (codes, links, resets) at once, then 2 a minute, also per address; 30 token refreshes at once, then 60 a minute. Password guesses are also limited per account, administrators' included, with the credential budget. IPv6 clients are counted by their /64. Over a limit the endpoint answers 429 `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }` as the error's data. `serve --dev` turns these limits off so a script can sign in many test users; change them, also for development, with `AuthConfig::rate_limits(Some(RateLimits { .. }))`, or turn them off with `rate_limits(None)`. They are separate from the per-function [rate limits](/guide/dashboard) set in the dashboard.
 
 The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app.
 

@@ -246,11 +246,12 @@ pub struct AppOptions {
     pub readers: usize,
     /// Sign-in methods, token lifetimes, email and OAuth settings (`crate::auth`).
     pub auth: crate::auth::AuthConfig,
-    /// A mutation still running after this long is rolled back with a [`MutationTimeout`] error. Default: 5s. Only
-    /// checked at `.await` points: synchronous code is never preempted.
+    /// A mutation still running after this long is rolled back with a [`MutationTimeout`] error. Default: 5s.
+    /// Checked at `.await` points that suspend and at every database call (which never suspend): synchronous code
+    /// between them is never preempted.
     pub mutation_timeout: Duration,
-    /// A query still running after this long fails with a [`QueryTimeout`] error. Default: 30s. Only checked at
-    /// `.await` points.
+    /// A query still running after this long fails with a [`QueryTimeout`] error. Default: 30s. Checked like
+    /// `mutation_timeout`.
     pub query_timeout: Duration,
     /// Open even if existing documents may not match changed table types (see `db::schema_check`).
     pub skip_schema_check: bool,
@@ -790,19 +791,25 @@ impl App {
             .registry
             .get(path)
             .filter(|d| origin.allows_internal() || d.visibility == Visibility::Public)
-            .ok_or_else(|| FunctionNotFound(format!("Could not find public function for '{path}'")))?;
+            .ok_or_else(|| {
+                FunctionNotFound::new("function_not_found", format!("Could not find public function for '{path}'"))
+            })?;
         if def.dev_only && !self.options().dev {
-            return Err(FunctionNotFound(format!(
-                "'{path}' is a dev-only function: it only runs when the server is started with --dev"
-            ))
+            return Err(FunctionNotFound::new(
+                "dev_only",
+                format!("'{path}' is a dev-only function: it only runs when the server is started with --dev"),
+            )
             .into());
         }
         if def.handler.kind() != kind {
-            return Err(FunctionNotFound(format!(
-                "Trying to execute '{path}' as a {}, but it is defined as a {}",
-                kind.as_str(),
-                def.handler.kind().as_str()
-            ))
+            return Err(FunctionNotFound::new(
+                "function_not_found",
+                format!(
+                    "Trying to execute '{path}' as a {}, but it is defined as a {}",
+                    kind.as_str(),
+                    def.handler.kind().as_str()
+                ),
+            )
             .into());
         }
         Ok(def)
@@ -1042,9 +1049,13 @@ impl App {
         guard: Option<(Guard, GuardCtx, GuardedFunction)>,
     ) -> crate::Result<Value> {
         let timeout = self.options().query_timeout;
+        // As for mutations: reads don't suspend, so they check the deadline themselves.
+        let deadline = crate::db::Deadline::new(path, timeout, query_timeout_error);
+        ctx.db.set_deadline(deadline.clone());
         match tokio::time::timeout(timeout, catch_panics(after_guard(guard, handler(ctx, args)))).await {
+            Ok(_) if deadline.check().is_err() => Err(deadline.error()),
             Ok(result) => result,
-            Err(_elapsed) => Err(QueryTimeout { path: path.to_string(), timeout }.into()),
+            Err(_elapsed) => Err(deadline.error()),
         }
     }
 
@@ -1139,10 +1150,19 @@ impl App {
         // Returns the result and, if it committed, when the commit began.
         let run = async {
             let handled = catch_panics(after_guard(guard, handler(ctx, args)));
+            // The timer fires only while the handler is suspended; the deadline covers a handler that never is (its
+            // database calls don't suspend). Unset before the hook's and the commit's own writes.
+            let deadline = crate::db::Deadline::new(path, timeout, mutation_timeout_error);
+            txn.set_deadline(Some(deadline.clone()));
             let mut result = match tokio::time::timeout(timeout, handled).await {
+                // A handler that ignored its timed-out database call and went on, or whose last call ended after
+                // the deadline: rolled back all the same. (Through the transaction: framework work at the end of a
+                // handler may unset the deadline, see `crate::migrations`.)
+                Ok(_) if txn.check_deadline().is_err() => Err(deadline.error()),
                 Ok(r) => r,
-                Err(_elapsed) => Err(MutationTimeout { path: path.to_string(), timeout }.into()),
+                Err(_elapsed) => Err(deadline.error()),
             };
+            txn.set_deadline(None);
             if let (Some(hook), Ok(value)) = (hook, &result)
                 && let Err(e) = hook.after(&MutationDb::new(txn.clone()), value).await
             {
@@ -1238,6 +1258,14 @@ fn log_task_end(result: Result<(), tokio::task::JoinError>) {
     {
         tracing::error!("a background task (App::spawn) panicked: {e}");
     }
+}
+
+fn mutation_timeout_error(path: &str, timeout: Duration) -> anyhow::Error {
+    MutationTimeout { path: path.to_string(), timeout }.into()
+}
+
+fn query_timeout_error(path: &str, timeout: Duration) -> anyhow::Error {
+    QueryTimeout { path: path.to_string(), timeout }.into()
 }
 
 /// `handler`, after the guard allowed the call (if there is one).

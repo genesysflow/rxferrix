@@ -20,6 +20,56 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - `ScheduledJob` has a new public field, `origin_span: Option<OriginSpan>`, and the generated `_scheduled_jobs` type a new `originSpan` (null in rows written before).
 - A mutation's `duration_us` now starts when it gets the writer, so it includes the idempotency check and, for a scheduled job, the job's bookkeeping, both done holding the writer. It still doesn't include the time it waited for the writer, now recorded apart as `wait_us`, and an entry's `timestamp` is when it got the writer.
 
+## 0.19.0 - 2026-12-04
+
+### Added
+
+- `rxferrix::permanent(err)` marks an action's error as one trying again can't fix (a missing setting, a request the remote service refused): a scheduled action or workflow step that fails with it isn't retried, whatever retries remain. The error stays what it was (a `UserError` keeps its code and message for a client); the job's recorded error reads `not retried: <message>`. (#136)
+
+- `TestApp::storage()` and `TestUser::storage()`: the storage API an action has, as nobody or as a test user, so a test can store a file as a user uploaded it (`createdBy` is `user:<id>`) and read files and their metadata back. (#136)
+
+### Changed
+
+- Canceling a job or workflow that no longer exists does nothing, as for any finished one, instead of failing with `not_found`. Finished jobs leave `_scheduled_jobs` after an hour and finished workflows are deleted after the retention, so an app that saved the id to cancel it later (as the guides suggest) failed from then on. Ids aren't reused, so a missing one belongs to work that finished. The dashboard's cancel answers `alreadyFinished`. (#136)
+
+- A call to a function that doesn't exist (or is internal, or of another kind) has `errorData = { "code": "function_not_found" }`, and one to a dev-only function on a server without `--dev` has `"dev_only"`, instead of `errorData = null`. The message and the 404 are unchanged. (#136)
+
+- `serve` runs the pending migrations of tables that have no documents at startup, which only records them done, so a new database doesn't warn about migrations waiting until it runs with `--migrate` (`App::complete_empty_migrations`). A typed read that fails on a document of a table with migrations names them and how to run them, and `check` says that reads fail until they run. (#136)
+
+- A dry run of a migration that fails while a migration it runs after isn't done (as in a chain dry-run together) is reported `blocked` with the failure and a note that it isn't conclusive, instead of `failed`, and `migrate --dry-run` exits successfully: the dry run reads the data without the dependency's changes, which the real run applies first. (#136)
+
+- Messages: the slow-mutation warning also comes for a hold twice as long as the last one reported, within its minute; a sign-in email without a redirect URL offers only the code instead of a link it doesn't have; the shutdown and startup warnings about interrupted actions agree (retried with retries left, else failed, with the counts); the SMTP warning only comes from `serve`, not from offline commands; `env set` shows the bad name it got; `search = [a, b]` on a search index says that it covers one field. (#136)
+
+- The guides cover what the second round of newcomers looked for: enforcing uniqueness in a mutation, searching several fields, renaming and removing a field in a migration, pending migrations in the dev loop, an optimistic change in a paginated list, `AuthStorage` for scripts, sign-in forms in React and Svelte, calling the app from another server, idempotent mutations on a domain key, how much one mutation may write, how subscribed queries rerun, and where the app is configured (`src/app.rs`). (#136)
+
+### Fixed
+
+- The mutation and query timeouts didn't stop a function whose only awaits were database calls: those never suspend, so the timer never got to fire, and a mutation inserting 60 000 documents committed after 6.5 s under the 5 s default, holding the writer throughout. Every database call now checks the deadline and fails with `MutationTimeout` / `QueryTimeout` once it has passed, and a function that ignores those errors and returns `Ok` is rolled back all the same. Migration batches, which run as mutations, are bounded the same way, except for the schema check over the whole table at the end of a migration. (#136)
+
+## 0.18.1 - 2026-12-04
+
+### Changed
+
+- `QueryDb` and `MutationDb` are in the prelude, for helpers shared by queries and mutations (`async fn require_member(db: &QueryDb, ..)`); the functions guide has a section on them. (#132)
+
+- Messages that told you to run `rxferrix migrate` (the schema check's error and warnings), `rxferrix backup` or `rxferrix restore` name the app's own command instead (`cargo run -- migrate` in development): the `rxferrix` command only creates and runs projects. `serve --dev` says when it doesn't write the TypeScript API because no output directory is set, as happens when the binary is started directly instead of with `cargo run`. (#132)
+
+- `serve --dev` turns the sign-in rate limits off unless the app sets them with `AuthConfig::rate_limits`: the default 5 emails, then 2 a minute, per IP and per address, stopped a script signing in more than a few test users. The limits are documented in the auth guide, and a rate-limited auth request now has `{ "retryAfterSecs": n }` as its error data, as the dashboard's rate limits do, besides the `Retry-After` header. (#133)
+
+- Arguments that don't decode (a missing one, a wrong type, an unknown enum value) now come with `errorData = { "code": "invalid_argument", "data": { "argument": "<name>" } }`, the code a failed `#[validate]` rule uses, instead of `errorData = null`, so a client can tell them apart and point at the field without parsing the message. The message and the 400 status are unchanged. A replayed mutation response (the same `requestId` after a reconnect) carries the same data. rxferrix now depends on `serde_path_to_error` directly (axum already used it). (#135)
+
+### Fixed
+
+- The `olap` feature didn't compile in a new app: rxferrix asked for duckdb `1.20000.0` as a caret range, so a new lockfile got duckdb 1.20001.0, which changed its Arrow stream to yield `Result`s. rxferrix now builds with 1.20001 and pins duckdb to that minor version (`~1.20001.0`), as the duckdb crate makes breaking changes in minor releases. A chunk DuckDB fails to fetch during a Parquet export is now an ordinary query error instead of a caught panic. With it, a column whose type is `NULL` (`SELECT NULL AS x`) is `null` in query results and exports, where it failed with a server error. (#129)
+
+- `restore` wrote `auth_secret.key` from an archive made with `--include-secret` with the default file mode (usually 0644, readable by every user of the machine) instead of 0600. A restore, also one from a replica, that leaves the data directory without a key now warns that the server will create a new one, which signs everyone out and makes the secrets saved in the dashboard settings unreadable, and one that keeps a key already there notes that it must be the key the backup was made with. A key restored by an earlier version keeps its mode: `chmod 600 <dir>/auth_secret.key` (the server warns about it at startup). (#130)
+
+- An id of another table, sent where a function takes an `Id<T>`, was a server error: a 500 with the message `Server Error` outside `--dev`, logged as a failure of the function. It is now the user error `invalid_id` (a 400 with `{ "id", "table" }` as data), from `ctx.db.get`, `replace`, `patch` and `delete`, and from the `_raw` forms for an id of no table or a malformed one. (#131)
+
+- The todo example's `set_image` deleted a file that isn't an image and then returned an error, which rolled the deletion back and left the file stored. It now deletes it and returns `false`. The file storage guide shows the pattern, with how to check who uploaded a file and its content type. (#134)
+
+- The guides cover what newcomers had to find in the source: the core client in scripts (`localQueryState()`, signing in, uploads, connection state) and in projects the generator didn't create, environment variables, sent emails, fake HTTP services and migrations in tests, `AuthConfig::passwordless()` and calling a mutation from `on_sign_in`, the derives a table field's type needs, calling HTTP APIs from actions, and the `Order` name. PROTOCOL.md no longer says the email request endpoints always answer `{}`. (#134)
+
 ## 0.18.0 - 2026-12-03
 
 ### Added

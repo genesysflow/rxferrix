@@ -12,7 +12,7 @@ keywords = ["reactive", "backend", "realtime", "sqlite", "websocket"]
 categories = ["web-programming::http-server", "database"]
 
 [dependencies]
-rxferrix-macros = { path = "../rxferrix-macros", version = "0.18.0" }
+rxferrix-macros = { path = "../rxferrix-macros", version = "0.19.0" }
 anyhow = "1.0.104"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["ws"] }
@@ -44,6 +44,8 @@ rust-stemmers = "1.2.0"
 # float_roundtrip: index keys are built from f64 values (e.g. `_creationTime`) that must survive the JSON round trip
 # through storage bit-exactly; the default fast float parser can be off by one ULP.
 serde_json = { version = "1.0.151", features = ["float_roundtrip", "raw_value"] }
+# Which argument failed to decode (`invalid_argument` errors). Already in the tree through axum.
+serde_path_to_error = "0.1.20"
 sha2 = "0.11.0"
 # TOTP second factors (RFC 6238, HMAC-SHA1).
 sha1 = "0.11.0"
@@ -81,8 +83,10 @@ webpki = { package = "rustls-webpki", version = "0.103.16", default-features = f
 # Let's Encrypt certificates for `--https` (feature `acme`).
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots", "axum"], optional = true }
 
-# DuckDB, compiled from its bundled C++ sources (feature `olap`).
-duckdb = { version = "1.20000.0", features = ["bundled", "json"], optional = true }
+# DuckDB, compiled from its bundled C++ sources (feature `olap`). Pinned to one minor version: the duckdb crate makes
+# breaking changes in minor releases (1.20001 made the Arrow stream yield `Result`s), and a caret range let new apps
+# resolve a version this code doesn't build with.
+duckdb = { version = "~1.20001.0", features = ["bundled", "json"], optional = true }
 # Parquet exports of analytics queries, written from DuckDB's Arrow batches (same Arrow major version as duckdb's).
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"], optional = true }
 # The global allocator (feature `mimalloc`). musl's own malloc, which the release binaries (`scripts/release.sh`) would

@@ -116,9 +116,15 @@ process rather than being refused.
 5. **Errors in a query** produce `QueryFailed` and keep the subscription alive. If a later commit makes the query
    succeed, a `QueryUpdated` follows.
 6. A **user error** (`UserError` in Rust) puts `errorData = { "code": string, "data": any }` and
-   `errorMessage = message`. Any other error gives `errorData = null`. Its message is the real error text for invalid
-   args and unknown functions, and for every error in `--dev`; otherwise it is `"Server Error"`. A mutation that exceeds the server's mutation timeout (default 5s) is rolled
-   back and fails with such a server error.
+   `errorMessage = message`. Arguments that don't decode (a missing one, a wrong type, an unknown enum value) give
+   `errorData = { "code": "invalid_argument", "data": { "argument": <its name, or null> } }`, the code a failed
+   `#[validate]` rule uses (a mutation recorded before this code existed replays with `errorData = null`). A function
+   that doesn't exist (or isn't public, or is of another kind) gives `errorData = { "code": "function_not_found",
+   "data": null }`, and a dev-only function on a server not started with `--dev` gives `"dev_only"` (a mutation
+   recorded before these codes existed replays with `errorData = null`). Any other error is a server error and gives
+   `errorData = null`. Its message is the real error text for invalid args and unknown functions, and for every
+   error in `--dev`; otherwise it is `"Server Error"`. A mutation that exceeds the server's mutation timeout (default
+   5s) is rolled back and fails with such a server error.
 7. **Mutations are idempotent per `(sessionId, requestId)`.** The server records each mutation's response (the
    result and commit ts, or the error) in the same transaction as the mutation's writes, keyed by the socket's
    `Connect.sessionId` and the message's `requestId`, for about 10 minutes. A `Mutation` with a key already recorded
@@ -253,11 +259,14 @@ These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP muta
 `POST /api/query`, `POST /api/mutation`, `POST /api/action` with body `{ "path": "todos:list", "args": {} }` and an
 optional `Authorization: Bearer <access token>`. Without the header the call is anonymous; with an invalid, expired
 or signed-out token it fails with 401 and `errorData.code = "invalid_token"` (never silently anonymous; in the auth
-endpoints' error shape, without `logLines`).
+endpoints' error shape, without `logLines`). A function that needs a signed-in caller, called without a token, fails
+like any user error: 400 with `errorData.code = "unauthenticated"` (401 is only for a token that was sent and isn't
+valid). Branch on `errorData.code`, not the status.
 
 - Response 200 (success): `{ "status": "success", "value": <result>, "logLines": [] }`.
 - Response 4xx/5xx (error): `{ "status": "error", "errorMessage": "…", "errorData": null | {code, data}, "logLines": [] }`.
-  Status codes: 400 for a user error or bad args, 404 for an unknown function, 500 for anything else; 429
+  Status codes: 400 for a user error or bad args, 404 for an unknown function (`function_not_found`) or a dev-only one
+  (`dev_only`), 500 for anything else; 429
   `rate_limited` with `Retry-After` (and `errorData.data.retryAfterSecs`) over a rate limit set in the dashboard
   (CONTRACT.md §4.1.4, `rateLimits`). Over the WebSocket, a mutation or action over such a limit fails with the same
   `rate_limited` error in its `MutationResponse` / `ActionResponse`.
@@ -297,11 +306,12 @@ endpoints' error shape, without `logLines`).
 ### Endpoints
 
 JSON bodies with camelCase keys. Success: the JSON object below. Failure: `{ "status": "error", "errorMessage",
-"errorData": { "code", "data": null } }` with an HTTP status. Responses carry `Cache-Control: no-store`. Endpoints
-that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`
-with `Retry-After`); email
-sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess rate
-spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
+"errorData": { "code", "data": null } }` with an HTTP status; a 429 has `{ "retryAfterSecs": n }` as `data` (whole
+seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Control: no-store`. Endpoints
+that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
+email sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess
+rate spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `serve --dev` turns
+these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
 
 | Endpoint | Body | Response / notes |
 |---|---|---|
@@ -310,12 +320,12 @@ spread over many addresses still meets the same budget. Sign-out shares the refr
 | `POST /api/auth/signin` | `{ email, password }` | `Tokens`, or `MfaRequired` (below) when the user has two-factor authentication. 401 `invalid_credentials` for both unknown emails and wrong passwords (same timing); 403 `email_not_verified` when verification is required. |
 | `POST /api/auth/refresh` | `{ refreshToken }` | `Tokens` (new refresh token; the same one again for a token rotated within the grace window). 401 `invalid_refresh_token`, `stale_refresh_token`, `refresh_token_reused` (session revoked), `session_expired`. |
 | `POST /api/auth/signout` | `{ refreshToken? }` and/or `Authorization: Bearer` | `{}` always. Deletes the session (an unknown token is looked up without a write). Rate limited with refreshes. |
-| `POST /api/auth/verify-email/request` | `{ email, redirectTo? }` | `{}` always (no enumeration). Emails unverified users. |
+| `POST /api/auth/verify-email/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account (no enumeration). Emails unverified users. 503 `email_not_configured` when no email is configured (outside `--dev`, which logs emails), 400 `invalid_redirect`, 404 `not_enabled` without password sign-in. |
 | `POST /api/auth/verify-email/confirm` | `{ token }` or `{ email, code }` | `{}`. 400 `invalid_code`. |
-| `POST /api/auth/reset/request` | `{ email, redirectTo? }` | `{}` always (no enumeration). |
+| `POST /api/auth/reset/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account (no enumeration). 503 `email_not_configured`, 400 `invalid_redirect`, and 404 `not_enabled` as for `verify-email/request`. |
 | `POST /api/auth/reset/confirm` | `{ token }` or `{ email, code }`, plus `password` | `Tokens` or `MfaRequired`. Ends all other sessions of the user and marks the email verified. With `MfaRequired`, none of that happens (the password included) until `POST /api/auth/mfa/verify` accepts a code: the inbox alone doesn't change the password. |
 | `POST /api/auth/password/change` | `{ currentPassword, newPassword }`, with the user's `Authorization: Bearer` access token | `{}`. Ends the user's other sessions; this one stays. `invalid_current_password` (400), `weak_password` (400), `unauthenticated` / `invalid_token` (401), `forbidden` (403, admin tokens). A user without a password sets one through a reset. |
-| `POST /api/auth/magic/request` | `{ email, redirectTo? }` | `{}` always. Sends a link and a 6-digit code (15 minutes). |
+| `POST /api/auth/magic/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account. Sends a link and a 6-digit code (15 minutes). 503 `email_not_configured` when no email is configured, 400 `invalid_email`, `invalid_redirect`; 404 `not_enabled` without magic-link sign-in. |
 | `POST /api/auth/magic/verify` | `{ token }` or `{ email, code }` | `Tokens` or `MfaRequired`. Creates the user (email verified) on first sign-in when sign-ups are allowed. |
 | `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
 | `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
@@ -428,7 +438,7 @@ credential, and `createdBy` is whoever generated the URL.
 - **409** `upload_in_progress` (another upload with the same URL is running).
 - **413** `file_too_large`: refused up front when `Content-Length` exceeds the limit (default 100 MiB), otherwise as
   soon as the streamed body does. Nothing is stored and the URL stays usable.
-- **429** `rate_limited` with `Retry-After` (per client IP; default burst 60, 120 per minute).
+- **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }` as data (per client IP; default burst 60, 120 per minute).
 
 Errors use the auth endpoints' shape (`{ "status": "error", "errorMessage", "errorData": { "code", "data" } }`) and
 `Cache-Control: no-store`. A failed upload doesn't use the URL up; it can be retried until it expires.
@@ -475,7 +485,7 @@ same caching and security headers. Generated once, then cached on the server; de
 - **415** `unsupported_image`: not one of the four types (by content type, then by the bytes).
 - **422** `image_too_large`: more than 40 megapixels (refused from the image header, before decoding: decompression
   bombs cost nothing), or a file over 32 MiB; `invalid_image`: the bytes can't be decoded.
-- **429** `rate_limited` with `Retry-After`: variants not yet cached are limited per client IP (default burst 100, 120
+- **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }`: variants not yet cached are limited per client IP (default burst 100, 120
   per minute; `StorageConfig::thumbnail_rate_limit`), so a loop over sizes can't spend the server's CPU and disk.
   Cached variants are served regardless.
 

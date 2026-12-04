@@ -115,7 +115,7 @@ Function declaration rules:
 - `#[query(dev_only)]` (also `mutation`, `action` and the `internal_*` variants): a function for development (seeding,
   reading a dev inbox). It is refused unless the app runs in dev mode (`serve --dev`, `TestApp`), whoever calls it,
   with the not-found error `'<path>' is a dev-only function: it only runs when the server is started with --dev`
-  (clients always see the message), and codegen puts it in a separate `devApi` export instead of `api`.
+  (clients always see the message, with `errorData.code = "dev_only"`), and codegen puts it in a separate `devApi` export instead of `api`.
 - The annotated fn stays a normal, directly callable async fn (useful as a helper). The macro *also* emits a
   **function reference type** with the same name: a braced struct `pub struct list {}`. A braced struct lives only in
   the *type* namespace, so it never clashes with the fn or with local variables named `list`. Call other functions
@@ -148,6 +148,10 @@ impl UserError { pub fn of(err: &Error) -> Option<&UserError>; }  // the UserErr
 pub struct Id<T> { /* raw: [u8; 16], PhantomData<fn() -> T> */ }
 // Copy, Clone, Eq, Ord, Hash, Debug, Display (the string form), FromStr (validates format, not table),
 // Serialize/Deserialize as string, ts_rs::TS => `Id<"<table name>">` (requires T: Table).
+// An id of another table (a caller's mistake: an `Id<T>` argument is checked for its format only) fails where it is
+// used (`ctx.db.get/replace/patch/delete`; the `_raw` forms for a malformed id or one of no table) with the user error
+// `invalid_id`, data `{ "id", "table": <the table it was used with, or null> }`: a 400 for the caller, also outside
+// `--dev`. (Other `invalid_id` errors, from the dashboard or `ctx.scheduler`, have no data.)
 impl<T> Id<T> { pub fn table_number(&self) -> u32; pub fn as_str(&self) -> String; pub fn as_bytes(&self) -> &[u8; 16]; }
 
 /// A stored document: system fields + the user's struct, flattened.
@@ -593,8 +597,10 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   public functions. A query run by server code that skipped the guard is not offered to the query cache (a client's
   call would otherwise be answered without it).
 - **Query timeout.** A query still running after `query_timeout` fails with `rxferrix::QueryTimeout { path, timeout }`
-  (a server error; checked at `.await` points only). A stuck query would otherwise keep a reader connection, and the
-  older results its subscribers' other queries are kept at, for good.
+  (a server error), at its next `.await` that suspends or its next `ctx.db` call (database calls never suspend, so
+  each checks the deadline; once past it, every one fails, and so does the query even if it ignored those errors). A
+  stuck query would otherwise keep a reader connection, and the older results its subscribers' other queries are kept
+  at, for good.
 - **Determinism check.** With `determinism_check: Some(every)`, a query is run a second time in the same snapshot,
   at most once per `every` per path, and a result (or error message) that differs is reported: a `WARN` in the server
   log and a ``[WARN] query `<path>` gave a different result when run again at the same ts …`` line appended to the
@@ -604,11 +610,16 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   time (`ctx.now()`, signed URLs) and timeouts are not compared. The rerun is not an execution (no log entry, no
   metrics, its log lines dropped; stdout still prints them) and isn't counted in the run's duration.
 - **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`rxferrix::db::WARN_WRITE`) is
-  logged as a warning, at most once a minute per path: every other write waited for it.
+  logged as a warning, at most once a minute per path (sooner for one that held it at least twice as long as the
+  last one reported): every other write waited for it.
 - **Mutation timeout.** A mutation still running after `mutation_timeout` is dropped and rolled back, and fails with
-  `rxferrix::MutationTimeout { path, timeout }`, a server error (its message reaches clients only in `--dev`). It can
-  only fire at an `.await`: synchronous code in a mutation (a busy loop, blocking I/O) is never preempted and keeps
-  holding the writer lock.
+  `rxferrix::MutationTimeout { path, timeout }`, a server error (its message reaches clients only in `--dev`). It
+  fires at the mutation's next `.await` that suspends or its next database call (`ctx.db`, and what `ctx.scheduler`,
+  `ctx.storage` and the others write through it): database calls never suspend, so each checks the deadline, and once
+  it has passed every one fails. A mutation that ignores those errors and returns `Ok` is rolled back all the same.
+  Synchronous code between them (a busy loop, blocking I/O) is never preempted and keeps holding the writer lock.
+  Migration batches run as mutations and get the same timeout, except for the schema check a migration's last batch
+  may run over the whole table. A timeout too long to represent (`Duration::MAX`) is none.
 - **Idempotency.** `App::execute_mutation(path, args, &identity, Some(&IdempotencyKey { session_id, request_id }))`
   runs a mutation at most once per key and replays the recorded response for repeats. The response is recorded in
   the mutation's own write transaction, in the raw table `_mutation_responses` of `data.db` (one row per commit,
@@ -846,7 +857,8 @@ log lines; `Email { to, subject, body, html: Option<String> }`, built with `Emai
 an HTML version is sent as `multipart/alternative`; apps send their own email through the same mailer with
 `ActionCtx::send_email`), `rate_limits(Option<RateLimits>)` (`credential_*` per client IP and, for password
 sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
-them), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
+them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
+`{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
@@ -1057,6 +1069,8 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
     pub async fn store(&self, bytes: impl Into<Bytes>, content_type: Option<&str>) -> Result<Id<StoredFile>>;
     pub async fn get(&self, id: Id<StoredFile>) -> Result<Option<Bytes>>;   // None if no such file
 }
+// `Bytes` here is `rxferrix::storage::Bytes` (the `bytes` crate's, as axum uses: `.to_vec()`, `&[u8]` by deref, and
+// a reqwest body as is), not the prelude's `rxferrix::Bytes` field type.
 ```
 - **URLs.** `get_url` returns `<public url>/api/storage/<id>`. The base is `StorageConfig::public_url`, else the auth
   public URL (`--public-url`, which `serve` defaults to `http://<--http address>`), else nothing (a root-relative
@@ -1216,8 +1230,10 @@ impl ActionCtx {
 - Args are serialized when scheduling (at most 1 MiB of JSON). `run_at` in the past means "as soon as possible".
 - `cancel`: a pending job, or an action in progress, becomes `canceled` with `completedAt` and the reason in `error`
   (`"Canceled by <path>"`, the `cancel_with_reason` text, or `"Canceled from the dashboard by admin:<id>"`; `" (while
-  running)"` is appended for a running action); a finished job is left alone (no error either way). An unknown id is
-  the user error `not_found`.
+  running)"` is appended for a running action); a finished job is left alone (no error either way), also once it has
+  left `_scheduled_jobs` (the history, then the retention): ids aren't reused, so a job id that no longer exists
+  belongs to a job that finished, and an app that saved the id can still cancel by it (`alreadyFinished` from
+  `cancel_job`).
 - Scheduled functions run with **no identity** (`ctx.auth` is anonymous). The execution log names their caller
   `scheduler` (filter `identity=scheduler`), including the functions they call.
 
@@ -1247,7 +1263,8 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
   leaves the job `pending` with none of its writes, so it runs once after the restart.
 - **Actions: at most once per attempt.** The job is committed as `inProgress` (attempts + 1) before the action
   starts; the outcome is recorded afterwards. With `with_retries(n)`, an action that *returns an error* goes back to
-  `pending` up to `n` times, after `retry_backoff` (1s) doubled per retry (at most 1h), cut by a random share of up to
+  `pending` up to `n` times (not one marked with `rxferrix::permanent(err)`, which fails the job at once, its message
+  recorded as `not retried: <message>`; a client calling the action directly gets the error unchanged), after `retry_backoff` (1s) doubled per retry (at most 1h), cut by a random share of up to
   `retry_jitter` (0: none). A server that stops (or hands
   over) starts no job once it drains and waits up to 10 s for running actions to finish. At startup, jobs still
   `inProgress` count as an attempt that failed with the error `server restarted while running`: retried like an
@@ -1478,7 +1495,7 @@ impl Workflows {
   `finished` for a finished one.
 - **Cancel.** `cancel(id)` finishes a running workflow as `canceled` (`error` = `"Canceled by <path>"`): its running
   steps are canceled (their jobs too, a running action is signaled as in §1.7), what its steps already did stays done.
-  A finished workflow is left alone.
+  A finished workflow is left alone, also once the retention has deleted it (`alreadyFinished` from the dashboard).
 - **`on_complete`** works like the scheduler's: `{ workflowId, context, result: WorkResult }`, scheduled in the
   transaction that finishes the workflow (origin `workflow:<id>`).
 - **Status** is the workflow's document: `ctx.db.get(id)` (live in a query); `Id<Workflow>` can be returned to
@@ -1840,14 +1857,16 @@ pub struct MigrationReport {   // camelCase JSON
   `name = "..."` or the default function path). The dependencies form a DAG, checked at startup: an unknown name, a
   cycle (a migration after itself included) or a name listed twice is an error naming the migrations involved.
   Migrations run in a **topological order with name order as the tie-break** (Kahn's algorithm, taking the smallest
-  name among the migrations whose dependencies are ordered; without `after` it is plain name order): `rxferrix migrate`,
+  name among the migrations whose dependencies are ordered; without `after` it is plain name order): `<app> migrate`,
   `serve --migrate`, `run_pending_migrations` and `run` without a name, stopping at the first that fails, is
   canceled, or is `blocked` (a dependency not done, e.g. running in another process). Running **one** migration
   whose dependencies aren't all `done` is refused before anything is written, with the user error
   `dependencies_not_done` ("Migration `x` runs after `a` (pending), …"), unless forced (`RunOptions::force`,
-  `rxferrix migrate --name x --force`, `force` in `_system/migrations:run`); the check is in the `start` transaction.
+  `<app> migrate --name x --force`, `force` in `_system/migrations:run`); the check is in the `start` transaction.
   Dry runs are never refused (they write nothing, and see the data without the changes of dependencies that haven't
-  run).
+  run). A dry run that fails while a dependency isn't done (in a chain dry-run together, none is) is reported
+  `blocked`, its `error` the failure plus a note that it isn't conclusive, not `failed`: the real run applies the
+  dependencies first. `<app> migrate --dry-run` then exits 0.
 - **Batches.** A run first marks the migration `running` (creating its `_migrations` row). Each batch is one mutation
   transaction, the internal system mutation `_system/migrations:run_batch` (so it gets the mutation timeout, panic
   handling and an execution log entry): it reads the cursor from the row, pages through the table's
@@ -1872,7 +1891,8 @@ pub struct MigrationReport {   // camelCase JSON
   match the type **only if it didn't match before the write either** (so migrations can rewrite documents step by
   step, and app writes to not-yet-migrated documents still work); inserts, and writes to documents that match, are
   validated strictly. So the number of invalid documents can only go down. Typed reads of not-yet-migrated documents
-  fail (`document does not match table`) unless the table has `on_read` migrations, so run the migrations promptly
+  fail (`document does not match table`, naming the table's migrations and how to run them) unless the table has
+  `on_read` migrations, so run the migrations promptly
   (`serve --migrate` runs them right after startup) or keep the type backward compatible. A run that starts (at its
   first batch) as the table's **last** pending migration (`validated` in `list`) checks every document it processes
   against the type (else the run fails on that document, `failedDocument`) and finishes without scanning the table:
@@ -1892,13 +1912,15 @@ pub struct MigrationReport {   // camelCase JSON
   Index ranges, search filters and aggregates use the stored values until the migration rewrote a document; a query
   that reads the transformed result depends on the document, so it reruns (with the same result) when the migration
   rewrites it.
-- **Running.** `rxferrix migrate [--name NAME] [--dry-run] [--restart --name NAME] [--force --name NAME] [--dir DIR]`
+- **Running.** `<app> migrate [--name NAME] [--dry-run] [--restart --name NAME] [--force --name NAME] [--dir DIR]`
   runs every migration that isn't done (or one) and prints a report per migration (exit code 1 if one failed or was
-  blocked); `rxferrix migrate status` lists them in run order with their state, progress and dependencies. Both refuse
+  blocked, except in a dry run); `<app> migrate status` lists them in run order with their state, progress and dependencies. Both refuse
   while a server holds the data directory (its lock; opening the app writes, and a running server would not see the
   writes in its subscriptions): stop the server first. For a running server use the dashboard functions
   (§4.1.3) or start it with `serve --migrate` (`RXFERRIX_MIGRATE`), which runs pending migrations in the background
-  after startup. Without `--migrate`, `serve` logs a warning listing the migrations that aren't done.
+  after startup. Without `--migrate`, `serve` runs, at startup, the pending migrations of tables that have no
+  documents (whose dependencies are done), which only records them done (`App::complete_empty_migrations`), so a new
+  database doesn't start with migrations waiting; it then logs a warning listing the migrations that aren't done.
 
 ---
 
@@ -2966,7 +2988,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
-| `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind`, `outcome`, `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
+| `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind` (`query`, `mutation`, `action`), `outcome` (`success`, `userError`, `serverError`), `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
 | `GET /api/admin/logs/trace/{traceId}?span=` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; past 1000, the top-level execution, the execution `span` (optional) and the calls it made are always included. Empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |

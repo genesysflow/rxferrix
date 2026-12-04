@@ -791,8 +791,9 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
             }
             next = rx.try_recv().ok();
         }
-        // A batch that isn't full gathers more entries first, unless someone waits for it to be written. Work for the
-        // connection that arrives meanwhile (job history, retention) runs after the batch is written, not before.
+        // A batch that isn't full gathers more entries first, unless someone waits for it to be written. Gathering ends
+        // at a flush or trim request, or at work for the connection (job history, retention), which then runs after
+        // the batch is written, not before.
         let mut after_batch = None;
         if !batch.is_empty() && batch.len() < BATCH && replies.is_empty() {
             std::thread::sleep(GATHER);
@@ -802,7 +803,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
                     break;
                 }
                 handle(msg, &mut batch, &mut replies);
-                if batch.len() >= BATCH {
+                if batch.len() >= BATCH || !replies.is_empty() {
                     break;
                 }
             }

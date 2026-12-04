@@ -688,6 +688,9 @@ struct Member {
     result: Result<(), String>,
 }
 
+/// When a slow write was last reported, and how long it held the writer.
+type Reported = (Instant, Duration);
+
 /// The writer lock, and who is waiting for it. Group commit's rule: a holder releasing the lock commits the open batch
 /// unless another write is already waiting for the lock (and the batch is below [`MAX_BATCH`] and younger than
 /// [`BATCH_AGE`], or than [`BATCH_AGE_COMMITS`] times the last commit);
@@ -699,7 +702,7 @@ pub(crate) struct WriterShared {
     waiting: AtomicUsize,
     /// Per label: a moving average of how long its write transactions hold the lock (µs), and when one was last
     /// reported for holding it too long ([`WARN_WRITE`]), for how long.
-    durations: Mutex<std::collections::HashMap<String, (f64, Option<(Instant, Duration)>)>>,
+    durations: Mutex<std::collections::HashMap<String, (f64, Option<Reported>)>>,
     write_log: Arc<WriteLog>,
     journal: Arc<journal::Journal>,
     /// Set by [`Database::seal`]: no write transaction may begin any more.

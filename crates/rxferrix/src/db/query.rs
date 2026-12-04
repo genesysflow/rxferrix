@@ -337,8 +337,7 @@ impl MutationDb {
         let table = self.catalog().table(table)?.clone();
         let validate = raw_validator(&table)?;
         let Value::Object(fields) = fields else { bail!("a document must be a JSON object") };
-        let id =
-            self.write(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
+        let id = self.write(|s| s.insert(&table, fields, |doc| check_raw(&table, validate, doc, "inserted")))?;
         Ok(id.encode())
     }
 

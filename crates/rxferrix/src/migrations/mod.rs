@@ -536,11 +536,17 @@ impl App {
             if m.state == MigrationState::Pending && m.documents == 0 && m.after.iter().all(|d| done.contains(d)) {
                 match self.run_migration_named(&m.name, RunOptions::default()).await {
                     Ok(r) if r.outcome == RunOutcome::Completed => {
-                        tracing::info!(migration = m.name, table = m.table, "migration done: its table has no documents");
+                        tracing::info!(
+                            migration = m.name,
+                            table = m.table,
+                            "migration done: its table has no documents"
+                        );
                         done.insert(m.name);
                         continue;
                     }
-                    Ok(r) => tracing::warn!(migration = m.name, outcome = ?r.outcome, error = ?r.error, "a migration of an empty table didn't complete"),
+                    Ok(r) => {
+                        tracing::warn!(migration = m.name, outcome = ?r.outcome, error = ?r.error, "a migration of an empty table didn't complete")
+                    }
                     Err(e) => tracing::warn!(migration = m.name, "running a migration of an empty table failed: {e:#}"),
                 }
             }

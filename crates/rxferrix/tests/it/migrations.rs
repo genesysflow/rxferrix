@@ -804,6 +804,9 @@ async fn migrations_of_empty_tables_complete_at_startup() {
         assert_eq!(summary(t.app(), name).await.state, MigrationState::Done, "{name}");
         assert!(!pending.contains(&name.to_string()));
     }
-    assert_eq!(pending.iter().filter(|n| n.starts_with("dep/")).collect::<Vec<_>>(), ["dep/z_first", "dep/a_second", "dep/m_third"]);
+    assert_eq!(
+        pending.iter().filter(|n| n.starts_with("dep/")).collect::<Vec<_>>(),
+        ["dep/z_first", "dep/a_second", "dep/m_third"]
+    );
     assert_eq!(summary(t.app(), "dep/z_first").await.state, MigrationState::Pending);
 }

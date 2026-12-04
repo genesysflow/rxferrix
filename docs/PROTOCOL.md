@@ -259,7 +259,9 @@ These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP muta
 `POST /api/query`, `POST /api/mutation`, `POST /api/action` with body `{ "path": "todos:list", "args": {} }` and an
 optional `Authorization: Bearer <access token>`. Without the header the call is anonymous; with an invalid, expired
 or signed-out token it fails with 401 and `errorData.code = "invalid_token"` (never silently anonymous; in the auth
-endpoints' error shape, without `logLines`).
+endpoints' error shape, without `logLines`). A function that needs a signed-in caller, called without a token, fails
+like any user error: 400 with `errorData.code = "unauthenticated"` (401 is only for a token that was sent and isn't
+valid). Branch on `errorData.code`, not the status.
 
 - Response 200 (success): `{ "status": "success", "value": <result>, "logLines": [] }`.
 - Response 4xx/5xx (error): `{ "status": "error", "errorMessage": "…", "errorData": null | {code, data}, "logLines": [] }`.

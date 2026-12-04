@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.20.0 - 2026-12-04
+
 ### Added
 
 - **Traces of a call in the dashboard's Logs.** An expanded call shows where its time went: a bar splitting it between the steps it timed, the functions it called (`ctx.run_*`), waiting for the writer, the commit, and the rest of the function, then a timeline of each, with a selected nested call's own args, error and log lines. Calls made by another function are listed under it (the new **group nested calls** switch shows them as rows of their own). `log::step("POST api.stripe.com", fut).await` times a part of a function, such as a request to another service; `ctx.send_email` is timed as `send email`. Each execution log entry now carries its trace (`LogEntry::trace`: span ids linking a nested call to its caller, its steps, and a mutation's writer wait and commit); `LogFilter::top_level` leaves nested calls out, `Logs::trace` and `GET /api/admin/logs/trace/{traceId}` read one trace. Recording is plain data in the per-call log buffer: a plain call makes no ids and stores no steps. The time a call spends in the database (`ctx.db` reads and writes, decoding the documents it reads included, `ExecTrace::db_us`) is split out of the function's own time; it is timed with the CPU's cycle counter, which the benchmarks don't tell apart from not timing it.

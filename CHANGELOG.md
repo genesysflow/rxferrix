@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.19.0 - 2026-12-04
+
 ### Added
 
 - `rxferrix::permanent(err)` marks an action's error as one trying again can't fix (a missing setting, a request the remote service refused): a scheduled action or workflow step that fails with it isn't retried, whatever retries remain. The error stays what it was (a `UserError` keeps its code and message for a client); the job's recorded error reads `not retried: <message>`. (#136)

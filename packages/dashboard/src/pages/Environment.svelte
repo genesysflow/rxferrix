@@ -7,6 +7,7 @@
   import { parseDotenv } from "../lib/dotenv.js";
   import { flash } from "../lib/flash.js";
   import { formatRelative, formatTime } from "../lib/format.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import Modal from "../components/Modal.svelte";
 
@@ -155,17 +156,14 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Environment</h1>
-    <span class="muted small">
-      Read with <code>ctx.env.get("NAME")</code>; queries that read a variable rerun as soon as it changes. Encrypted at
-      rest.
-    </span>
-    <span class="spacer"></span>
+    <PageHeading title="Environment" description="Manage encrypted variables. Queries update when their values change." icon="environment" />
     <button onclick={() => (pasting = true)}>Paste .env…</button>
   </header>
 
   <div class="page-body">
     <form class="card add" onsubmit={add} data-testid="env-add">
+      <h2>Add a variable</h2>
+      <p class="muted small form-hint">Read values in your functions with <code>ctx.env.get("NAME")</code>.</p>
       <div class="add-fields">
         <label>
           <span>Name</span>
@@ -194,6 +192,7 @@
       <Empty title="Loading…" />
     {:else if vars.length === 0}
       <Empty
+        icon="environment"
         title="No variables yet"
         hint="Add one above (or paste a .env). From the command line, before the server starts: env set NAME."
       />
@@ -279,6 +278,12 @@
 {/if}
 
 <style>
+  .form-hint {
+    margin: 0 0 18px;
+  }
+  .add, .table-wrap {
+    flex-shrink: 0;
+  }
   .small {
     font-size: 12.5px;
   }
@@ -286,10 +291,10 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    max-width: 1000px;
+    max-width: 1120px;
   }
   .add {
-    padding: 12px 14px;
+    padding: 20px;
   }
   .add-fields {
     display: flex;

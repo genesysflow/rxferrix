@@ -5,6 +5,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatRelative, formatSpan, formatTime, pretty } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
 
@@ -67,8 +68,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Workflows</h1>
-    <span class="spacer"></span>
+    <PageHeading title="Workflows" description="Track durable workflows, inspect steps, and review results." icon="workflows" />
     <div class="segmented" role="group" aria-label="Filter workflows by state">
       {#each filters as f (f.label)}
         <button class:active={filterState === f.state} aria-pressed={filterState === f.state} onclick={() => navigate(f.state, open)}>
@@ -84,11 +84,12 @@
       <Empty title="Loading…" />
     {:else if list.results.length === 0}
       <Empty
+        icon="workflows"
         title={filterState ? `No ${filterState} workflows` : "No workflows"}
-        hint="Workflows appear here when a function calls ctx.workflows.start::<w>(args) for a #[workflow]."
+        hint="Start a workflow with ctx.workflows.start::<w>(args) to track its steps and results here."
       />
     {:else}
-      <table class="grid" data-testid="workflows">
+      <table class="grid collection" data-testid="workflows">
         <thead>
           <tr><th>Workflow</th><th>State</th><th>Steps</th><th>Started</th><th>Took</th><th>Origin</th><th></th></tr>
         </thead>
@@ -184,6 +185,8 @@
 
 <style>
   .body {
+    padding: 24px 28px;
+    min-height: 0;
     flex: 1;
     overflow: auto;
     padding-bottom: 24px;
@@ -250,5 +253,10 @@
   }
   .more {
     padding: 12px 20px;
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
+    }
   }
 </style>

@@ -6,6 +6,7 @@
   import { diffFields } from "../lib/diff.js";
   import { formatRelative, formatTime } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
   import JsonValue from "../components/JsonValue.svelte";
@@ -102,9 +103,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Migrations</h1>
-    <span class="muted small">Batched, resumable and exactly once per run; each batch is one transaction. Listed in run order (dependencies first).</span>
-    <span class="spacer"></span>
+    <PageHeading title="Migrations" description="Preview and run data migrations in dependency order." icon="migrations" />
     {#if notDone.length > 0}
       <button onclick={() => dryRun(null)} disabled={busy !== null}>{busy === "dry:*" ? "Running…" : "Dry run all"}</button>
       <button class="primary" onclick={() => start(null)} disabled={busy !== null}>Run {notDone.length} pending</button>
@@ -125,11 +124,12 @@
       <Empty title="Loading…" />
     {:else if rows.length === 0}
       <Empty
+        icon="migrations"
         title="No migrations"
         hint="Declare one with #[migration(table = …)] on an async fn that returns a patch for each document. It shows here as pending until it runs (serve --migrate, the Run button, or the app's migrate command while the server is stopped)."
       />
     {:else}
-      <table class="grid" data-testid="migrations">
+      <table class="grid collection" data-testid="migrations">
         <thead>
           <tr><th>Migration</th><th>Table</th><th>State</th><th class="prog">Progress</th><th>Changed</th><th>Schema check</th><th>Finished</th><th></th></tr>
         </thead>
@@ -275,11 +275,9 @@
   .tiny {
     font-size: 11.5px;
   }
-  .page-body {
-    padding: 0;
-  }
+
   .migrating {
-    margin: 14px 20px 0;
+    margin: 0 0 16px;
     padding: 10px 12px;
     border-radius: var(--radius);
     background: var(--warn-soft);

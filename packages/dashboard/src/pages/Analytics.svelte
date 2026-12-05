@@ -4,6 +4,7 @@
   import { getOlap, olapExport, olapQuery, olapRebuild, saveBlob } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
   import { formatBytes, formatSpan } from "../lib/format.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
 
   /** SQL over the analytics copy (`--olap`): the same sandbox as `ctx.olap` (one SELECT, read-only), audited. */
@@ -101,9 +102,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Analytics</h1>
-    <span class="muted small">Read-only SQL (DuckDB) over the analytics copy, the same sandbox as <code>ctx.olap</code>. Queries are audited.</span>
-    <span class="spacer"></span>
+    <PageHeading title="Analytics" description="Run read-only SQL over the analytics copy. Queries are audited." icon="analytics" />
     {#if status}<button onclick={rebuild}>Rebuild copy</button>{/if}
   </header>
   <div class="page-body">
@@ -113,6 +112,7 @@
       <Empty title="Loading…" />
     {:else if status === null}
       <Empty
+        icon="analytics"
         title="Analytics are off"
         hint="Start the server with --olap (a binary built with the olap cargo feature) to keep a columnar copy of the data in DuckDB, queried from actions with ctx.olap and here."
       />
@@ -205,18 +205,19 @@
     color: var(--ok, #2a7);
   }
   .badge.bad {
-    color: var(--danger, #c33);
+    color: var(--err);
   }
   .layout {
     display: grid;
-    grid-template-columns: 240px 1fr;
+    grid-template-columns: 220px minmax(0, 1fr);
     gap: 16px;
     align-items: start;
   }
   .tables {
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 8px;
+    padding: 14px;
+    background: var(--panel);
     max-height: 70vh;
     overflow: auto;
     font-size: 13px;
@@ -240,6 +241,10 @@
   }
   .main {
     min-width: 0;
+    padding: 20px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -269,7 +274,7 @@
   }
   th,
   td {
-    padding: 4px 8px;
+    padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     text-align: left;
     white-space: nowrap;
@@ -295,6 +300,11 @@
     }
     .tables {
       max-height: 40vh;
+    }
+  }
+  @media (max-width: 760px) {
+    .main {
+      padding: 14px;
     }
   }
 </style>

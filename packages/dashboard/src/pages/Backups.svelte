@@ -36,6 +36,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatBytes, formatRelative, formatSeconds, formatTime } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import BackupSettings from "../components/BackupSettings.svelte";
   import Empty from "../components/Empty.svelte";
 
@@ -354,8 +355,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Backups and data</h1>
-    <span class="spacer"></span>
+    <PageHeading title="Backups and data" description="Create recovery points, restore data, and move tables between environments." icon="backups" />
     <button onclick={refresh}>Refresh</button>
   </header>
   <div class="page-body">
@@ -363,9 +363,11 @@
       <div class="head row">
         <h2 id="b-head">Backups</h2>
         <span class="spacer"></span>
+        <button class="primary" onclick={create} disabled={creating}>{creating ? "Backing up…" : "Create backup"}</button>
+      </div>
+      <div class="backup-options row">
         <label class="inline"><input type="checkbox" bind:checked={includeAux} /> include the execution log and job history (aux.db)</label>
         <label class="inline"><input type="checkbox" bind:checked={includeFiles} /> include stored files</label>
-        <button class="primary" onclick={create} disabled={creating}>{creating ? "Backing up…" : "Create backup"}</button>
       </div>
       <dl class="facts">
         <dt>Stored in</dt>
@@ -718,6 +720,21 @@
 {/if}
 
 <style>
+  .backup-options {
+    margin-top: 16px;
+    gap: 10px 20px;
+  }
+  .backup-options label {
+    max-width: 100%;
+    align-items: flex-start;
+  }
+  .backup-options input {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .facts dd {
+    min-width: 0;
+  }
   .small {
     font-size: 12.5px;
   }
@@ -727,7 +744,7 @@
     gap: 16px;
   }
   .section {
-    padding: 14px 16px;
+    padding: 22px;
     min-width: 0;
   }
   .head h2 {
@@ -735,7 +752,7 @@
   }
   .facts {
     display: grid;
-    grid-template-columns: max-content 1fr;
+    grid-template-columns: max-content minmax(0, 1fr);
     gap: 4px 14px;
     margin: 12px 0 6px;
     font-size: 13px;
@@ -753,12 +770,12 @@
   }
   .two {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
     gap: 16px;
   }
   .form {
     display: grid;
-    grid-template-columns: max-content 1fr;
+    grid-template-columns: max-content minmax(0, 1fr);
     gap: 8px 12px;
     align-items: center;
     margin: 6px 0 10px;
@@ -831,5 +848,31 @@
   }
   .configure {
     margin-left: 8px;
+  }
+  .section {
+    flex-shrink: 0;
+  }
+  .form > *, .upload > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .section :global(input[type="file"]) {
+    max-width: 100%;
+  }
+  @media (max-width: 760px) {
+    .section {
+      padding: 16px;
+    }
+    .head {
+      align-items: flex-start;
+    }
+
+    .facts, .form {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+    }
+    .facts dd {
+      margin-bottom: 8px;
+    }
   }
 </style>

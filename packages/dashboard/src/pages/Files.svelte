@@ -5,6 +5,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatBytes, formatTime, hasThumbnail, previewKind, sameOriginPath, thumbUrl } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import Icon from "../components/Icon.svelte";
   import Thumb from "../components/Thumb.svelte";
@@ -124,9 +125,8 @@
   {ondrop}
 >
   <header class="page-header">
-    <h1>Files</h1>
-    <span class="muted">{files.results.length}{files.status === "CanLoadMore" ? "+" : ""} files</span>
-    <span class="spacer"></span>
+    <PageHeading title="Files" description="Browse uploaded files, inspect previews, and manage storage." icon="files" />
+    <span class="badge">{files.results.length}{files.status === "CanLoadMore" ? "+" : ""} files</span>
     <span class="faint hint">Drop files anywhere on this page</span>
     <button class="primary" onclick={() => picker?.click()}>Upload…</button>
     <input
@@ -163,13 +163,14 @@
         <Empty title="Loading…" />
       {:else if files.results.length === 0}
         <Empty
+          icon="files"
           title="No files yet"
-          hint="Files appear here when they are uploaded through an upload URL (ctx.storage.generate_upload_url) or stored by an action. Drop a file here to upload one."
+          hint="Drop files anywhere on this page, or choose files from your computer. Uploaded files will appear here with their size, type, and preview."
         >
           <button onclick={() => picker?.click()}>Upload a file</button>
         </Empty>
       {:else}
-        <table class="grid">
+        <table class="grid collection">
           <thead>
             <tr><th></th><th>Name</th><th>Type</th><th>Size</th><th>Created</th><th>By</th><th></th></tr>
           </thead>
@@ -300,6 +301,8 @@
     grid-template-columns: 1fr minmax(320px, 400px);
   }
   .body {
+    padding: 24px 28px;
+    min-height: 0;
     overflow: auto;
     min-width: 0;
   }
@@ -345,7 +348,7 @@
   .uploads {
     list-style: none;
     margin: 0;
-    padding: 8px 20px;
+    padding: 12px 28px;
     border-bottom: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -467,6 +470,11 @@
       inset: 0;
       z-index: 30;
       border-left: 0;
+    }
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
     }
   }
 </style>

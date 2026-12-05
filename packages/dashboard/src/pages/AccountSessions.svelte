@@ -72,7 +72,8 @@
 
 <style>
   .block {
-    padding: 14px 18px;
+    padding: 22px 24px;
+    flex-shrink: 0;
   }
   .block h2 {
     margin: 0 0 8px;
@@ -96,7 +97,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 8px 0;
+    padding: 14px 0;
     border-top: 1px solid var(--border);
   }
   .sessions li:first-child {
@@ -109,6 +110,7 @@
   .client {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     font-size: 13.5px;
   }
@@ -127,5 +129,10 @@
   }
   .revoking {
     opacity: 0.5;
+  }
+  @media (max-width: 760px) {
+    .block {
+      padding: 16px;
+    }
   }
 </style>

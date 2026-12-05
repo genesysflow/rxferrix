@@ -5,6 +5,7 @@
   import { diffFields, summarize } from "../lib/diff.js";
   import { formatRelative, formatTime, pretty } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
   import JsonValue from "../components/JsonValue.svelte";
@@ -116,8 +117,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Audit log</h1>
-    <span class="muted small">Every change made from the dashboard, written in the same transaction; kept 90 days.</span>
+    <PageHeading title="Audit log" description="Review administrator actions and changes from the last 90 days." icon="audit" />
   </header>
   <div class="filters row" role="search" aria-label="Filter the audit log">
     <select aria-label="Administrator" value={admin ?? ""} onchange={(e) => setParams({ admin: e.currentTarget.value || null })}>
@@ -170,13 +170,14 @@
       <Empty title="Loading…" />
     {:else if entries.results.length === 0}
       <Empty
+        icon="audit"
         title={filtered ? "No entries match these filters" : "No audit entries yet"}
         hint={filtered
           ? "Change or clear the filters."
           : "Entries appear here when an administrator edits documents, revokes sessions, changes settings, impersonates a user or runs a function."}
       />
     {:else}
-      <table class="grid" data-testid="audit">
+      <table class="grid collection" data-testid="audit">
         <thead>
           <tr><th>When</th><th>Administrator</th><th>Action</th><th>Target</th><th>Changes</th></tr>
         </thead>
@@ -241,7 +242,7 @@
     font-size: 12.5px;
   }
   .filters {
-    padding: 8px 20px;
+    padding: 12px 28px;
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
@@ -249,6 +250,8 @@
     width: 240px;
   }
   .body {
+    padding: 24px 28px;
+    min-height: 0;
     flex: 1;
     overflow: auto;
   }
@@ -302,6 +305,19 @@
   @media (max-width: 760px) {
     .target {
       width: 100%;
+    }
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
+    }
+  }
+  @media (max-width: 760px) {
+    .filters {
+      padding: 12px;
+    }
+    .filters > select {
+      flex: 1 1 140px;
     }
   }
 </style>

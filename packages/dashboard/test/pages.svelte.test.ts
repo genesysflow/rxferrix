@@ -130,6 +130,35 @@ describe("Settings page", () => {
     return msg.args;
   }
 
+  it("jumps between settings sections without discarding unsaved edits or changing the route", async () => {
+    mounted = mount(Settings, {
+      target,
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await answer("_system/settings:get", loaded);
+    const field = target.querySelector<HTMLInputElement>("#sessionTtlSecs")!;
+    type(field, "7200");
+    const url = location.href;
+    const heading = target.querySelector("#s-smtp")!;
+    const scroll = vi.spyOn(heading, "scrollIntoView");
+    try {
+      const nav = target.querySelector("nav[aria-label='Settings sections']")!;
+      ([...nav.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Email")!).click();
+      flushSync();
+      expect(scroll).toHaveBeenCalledWith({ block: "start" });
+      expect(field.value).toBe("7200");
+      expect(button("Save changes").disabled).toBe(false);
+      expect(location.href).toBe(url);
+      expect(server.drain().filter((m) => m.type === "Action")).toEqual([]);
+    } finally {
+      scroll.mockRestore();
+    }
+  });
+
   it("shows locked fields read-only, keeps secrets masked, validates inline and saves only what changed", async () => {
     mounted = mount(Settings, {
       target,

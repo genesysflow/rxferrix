@@ -22,12 +22,12 @@
   }
   .box {
     width: 100%;
-    max-width: 380px;
-    padding: 28px;
+    max-width: 420px;
+    padding: 36px;
     box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 16px;
   }
   .brand {
     display: flex;
@@ -39,12 +39,12 @@
   .logo {
     display: inline-grid;
     place-items: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
     background: var(--accent);
     color: white;
-    font-size: 13px;
+    font-size: 18px;
   }
   .sub {
     margin: 0 0 6px;
@@ -53,7 +53,7 @@
   :global(.box form) {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 16px;
   }
   :global(.box label) {
     display: flex;
@@ -69,5 +69,13 @@
     justify-content: center;
     padding: 8px;
     margin-top: 4px;
+  }
+  @media (max-width: 480px) {
+    .wrap {
+      padding: 16px;
+    }
+    .box {
+      padding: 24px;
+    }
   }
 </style>

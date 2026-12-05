@@ -3,6 +3,7 @@
   import { background } from "../lib/background.svelte.js";
   import { formatDuration } from "../lib/format.js";
   import { href, link, router, type Route } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
   import LogTail from "../components/LogTail.svelte";
 
@@ -88,15 +89,14 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Logs</h1>
+    <PageHeading title="Logs" description="Inspect function executions and follow activity in real time." icon="logs" />
     <span class="state" class:live={status === "live" && !paused} title={statusError ?? ""}>
       <span class="dot"></span>{paused ? "paused" : status === "live" ? "live" : status === "error" ? "reconnecting" : "connecting"}
     </span>
     {#if lagged > 0}<span class="badge userError" title="The tail fell behind; refresh to see everything">{lagged} skipped</span>{/if}
-    <span class="spacer"></span>
     <button onclick={() => (paused = !paused)}>{paused ? "▶ Resume" : "❚❚ Pause"}</button>
   </header>
-  <div class="filters row">
+  <div class="filters row" role="search" aria-label="Filter executions">
     {#if fn}
       <span class="fn-chip" data-testid="log-function">
         <span class="mono">{fn}</span>
@@ -125,13 +125,13 @@
   </div>
 
   <div class="body">
-    <LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged />
+    <div class="collection log-surface"><LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged /></div>
   </div>
 </div>
 
 <style>
   .filters {
-    padding: 8px 20px;
+    padding: 12px 28px;
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
@@ -139,6 +139,8 @@
     width: 280px;
   }
   .body {
+    padding: 24px 28px;
+    min-height: 0;
     flex: 1;
     overflow: auto;
   }
@@ -180,5 +182,14 @@
     .filters input.mono {
       width: 100%;
     }
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
+    }
+  }
+  .log-surface {
+    max-height: 100%;
+    overflow: auto;
   }
 </style>

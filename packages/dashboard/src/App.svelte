@@ -181,14 +181,14 @@
   <div class="shell" class:menu-open={menu}>
     <header class="topbar">
       <button class="ghost menu-button" aria-label="Menu" aria-expanded={menu} onclick={() => (menu = !menu)}><Icon name="menu" size={20} /></button>
-      <a class="brand" href={href("overview")} onclick={link}><span class="logo">F</span></a>
+      <a class="brand" href={href("overview")} onclick={link} aria-label="RxFerrix overview"><span class="logo">F</span></a>
       <span class="topbar-title">{current?.label ?? ""}</span>
       <span class="dot" class:on={live} title={live ? "Connected: views update live" : "Reconnecting…"}></span>
       <button class="ghost menu-button" aria-label="Go to…" onclick={() => (palette = true)}><Icon name="search" size={18} /></button>
     </header>
     <button class="scrim" aria-label="Close menu" tabindex="-1" onclick={() => (menu = false)}></button>
     <nav class="sidebar" aria-label="Dashboard">
-      <a class="brand" href={href("overview")} onclick={link}><span class="logo">F</span> rxferrix</a>
+      <a class="brand" href={href("overview")} onclick={link}><span class="logo">F</span><span>rxferrix<span class="brand-caption">Developer console</span></span></a>
       <button class="palette-button" onclick={() => (palette = true)} title="Command palette">
         <span class="palette-label"><Icon name="search" size={14} />Go to…</span><kbd>Ctrl K</kbd>
       </button>
@@ -285,7 +285,7 @@
   }
   .shell {
     display: grid;
-    grid-template-columns: 196px 1fr;
+    grid-template-columns: 224px minmax(0, 1fr);
     height: 100%;
   }
   main {
@@ -298,8 +298,8 @@
     flex-direction: column;
     border-right: 1px solid var(--border);
     background: var(--panel);
-    padding: 12px 10px;
-    gap: 10px;
+    padding: 20px 14px 14px;
+    gap: 16px;
     min-height: 0;
   }
   .brand {
@@ -307,7 +307,8 @@
     align-items: center;
     gap: 8px;
     font-weight: 700;
-    font-size: 15px;
+    font-size: 18px;
+    letter-spacing: -0.035em;
     color: var(--text);
     padding: 4px 6px 8px;
     text-decoration: none;
@@ -315,13 +316,21 @@
   .logo {
     display: inline-grid;
     place-items: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
     background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 80%, white), var(--accent));
     box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08);
     color: white;
-    font-size: 13px;
+    font-size: 17px;
+  }
+  .brand-caption {
+    display: block;
+    margin-top: 1px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0;
   }
   ul {
     list-style: none;
@@ -344,7 +353,7 @@
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--faint);
-    padding: 10px 8px 3px;
+    padding: 13px 10px 5px;
   }
   .palette-button {
     justify-content: space-between;
@@ -364,17 +373,18 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 5px 8px;
+    padding: 7px 10px;
     border-radius: var(--radius);
-    color: var(--text);
+    color: var(--muted);
     text-decoration: none;
-    font-size: 13.5px;
+    font-size: 13px;
   }
   ul a:hover {
     background: var(--panel-2);
     text-decoration: none;
   }
   ul a.active {
+    box-shadow: inset 3px 0 var(--accent);
     background: var(--accent-soft);
     color: var(--accent-text);
     font-weight: 600;
@@ -390,8 +400,8 @@
     margin-top: auto;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 4px 0;
+    gap: 10px;
+    padding: 14px 4px 0;
     border-top: 1px solid var(--border);
     font-size: 12.5px;
   }

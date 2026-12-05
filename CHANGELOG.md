@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.20.2 - 2026-12-05
+
 ### Changed
 
 - The dashboard's screens are laid out anew. The Overview sets its main numbers apart from the details under them; the function runner, the Scheduler and the Data page's collections are split into sections; sign-in, Account, Files, Backups and the administration pages share one style of headings, forms and empty states. Settings has links to each of its sections, which keep the edits not yet saved. On a phone, grids and controls no longer overflow the screen, and the dashboard follows the system's reduced-motion setting. (#140)

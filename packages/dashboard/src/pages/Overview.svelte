@@ -249,11 +249,11 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Overview</h1>
-    {#if stats}<span class="muted small">rxferrix {stats.overview.version}{stats.overview.dev ? " · dev mode" : ""}</span>{/if}
+    <div class="page-heading"><h1>Overview</h1><p>Your application, at a glance.</p></div>
+    {#if stats}<span class="badge version">v{stats.overview.version}{stats.overview.dev ? " · dev" : ""}</span>{/if}
     <span class="spacer"></span>
     <BackgroundToggle />
-    <span class="faint small">refreshes every 3s</span>
+    <span class="refresh" class:stale={error !== null}><span aria-hidden="true"></span>{error ? "Retrying connection" : "Updates every 3s"}</span>
   </header>
   <div class="page-body">
     {#if error}<div class="alert" role="alert">{error}</div>{/if}
@@ -264,20 +264,22 @@
 
       {#snippet statusBody()}
         <div class="tiles">
-          <Panel title="Commit ts" help="The timestamp of the latest commit, and when it happened.">
-            {@render stat(o.ts, formatTime(o.commitTime), "stat-ts")}
+          <Panel title="Documents" icon="data" help="Documents in every table, system tables included.">
+            {@render stat(o.documents, `across ${o.tables} tables`)}
           </Panel>
-          <Panel title="Connections" help="Open WebSocket connections, and the live query subscriptions they hold.">
+          <Panel title="Connections" icon="workflows" help="Open WebSocket connections, and the live query subscriptions they hold.">
             {@render stat(o.sockets, `${o.subscriptions} live subscriptions`, "stat-sockets")}
           </Panel>
-          <Panel title="Documents" help="Documents in every table, system tables included.">
-            {@render stat(o.documents, `in ${o.tables} tables`)}
+          <Panel title="Functions" icon="functions" help="Queries, mutations and actions the app registers.">
+            {@render stat(o.registeredFunctions, "registered functions")}
           </Panel>
-          <Panel title="Functions" help="Queries, mutations and actions the app registers.">
-            {@render stat(o.registeredFunctions, "registered")}
+          <Panel title="Storage" icon="backups" help="data.db and aux.db on disk, write-ahead logs included.">
+            {@render stat(formatBytes(totalBytes), "database + write-ahead logs")}
           </Panel>
-          <Panel title="Storage" help="data.db and aux.db on disk, write-ahead logs included.">
-            {@render stat(formatBytes(totalBytes), "data.db + aux.db (with WAL)")}
+        </div>
+        <div class="tiles secondary-stats">
+          <Panel title="Commit ts" help="The timestamp of the latest commit, and when it happened.">
+            {@render stat(o.ts, formatTime(o.commitTime), "stat-ts")}
           </Panel>
           <Panel title="Uptime" help="How long this server process has been running.">
             {@render stat(formatUptime(o.now - o.startedAt), `since ${formatTime(o.startedAt)}`)}
@@ -305,10 +307,10 @@
           </Panel>
         </div>
       {/snippet}
-      {@render section("Status", "", statusBody)}
+      {@render section("Status", "Current server metrics", statusBody)}
 
       {#snippet functionsBody()}
-        <div class="charts">
+        <div class="charts function-charts">
           <Panel
             title="Function Calls"
             help="Calls of every app function per 15 minutes, and how many of them failed: server errors (a bug, a panic, a timeout, a failed commit) and user errors (a UserError, invalid args, an unknown function: the caller's doing)."
@@ -489,18 +491,64 @@
 </div>
 
 <style>
+  .page-heading p {
+    margin: 3px 0 0;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .version {
+    align-self: flex-start;
+    margin-top: 3px;
+  }
+  .refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .refresh > span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .refresh.stale > span {
+    background: var(--warn);
+  }
+  .tiles.secondary-stats {
+    margin-top: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  }
+  .secondary-stats :global(.panel) {
+    background: color-mix(in srgb, var(--panel) 55%, var(--bg));
+  }
+  .secondary-stats :global(.title) {
+    white-space: normal;
+  }
+  .secondary-stats :global(.panel header) {
+    margin-bottom: 6px;
+  }
+  .secondary-stats .value {
+    font-size: 20px;
+    margin-bottom: 4px;
+  }
+  .page-body {
+    container-type: inline-size;
+  }
   .small {
     font-size: 12.5px;
   }
   .section {
-    margin-bottom: 18px;
+    margin-bottom: 28px;
   }
   summary {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     width: fit-content;
-    margin-bottom: 10px;
+    margin-bottom: 14px;
     font-size: 15px;
     font-weight: 600;
     cursor: pointer;
@@ -528,17 +576,17 @@
   }
   .tiles {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
   }
   .charts {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
     gap: 12px;
   }
   .tables {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
     gap: 12px;
     margin-top: 12px;
   }
@@ -549,12 +597,15 @@
     overflow: auto;
   }
   .value {
-    font-size: 22px;
+    font-size: 32px;
+    letter-spacing: -0.04em;
+    line-height: 1.2;
+    margin-bottom: 8px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
   .small-value {
-    font-size: 18px;
+    font-size: 20px;
   }
   .sub {
     font-size: 12px;
@@ -668,5 +719,27 @@
     width: 10px;
     height: 8px;
     border-radius: 2px;
+  }
+  @container (min-width: 1000px) {
+    .function-charts {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  @container (max-width: 700px) {
+    .tiles {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @container (max-width: 380px) {
+    .tiles.secondary-stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .secondary-stats .sub {
+      overflow-wrap: anywhere;
+    }
+    .note {
+      flex-basis: 100%;
+      margin-left: 18px;
+    }
   }
 </style>

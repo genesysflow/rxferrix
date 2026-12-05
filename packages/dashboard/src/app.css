@@ -1,12 +1,12 @@
 :root {
-  --bg: #f7f7f5;
+  --bg: #f8f9fb;
   --panel: #ffffff;
-  --panel-2: #f1f1ee;
-  --border: #e2e1dc;
-  --border-strong: #cfcdc6;
-  --text: #1c1b19;
-  --muted: #6b6963;
-  --faint: #7a776f;
+  --panel-2: #f2f4f7;
+  --border: #e4e7ec;
+  --border-strong: #cdd2da;
+  --text: #202630;
+  --muted: #626b78;
+  --faint: #717b88;
   --accent: #c2410c;
   --accent-soft: #fdeee6;
   --accent-text: #9a3412;
@@ -21,7 +21,7 @@
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 16px rgb(0 0 0 / 0.06);
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --radius: 6px;
+  --radius: 8px;
   /* Chart series (categorical slots 1 to 3, validated all-pairs for both themes). */
   --series-1: #2a78d6;
   --series-2: #eb6834;
@@ -34,14 +34,14 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #131312;
-    --panel: #1b1b19;
-    --panel-2: #232320;
-    --border: #2e2d2a;
-    --border-strong: #3d3c38;
-    --text: #ecebe7;
-    --muted: #a3a099;
-    --faint: #8b8882;
+    --bg: #111318;
+    --panel: #191c22;
+    --panel-2: #21252d;
+    --border: #2b303a;
+    --border-strong: #3a424e;
+    --text: #eef0f4;
+    --muted: #a5aebb;
+    --faint: #939baa;
     --accent: #f97316;
     --accent-soft: #3a2113;
     --accent-text: #fdba74;
@@ -64,14 +64,14 @@
 }
 
 :root[data-theme="dark"] {
-  --bg: #131312;
-  --panel: #1b1b19;
-  --panel-2: #232320;
-  --border: #2e2d2a;
-  --border-strong: #3d3c38;
-  --text: #ecebe7;
-  --muted: #a3a099;
-  --faint: #8b8882;
+  --bg: #111318;
+  --panel: #191c22;
+  --panel-2: #21252d;
+  --border: #2b303a;
+  --border-strong: #3a424e;
+  --text: #eef0f4;
+  --muted: #a5aebb;
+  --faint: #939baa;
   --accent: #f97316;
   --accent-soft: #3a2113;
   --accent-text: #fdba74;
@@ -133,8 +133,9 @@ pre {
 }
 
 h1 {
-  font-size: 18px;
-  font-weight: 600;
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.035em;
   margin: 0;
 }
 h2 {
@@ -163,7 +164,7 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 36px;
   padding: 5px 12px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -202,7 +203,7 @@ button.ghost {
   border-color: transparent;
   background: transparent;
 }
-/* Row actions and compact switches: 28px, against the 32px of toolbar controls. */
+/* Row actions and compact switches: 28px, against the 36px of toolbar controls. */
 button.small {
   min-height: 28px;
   padding: 3px 10px;
@@ -220,7 +221,7 @@ textarea {
 }
 input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]),
 select {
-  min-height: 32px;
+  min-height: 36px;
 }
 input::placeholder,
 textarea::placeholder {
@@ -278,7 +279,8 @@ input[type="radio"]:focus {
 input[type="checkbox"]:focus-visible,
 input[type="radio"]:focus-visible,
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+summary:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
   outline-offset: 1px;
 }
@@ -310,7 +312,7 @@ table.grid {
 table.grid th,
 table.grid td {
   text-align: left;
-  padding: 8px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
   max-width: 340px;
@@ -380,7 +382,8 @@ table.grid tbody tr.selected {
 .card {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
+  box-shadow: 0 2px 3px rgb(0 0 0 / 0.02);
 }
 
 .muted {
@@ -423,16 +426,16 @@ table.grid tbody tr.selected {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 20px;
+  padding: 18px 28px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
-  min-height: 56px;
+  min-height: 74px;
   flex-wrap: wrap;
 }
 .page-body {
   flex: 1;
   overflow: auto;
-  padding: 20px;
+  padding: 28px;
 }
 .spacer {
   flex: 1;
@@ -586,3 +589,26 @@ table.grid td.actions > * + * {
     display: none;
   }
 }
+
+/* Respect motion preferences across drawers, charts and control transitions. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Data collections sit on a stable surface; their containing page handles scrolling. */
+.collection {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+table.collection th:first-child { border-top-left-radius: 11px; }
+table.collection th:last-child { border-top-right-radius: 11px; }
+table.collection tbody tr:last-child > td { border-bottom: 0; }
+.page-header { flex-shrink: 0; }
+.segmented { max-width: 100%; overflow-x: auto; }
+.segmented > button { flex-shrink: 0; }

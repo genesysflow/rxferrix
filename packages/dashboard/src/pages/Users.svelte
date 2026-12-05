@@ -6,6 +6,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatTime } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import Modal from "../components/Modal.svelte";
   import UserSessions from "./UserSessions.svelte";
@@ -102,8 +103,7 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Users</h1>
-    <span class="spacer"></span>
+    <PageHeading title="Users" description="Manage app users, sign-in methods, and active sessions." icon="users" />
     <input
       class="search"
       placeholder="Search by email prefix"
@@ -119,11 +119,12 @@
       <Empty title="Loading…" />
     {:else if users.results.length === 0}
       <Empty
+        icon="users"
         title={search ? "No users match" : "No users yet"}
         hint={search ? "Search matches the start of the email address." : "Users appear here when they sign up."}
       />
     {:else}
-      <table class="grid">
+      <table class="grid collection">
         <thead>
           <tr><th>Email</th><th>Name</th><th>Verified</th><th>Sign-in</th><th>Sessions</th><th>Created</th><th></th></tr>
         </thead>
@@ -250,6 +251,8 @@
     margin: 10px 0;
   }
   .body {
+    padding: 24px 28px;
+    min-height: 0;
     flex: 1;
     overflow: auto;
   }
@@ -275,6 +278,11 @@
       left: 12px;
       right: 12px;
       max-width: none;
+    }
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
     }
   }
 </style>

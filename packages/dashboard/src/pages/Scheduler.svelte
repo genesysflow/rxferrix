@@ -7,6 +7,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { formatRelative, formatTime } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import JobDetail from "../components/JobDetail.svelte";
 
@@ -169,13 +170,12 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Scheduler</h1>
-    <span class="spacer"></span>
-    <span class="muted small-text">Times are local; cron expressions run in their time zone (UTC unless set).</span>
+    <PageHeading title="Scheduler" description="Monitor recurring tasks, queued jobs, and execution history." icon="scheduler" />
   </header>
   <div class="body">
     <section aria-labelledby="crons-heading">
       <h2 id="crons-heading">Crons</h2>
+      <p class="section-note">Recurring tasks. Times are local; schedules use their configured time zone (UTC by default).</p>
       {#if crons.error}
         <div class="alert" role="alert">{crons.error.message}</div>
       {:else if crons.data && crons.data.length === 0}
@@ -325,32 +325,44 @@
 </div>
 
 <style>
+  .body > section {
+    flex: none;
+    min-width: 0;
+    padding: 20px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: auto;
+  }
+  .section-note {
+    color: var(--muted);
+    font-size: 12.5px;
+    margin: -6px 0 16px;
+  }
+
   .body {
     flex: 1;
     overflow: auto;
     display: flex;
     flex-direction: column;
     gap: 18px;
-    padding-bottom: 24px;
+    padding: 24px 28px;
   }
   h2 {
-    margin: 14px 20px 8px;
+    margin: 0 0 12px;
   }
   .history-help {
     margin: 0 0 8px;
   }
   .pad {
-    padding: 0 20px;
-  }
-  .small-text {
-    font-size: 12.5px;
+    padding: 0;
   }
   .jobs-head {
     display: flex;
     align-items: center;
     gap: 12px;
     flex-wrap: wrap;
-    margin: 4px 20px 8px;
+    margin: 0 0 16px;
   }
   .jobs-head h2 {
     margin: 0;
@@ -404,5 +416,17 @@
   }
   .more {
     padding: 12px 20px;
+  }
+  @media (max-width: 760px) {
+    .body {
+      padding: 12px;
+      gap: 12px;
+    }
+    .body > section {
+      padding: 14px;
+    }
+    .jobs-head {
+      gap: 10px;
+    }
   }
 </style>

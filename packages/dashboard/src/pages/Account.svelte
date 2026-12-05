@@ -3,6 +3,7 @@
   import { useQuery } from "@rxferrix/svelte";
   import { dashboard } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Modal from "../components/Modal.svelte";
   import AccountSessions from "./AccountSessions.svelte";
 
@@ -156,12 +157,11 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Account</h1>
-    <span class="muted small">Your administrator account on this server.</span>
+    <PageHeading title="Account" description="Manage your administrator identity, security, and sessions." icon="account" />
   </header>
   <div class="page-body">
     <section class="card block">
-      <h2>Signed in as</h2>
+      <h2>Administrator profile</h2>
       <p class="mono">{me.data?.email ?? "…"}</p>
       <p class="muted small">
         To change the password, stop the server and run <code>admin reset-password &lt;email&gt;</code> on its data
@@ -294,10 +294,11 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-    max-width: 640px;
+    max-width: 840px;
   }
   .block {
-    padding: 14px 18px;
+    padding: 22px 24px;
+    flex-shrink: 0;
   }
   .block h2 {
     margin: 0 0 8px;
@@ -356,5 +357,10 @@
     border-radius: var(--radius);
     font-size: 14px;
     line-height: 1.8;
+  }
+  @media (max-width: 760px) {
+    .block {
+      padding: 16px;
+    }
   }
 </style>

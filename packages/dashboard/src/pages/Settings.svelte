@@ -24,6 +24,7 @@
     type SecretField,
     type SettingsForm,
   } from "../lib/settings.js";
+  import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
 
   /**
@@ -31,6 +32,18 @@
    * proxy headers, rate limits, SMTP, the auth email templates and OAuth providers. Fields the configuration fixes are
    * read-only; secrets are write-only.
    */
+  const settingsSections = [
+    ["s-signups", "Sign-ups"],
+    ["s-ttl", "Sessions"],
+    ["s-redirects", "Redirects"],
+    ["s-cors", "CORS"],
+    ["s-proxy", "Proxy"],
+    ["s-rate", "Rate limits"],
+    ["s-smtp", "Email"],
+    ["s-templates", "Templates"],
+    ["s-oauth", "OAuth"],
+  ] as const;
+
   const ctx = dashboardContext();
   const get = useAction(settings.get);
   const update = useAction(settings.update);
@@ -238,15 +251,20 @@
 
 <div class="page">
   <header class="page-header">
-    <h1>Settings</h1>
-    <span class="muted small">Applied without a restart; the server's configuration wins where it sets a value.</span>
-    <span class="spacer"></span>
+    <PageHeading title="Settings" description="Changes apply without a restart. Server configuration takes precedence." icon="settings" />
     {#if form}
       {#if dirty}<span class="badge userError" data-testid="unsaved">unsaved changes</span>{/if}
       <button onclick={discard} disabled={!dirty || saving}>Discard</button>
       <button class="primary" onclick={save} disabled={!dirty || saving}>{saving ? "Saving…" : "Save changes"}</button>
     {/if}
   </header>
+  {#if form}
+    <nav class="section-nav" aria-label="Settings sections">
+      {#each settingsSections as [id, label] (id)}
+        <button class="small ghost" onclick={() => document.getElementById(id)?.scrollIntoView({ block: "start" })}>{label}</button>
+      {/each}
+    </nav>
+  {/if}
   <div class="page-body">
     {#if loadError}
       <div class="alert" role="alert">{loadError}</div>
@@ -758,6 +776,23 @@
 </div>
 
 <style>
+  .section-nav {
+    display: flex;
+    flex: none;
+    gap: 4px;
+    padding: 10px 28px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    overflow-x: auto;
+  }
+  .section-nav button {
+    flex: none;
+    color: var(--muted);
+  }
+  .section h2 {
+    scroll-margin-top: 24px;
+  }
+
   textarea.pem {
     width: min(100%, 520px);
     font-size: 12px;
@@ -770,10 +805,11 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-    max-width: 900px;
+    max-width: 1060px;
   }
   .section {
-    padding: 16px 20px 18px;
+    padding: 22px 24px;
+    flex-shrink: 0;
   }
   .section h2 {
     margin-bottom: 4px;
@@ -784,7 +820,7 @@
   }
   .field {
     display: grid;
-    grid-template-columns: 160px 1fr;
+    grid-template-columns: 180px minmax(0, 1fr);
     gap: 8px 16px;
     align-items: start;
     margin: 10px 0;
@@ -984,6 +1020,18 @@
     .secret,
     .test {
       width: 100%;
+    }
+  }
+  .field > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  @media (max-width: 760px) {
+    .section-nav {
+      padding: 8px 12px;
+    }
+    .section {
+      padding: 16px;
     }
   }
 </style>

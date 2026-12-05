@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import Icon, { type IconName } from "./Icon.svelte";
 
   /**
    * A titled dashboard card: a header (title, optional actions, an optional `?` with help text), the body, and an
@@ -7,6 +8,7 @@
    */
   let {
     title,
+    icon,
     help,
     href,
     onclick,
@@ -17,6 +19,7 @@
     children,
   }: {
     title: string;
+    icon?: IconName;
     help?: string;
     href?: string;
     onclick?: (e: MouseEvent) => void;
@@ -30,6 +33,7 @@
 
 {#snippet inner()}
   <header>
+    {#if icon}<span class="panel-icon"><Icon name={icon} size={15} /></span>{/if}
     <span class="title">{title}</span>
     <span class="spacer"></span>
     {@render actions?.()}
@@ -52,7 +56,7 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
-    padding: 10px 14px 12px;
+    padding: 16px 18px 18px;
     color: inherit;
   }
   .panel.warn {
@@ -70,7 +74,7 @@
     align-items: center;
     gap: 8px;
     min-height: 22px;
-    margin-bottom: 8px;
+    margin-bottom: 12px;
   }
   .title {
     font-size: 13px;
@@ -79,13 +83,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .panel-icon {
+    display: inline-flex;
+    color: var(--muted);
+  }
   .help {
     display: inline-grid;
     place-items: center;
     flex: none;
     width: 15px;
     height: 15px;
-    border: 1px solid var(--faint);
+    border: 1px solid var(--border-strong);
     border-radius: 50%;
     color: var(--faint);
     font-size: 10px;

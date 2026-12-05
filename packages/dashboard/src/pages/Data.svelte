@@ -46,6 +46,7 @@
 
 <div class="layout">
   <aside class="tables" aria-label="Tables">
+    <div class="library-head"><h2>Database</h2><span class="badge">{appTables.length} tables</span></div>
     <input class="search" placeholder="Filter tables" aria-label="Filter tables" bind:value={filter} />
     {#if ctx.tables === undefined}
       <p class="faint pad">Loading…</p>
@@ -120,6 +121,16 @@
 </div>
 
 <style>
+  .library-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 18px;
+  }
+  .library-head h2 {
+    margin: 0;
+  }
   .layout {
     display: flex;
     height: 100%;
@@ -131,7 +142,7 @@
     border-right: 1px solid var(--border);
     background: var(--panel);
     overflow: auto;
-    padding: 10px 8px;
+    padding: 20px 14px;
   }
   .search {
     width: 100%;
@@ -153,7 +164,7 @@
     display: flex;
     justify-content: space-between;
     gap: 8px;
-    padding: 4px 8px;
+    padding: 7px 8px;
     border-radius: var(--radius);
     color: var(--text);
     text-decoration: none;

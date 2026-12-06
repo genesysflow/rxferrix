@@ -69,7 +69,7 @@
   }
 
   async function rebuild() {
-    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries read the current copy, as of its commit, until the new one replaces it.")) return;
+    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries keep reading the current tables, which follow the data, until each new one replaces its old version.")) return;
     try {
       await olapRebuild(ctx.auth);
       ctx.toast("Rebuilding the analytics copy");

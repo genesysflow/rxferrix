@@ -456,7 +456,8 @@ pub struct OlapStatus {
 #[serde(rename_all = "camelCase")]
 pub struct OlapRebuildStatus {
     pub reason: String,
-    /// Every table is rebuilt (else only `tables`, while the others keep following the data).
+    /// Every table is rebuilt (else only `tables`, while the others keep following the data). Whether the tables
+    /// queries read follow the data meanwhile is `frozen`.
     pub full: bool,
     pub tables: Vec<String>,
     /// Documents copied so far.
@@ -626,20 +627,31 @@ impl OlapService {
         }
     }
 
-    /// Ask for every table to be rebuilt; the background loop (or the next [`OlapService::sync`]) does it. Queries
-    /// keep reading the current copy (as of its commit) until the new one replaces it.
+    /// Ask for every table to be rebuilt; the background loop (or the next [`OlapService::sync`]) does it. Each new
+    /// table is built next to the one queries read, which keeps following the data until the new one replaces it
+    /// (`latest()` keeps working). A copy that can't be followed meanwhile is rebuilt whole, served as of its commit.
     pub fn request_rebuild(&self, why: &str) {
+        #[cfg(feature = "olap")]
+        self.engine.request_rebuild_following(why);
+        #[cfg(not(feature = "olap"))]
+        let _ = why;
+    }
+
+    /// Rebuild every table the way a restore, a journal gap or falling behind does: the copy queries read stops
+    /// following the data (`latest()` fails with `olap_unavailable`) until the new one replaces it. For tests.
+    #[doc(hidden)]
+    pub fn request_full_rebuild(&self, why: &str) {
         #[cfg(feature = "olap")]
         self.engine.request_rebuild(why);
         #[cfg(not(feature = "olap"))]
         let _ = why;
     }
 
-    /// Rebuild every table now (admin; also what a restore or a journal gap does).
+    /// Rebuild every table now (see [`OlapService::request_rebuild`]), and wait for it.
     pub async fn rebuild(&self, app: &App) -> Result<()> {
         #[cfg(feature = "olap")]
         {
-            self.engine.request_rebuild("requested");
+            self.engine.request_rebuild_following("requested");
             self.engine.sync(app).await
         }
         #[cfg(not(feature = "olap"))]

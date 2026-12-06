@@ -97,6 +97,8 @@ struct Shadow {
     copied: u64,
     max_id: Option<String>,
     mismatches: BTreeMap<String, u64>,
+    /// Part of a rebuild of every table that keeps following the data: counted once, when its last table is in.
+    whole: bool,
 }
 
 impl Shadow {
@@ -113,6 +115,7 @@ impl Shadow {
             copied: 0,
             max_id: None,
             mismatches: BTreeMap::new(),
+            whole: false,
         }
     }
 }
@@ -543,6 +546,33 @@ impl Engine {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Rebuild every table next to the ones queries read, which keep following the data; each replaces its old
+    /// version when complete (like a table whose shape changed). A copy that can't be followed meanwhile (not served
+    /// yet, a table without a plan, a full rebuild already under way or asked for) is rebuilt whole instead.
+    pub(super) fn request_rebuild_following(&self, why: &str) {
+        let following = {
+            let mut st = self.state();
+            let st = &mut *st;
+            let followable = st.unserved.is_none()
+                && st.following
+                && st.full.is_none()
+                && st.request.is_none()
+                && st.live.values().all(|l| l.plan.is_some());
+            if followable {
+                for (plan, number) in &self.targets {
+                    st.shadows
+                        .entry(plan.name.clone())
+                        .or_insert_with(|| Shadow::new(plan.clone(), *number, why))
+                        .whole = true;
+                }
+            }
+            followable
+        };
+        if !following {
+            self.request_rebuild(why);
+        }
+    }
+
     /// Rebuild every table; the copy queries read stays served (as of its commit) until the new one replaces it.
     pub(super) fn request_rebuild(&self, why: &str) {
         {
@@ -836,11 +866,11 @@ impl Engine {
     async fn swap_ready(&self) -> crate::Result<bool> {
         let (ready, full, cursor, time, copy_id) = {
             let st = self.state();
-            let ready: Vec<(TablePlan, BTreeMap<String, u64>)> = st
+            let ready: Vec<(TablePlan, BTreeMap<String, u64>, bool)> = st
                 .shadows
                 .values()
                 .filter(|s| s.created && s.copied_all && st.cursor >= s.snapshot_ts)
-                .map(|s| (s.plan.clone(), s.mismatches.clone()))
+                .map(|s| (s.plan.clone(), s.mismatches.clone(), s.whole))
                 .collect();
             (ready, st.full.is_some(), st.cursor, st.cursor_time, st.copy_id.clone())
         };
@@ -850,20 +880,26 @@ impl Engine {
         }
         let writer = self.writer.clone();
         let swapped = {
-            let ready = ready.clone();
+            let ready: Vec<(TablePlan, BTreeMap<String, u64>)> =
+                ready.iter().map(|(p, m, _)| (p.clone(), m.clone())).collect();
             tokio::task::spawn_blocking(move || swap(&writer, &ready, full, cursor, time, &copy_id)).await??
         };
         let mut st = self.state();
-        for ((plan, mismatches), (rows, max_id, columns)) in ready.into_iter().zip(swapped) {
+        let mut whole = false;
+        for ((plan, mismatches, part), (rows, max_id, columns)) in ready.into_iter().zip(swapped) {
             let name = plan.name.clone();
             if mismatches.values().any(|n| *n > 0) {
                 tracing::warn!(table = name, ?mismatches, "olap: values that don't fit their column are NULL");
             }
             st.shadows.remove(&name);
             st.live.insert(name, Live { plan: Some(plan), columns, rows, max_id, mismatches });
-            if !full {
+            whole |= part;
+            if !full && !part {
                 st.rebuilds += 1;
             }
+        }
+        if !full && whole && !st.shadows.values().any(|s| s.whole) {
+            st.rebuilds += 1;
         }
         if full {
             let keep: HashSet<String> = self.targets.iter().map(|(p, _)| p.name.clone()).collect();
@@ -1117,7 +1153,7 @@ impl Engine {
                         .or_else(|| st.request.as_ref().map(|r| r.why.clone()))
                         .or_else(|| st.shadows.values().next().map(|s| s.why.clone()))
                         .unwrap_or_default(),
-                    full: st.full.is_some() || st.request.is_some(),
+                    full: st.full.is_some() || st.request.is_some() || st.shadows.values().any(|s| s.whole),
                     tables: st.shadows.keys().cloned().collect(),
                     documents_copied: st.shadows.values().map(|s| s.copied).sum(),
                     frozen: !st.following || st.request.is_some(),

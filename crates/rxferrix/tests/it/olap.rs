@@ -497,7 +497,7 @@ async fn rebuilds_in_chunks_match_writes_made_meanwhile() {
         }
     }
     let olap = t.app().olap().unwrap().clone();
-    olap.request_rebuild("a test");
+    olap.request_full_rebuild("a test");
     let mut steps = 0;
     while olap.status(t.app()).await.rebuilding.is_some() {
         olap.step(t.app()).await.unwrap();
@@ -534,7 +534,7 @@ async fn rebuilds_in_chunks_match_writes_made_meanwhile() {
     // under the new copy's name), then the copy catches up, leaving nothing behind.
     let frozen_at = olap.status(t.app()).await.applied_ts;
     let frozen = live.clone();
-    olap.request_rebuild("a test");
+    olap.request_full_rebuild("a test");
     for _ in 0..4 {
         olap.step(t.app()).await.unwrap();
         churn(&t, &mut live, next()).await;
@@ -587,7 +587,7 @@ async fn lag_while_a_full_rebuild_released_the_journal() {
     // The write log of a new process doesn't have bob's commit: only the journal knows when it was made.
     let t = t.restart().await.unwrap();
     let olap = t.app().olap().unwrap().clone();
-    olap.request_rebuild("test");
+    olap.request_full_rebuild("test");
     olap.step(t.app()).await.unwrap();
     assert!(olap.status(t.app()).await.rebuilding.is_some_and(|r| r.frozen));
     t.mutation::<add>(("cy".to_string(), 1.0, 1)).await.unwrap();
@@ -620,9 +620,45 @@ async fn a_waiting_query_fails_when_a_full_rebuild_starts() {
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "nothing applies the commit (no background loop)");
-    t.app().olap().unwrap().request_rebuild("test");
+    t.app().olap().unwrap().request_full_rebuild("test");
     let e = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("fails at once").unwrap().unwrap_err();
     assert_eq!(code(&e), "olap_unavailable", "{e:#}");
+}
+
+/// A rebuild of every table asked for by an administrator builds each next to the one queries read, which keeps
+/// following the data: `latest()` keeps working, and the copy matches the data once every table is in.
+#[tokio::test]
+async fn a_requested_rebuild_keeps_following_the_data() {
+    let mut options = olap(false);
+    options.olap.rebuild_chunk = 2;
+    let t = TestApp::with_options(options).await.unwrap();
+    for i in 0..10 {
+        t.mutation::<add>(("ann".to_string(), 1.0, i)).await.unwrap();
+    }
+    t.olap_sync().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    olap.request_rebuild("a test");
+    olap.step(t.app()).await.unwrap();
+    olap.step(t.app()).await.unwrap();
+    let status = olap.status(t.app()).await;
+    let rebuilding = status.rebuilding.clone().expect("rebuilding");
+    assert_eq!((rebuilding.full, rebuilding.frozen), (true, false), "{status:?}");
+    // A query that must see a new commit waits for it, applied while the tables are rebuilt.
+    let counted = {
+        let app = t.app().clone();
+        tokio::spawn(async move { app.action::<add_then_count>(("ann".to_string(),)).await })
+    };
+    while !counted.is_finished() {
+        olap.step(t.app()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counted.await.unwrap().unwrap(), 11);
+    assert!(olap.status(t.app()).await.rebuilding.is_some(), "still rebuilding");
+    t.olap_sync().await.unwrap();
+    let status = olap.status(t.app()).await;
+    assert_eq!((status.rebuilds, status.rebuilding.is_none()), (2, true), "the first build, then this one: {status:?}");
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 11);
+    assert_no_duplicates(&t).await;
 }
 
 /// The time a query waits for a free slot counts against its timeout: it ends by then, not that long after it got
@@ -839,6 +875,7 @@ async fn status_rebuild_and_metrics_over_http() {
     let st: Value = req(Method::GET, "/api/admin/olap").send().await.unwrap().json().await.unwrap();
     assert_eq!(st["state"], "ready", "still answering: {st}");
     assert_eq!(st["rebuilding"]["full"], true, "{st}");
+    assert_eq!(st["rebuilding"]["frozen"], false, "the copy keeps following the data: {st}");
     let metrics = req(Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
     assert!(metrics.contains("rxferrix_olap_rebuilding 1"), "{metrics}");
     t.olap_sync().await.unwrap();

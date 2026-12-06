@@ -482,7 +482,8 @@ pub struct OlapTableStatus {
 #[serde(rename_all = "camelCase")]
 pub struct OlapQueryStats {
     pub queries: u64,
-    /// Queries that failed with `olap_query_failed` (bad SQL, too many rows, ...).
+    /// Queries DuckDB refused or failed with `olap_query_failed` (bad SQL, too many rows, ...). A `query_as` whose rows
+    /// don't deserialize ran fine: it counts as a query.
     pub failed: u64,
     /// Queries that failed with `olap_timeout`.
     pub timeouts: u64,

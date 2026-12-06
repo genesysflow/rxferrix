@@ -117,6 +117,7 @@ impl Shadow {
 }
 
 /// Rebuild every table.
+#[derive(Clone)]
 struct FullRequest {
     why: String,
     /// The copy is not of this database (no copy, a restore): stop serving it.
@@ -517,7 +518,15 @@ impl Engine {
     pub(super) async fn step(&self, app: &App) -> crate::Result<bool> {
         let request = self.state().request.take();
         if let Some(request) = request {
-            self.start_full(app, request).await?;
+            // Failing before the rebuild is set up (the database busy, say), it is still to do: tables without a plan
+            // can't be followed meanwhile.
+            if let Err(e) = self.start_full(app, request.clone()).await {
+                let mut st = self.state();
+                if st.request.is_none() {
+                    st.request = Some(request);
+                }
+                return Err(e);
+            }
             return Ok(true);
         }
         self.create_shadows().await?;
@@ -988,7 +997,9 @@ impl Engine {
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(joined) => joined.map_err(|e| anyhow::anyhow!(e))?,
             Err(_) => {
+                // Running: interrupted. Still waiting for a blocking thread: never started.
                 interrupt.interrupt();
+                task.abort();
                 let _ = task.await;
                 Err(timeout(format!("The analytics query ran longer than {timeout_after:?}")))
             }

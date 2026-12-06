@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use duckdb::{Config, Connection, params};
+use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
@@ -137,6 +138,8 @@ struct State {
     live_ts: u64,
     /// Commit time (ms) of `live_ts` (0: unknown).
     live_time: f64,
+    /// Commit time (ms) of the first commit `live` doesn't have, kept when a full rebuild lets the journal go.
+    behind_since: Option<f64>,
     /// The journal is applied up to here: to every table being built, and to `live` while it follows.
     cursor: u64,
     cursor_time: f64,
@@ -245,6 +248,21 @@ fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
     })
 }
 
+/// The commit the tables queries read reflect, and its time (one statement: both keys exist, see `open`).
+fn set_applied(conn: &Connection, ts: u64, time: f64) -> anyhow::Result<()> {
+    let updated = conn
+        .prepare_cached(
+            "UPDATE _rxferrix_meta SET v = CASE k WHEN 'applied_ts' THEN ?1 ELSE ?2 END
+             WHERE k IN ('applied_ts', 'applied_time')",
+        )?
+        .execute([ts.to_string(), time.to_string()])?;
+    if updated != 2 {
+        set_meta(conn, "applied_ts", &ts.to_string())?;
+        set_meta(conn, "applied_time", &time.to_string())?;
+    }
+    Ok(())
+}
+
 fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()> {
     // An UPDATE leaves the key's index alone (`INSERT OR REPLACE` deletes and inserts): ~1ms less on every batch.
     if conn.prepare_cached("UPDATE _rxferrix_meta SET v = ? WHERE k = ?")?.execute([value, key])? == 0 {
@@ -283,6 +301,8 @@ type StoredPlan = (String, Option<TablePlan>, BTreeMap<String, u64>);
 struct Existing {
     copy_id: Option<String>,
     cursor: u64,
+    /// The time of the commit at `cursor` (0: unknown, a copy made by an earlier version).
+    cursor_time: f64,
     /// name → (fingerprint, applied ts)
     tables: HashMap<String, (String, u64)>,
     /// name → (fingerprint, plan, mismatches)
@@ -332,6 +352,7 @@ impl Engine {
                 }
                 let copy_id = meta(&conn, "copy_id")?;
                 let cursor = meta(&conn, "applied_ts")?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let cursor_time = meta(&conn, "applied_time")?.and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                 let mut tables = HashMap::new();
                 {
                     let mut stmt = conn.prepare("SELECT name, fingerprint, applied_ts FROM _rxferrix_tables")?;
@@ -353,11 +374,12 @@ impl Engine {
                         plans.insert(r.get::<_, String>(0)?, (r.get::<_, String>(1)?, plan, mismatches));
                     }
                 }
-                Ok((conn, Existing { copy_id, cursor, tables, plans }))
+                Ok((conn, Existing { copy_id, cursor, cursor_time, tables, plans }))
             })
             .await??
         };
-        let Existing { copy_id: duck_id, cursor: duck_cursor, tables: existing, plans } = existing;
+        let Existing { copy_id: duck_id, cursor: duck_cursor, cursor_time: duck_time, tables: existing, plans } =
+            existing;
 
         // Whether the copy can be served at all.
         let mut discard = match (&duck_id, &sqlite_id) {
@@ -383,6 +405,21 @@ impl Engine {
             Vec::new()
         };
         let mut request = discard.clone().map(|why| FullRequest { why, discard: true });
+        if discard.is_none() {
+            // Commits the journal no longer has (or never had): the copy can't follow from where it is.
+            let snapshot = app.db().snapshot().await?;
+            let first = snapshot.with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT ts FROM _journal WHERE ts > ?1 ORDER BY ts LIMIT 1",
+                    [duck_cursor as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?)
+            })?;
+            if let Some(why) = journal_gap(snapshot.ts, duck_cursor, first.map(|t| t as u64)) {
+                request = Some(FullRequest { why, discard: false });
+            }
+        }
         let mut shadows = BTreeMap::new();
         // name → the plan to follow it with (None: unknown)
         let mut followed: BTreeMap<String, Option<TablePlan>> = BTreeMap::new();
@@ -458,7 +495,7 @@ impl Engine {
             })
             .await??
         };
-        let cursor = if discard.is_some() { 0 } else { duck_cursor };
+        let (cursor, cursor_time) = if discard.is_some() { (0, 0.0) } else { (duck_cursor, duck_time) };
         let why = request.as_ref().map(|r| r.why.clone()).or_else(|| shadows.values().next().map(|s| s.why.clone()));
         tracing::info!(
             file = %path.display(),
@@ -484,9 +521,10 @@ impl Engine {
                 unserved: discard,
                 following: true,
                 live_ts: cursor,
-                live_time: 0.0,
+                live_time: cursor_time,
+                behind_since: None,
                 cursor,
-                cursor_time: 0.0,
+                cursor_time,
                 shadows,
                 full: None,
                 request,
@@ -507,10 +545,14 @@ impl Engine {
 
     /// Rebuild every table; the copy queries read stays served (as of its commit) until the new one replaces it.
     pub(super) fn request_rebuild(&self, why: &str) {
-        let mut st = self.state();
-        if st.request.is_none() {
+        {
+            let mut st = self.state();
+            if st.request.is_some() {
+                return;
+            }
             st.request = Some(FullRequest { why: why.to_string(), discard: false });
         }
+        self.frozen_changed();
     }
 
     /// One unit of work: start a requested full rebuild; else apply journal batches until caught up (a few at most),
@@ -571,9 +613,24 @@ impl Engine {
             .await?;
         let snapshot = app.db().snapshot().await?;
         let (ts, time) = (snapshot.ts, snapshot.time);
+        // The lag of the copy queries keep reading, for `status` once the journal is released.
+        let live_ts = self.state().live_ts;
+        let behind_since = if live_ts < ts {
+            snapshot.with_conn(|c| {
+                Ok(c.query_row("SELECT time FROM _journal WHERE ts = ?1", [(live_ts + 1) as i64], |r| {
+                    r.get::<_, f64>(0)
+                })
+                .optional()?)
+            })?
+        } else {
+            None
+        };
         drop(snapshot);
         {
             let mut st = self.state();
+            if st.behind_since.is_none() {
+                st.behind_since = behind_since;
+            }
             st.following = false;
             st.full = Some(request.why.clone());
             st.cursor = ts;
@@ -585,6 +642,7 @@ impl Engine {
                 .map(|(plan, number)| (plan.name.clone(), Shadow::new(plan.clone(), *number, &request.why)))
                 .collect();
         }
+        self.frozen_changed();
         // The copy queries read no longer follows, and the new one starts here: the journal before it can go.
         self.release(app, ts).await
     }
@@ -676,7 +734,7 @@ impl Engine {
         };
         let writer = self.writer.clone();
         let (changes, targets, written) = tokio::task::spawn_blocking(move || {
-            let written = apply_batch(&writer, &targets, &changes, last, following)?;
+            let written = apply_batch(&writer, &targets, &changes, last, last_time, following)?;
             anyhow::Ok((changes, targets, written))
         })
         .await??;
@@ -776,7 +834,7 @@ impl Engine {
     /// Swap in the rebuilt tables that have caught up: one by one while the others follow, or all at once (with the
     /// copy's commit and id) for a full rebuild.
     async fn swap_ready(&self) -> crate::Result<bool> {
-        let (ready, full, cursor, copy_id) = {
+        let (ready, full, cursor, time, copy_id) = {
             let st = self.state();
             let ready: Vec<(TablePlan, BTreeMap<String, u64>)> = st
                 .shadows
@@ -784,7 +842,7 @@ impl Engine {
                 .filter(|s| s.created && s.copied_all && st.cursor >= s.snapshot_ts)
                 .map(|s| (s.plan.clone(), s.mismatches.clone()))
                 .collect();
-            (ready, st.full.is_some(), st.cursor, st.copy_id.clone())
+            (ready, st.full.is_some(), st.cursor, st.cursor_time, st.copy_id.clone())
         };
         let waiting = self.state().shadows.len() - ready.len();
         if (full && waiting > 0) || (!full && ready.is_empty()) {
@@ -793,7 +851,7 @@ impl Engine {
         let writer = self.writer.clone();
         let swapped = {
             let ready = ready.clone();
-            tokio::task::spawn_blocking(move || swap(&writer, &ready, full, cursor, &copy_id)).await??
+            tokio::task::spawn_blocking(move || swap(&writer, &ready, full, cursor, time, &copy_id)).await??
         };
         let mut st = self.state();
         for ((plan, mismatches), (rows, max_id, columns)) in ready.into_iter().zip(swapped) {
@@ -814,7 +872,8 @@ impl Engine {
             st.following = true;
             st.unserved = None;
             st.live_ts = cursor;
-            st.live_time = st.cursor_time;
+            st.live_time = time;
+            st.behind_since = None;
             st.rebuilds += 1;
             drop(st);
             self.applied.send_replace(cursor);
@@ -908,19 +967,36 @@ impl Engine {
         result
     }
 
-    /// A query naming a table that is still being built for the first time: say so.
+    /// A query naming a table that is still being built for the first time, or a column a table being rebuilt will
+    /// have but the one queries read doesn't: say so.
     fn explain_missing_table(&self, e: crate::Error) -> crate::Error {
         let Some(u) = e.downcast_ref::<UserError>().filter(|u| u.code == "olap_query_failed") else { return e };
-        let Some(name) = u.message.split("Table with name ").nth(1).and_then(|r| r.split(" does not exist").next())
-        else {
-            return e;
+        let between = |before: &str, after: &str| {
+            u.message.split(before).nth(1).and_then(|r| r.split(after).next()).map(str::to_string)
         };
         let st = self.state();
-        let building = st.shadows.keys().find(|s| s.eq_ignore_ascii_case(name) && !st.live.contains_key(*s));
-        match building {
-            Some(table) => unavailable(format!("the table `{table}` is being built")),
-            None => e,
+        if let Some(name) = between("Table with name ", " does not exist") {
+            let building = st.shadows.keys().find(|s| s.eq_ignore_ascii_case(&name) && !st.live.contains_key(*s));
+            if let Some(table) = building {
+                return unavailable(format!("the table `{table}` is being built"));
+            }
         }
+        if let Some(column) = between("Referenced column \"", "\" not found") {
+            let coming = st.shadows.values().find(|s| {
+                s.plan.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&column))
+                    && st
+                        .live
+                        .get(&s.plan.name)
+                        .is_some_and(|l| !l.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&column)))
+            });
+            if let Some(s) = coming {
+                return unavailable(format!(
+                    "the table `{}` is being rebuilt with the column `{column}` ({})",
+                    s.plan.name, s.why
+                ));
+            }
+        }
+        e
     }
 
     fn record<T: Counted>(&self, sql: &str, result: &crate::Result<T>, took: Duration, export: bool) {
@@ -953,20 +1029,17 @@ impl Engine {
     ) -> crate::Result<T> {
         let deadline = tokio::time::Instant::now() + timeout_after;
         if at_least > *self.applied.borrow() {
-            {
-                let st = self.state();
-                // A copy that is served but doesn't follow the data can't reach it before its rebuild is done (a
-                // first build, served to no one, sends the commit it reaches: wait for that).
-                if st.unserved.is_none() && (!st.following || st.request.is_some()) {
-                    return Err(unavailable(format!(
-                        "it is being rebuilt ({}); until then it is as of commit {}, before {at_least}",
-                        st.full.as_deref().or(st.request.as_ref().map(|r| r.why.as_str())).unwrap_or("rebuilding"),
-                        st.live_ts
-                    )));
-                }
+            if let Some(e) = self.frozen(at_least) {
+                return Err(e);
             }
+            // A full rebuild starting meanwhile wakes it (`frozen_changed`): the commit can't come before it is done.
             let mut rx = self.applied.subscribe();
-            let reached = tokio::time::timeout_at(deadline, rx.wait_for(|ts| *ts >= at_least)).await;
+            let reached =
+                tokio::time::timeout_at(deadline, rx.wait_for(|ts| *ts >= at_least || self.frozen(at_least).is_some()))
+                    .await;
+            if let Some(e) = self.frozen(at_least).filter(|_| *self.applied.borrow() < at_least) {
+                return Err(e);
+            }
             if !matches!(reached, Ok(Ok(_))) {
                 return Err(timeout(format!(
                     "The analytics copy didn't reach commit {at_least} within {timeout_after:?}"
@@ -1006,10 +1079,29 @@ impl Engine {
         }
     }
 
+    /// Why a copy that is served but doesn't follow the data can't reach `at_least` before its rebuild is done (a
+    /// first build, served to no one, sends the commit it reaches: that is waited for).
+    fn frozen(&self, at_least: u64) -> Option<crate::Error> {
+        let st = self.state();
+        (st.unserved.is_none() && (!st.following || st.request.is_some())).then(|| {
+            unavailable(format!(
+                "it is being rebuilt ({}); until then it is as of commit {}, before {at_least}",
+                st.full.as_deref().or(st.request.as_ref().map(|r| r.why.as_str())).unwrap_or("rebuilding"),
+                st.live_ts
+            ))
+        })
+    }
+
+    /// Wake the queries waiting for a commit (`sandboxed`), to see the copy stopped following. Called without the
+    /// state lock: they take it.
+    fn frozen_changed(&self) {
+        self.applied.send_modify(|_| {});
+    }
+
     pub(super) async fn status(&self, app: &App) -> OlapStatus {
         let latest = app.db().write_log().latest();
         let now = app.db().clock().now_ms();
-        let (status, live_ts, live_time) = {
+        let (status, live_ts, live_time, behind_since, released) = {
             let st = self.state();
             let (state, detail) = match (&st.error, &st.unserved) {
                 (Some(e), _) => ("failed", Some(e.clone())),
@@ -1055,13 +1147,19 @@ impl Engine {
                 rebuilds: st.rebuilds,
                 queries: self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             };
-            (status, st.live_ts, st.live_time)
+            (status, st.live_ts, st.live_time, st.behind_since, st.released)
         };
         // How long the oldest commit the copy doesn't have has been waiting.
         let lag_ms = if live_ts >= latest {
             0.0
         } else if let Some(at) = app.db().write_log().committed_after(live_ts) {
             at.elapsed().as_secs_f64() * 1000.0
+        } else if let Some(since) = behind_since {
+            (now - since).max(0.0)
+        } else if released > live_ts {
+            // The journal after the copy's commit is gone (a rebuild released it, before a restart): at most as long
+            // as since that commit.
+            if live_time > 0.0 { (now - live_time).max(0.0) } else { 0.0 }
         } else {
             let waiting = match app.db().snapshot().await {
                 Ok(s) => s
@@ -1077,7 +1175,6 @@ impl Engine {
                     .flatten(),
                 Err(_) => None,
             };
-            // Without the journal (a rebuild released it), at least as long as since the copy's own commit.
             let since = waiting.unwrap_or(live_time);
             if since > 0.0 { (now - since).max(0.0) } else { 0.0 }
         };
@@ -1180,6 +1277,23 @@ enum Batch {
     Rebuild(String),
 }
 
+/// Why the journal can't continue a copy at `cursor`, given the database's commit and the first journal row after the
+/// cursor (none if it is current).
+fn journal_gap(db_ts: u64, cursor: u64, first: Option<u64>) -> Option<String> {
+    if db_ts <= cursor {
+        return None;
+    }
+    match first {
+        None => Some(format!(
+            "the journal has no commits after {cursor} although the database is at {db_ts} (journaling was off)"
+        )),
+        Some(first) if first != cursor + 1 => {
+            Some(format!("the journal starts at commit {first} but the copy needs {} (rows were dropped)", cursor + 1))
+        }
+        Some(_) => None,
+    }
+}
+
 /// Read and parse the journal rows after `cursor` on `snapshot` (blocking).
 fn read_batch(snapshot: &crate::db::Snapshot, cursor: u64, check_lag: bool, max_lag: u64) -> crate::Result<Batch> {
     if check_lag {
@@ -1198,18 +1312,8 @@ fn read_batch(snapshot: &crate::db::Snapshot, cursor: u64, check_lag: bool, max_
         }
     }
     let entries = snapshot.with_conn(|c| journal::read_after(c, cursor, BATCH_ENTRIES, BATCH_BYTES))?;
-    let Some(first) = entries.first() else {
-        return Ok(Batch::Rebuild(format!(
-            "the journal has no commits after {cursor} although the database is at {} (journaling was off)",
-            snapshot.ts
-        )));
-    };
-    if first.ts != cursor + 1 {
-        return Ok(Batch::Rebuild(format!(
-            "the journal starts at commit {} but the copy needs {} (rows were dropped)",
-            first.ts,
-            cursor + 1
-        )));
+    if let Some(why) = journal_gap(snapshot.ts, cursor, entries.first().map(|e| e.ts)) {
+        return Ok(Batch::Rebuild(why));
     }
     let (last, last_time) = entries.last().map_or((cursor, 0.0), |e| (e.ts, e.time));
     let mut latest: HashMap<(String, String), (u64, Option<String>)> = HashMap::new();
@@ -1308,6 +1412,7 @@ fn apply_batch(
     targets: &[Target],
     changes: &[Change],
     last: u64,
+    last_time: f64,
     following: bool,
 ) -> anyhow::Result<Vec<Written>> {
     let conn = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1374,7 +1479,7 @@ fn apply_batch(
         if following {
             conn.prepare_cached("UPDATE _rxferrix_tables SET applied_ts = ? WHERE applied_ts < ?")?
                 .execute(params![last as i64, last as i64])?;
-            set_meta(&conn, "applied_ts", &last.to_string())?;
+            set_applied(&conn, last, last_time)?;
         }
         clear_stage(&conn)?;
         conn.execute_batch("COMMIT")?;
@@ -1485,6 +1590,7 @@ fn swap(
     ready: &[(TablePlan, BTreeMap<String, u64>)],
     full: bool,
     cursor: u64,
+    time: f64,
     copy_id: &str,
 ) -> anyhow::Result<Vec<Swapped>> {
     let conn = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1531,8 +1637,10 @@ fn swap(
     if full {
         sql.push_str(&format!(
             "INSERT OR REPLACE INTO _rxferrix_meta VALUES ('applied_ts', {});
+             INSERT OR REPLACE INTO _rxferrix_meta VALUES ('applied_time', {});
              INSERT OR REPLACE INTO _rxferrix_meta VALUES ('copy_id', {});\n",
             literal(&cursor.to_string()),
+            literal(&time.to_string()),
             literal(copy_id)
         ));
     }

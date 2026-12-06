@@ -385,6 +385,34 @@ async fn a_changed_shape_rebuilds_only_that_table_while_it_is_queried() {
     assert!(t.app().olap().unwrap().status(t.app()).await.rebuilding.is_none());
 }
 
+/// A column the table being rebuilt will have but the one queries read lacks (a field added to the type): the query
+/// is told the column is coming, as `olap_unavailable`, not that the SQL is wrong.
+#[tokio::test]
+async fn a_column_that_is_being_added_is_unavailable() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let dir = t.dir().to_path_buf();
+    let t = t.restart_with(AppOptions { dev: true, ..Default::default() }).await.unwrap();
+    {
+        let duck = duckdb::Connection::open(dir.join("olap.duckdb")).unwrap();
+        duck.execute_batch(
+            "ALTER TABLE olap_orders DROP COLUMN quantity;
+             UPDATE _rxferrix_tables SET fingerprint = 'old' WHERE name = 'olap_orders';
+             UPDATE _rxferrix_plans SET fingerprint = 'old' WHERE name = 'olap_orders';",
+        )
+        .unwrap();
+    }
+    let t = t.restart_with(olap(false)).await.unwrap();
+    let e = sql(&t, "SELECT sum(quantity) FROM olap_orders").await.unwrap_err();
+    assert_eq!(code(&e), "olap_unavailable", "{e:#}");
+    assert!(e.to_string().contains("quantity"), "{e:#}");
+    let e = sql(&t, "SELECT nope FROM olap_orders").await.unwrap_err();
+    assert_eq!(code(&e), "olap_query_failed", "a column no table will have: {e:#}");
+    t.olap_sync().await.unwrap();
+    assert_eq!(rows(&t, "SELECT sum(quantity) AS q FROM olap_orders").await[0]["q"], 1);
+}
+
 /// Before there is any copy, queries and exports answer `olap_unavailable` at once (and leave the engine usable).
 #[tokio::test]
 async fn queries_before_the_first_copy_are_unavailable() {
@@ -545,6 +573,56 @@ async fn lag_is_the_age_of_the_oldest_missing_commit() {
     assert!((250.0..10_000.0).contains(&lag), "{lag}");
     t.olap_sync().await.unwrap();
     assert_eq!(olap.status(t.app()).await.lag_ms, 0.0);
+}
+
+/// While a full rebuild has let the journal go, the lag is still the age of the first commit the served copy lacks:
+/// not of the oldest commit the journal has left, and not 0 after a restart (the copy keeps its commit's time).
+#[tokio::test]
+async fn lag_while_a_full_rebuild_released_the_journal() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    t.mutation::<add>(("bob".to_string(), 1.0, 1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The write log of a new process doesn't have bob's commit: only the journal knows when it was made.
+    let t = t.restart().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    olap.request_rebuild("test");
+    olap.step(t.app()).await.unwrap();
+    assert!(olap.status(t.app()).await.rebuilding.is_some_and(|r| r.frozen));
+    t.mutation::<add>(("cy".to_string(), 1.0, 1)).await.unwrap();
+    let lag = olap.status(t.app()).await.lag_ms;
+    assert!((350.0..10_000.0).contains(&lag), "bob's age, not cy's: {lag}");
+
+    // Restarted in the middle of it, the copy is still as of ann's commit (the journal after it is gone).
+    let t = t.restart().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    olap.step(t.app()).await.unwrap();
+    let status = olap.status(t.app()).await;
+    assert!(status.rebuilding.as_ref().is_some_and(|r| r.frozen), "{status:?}");
+    // From ann's commit (the last the copy has): at least bob's age, at most the test's.
+    assert!((350.0..300_000.0).contains(&status.lag_ms), "at least bob's age: {status:?}");
+    t.olap_sync().await.unwrap();
+    assert_eq!(olap.status(t.app()).await.lag_ms, 0.0);
+}
+
+/// A query already waiting for a commit when a full rebuild starts can't get it before the rebuild is done: it fails
+/// then, not at its timeout.
+#[tokio::test]
+async fn a_waiting_query_fails_when_a_full_rebuild_starts() {
+    let mut options = olap(false);
+    options.olap.query_timeout = Duration::from_secs(30);
+    let t = TestApp::with_options(options).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let waiting = {
+        let app = t.app().clone();
+        tokio::spawn(async move { app.action::<add_then_count>(("ann".to_string(),)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "nothing applies the commit (no background loop)");
+    t.app().olap().unwrap().request_rebuild("test");
+    let e = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("fails at once").unwrap().unwrap_err();
+    assert_eq!(code(&e), "olap_unavailable", "{e:#}");
 }
 
 /// The time a query waits for a free slot counts against its timeout: it ends by then, not that long after it got

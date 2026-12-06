@@ -63,7 +63,7 @@ Each call accepts one read-only SELECT. File access, network access, extensions,
 
 DuckDB runs inside the server process, so its defaults leave the server room: a quarter of the memory, half the cores, and at most 4 GB spilled to disk by a large query. Tune `--olap-memory`, `--olap-threads`, `--olap-temp-limit`, `--olap-timeout`, and `--olap-max-lag` for the server.
 
-A table whose Rust type changed is rebuilt alone, next to the old one; queries keep reading the old table until the new one replaces it. A copy that falls too far behind, or a rebuild requested from the dashboard, rebuilds every table; meanwhile queries read the copy as it was, and `latest()` fails with `olap_unavailable` rather than waiting. Only a server with no copy yet (or after a restore) answers `olap_unavailable` until the first one is built.
+A table whose Rust type changed is rebuilt alone, next to the old one; queries keep reading the old table until the new one replaces it. A copy that falls too far behind, or a rebuild requested from the dashboard, rebuilds every table; meanwhile queries read the copy as it was, and `latest()` fails with `olap_unavailable` rather than waiting (also when it was already waiting as the rebuild started). A query that names a column a table being rebuilt will have, but the table queries read doesn't, also gets `olap_unavailable` until the new table is in. Only a server with no copy yet (or after a restore) answers `olap_unavailable` until the first one is built.
 
 ## Inspect and test analytics
 

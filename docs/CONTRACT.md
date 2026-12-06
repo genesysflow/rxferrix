@@ -2038,7 +2038,8 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   free slot, and running (interrupted then). A query or export taking at least `slow_query` (1s) is logged as a
   warning with its SQL and counted.
 - **Errors** are user errors: `olap_unavailable` (off, not built with the feature, no copy of this database yet, a
-  table that is new and still being built, or `at_least` / `latest()` while the copy is frozen by a rebuild),
+  table that is new and still being built, a column only the rebuilt version of a table has, or `at_least` /
+  `latest()` while the copy is frozen by a rebuild, including one already waiting when the rebuild starts),
   `olap_query_failed` (not one SELECT, DuckDB's message, more than `max_result_rows` rows, or a row `query_as` can't
   deserialize), `olap_timeout` (interrupted, no slot came free, or `at_least` waited too long).
 - **How the copy follows the data.** It reads the change journal (§4.4, consumer `olap`) as soon as a commit

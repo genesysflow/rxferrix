@@ -18,6 +18,10 @@ const MAPPING_VERSION: u32 = 2;
 pub const SYSTEM_TABLES: &[&str] =
     &["_users", "_accounts", "_storage", "_scheduled_jobs", "_crons", "_workflows", "_workflow_steps", "_migrations"];
 
+/// The document's JSON next to the columns made from it ([`TablePlan::select_sql`]): fields starting with `_` have no
+/// column, so no field takes the name.
+pub const RAW: &str = "_rxferrix_doc";
+
 /// Whether the copy includes the table `name`.
 pub fn copied(name: &str) -> bool {
     !name.starts_with('_') || SYSTEM_TABLES.contains(&name)
@@ -129,12 +133,13 @@ impl TablePlan {
         format!("CREATE TABLE {} ({})", ident(table), cols.join(", "))
     }
 
-    /// The rows for the staged documents of `stage` matching `filter`: every column (named), then `doc`.
+    /// The rows for the staged documents of `stage` matching `filter`: every column (named), then the document's JSON
+    /// as [`RAW`].
     pub fn select_sql(&self, stage: &str, filter: &str) -> String {
         let exprs: Vec<String> =
             self.columns.iter().map(|c| format!("CAST({} AS {}) AS {}", c.expr, c.sql_type, ident(&c.name))).collect();
         format!(
-            "SELECT {}, doc FROM (SELECT doc, ts, extra, json_transform(doc, {}) AS j FROM {stage} WHERE {filter})",
+            "SELECT {}, doc AS {RAW} FROM (SELECT doc, ts, extra, json_transform(doc, {}) AS j FROM {stage} WHERE {filter})",
             exprs.join(", "),
             literal(&self.transform)
         )

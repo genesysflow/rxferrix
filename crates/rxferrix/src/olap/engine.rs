@@ -7,7 +7,7 @@
 //! ready). Documents on their way in are staged in temporary tables of the writer's connection, which queries can't
 //! see.
 //!
-//! **Rebuilds** happen next to the tables queries read: a table is copied into `<name>__rxferrix_rebuild` in chunks,
+//! **Rebuilds** happen next to the tables queries read: a table is copied into `_rxferrix_rebuild_<name>` in chunks,
 //! each from a fresh snapshot (so no read transaction is held for a whole table), while the journal's batches keep
 //! being applied to it as well. Applying a document is an upsert by id, so once the cursor has passed the snapshot of
 //! the last chunk the new copy matches the data, and it is swapped in by a rename in one transaction. When one table
@@ -27,7 +27,7 @@ use duckdb::{Config, Connection, params};
 use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
-use super::columns::{TablePlan, copied, ident, literal};
+use super::columns::{RAW, TablePlan, copied, ident, literal};
 use super::{
     OlapColumn, OlapExport, OlapExportFormat, OlapOptions, OlapQueryStats, OlapRebuildStatus, OlapStatus,
     OlapTableStatus, OlapValue, Rows,
@@ -44,8 +44,11 @@ const STAGE: &str = "_rxferrix_batch";
 const ROWS: &str = "_rxferrix_rows";
 /// Documents from which [`insert_rows`] makes the rows once in [`ROWS`].
 const MATERIALIZE_FROM: usize = 1000;
-/// The suffix of a table being rebuilt.
-const SHADOW: &str = "__rxferrix_rebuild";
+/// The keys a document has, next to its row in [`insert_rows`] (no field starts with `_`).
+const PRESENT: &str = "_rxferrix_present";
+/// The prefix of a table being rebuilt: a copied table's name starts with `_` only if it is a system table, never
+/// with `_rxferrix`.
+const SHADOW: &str = "_rxferrix_rebuild_";
 /// Journal rows read per batch, and their bytes; also the most JSON a rebuild chunk reads at once.
 const BATCH_ENTRIES: usize = 2000;
 const BATCH_BYTES: usize = 32 << 20;
@@ -59,7 +62,7 @@ const RELEASE_CHUNK: u64 = 2048;
 const LAG_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 fn shadow_name(table: &str) -> String {
-    format!("{table}{SHADOW}")
+    format!("{SHADOW}{table}")
 }
 
 /// A table queries read.
@@ -313,7 +316,7 @@ impl Engine {
                 let leftovers: Vec<String> = conn
                     .prepare(&format!(
                         "SELECT table_name FROM duckdb_tables() WHERE NOT temporary AND schema_name = 'main'
-                         AND ends_with(table_name, {})",
+                         AND starts_with(table_name, {})",
                         literal(SHADOW)
                     ))?
                     .query_map([], |r| r.get(0))?
@@ -1244,7 +1247,7 @@ fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, d
             .iter()
             .map(|c| {
                 format!(
-                    "count(*) FILTER (WHERE {} IS NULL AND struct_extract(p, {}) IS NOT NULL)",
+                    "count(*) FILTER (WHERE {} IS NULL AND struct_extract({PRESENT}, {}) IS NOT NULL)",
                     ident(c),
                     literal(c)
                 )
@@ -1252,7 +1255,7 @@ fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, d
             .collect();
         let any_null: Vec<String> = checked.iter().map(|c| format!("{} IS NULL", ident(c))).collect();
         let sql = format!(
-            "SELECT {} FROM (SELECT *, json_transform(doc, {}) AS p FROM {source} WHERE {})",
+            "SELECT {} FROM (SELECT *, json_transform({RAW}, {}) AS {PRESENT} FROM {source} WHERE {})",
             counts.join(", "),
             literal(&plan.presence),
             any_null.join(" OR ")
@@ -1474,7 +1477,7 @@ fn swap(
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .filter(|t| !t.ends_with(SHADOW))
+        .filter(|t| !t.starts_with(SHADOW))
         .collect()
     } else {
         Vec::new()
@@ -1696,13 +1699,17 @@ mod tests {
         s.field("times", Shape::List(Box::new(Shape::Timestamp)));
         s.field("nested", Shape::Struct(at));
         s.field("raw", Shape::Bytes.optional());
+        // Names the SQL uses inside: fields take them too.
+        s.field("doc", Shape::Text.optional());
+        s.field("p", Shape::Int.optional());
+        s.field("j", Shape::Float.optional());
         let plan = TablePlan::new("t", &Shape::Struct(s));
         conn.execute_batch(&plan.create_sql("t")).unwrap();
         stage(
             &conn,
             &[
-                r#"{"_id":"a","_creationTime":1760000000123.5,"n":1,"label":"x","at":"2025-10-09T08:53:20.123+02:00","day":"2025-10-09","times":["2025-10-09T00:00:00Z"],"nested":{"when":"2025-10-09T01:00:00+01:00"},"raw":{"$bytes":"AQI="}}"#,
-                r#"{"_id":"b","_creationTime":2,"n":"many","label":null,"day":"someday","times":[],"nested":{"when":"2025-10-09T00:00:00Z"},"raw":{"$bytes":"%%%"}}"#,
+                r#"{"_id":"a","_creationTime":1760000000123.5,"n":1,"label":"x","at":"2025-10-09T08:53:20.123+02:00","day":"2025-10-09","times":["2025-10-09T00:00:00Z"],"nested":{"when":"2025-10-09T01:00:00+01:00"},"raw":{"$bytes":"AQI="},"doc":"d","p":7,"j":1.5}"#,
+                r#"{"_id":"b","_creationTime":2,"n":"many","label":null,"day":"someday","times":[],"nested":{"when":"2025-10-09T00:00:00Z"},"raw":{"$bytes":"%%%"},"p":"seven"}"#,
                 r#"{"_id":"c","_creationTime":3,"N":5,"day":"2025-01-01","times":[],"nested":{"when":"2025-10-09T00:00:00Z"}}"#,
             ],
         );
@@ -1714,7 +1721,10 @@ mod tests {
             let mut mismatches = written.mismatches.clone();
             mismatches.sort();
             // `b`: n, day and raw don't fit. `c`: `N` is not `n` (keys are matched exactly), so `n` has no value.
-            assert_eq!(mismatches, [("day".to_string(), 1), ("n".to_string(), 1), ("raw".to_string(), 1)]);
+            assert_eq!(
+                mismatches,
+                [("day".to_string(), 1), ("n".to_string(), 1), ("p".to_string(), 1), ("raw".to_string(), 1)]
+            );
         }
         let differ: i64 = conn
             .query_row("SELECT count(*) FROM (SELECT * FROM t EXCEPT ALL SELECT * FROM t2)", [], |r| r.get(0))
@@ -1742,6 +1752,10 @@ mod tests {
             ),
             "timestamps in UTC, nested ones too"
         );
+        let named: (String, i64, f64) = conn
+            .query_row("SELECT doc, p, j FROM t WHERE _id = 'a'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(named, ("d".to_string(), 7, 1.5), "fields named like the SQL's own names");
         let types: Vec<(String, String)> = conn
             .prepare("SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 't' ORDER BY column_index")
             .unwrap()

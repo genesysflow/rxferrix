@@ -499,7 +499,8 @@ async fn rebuilds_in_chunks_match_writes_made_meanwhile() {
     assert_eq!(got, frozen);
     t.olap_sync().await.unwrap();
     assert_matches(&t, &live).await;
-    let tables = rows(&t, "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '%rxferrix_rebuild'").await;
+    let tables =
+        rows(&t, "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, '_rxferrix_rebuild')").await;
     assert!(tables.is_empty(), "{tables:?}");
 }
 

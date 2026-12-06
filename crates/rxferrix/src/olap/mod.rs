@@ -120,10 +120,14 @@ impl Rows {
     fn deserialize<T: DeserializeOwned>(self) -> Result<Vec<T>> {
         use serde::de::value::MapDeserializer;
         let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
+        // A name repeated (a join's `SELECT *`): the last column wins, as in `query`'s objects.
+        let keep: Vec<bool> = (0..names.len()).map(|i| !names[i + 1..].contains(&names[i])).collect();
+        let all = keep.iter().all(|k| *k);
         self.rows
             .into_iter()
             .map(|values| {
-                let row = MapDeserializer::<_, serde_json::Error>::new(names.iter().copied().zip(values));
+                let fields = names.iter().copied().zip(values).zip(&keep).filter(|(_, k)| all || **k).map(|(f, _)| f);
+                let row = MapDeserializer::<_, serde_json::Error>::new(fields);
                 T::deserialize(row).map_err(|e| {
                     UserError::new("olap_query_failed", format!("A row doesn't deserialize as the requested type: {e}"))
                         .into()
@@ -612,5 +616,30 @@ impl OlapService {
             let _ = app;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rows_deserialize_by_column_name_the_last_one_winning() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Row {
+            a: i64,
+            b: String,
+        }
+        let column = |name: &str| OlapColumn { name: name.into(), type_name: "BIGINT".into() };
+        let rows = || Rows {
+            columns: vec![column("a"), column("b"), column("a")],
+            rows: vec![vec![json!(1), json!("x"), json!(3)], vec![json!(4), json!("y"), json!(6)]],
+            as_of_ts: 9,
+        };
+        let got: Vec<Row> = rows().deserialize().unwrap();
+        assert_eq!(got, [Row { a: 3, b: "x".into() }, Row { a: 6, b: "y".into() }]);
+        // `query`'s objects agree.
+        assert_eq!(rows().into_result().rows[0], json!({ "a": 3, "b": "x" }).as_object().unwrap().clone());
     }
 }

@@ -22,7 +22,9 @@ CREATE INDEX IF NOT EXISTS documents_by_table ON documents (table_number);
 CREATE TABLE IF NOT EXISTS index_entries (index_id INTEGER NOT NULL, key BLOB NOT NULL, doc_id BLOB NOT NULL, PRIMARY KEY (index_id, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _meta (k TEXT PRIMARY KEY, v);
 CREATE TABLE IF NOT EXISTS _tables (table_number INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS _indexes (index_id INTEGER PRIMARY KEY, table_number INTEGER NOT NULL, name TEXT NOT NULL, fields TEXT NOT NULL, UNIQUE(table_number, name));
+-- `timestamp_fields`: the fields among `fields` keyed by instant (`keys::encode_field`; added by `db::catalog` to older
+-- databases).
+CREATE TABLE IF NOT EXISTS _indexes (index_id INTEGER PRIMARY KEY, table_number INTEGER NOT NULL, name TEXT NOT NULL, fields TEXT NOT NULL, timestamp_fields TEXT NOT NULL DEFAULT '[]', UNIQUE(table_number, name));
 INSERT OR IGNORE INTO _meta (k, v) VALUES ('ts', 0);
 
 -- When each file's `_storage` document was deleted (maintained by the write path, also when a journal is replayed), so

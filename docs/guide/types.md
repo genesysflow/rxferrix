@@ -87,6 +87,6 @@ A field declared `f32` or `f64` stores a float. A whole number written into it a
 
 Documents are not rewritten when this rule starts to apply to them. A document written by 0.12.0 or earlier, or one that held an integer while the field was declared as an integer type (`i64` changed to `f64` without a migration), keeps its integer until it is written again. Until then, `eq` and range queries on the field do not find it, and neither does a dashboard filter. Rewrite such documents with a [migration](migrations.md) that patches the field.
 
-For dates and UUIDs, enable the `chrono` or `uuid` feature on `rxferrix` and add the corresponding crate to your app to name its types. Use serde support as needed. Dates serialize as strings according to the type's serde format; `DateTime<Utc>` uses RFC 3339. `ctx.now()` remains `f64` epoch milliseconds.
+For dates and UUIDs, enable the `chrono` or `uuid` feature on `rxferrix` and add the corresponding crate to your app to name its types. Use serde support as needed. Dates serialize as strings according to the type's serde format; `DateTime<Utc>` uses RFC 3339. In indexes and aggregate groups a `DateTime` field orders by the instant it names, not by that text, so ranges hold exactly the instants between their bounds, whatever the fraction digits or the offset. `ctx.now()` remains `f64` epoch milliseconds.
 
 When hand-writing patches, use serialized field names. When calling functions, keep their Rust names: `set_done` is `api.tasks.set_done`, while a `completed_at` argument becomes `completedAt`.

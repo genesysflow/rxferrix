@@ -237,7 +237,7 @@ async fn indexes_written_with_the_v2_layout_are_rebuilt_on_open() {
         for (id, json) in &docs {
             let doc: serde_json::Value = serde_json::from_str(json).unwrap();
             let id16: [u8; 16] = id.as_slice().try_into().unwrap();
-            let key = rxferrix::keys::index_key(doc.as_object().unwrap(), fields, &id16);
+            let key = rxferrix::keys::index_key(doc.as_object().unwrap(), fields, &[], &id16);
             conn.execute(
                 "INSERT INTO index_entries (index_id, key, doc_id) VALUES (?1, ?2, ?3)",
                 rusqlite::params![index_id, key, id],
@@ -253,7 +253,7 @@ async fn indexes_written_with_the_v2_layout_are_rebuilt_on_open() {
     let conn = rusqlite::Connection::open(t.dir().join("data.db")).unwrap();
     let version: i64 = conn.query_row("SELECT v FROM _meta WHERE k = 'key_encoding'", [], |r| r.get(0)).unwrap();
     assert_eq!(version as u64, rxferrix::keys::KEY_ENCODING_VERSION);
-    assert_eq!(rxferrix::keys::KEY_ENCODING_VERSION, 3);
+    assert_eq!(rxferrix::keys::KEY_ENCODING_VERSION, 4);
     drop(conn);
 
     assert_eq!(bodies_of(&t, None, None, false).await, a);

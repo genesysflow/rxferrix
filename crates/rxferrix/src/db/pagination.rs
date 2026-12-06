@@ -418,8 +418,11 @@ mod tests {
         // index, order and range are the same.
         let legacy = encode_cursor(&fingerprint_for(None, 4, Order::Asc, &range()), &Position::After(vec![4]));
         assert!(err(&legacy, &fp).contains("does not belong to this query"));
-        let v2 = encode_cursor(&fingerprint_for(Some(2), 4, Order::Asc, &range()), &Position::After(vec![4]));
-        assert!(err(&v2, &fp).contains("does not belong to this query"));
+        for version in [2, 3] {
+            let old =
+                encode_cursor(&fingerprint_for(Some(version), 4, Order::Asc, &range()), &Position::After(vec![4]));
+            assert!(err(&old, &fp).contains("does not belong to this query"), "v{version}");
+        }
         // A key outside the range (forged): rejected.
         let s = encode_cursor(&fp, &Position::After(vec![9]));
         assert!(err(&s, &fp).contains("does not belong"));

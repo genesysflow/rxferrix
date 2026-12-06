@@ -125,8 +125,8 @@ impl TablePlan {
                 field: false,
             });
         }
-        if columns.iter().any(|c| c.field) {
-            // Computed after the others (`select_sql`).
+        {
+            // Computed after the others (`select_sql`); always NULL in a table without a typed field.
             columns.push(Column {
                 name: MISMATCHES.into(),
                 sql_type: "JSON".into(),
@@ -154,6 +154,11 @@ impl TablePlan {
         self.columns.iter().any(|c| c.name == MISMATCHES)
     }
 
+    /// Whether a value can fail to fit a column: the table has a typed field column (not JSON).
+    pub fn checks(&self) -> bool {
+        self.columns.iter().any(|c| c.field)
+    }
+
     /// The rows for the staged documents of `stage` matching `filter`: every column (named), then the document's JSON
     /// as [`RAW`].
     pub fn select_sql(&self, stage: &str, filter: &str) -> String {
@@ -170,6 +175,9 @@ impl TablePlan {
         );
         if !self.has_mismatches() {
             return rows;
+        }
+        if !self.checks() {
+            return format!("SELECT *, NULL::JSON AS {} FROM ({rows})", ident(MISMATCHES));
         }
         // A NULL is a value that didn't fit only where the document has one (not `null`): only rows with a NULL in a
         // typed field column read their document once more, for those values.
@@ -396,7 +404,9 @@ mod tests {
     fn open_shapes_keep_unknown_keys() {
         let plan = TablePlan::new("t", &Shape::unknown());
         assert!(plan.open);
-        assert_eq!(plan.columns.last().unwrap().name, "_extra");
+        let last: Vec<&str> = plan.columns.iter().rev().take(2).map(|c| c.name.as_str()).collect();
+        assert_eq!(last, [MISMATCHES, "_extra"], "every table has `_mismatches`, NULL without a typed column");
+        assert!(!plan.checks());
         assert_eq!(plan.extra(r#"{"_id":"x","_creationTime":1,"a":1}"#).as_deref(), Some(r#"{"a":1}"#));
         assert_eq!(plan.extra(r#"{"_id":"x"}"#), None);
         assert_eq!(TablePlan::new("t", &shape()).extra(r#"{"zzz":1}"#), None, "closed: no _extra");

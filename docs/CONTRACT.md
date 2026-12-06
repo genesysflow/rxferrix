@@ -2034,7 +2034,8 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   `_extra` JSON with the keys that have no column. Each document is parsed once (DuckDB's `json_transform` with the
   whole table's structure), and its values converted as DuckDB casts them: `true` into a number column reads as 1, a
   number into VARCHAR as its text. A value that doesn't fit its column reads as NULL; the row's `_mismatches` JSON
-  holds it as stored (`{"field": value}` for each such field, NULL when every value fits; an explicit `null` fits),
+  holds it as stored (`{"field": value}` for each such field, NULL when every value fits; an explicit `null` fits;
+  every table has it, always NULL in one with only JSON columns),
   and the table's `mismatches` (per column, in the status) counts the rows that hold one now: written with the
   rows' changes (from `RETURNING`), counted again from the column when a rebuilt table is swapped in, kept in
   `_rxferrix_plans`. A table whose stored plan predates the column (until its rebuild) isn't counted. Unit-only enums

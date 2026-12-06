@@ -140,6 +140,8 @@ struct State {
     cursor: u64,
     cursor_time: f64,
     shadows: BTreeMap<String, Shadow>,
+    /// The documents copied by the tables of a requested rebuild of every table already swapped in (its progress).
+    whole_copied: u64,
     /// Every table is being rebuilt, for this reason.
     full: Option<String>,
     request: Option<FullRequest>,
@@ -558,6 +560,7 @@ impl Engine {
                 live_ts: cursor,
                 live_time: cursor_time,
                 behind_since: None,
+                whole_copied: 0,
                 cursor,
                 cursor_time,
                 shadows,
@@ -699,6 +702,7 @@ impl Engine {
             st.cursor = ts;
             st.cursor_time = time;
             st.last_lag_check = None;
+            st.whole_copied = 0;
             st.shadows = self
                 .targets
                 .iter()
@@ -938,7 +942,9 @@ impl Engine {
                     "olap: values that don't fit their column are NULL (as stored: the _mismatches column)"
                 );
             }
-            st.shadows.remove(&name);
+            if let Some(s) = st.shadows.remove(&name).filter(|s| s.whole) {
+                st.whole_copied += s.copied;
+            }
             st.live.insert(name, Live { plan: Some(plan), columns, rows, max_id, mismatches });
             whole |= part;
             if !full && !part {
@@ -948,6 +954,7 @@ impl Engine {
         let whole_done = !full && whole && !st.shadows.values().any(|s| s.whole);
         if whole_done {
             st.rebuilds += 1;
+            st.whole_copied = 0;
         }
         if full {
             let keep: HashSet<String> = self.targets.iter().map(|(p, _)| p.name.clone()).collect();
@@ -1156,7 +1163,7 @@ impl Engine {
             return Err(unavailable(why));
         }
         let permit = tokio::time::timeout_at(deadline, permits.clone().acquire_owned()).await;
-        let _permit = match permit {
+        let permit = match permit {
             Ok(p) => p.map_err(|e| anyhow::anyhow!(e))?,
             Err(_) => {
                 return Err(timeout(format!("No analytics query slot became free within {timeout_after:?}")));
@@ -1164,9 +1171,17 @@ impl Engine {
         };
         let conn = self.base.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
         let interrupt = conn.interrupt_handle();
-        let mut task = tokio::task::spawn_blocking(move || f(&conn));
+        // The caller gone (its future dropped), the query is interrupted; its slot stays taken until it has stopped.
+        let mut cancelled = InterruptOnDrop(Some(interrupt.clone()));
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(&conn)
+        });
         match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(joined) => joined.map_err(|e| anyhow::anyhow!(e))?,
+            Ok(joined) => {
+                cancelled.0 = None;
+                joined.map_err(|e| anyhow::anyhow!(e))?
+            }
             Err(_) => {
                 // Running: interrupted. Still waiting for a blocking thread: never started.
                 interrupt.interrupt();
@@ -1217,7 +1232,7 @@ impl Engine {
                         .unwrap_or_default(),
                     full: st.full.is_some() || st.request.is_some() || st.shadows.values().any(|s| s.whole),
                     tables: st.shadows.keys().cloned().collect(),
-                    documents_copied: st.shadows.values().map(|s| s.copied).sum(),
+                    documents_copied: st.shadows.values().map(|s| s.copied).sum::<u64>() + st.whole_copied,
                     frozen: !st.following || st.request.is_some(),
                 }),
             };
@@ -1459,7 +1474,7 @@ fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, c
     let mut insert =
         format!("INSERT INTO {} SELECT {} FROM ({})", ident(table), plan.column_list(), plan.select_sql(STAGE, filter));
     let mut written = Written::default();
-    if count && plan.has_mismatches() {
+    if count && plan.checks() {
         // Each row's fields that didn't fit (NULL for most): counted as they go in.
         insert.push_str(&format!(" RETURNING json_keys({})", ident(MISMATCHES)));
         let mut stmt = conn.prepare_cached(&insert)?;
@@ -1523,7 +1538,7 @@ fn apply_batch(
             let (inserts, replaces) = staged[k];
             // Counted for a table queries read: what the rows it replaces held comes off its counts (read back only
             // when it has any).
-            let count = target.mismatches.is_some() && target.plan.has_mismatches();
+            let count = target.mismatches.is_some() && target.plan.checks();
             let mut removed = BTreeMap::new();
             let deleted = if !replaces {
                 0
@@ -1924,6 +1939,17 @@ fn run_export(
             max >> 20
         ))),
         _ => result,
+    }
+}
+
+/// Interrupts the query of a connection when dropped while it holds the handle.
+struct InterruptOnDrop(Option<Arc<duckdb::InterruptHandle>>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.interrupt();
+        }
     }
 }
 

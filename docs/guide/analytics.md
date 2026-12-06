@@ -63,7 +63,7 @@ The SQL sandbox does not provide row-level app authorization. A public analytics
 
 Tables keep their app table names. Columns include `_id`, `_creationTime` in milliseconds, `_created` (the same instant as a UTC TIMESTAMP, for date functions), `_ts` for commit time, and fields derived from the Rust type. `Bytes` becomes a BLOB, chrono's `DateTime` a UTC TIMESTAMP and `NaiveDate` a DATE, vectors/lists become lists, and supported nested objects become STRUCTs; other values use JSON.
 
-A stored value that doesn't fit its column's type (a document written before the field's type changed, say) reads as NULL. The Analytics page and `/api/admin/olap` count these per column as `mismatches`.
+A stored value that doesn't fit its column's type (a document written before the field's type changed, say) reads as NULL, and the row's `_mismatches` column keeps it as stored, as JSON: `SELECT _id, _mismatches FROM orders WHERE _mismatches IS NOT NULL` lists the documents to fix. The Analytics page and `/api/admin/olap` count these rows per column as `mismatches`, a count that goes down as the documents are fixed or deleted.
 
 Date-time columns hold UTC. Time zones work in SQL (the server's own zone never applies: every session is UTC). For local days, convert a column with `timezone(zone, column::TIMESTAMPTZ)`:
 

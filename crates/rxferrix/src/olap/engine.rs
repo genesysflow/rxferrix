@@ -28,7 +28,7 @@ use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
-use super::columns::{RAW, TablePlan, copied, ident, literal};
+use super::columns::{MISMATCHES, TablePlan, copied, ident, literal};
 use super::{
     OlapColumn, OlapExport, OlapExportFormat, OlapOptions, OlapQueryStats, OlapRebuildStatus, OlapStatus,
     OlapTableStatus, OlapValue, Rows,
@@ -41,12 +41,6 @@ use crate::runtime::{App, WeakApp};
 
 /// Documents on their way in (a temporary table of the writer's connection).
 const STAGE: &str = "_rxferrix_batch";
-/// The rows made from them, before they go into their table (for a rebuild's chunk, see [`insert_rows`]).
-const ROWS: &str = "_rxferrix_rows";
-/// Documents from which [`insert_rows`] makes the rows once in [`ROWS`].
-const MATERIALIZE_FROM: usize = 1000;
-/// The keys a document has, next to its row in [`insert_rows`] (no field starts with `_`).
-const PRESENT: &str = "_rxferrix_present";
 /// The prefix of a table being rebuilt: a copied table's name starts with `_` only if it is a system table, never
 /// with `_rxferrix`.
 const SHADOW: &str = "_rxferrix_rebuild_";
@@ -96,7 +90,6 @@ struct Shadow {
     ahead: HashSet<String>,
     copied: u64,
     max_id: Option<String>,
-    mismatches: BTreeMap<String, u64>,
     /// Part of a rebuild of every table that keeps following the data: counted once, when its last table is in.
     whole: bool,
 }
@@ -114,7 +107,6 @@ impl Shadow {
             ahead: HashSet::new(),
             copied: 0,
             max_id: None,
-            mismatches: BTreeMap::new(),
             whole: false,
         }
     }
@@ -824,7 +816,6 @@ impl Engine {
                     add_mismatches(&mut live.mismatches, &w.mismatches);
                 } else if let Some(s) = st.shadows.get_mut(&target.plan.name) {
                     s.max_id = s.max_id.take().max(w.max_id.clone());
-                    add_mismatches(&mut s.mismatches, &w.mismatches);
                 }
             }
             // Documents written beyond what a rebuild has copied: its chunk covering them replaces them.
@@ -899,7 +890,6 @@ impl Engine {
         s.snapshot_ts = s.snapshot_ts.max(snapshot_ts);
         s.copied += n;
         s.max_id = s.max_id.take().max(written.max_id);
-        add_mismatches(&mut s.mismatches, &written.mismatches);
         for id in &replaced {
             s.ahead.remove(id);
         }
@@ -912,12 +902,8 @@ impl Engine {
         let (ready, full, cursor, time, copy_id, ends_whole) = {
             let st = self.state();
             let is_ready = |s: &Shadow| s.created && s.copied_all && st.cursor >= s.snapshot_ts;
-            let ready: Vec<(TablePlan, BTreeMap<String, u64>, bool)> = st
-                .shadows
-                .values()
-                .filter(|s| is_ready(s))
-                .map(|s| (s.plan.clone(), s.mismatches.clone(), s.whole))
-                .collect();
+            let ready: Vec<(TablePlan, bool)> =
+                st.shadows.values().filter(|s| is_ready(s)).map(|s| (s.plan.clone(), s.whole)).collect();
             // The last tables of a requested rebuild of every table: it is no longer to resume after a restart.
             let ends_whole =
                 st.shadows.values().any(|s| s.whole) && st.shadows.values().all(|s| !s.whole || is_ready(s));
@@ -929,17 +915,20 @@ impl Engine {
         }
         let writer = self.writer.clone();
         let swapped = {
-            let ready: Vec<(TablePlan, BTreeMap<String, u64>)> =
-                ready.iter().map(|(p, m, _)| (p.clone(), m.clone())).collect();
+            let ready: Vec<TablePlan> = ready.iter().map(|(p, _)| p.clone()).collect();
             tokio::task::spawn_blocking(move || swap(&writer, &ready, full || ends_whole, full, cursor, time, &copy_id))
                 .await??
         };
         let mut st = self.state();
         let mut whole = false;
-        for ((plan, mismatches, part), (rows, max_id, columns)) in ready.into_iter().zip(swapped) {
+        for ((plan, part), (rows, max_id, columns, mismatches)) in ready.into_iter().zip(swapped) {
             let name = plan.name.clone();
-            if mismatches.values().any(|n| *n > 0) {
-                tracing::warn!(table = name, ?mismatches, "olap: values that don't fit their column are NULL");
+            if !mismatches.is_empty() {
+                tracing::warn!(
+                    table = name,
+                    ?mismatches,
+                    "olap: values that don't fit their column are NULL (as stored: the _mismatches column)"
+                );
             }
             st.shadows.remove(&name);
             st.live.insert(name, Live { plan: Some(plan), columns, rows, max_id, mismatches });
@@ -1292,10 +1281,12 @@ impl Counted for OlapExport {
     }
 }
 
-fn add_mismatches(total: &mut BTreeMap<String, u64>, new: &[(String, u64)]) {
-    for (column, n) in new {
-        if *n > 0 {
-            *total.entry(column.clone()).or_default() += n;
+fn add_mismatches(total: &mut BTreeMap<String, u64>, change: &BTreeMap<String, i64>) {
+    for (column, n) in change {
+        let entry = total.entry(column.clone()).or_default();
+        *entry = entry.saturating_add_signed(*n);
+        if *entry == 0 {
+            total.remove(column);
         }
     }
 }
@@ -1431,65 +1422,46 @@ struct Written {
     deleted: u64,
     /// The greatest id written.
     max_id: Option<String>,
-    mismatches: Vec<(String, u64)>,
+    /// How the counts of values that didn't fit changed, per column (counted for tables queries read only).
+    mismatches: BTreeMap<String, i64>,
 }
 
 fn clear_stage(conn: &Connection) -> duckdb::Result<usize> {
     conn.prepare_cached(&format!("DELETE FROM {STAGE}"))?.execute([])
 }
 
-/// Make rows of the `docs` staged documents matching `filter` and insert them into `table`; count the values that didn't
-/// fit their column. Inside the caller's transaction.
-///
-/// A batch of a few hundred documents runs two statements prepared once per table (planning them takes longer than
-/// running them), the count transforming again only documents with a NULL. A rebuild's chunk makes its rows once, in a
-/// temporary table, so counting doesn't transform every document a second time.
-fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, docs: usize) -> anyhow::Result<Written> {
-    let materialize = docs >= MATERIALIZE_FROM;
-    let select = plan.select_sql(STAGE, filter);
-    let source = if materialize {
-        conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {ROWS} AS {select}"))?;
-        ROWS.to_string()
+/// Insert the staged documents matching `filter` into `table` as rows (their values that don't fit their columns in
+/// its `_mismatches`), in one statement prepared once per table and filter (planning takes longer than running it).
+/// `count`: also count those values as they go in (a table queries read; a rebuilt one is counted when swapped in).
+/// Inside the caller's transaction.
+fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, count: bool) -> anyhow::Result<Written> {
+    let mut insert =
+        format!("INSERT INTO {} SELECT {} FROM ({})", ident(table), plan.column_list(), plan.select_sql(STAGE, filter));
+    let mut written = Written::default();
+    if count && plan.has_mismatches() {
+        // Each row's fields that didn't fit (NULL for most): counted as they go in.
+        insert.push_str(&format!(" RETURNING json_keys({})", ident(MISMATCHES)));
+        let mut stmt = conn.prepare_cached(&insert)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            written.inserted += 1;
+            count_keys(&mut written.mismatches, row.get(0)?, 1);
+        }
     } else {
-        format!("({select})")
-    };
-    let insert = format!("INSERT INTO {} SELECT {} FROM {source}", ident(table), plan.column_list());
-    let inserted =
-        if materialize { conn.execute(&insert, [])? } else { conn.prepare_cached(&insert)?.execute([])? } as u64;
-    let checked: Vec<&str> = plan.columns.iter().filter(|c| c.field).map(|c| c.name.as_str()).collect();
-    let mut mismatches = Vec::new();
-    if !checked.is_empty() {
-        // A NULL is a value that didn't fit only where the document has one: read those documents' keys once more.
-        let counts: Vec<String> = checked
-            .iter()
-            .map(|c| {
-                format!(
-                    "count(*) FILTER (WHERE {} IS NULL AND struct_extract({PRESENT}, {}) IS NOT NULL)",
-                    ident(c),
-                    literal(c)
-                )
-            })
-            .collect();
-        let any_null: Vec<String> = checked.iter().map(|c| format!("{} IS NULL", ident(c))).collect();
-        let sql = format!(
-            "SELECT {} FROM (SELECT *, json_transform({RAW}, {}) AS {PRESENT} FROM {source} WHERE {})",
-            counts.join(", "),
-            literal(&plan.presence),
-            any_null.join(" OR ")
-        );
-        let read = |r: &duckdb::Row<'_>| (0..checked.len()).map(|i| r.get::<_, i64>(i)).collect::<Result<Vec<_>, _>>();
-        let found = if materialize {
-            conn.query_row(&sql, [], read)?
-        } else {
-            conn.prepare_cached(&sql)?.query_row([], read)?
-        };
-        mismatches =
-            checked.iter().zip(found).filter(|(_, n)| *n > 0).map(|(c, n)| (c.to_string(), n as u64)).collect();
+        written.inserted = conn.prepare_cached(&insert)?.execute([])? as u64;
     }
-    if materialize {
-        conn.execute_batch(&format!("DROP TABLE IF EXISTS {ROWS}"))?;
+    Ok(written)
+}
+
+/// Add `sign` to the count of each field in `keys` (a row's `json_keys(_mismatches)`).
+fn count_keys(counts: &mut BTreeMap<String, i64>, keys: duckdb::types::Value, sign: i64) {
+    if let duckdb::types::Value::List(keys) = keys {
+        for key in keys {
+            if let duckdb::types::Value::Text(k) = key {
+                *counts.entry(k).or_default() += sign;
+            }
+        }
     }
-    Ok(Written { inserted, deleted: 0, max_id: None, mismatches })
 }
 
 /// Apply a batch's documents to `targets`, in one transaction that, while the copy queries read follows, also moves it
@@ -1512,7 +1484,6 @@ fn apply_batch(
     clear_stage(&conn)?;
     let result = (|| -> anyhow::Result<Vec<Written>> {
         let mut staged = vec![(false, false); targets.len()];
-        let mut docs = vec![0usize; targets.len()];
         {
             let mut appender = conn.appender(STAGE)?;
             for (k, target) in targets.iter().enumerate() {
@@ -1521,7 +1492,6 @@ fn apply_batch(
                     let extra = c.doc.as_deref().and_then(|d| target.plan.extra(d));
                     appender.append_row(params![k as i32, c.id, c.ts as i64, c.doc, extra, replace])?;
                     staged[k].0 |= c.doc.is_some();
-                    docs[k] += c.doc.is_some() as usize;
                     staged[k].1 |= replace;
                 }
             }
@@ -1530,21 +1500,44 @@ fn apply_batch(
         let mut out = Vec::with_capacity(targets.len());
         for (k, target) in targets.iter().enumerate() {
             let (inserts, replaces) = staged[k];
-            let deleted = if replaces {
+            // Counted for a table queries read: what the rows it replaces held comes off its counts (read back only
+            // when it has any).
+            let count = target.mismatches.is_some() && target.plan.has_mismatches();
+            let mut removed = BTreeMap::new();
+            let deleted = if !replaces {
+                0
+            } else if count && target.mismatches.as_ref().is_some_and(|m| !m.is_empty()) {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "DELETE FROM {} WHERE _id IN (SELECT id FROM {STAGE} WHERE tgt = {k} AND replace) RETURNING \
+                     json_keys({})",
+                    ident(&target.table),
+                    ident(MISMATCHES)
+                ))?;
+                let mut rows = stmt.query([])?;
+                let mut n = 0;
+                while let Some(row) = rows.next()? {
+                    n += 1;
+                    count_keys(&mut removed, row.get(0)?, -1);
+                }
+                n
+            } else {
                 conn.prepare_cached(&format!(
                     "DELETE FROM {} WHERE _id IN (SELECT id FROM {STAGE} WHERE tgt = {k} AND replace)",
                     ident(&target.table)
                 ))?
                 .execute([])? as u64
-            } else {
-                0
             };
             let mut written = if inserts {
-                insert_rows(&conn, &target.plan, &target.table, &format!("tgt = {k} AND doc IS NOT NULL"), docs[k])?
+                let filter = format!("tgt = {k} AND doc IS NOT NULL");
+                insert_rows(&conn, &target.plan, &target.table, &filter, count)?
             } else {
                 Written::default()
             };
             written.deleted = deleted;
+            for (column, n) in removed {
+                *written.mismatches.entry(column).or_default() += n;
+            }
+            written.mismatches.retain(|_, n| *n != 0);
             written.max_id = by_table
                 .get(target.plan.name.as_str())
                 .into_iter()
@@ -1553,7 +1546,7 @@ fn apply_batch(
                 .map(|c| c.id.clone())
                 .max();
             if let Some(total) = &target.mismatches
-                && written.mismatches.iter().any(|(_, n)| *n > 0)
+                && !written.mismatches.is_empty()
             {
                 let mut total = total.clone();
                 add_mismatches(&mut total, &written.mismatches);
@@ -1654,7 +1647,7 @@ fn write_chunk(
         let mut written = if docs.is_empty() {
             Written::default()
         } else {
-            insert_rows(&conn, plan, &table, "doc IS NOT NULL", docs.len())?
+            insert_rows(&conn, plan, &table, "doc IS NOT NULL", false)?
         };
         written.deleted = deleted;
         written.max_id = docs.last().map(|(id, _, _)| id.encode());
@@ -1669,14 +1662,27 @@ fn write_chunk(
 }
 
 /// A table swapped in: its rows, greatest id and columns.
-type Swapped = (u64, Option<String>, Vec<OlapColumn>);
+/// How many rows of `table` have a value that didn't fit, per column (from its [`MISMATCHES`] column).
+fn count_mismatches(conn: &Connection, table: &str) -> anyhow::Result<BTreeMap<String, u64>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT k, count(*) FROM (SELECT unnest(json_keys({})) AS k FROM {} WHERE {} IS NOT NULL) GROUP BY k",
+        ident(MISMATCHES),
+        ident(table),
+        ident(MISMATCHES)
+    ))?;
+    let counts = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+    Ok(counts.collect::<Result<_, _>>()?)
+}
+
+/// A table swapped in: rows, largest id, columns, counts of values that didn't fit.
+type Swapped = (u64, Option<String>, Vec<OlapColumn>, BTreeMap<String, u64>);
 
 /// Swap rebuilt tables in, in one transaction: each replaces the table of its name. `full`: they are the whole copy
 /// now (every other table goes), at `cursor`, with id `copy_id`. Returns each table's rows, greatest id and columns.
 #[allow(clippy::too_many_arguments)]
 fn swap(
     writer: &Mutex<Connection>,
-    ready: &[(TablePlan, BTreeMap<String, u64>)],
+    ready: &[TablePlan],
     ends_whole: bool,
     full: bool,
     cursor: u64,
@@ -1685,10 +1691,11 @@ fn swap(
 ) -> anyhow::Result<Vec<Swapped>> {
     let conn = writer.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    for (plan, _) in ready {
+    for plan in ready {
         let table = shadow_name(&plan.name);
         let (rows, max_id) = table_size(&conn, &table)?;
-        out.push((rows, max_id, Vec::new()));
+        let mismatches = if plan.has_mismatches() { count_mismatches(&conn, &table)? } else { BTreeMap::new() };
+        out.push((rows, max_id, Vec::new(), mismatches));
     }
     let old: Vec<String> = if full {
         conn.prepare(
@@ -1710,7 +1717,7 @@ fn swap(
     if full {
         sql.push_str("DELETE FROM _rxferrix_tables; DELETE FROM _rxferrix_plans;\n");
     }
-    for (plan, mismatches) in ready {
+    for (plan, (_, _, _, mismatches)) in ready.iter().zip(&out) {
         sql.push_str(&format!(
             "DROP TABLE IF EXISTS {name};
              ALTER TABLE {tmp} RENAME TO {name};
@@ -1744,7 +1751,7 @@ fn swap(
         let _ = conn.execute_batch("ROLLBACK");
         return Err(e).context("swapping in the rebuilt tables");
     }
-    for ((plan, _), entry) in ready.iter().zip(&mut out) {
+    for (plan, entry) in ready.iter().zip(&mut out) {
         entry.2 = table_columns(&conn, &plan.name)?;
     }
     Ok(out)
@@ -1957,19 +1964,32 @@ mod tests {
                 r#"{"_id":"c","_creationTime":3,"N":5,"day":"2025-01-01","times":[],"nested":{"when":"2025-10-09T00:00:00Z"}}"#,
             ],
         );
-        // A batch's two prepared statements, and a rebuild chunk's rows made once: the same rows and counts.
+        // Counted as they go in (a table queries read) or not (a rebuild's chunk): the same rows.
         conn.execute_batch("CREATE TABLE t2 AS SELECT * FROM t").unwrap();
-        for (table, docs) in [("t", 0), ("t2", MATERIALIZE_FROM)] {
-            let written = insert_rows(&conn, &plan, table, "doc IS NOT NULL", docs).unwrap();
+        for (table, count) in [("t", true), ("t2", false)] {
+            let written = insert_rows(&conn, &plan, table, "doc IS NOT NULL", count).unwrap();
             assert_eq!(written.inserted, 3);
-            let mut mismatches = written.mismatches.clone();
-            mismatches.sort();
-            // `b`: n, day and raw don't fit. `c`: `N` is not `n` (keys are matched exactly), so `n` has no value.
+            // `b`: n, day, raw and p don't fit. `c`: `N` is not `n` (keys are matched exactly), so `n` has no value;
+            // `label: null` is no value either.
+            let expected: BTreeMap<String, i64> =
+                [("day", 1), ("n", 1), ("p", 1), ("raw", 1)].into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+            assert_eq!(written.mismatches, if count { expected.clone() } else { BTreeMap::new() });
             assert_eq!(
-                mismatches,
-                [("day".to_string(), 1), ("n".to_string(), 1), ("p".to_string(), 1), ("raw".to_string(), 1)]
+                count_mismatches(&conn, table).unwrap(),
+                expected.iter().map(|(k, n)| (k.clone(), *n as u64)).collect()
             );
         }
+        // The values as stored, in the row; NULL where every value fits.
+        let stored: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT _id, _mismatches::VARCHAR FROM t ORDER BY _id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let b: Value = serde_json::from_str(stored[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(b, serde_json::json!({ "n": "many", "day": "someday", "raw": { "$bytes": "%%%" }, "p": "seven" }));
+        assert_eq!((stored[0].1.as_deref(), stored[2].1.as_deref()), (None, None));
         let differ: i64 = conn
             .query_row("SELECT count(*) FROM (SELECT * FROM t EXCEPT ALL SELECT * FROM t2)", [], |r| r.get(0))
             .unwrap();

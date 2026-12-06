@@ -157,6 +157,74 @@ pub mod fns {
 
 use fns::*;
 
+/// A table whose documents may hold any value in `n` while its shape says an integer: what a type changed under
+/// stored documents looks like to the copy. Hand-written, since `#[table]` derives the shape from the type.
+pub mod loose {
+    #[derive(
+        ::rxferrix::__private::serde::Serialize,
+        ::rxferrix::__private::serde::Deserialize,
+        ::rxferrix::__private::ts_rs::TS,
+        Clone,
+        Debug,
+    )]
+    #[serde(crate = "::rxferrix::__private::serde")]
+    #[ts(crate = "::rxferrix::__private::ts_rs")]
+    pub struct Loose {
+        #[ts(type = "unknown")]
+        pub n: serde_json::Value,
+    }
+
+    fn shape() -> ::rxferrix::shape::Shape {
+        use ::rxferrix::shape::{Shape, StructShape};
+        let mut s = StructShape::default();
+        s.field("n", Shape::Int.optional());
+        Shape::Struct(s)
+    }
+
+    impl ::rxferrix::Table for Loose {
+        const NAME: &'static str = "olap_loose";
+        fn table_def() -> ::rxferrix::TableDef {
+            ::rxferrix::TableDef {
+                name: "olap_loose",
+                indexes: vec![],
+                search_indexes: vec![],
+                vector_indexes: vec![],
+                ts: || ::rxferrix::__private::ts_inline::<Loose>(),
+                validate: ::rxferrix::__private::validate_doc::<Loose>,
+                shape,
+                aggregates: vec![],
+            }
+        }
+    }
+
+    #[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::TABLES)]
+    #[linkme(crate = ::rxferrix::__private::linkme)]
+    #[allow(non_upper_case_globals)]
+    static __RXFERRIX_TABLE_Loose: fn() -> ::rxferrix::TableDef = <Loose as ::rxferrix::Table>::table_def;
+
+    pub mod fns {
+        use rxferrix::prelude::*;
+        use serde_json::Value;
+
+        use super::Loose;
+
+        #[internal_mutation]
+        pub async fn insert_loose(ctx: &MutationCtx, n: Value) -> Result<Id<Loose>> {
+            ctx.db.insert(Loose { n }).await
+        }
+
+        #[internal_mutation]
+        pub async fn set_loose(ctx: &MutationCtx, id: Id<Loose>, n: Value) -> Result<()> {
+            ctx.db.replace(id, Loose { n }).await
+        }
+
+        #[internal_mutation]
+        pub async fn remove_loose(ctx: &MutationCtx, id: Id<Loose>) -> Result<()> {
+            ctx.db.delete(id).await
+        }
+    }
+}
+
 fn olap(background: bool) -> AppOptions {
     AppOptions {
         dev: true,
@@ -206,7 +274,8 @@ async fn typed_columns_and_values() {
             "address",
             "tier",
             "receipt",
-            "extra"
+            "extra",
+            "_mismatches"
         ]
     );
     let types: BTreeMap<&str, &str> = columns.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
@@ -218,7 +287,9 @@ async fn typed_columns_and_values() {
     assert_eq!(types["receipt"], "BLOB");
     assert_eq!(types["extra"], "JSON");
     assert_eq!(types["_created"], "TIMESTAMP");
+    assert_eq!(types["_mismatches"], "JSON");
     let row = &out["rows"][0];
+    assert_eq!(row["_mismatches"], Value::Null, "every value fits");
     assert_eq!(row["customer"], "ann");
     assert_eq!(row["amount"], 75.5);
     assert_eq!(row["quantity"], 3);
@@ -457,6 +528,53 @@ async fn a_column_that_is_being_added_is_unavailable() {
     assert_eq!(code(&e), "olap_query_failed", "a column no table will have: {e:#}");
     t.olap_sync().await.unwrap();
     assert_eq!(rows(&t, "SELECT sum(quantity) AS q FROM olap_orders").await[0]["q"], 1);
+}
+
+/// A value that doesn't fit its column is NULL there, kept as stored in `_mismatches`, and counted while a row holds
+/// one: fixing or deleting the documents brings the count back down; restarts and rebuilds keep it exact.
+#[tokio::test]
+async fn values_that_dont_fit_are_kept_and_counted_while_they_are_there() {
+    use loose::fns::*;
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    let _a = t.mutation::<insert_loose>((json!(1),)).await.unwrap();
+    let b = t.mutation::<insert_loose>((json!("many"),)).await.unwrap();
+    let c = t.mutation::<insert_loose>((json!({ "a": [1] }),)).await.unwrap();
+    t.mutation::<insert_loose>((Value::Null,)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    let counts = |status: rxferrix::olap::OlapStatus| {
+        status.tables.into_iter().find(|t| t.name == "olap_loose").map(|t| t.mismatches).expect("olap_loose")
+    };
+    let n = |k: u64| BTreeMap::from([("n".to_string(), k)]);
+    assert_eq!(counts(olap.status(t.app()).await), n(2), "an explicit null is no value");
+    let found = rows(&t, "SELECT _id, n, _mismatches FROM olap_loose WHERE _mismatches IS NOT NULL ORDER BY _id").await;
+    assert_eq!(
+        found,
+        [
+            json!({ "_id": b.to_string(), "n": null, "_mismatches": { "n": "many" } }),
+            json!({ "_id": c.to_string(), "n": null, "_mismatches": { "n": { "a": [1] } } }),
+        ]
+    );
+
+    t.mutation::<set_loose>((b, json!(2))).await.unwrap();
+    t.olap_sync().await.unwrap();
+    assert_eq!(counts(olap.status(t.app()).await), n(1), "fixed");
+    t.mutation::<remove_loose>((c,)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    assert_eq!(counts(olap.status(t.app()).await), BTreeMap::new(), "deleted");
+
+    t.mutation::<insert_loose>((json!("x"),)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    drop(olap);
+    let t = t.restart().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    assert_eq!(counts(olap.status(t.app()).await), n(1), "kept across a restart");
+    olap.request_full_rebuild("a test");
+    t.olap_sync().await.unwrap();
+    assert_eq!(counts(olap.status(t.app()).await), n(1), "counted from the rebuilt table");
+    olap.request_rebuild("a test");
+    t.olap_sync().await.unwrap();
+    assert_eq!(counts(olap.status(t.app()).await), n(1));
 }
 
 /// Before there is any copy, queries and exports answer `olap_unavailable` at once (and leave the engine usable).

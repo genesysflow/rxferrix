@@ -643,8 +643,8 @@ pub struct OlapTableStatus {
     pub name: String,
     pub rows: u64,
     pub columns: Vec<OlapColumn>,
-    /// Values written into the column that didn't fit its type, so it holds `NULL` instead, per column (since the
-    /// table was last built).
+    /// Rows whose value didn't fit the column's type, so it holds `NULL` instead (the value as stored is in the row's
+    /// `_mismatches`), per column: the rows that hold one now.
     pub mismatches: BTreeMap<String, u64>,
 }
 

@@ -2033,8 +2033,11 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   aren't case-sensitive), the first is a column and the others go to `_extra`. A table whose shape is open also gets
   `_extra` JSON with the keys that have no column. Each document is parsed once (DuckDB's `json_transform` with the
   whole table's structure), and its values converted as DuckDB casts them: `true` into a number column reads as 1, a
-  number into VARCHAR as its text. A value that doesn't fit its column reads as NULL and is counted in the table's
-  `mismatches` (per column, in the status), so a shape that doesn't match the data shows. Unit-only enums
+  number into VARCHAR as its text. A value that doesn't fit its column reads as NULL; the row's `_mismatches` JSON
+  holds it as stored (`{"field": value}` for each such field, NULL when every value fits; an explicit `null` fits),
+  and the table's `mismatches` (per column, in the status) counts the rows that hold one now: written with the
+  rows' changes (from `RETURNING`), counted again from the column when a rebuilt table is swapped in, kept in
+  `_rxferrix_plans`. A table whose stored plan predates the column (until its rebuild) isn't counted. Unit-only enums
   (`#[object]` ones, and `state` / `kind` of system tables) are VARCHAR; other enums are JSON.
 - **Results**: one object per row keyed by column name; lists and structs as arrays and objects; top-level JSON
   columns parsed (JSON nested in a list or struct comes back as JSON text); DATE / TIMESTAMP / TIME as ISO 8601

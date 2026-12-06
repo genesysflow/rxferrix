@@ -835,18 +835,52 @@ export interface OlapResult {
 
 /** `OlapStatus` (crates/rxferrix/src/olap/mod.rs): the analytics copy (`--olap`). */
 export interface OlapStatus {
-  /** `building`, `ready` or `failed` (retried). */
+  /** `ready` (queries are answered, also during a rebuild), `building` (no copy yet) or `failed` (retried). */
   state: string;
   /** Why it is being built, or the last error. */
   detail: string | null;
+  /** Tables being rebuilt next to the ones queries read (absent from older servers). */
+  rebuilding?: OlapRebuildStatus | null;
   appliedTs: number;
   latestTs: number;
   appliedTime: number;
+  /** How long the oldest commit the copy doesn't reflect yet has been waiting (0 when current). */
   lagMs: number;
-  tables: { name: string; rows: number; columns: { name: string; typeName: string }[] }[];
+  tables: OlapTableStatus[];
   sizeBytes: number;
   rowsApplied: number;
   rebuilds: number;
+  /** Queries and exports since the server started (absent from older servers). */
+  queries?: OlapQueryStats;
+}
+
+/** A rebuild of the analytics copy in progress. */
+export interface OlapRebuildStatus {
+  reason: string;
+  /** Every table is rebuilt (else only `tables`, while the others keep following the data). */
+  full: boolean;
+  tables: string[];
+  documentsCopied: number;
+  /** The tables queries read stay as of `appliedTs` until it is done. */
+  frozen: boolean;
+}
+
+export interface OlapTableStatus {
+  name: string;
+  rows: number;
+  columns: OlapColumn[];
+  /** Values that didn't fit their column's type (so it holds null), per column (absent from older servers). */
+  mismatches?: Record<string, number>;
+}
+
+export interface OlapQueryStats {
+  queries: number;
+  failed: number;
+  timeouts: number;
+  unavailable: number;
+  exports: number;
+  exportsFailed: number;
+  slow: number;
 }
 
 export interface Stats {

@@ -69,7 +69,7 @@
   }
 
   async function rebuild() {
-    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries fail until it is done.")) return;
+    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries read the current copy, as of its commit, until the new one replaces it.")) return;
     try {
       await olapRebuild(ctx.auth);
       ctx.toast("Rebuilding the analytics copy");
@@ -123,7 +123,24 @@
         {#if status.lagMs > 0}<span class="muted">{formatSpan(status.lagMs)} behind</span>{/if}
         <span class="muted">· {status.tables.reduce((n, t) => n + t.rows, 0)} rows in {status.tables.length} tables · {formatBytes(status.sizeBytes)}</span>
         {#if status.detail}<span class="faint">· {status.detail}</span>{/if}
+        {#if status.queries}
+          {@const q = status.queries}
+          <span class="faint" data-testid="olap-queries"
+            >· {q.queries} queries{q.failed ? `, ${q.failed} failed` : ""}{q.timeouts ? `, ${q.timeouts} timed out` : ""}{q.unavailable
+              ? `, ${q.unavailable} unavailable`
+              : ""}{q.slow ? `, ${q.slow} slow` : ""} · {q.exports} exports{q.exportsFailed ? `, ${q.exportsFailed} failed` : ""}</span
+          >
+        {/if}
       </div>
+      {#if status.rebuilding}
+        {@const r = status.rebuilding}
+        <div class="alert info rebuilding" data-testid="olap-rebuilding">
+          Rebuilding {r.full ? "every table" : r.tables.join(", ")} ({r.reason}): {r.documentsCopied} documents copied.
+          {r.frozen
+            ? `Queries read the copy as of commit ${status.appliedTs} until it is done; queries waiting for a later commit fail.`
+            : "Queries read the current tables meanwhile."}
+        </div>
+      {/if}
       <div class="layout">
         <aside class="tables" aria-label="Tables">
           {#each status.tables as t (t.name)}
@@ -132,12 +149,20 @@
                 {open === t.name ? "▾" : "▸"} {t.name}
               </button>
               <span class="faint small">{t.rows}</span>
+              {#if t.mismatches && Object.keys(t.mismatches).length}
+                <span class="warn-text small" title="Values that didn't fit their column's type, so the column holds null" data-testid="olap-mismatches"
+                  >⚠ {Object.values(t.mismatches).reduce((n, m) => n + m, 0)}</span
+                >
+              {/if}
               <button class="link small" onclick={() => (sql = `SELECT * FROM ${quoted(t.name)} LIMIT 100`)} title="Query it">query</button>
             </div>
             {#if open === t.name}
               <ul class="columns">
                 {#each t.columns as c (c.name)}
-                  <li><button class="link" onclick={() => insert(quoted(c.name))}>{c.name}</button> <span class="faint">{c.typeName}</span></li>
+                  <li>
+                    <button class="link" onclick={() => insert(quoted(c.name))}>{c.name}</button> <span class="faint">{c.typeName}</span>
+                    {#if t.mismatches?.[c.name]}<span class="warn-text" title="Values that didn't fit the type, so the column holds null">{t.mismatches[c.name]} misfits</span>{/if}
+                  </li>
                 {/each}
               </ul>
             {/if}
@@ -199,6 +224,9 @@
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
+    margin-bottom: 12px;
+  }
+  .rebuilding {
     margin-bottom: 12px;
   }
   .badge.ok {

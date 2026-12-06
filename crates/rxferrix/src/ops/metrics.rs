@@ -44,6 +44,10 @@
 //! | `rxferrix_olap_applied_ts`, `rxferrix_olap_lag_commits`, `rxferrix_olap_lag_seconds` | gauge | how far the copy is behind |
 //! | `rxferrix_olap_size_bytes` | gauge | `olap.duckdb` and its WAL |
 //! | `rxferrix_olap_rows_applied_total`, `rxferrix_olap_rebuilds_total` | counter | since the start |
+//! | `rxferrix_olap_rebuilding` | gauge | 1 while tables are rebuilt next to the ones queries read |
+//! | `rxferrix_olap_queries_total` | counter | `kind` (`query`, `export`), `outcome` |
+//! | `rxferrix_olap_slow_queries_total` | counter | queries and exports past `OlapOptions::slow_query` |
+//! | `rxferrix_olap_query_duration_seconds` | histogram | analytics query time, waiting included |
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -81,7 +85,7 @@ impl std::fmt::Debug for MetricsOptions {
 const BUCKETS: [f64; 14] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
 #[derive(Debug, Default, Clone)]
-struct Histogram {
+pub(crate) struct Histogram {
     /// Non-cumulative counts per bucket, plus one for +Inf.
     counts: [u64; BUCKETS.len() + 1],
     sum: f64,
@@ -89,7 +93,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&mut self, seconds: f64) {
+    pub(crate) fn observe(&mut self, seconds: f64) {
         let i = BUCKETS.iter().position(|b| seconds <= *b).unwrap_or(BUCKETS.len());
         self.counts[i] += 1;
         self.sum += seconds;
@@ -363,7 +367,7 @@ pub async fn render(app: &App) -> crate::Result<String> {
     }
     if let Some(olap) = app.olap() {
         let st = olap.status(app).await;
-        let gauges: [(&str, &str, &str, f64); 7] = [
+        let gauges: [(&str, &str, &str, f64); 8] = [
             (
                 "rxferrix_olap_ready",
                 "gauge",
@@ -396,11 +400,52 @@ pub async fn render(app: &App) -> crate::Result<String> {
                 st.rows_applied as f64,
             ),
             ("rxferrix_olap_rebuilds_total", "counter", "Analytics copy rebuilds since the start.", st.rebuilds as f64),
+            (
+                "rxferrix_olap_rebuilding",
+                "gauge",
+                "1 while tables are rebuilt next to the ones queries read.",
+                if st.rebuilding.is_some() { 1.0 } else { 0.0 },
+            ),
         ];
         for (name, kind, help, v) in gauges {
             header(&mut out, name, kind, help);
             let _ = writeln!(out, "{name} {v}");
         }
+        let q = &st.queries;
+        header(&mut out, "rxferrix_olap_queries_total", "counter", "Analytics queries and exports by outcome.");
+        let ok = q.queries.saturating_sub(q.failed + q.timeouts + q.unavailable);
+        for (kind, outcome, n) in [
+            ("query", "ok", ok),
+            ("query", "failed", q.failed),
+            ("query", "timeout", q.timeouts),
+            ("query", "unavailable", q.unavailable),
+            ("export", "ok", q.exports.saturating_sub(q.exports_failed)),
+            ("export", "error", q.exports_failed),
+        ] {
+            let _ = writeln!(out, "rxferrix_olap_queries_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {n}");
+        }
+        header(
+            &mut out,
+            "rxferrix_olap_slow_queries_total",
+            "counter",
+            "Analytics queries and exports past --olap's slow query threshold.",
+        );
+        let _ = writeln!(out, "rxferrix_olap_slow_queries_total {}", q.slow);
+        header(
+            &mut out,
+            "rxferrix_olap_query_duration_seconds",
+            "histogram",
+            "Analytics query time, waiting included.",
+        );
+        let h = &q.durations;
+        let mut cumulative = 0;
+        for (i, bound) in BUCKETS.iter().enumerate() {
+            cumulative += h.counts[i];
+            let _ = writeln!(out, "rxferrix_olap_query_duration_seconds_bucket{{le=\"{bound}\"}} {cumulative}");
+        }
+        let _ = writeln!(out, "rxferrix_olap_query_duration_seconds_bucket{{le=\"+Inf\"}} {}", h.count);
+        let _ = writeln!(out, "rxferrix_olap_query_duration_seconds_sum {}", h.sum);
+        let _ = writeln!(out, "rxferrix_olap_query_duration_seconds_count {}", h.count);
     }
     Ok(out)
 }

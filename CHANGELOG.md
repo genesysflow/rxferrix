@@ -4,6 +4,33 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Added
+
+- **Date columns in the analytics copy.** Every table has `_created`, the document's creation time as a UTC `TIMESTAMP`, so reports group by day with `date_trunc('day', _created)` instead of converting `_creationTime`. With the `chrono` feature, `DateTime<Tz>` fields are `TIMESTAMP` columns in UTC (the offset applied) and `NaiveDate` fields `DATE` columns; `DateTime` and `NaiveDate` are query parameters, and come back through `query_as`. `u64`, `usize` and `isize` are parameters too.
+- **What the analytics copy is doing, in its status.** `rebuilding` shows a rebuild in progress (why, which tables, documents copied so far, whether the copy is frozen meanwhile); `queries` counts queries, failures, timeouts, unavailable answers, exports and slow queries; each table counts `mismatches` per column, values that didn't fit the column's type and read as NULL. The dashboard's Analytics page and Overview show them. New metrics: `rxferrix_olap_rebuilding`, `rxferrix_olap_queries_total{kind,outcome}`, `rxferrix_olap_slow_queries_total` and the `rxferrix_olap_query_duration_seconds` histogram. Queries and exports taking at least `OlapOptions::slow_query` (1s) are logged as a warning with their SQL.
+- `--olap-temp-limit` (`OlapOptions::max_temp_bytes`, default 4 GB) caps what a query may spill to disk, in `<data dir>/olap.duckdb.tmp`. `OlapOptions::max_concurrent_exports` (1) and `rebuild_chunk` (20k documents) are new as well.
+
+### Changed: check these when upgrading
+
+- **The analytics copy takes less of the machine by default**: DuckDB's memory limit is a quarter of the memory (of the cgroup's limit when that is less) instead of DuckDB's 80%, and it runs on half the cores instead of all of them. `--olap-memory` and `--olap-threads` set them as before.
+- **Analytics stay up while tables are rebuilt.** A table whose shape changed, or that is new, is built next to the tables queries read and replaces its old version when complete; the other tables keep following the data, and the rebuilt one is queried as it was until then. A rebuild of every table (a copy too far behind, or one requested from the dashboard) serves the old copy as of its commit, and a query that must see a later commit (`latest()`, `at_least`) fails at once with `olap_unavailable` instead of waiting. `state` is `ready` during such rebuilds; only a server with no copy of its database yet (or after a restore) still answers `olap_unavailable` until the first one is built.
+- The first start of this version rebuilds every table of the analytics copy once, for the new columns, serving the old copy meanwhile.
+- `chrono::DateTime<Tz>` and `NaiveDate` fields have new shapes, `Shape::Timestamp` and `Shape::Date` (they were `Shape::Text`): a `match` over `Shape` needs the two new arms, and one over `OlapValue` three (`UInt`, `Timestamp`, `Date`). Their analytics columns change from VARCHAR to TIMESTAMP and DATE, so SQL comparing them to strings may need a cast.
+- `query_timeout` now covers the whole call: waiting for `at_least` / `latest()`, waiting for a free query slot (which had no limit), and running. Exports no longer take query slots; they have their own (`max_concurrent_exports`).
+- A field whose name differs from an earlier one only by case (DuckDB's column names aren't case-sensitive) goes to `_extra` instead of being dropped.
+
+### Fixed
+
+- The analytics copy's `lagMs` was 0 whenever the copy was behind and caught up within a batch, and grew from the last commit applied rather than from the first one missing. It is now how long the oldest commit the copy doesn't reflect has been waiting, and 0 only when the copy is current.
+- A crash during a rebuild of every table could leave a copy that claimed to be the new one while holding the old tables (the copy's id was written before the tables). The id, the commit and the tables are now replaced in one DuckDB transaction.
+- When the copy's file couldn't be opened because another process holds it, the server no longer deletes it to start over.
+
+### Performance
+
+- The analytics copy parses each document once instead of once per column, a batch deletes rows only when one it replaces may exist (an update or delete; new documents are inserted without scanning the table's ids), and the statements every batch runs are prepared once. In `bench_olap_table_size`, a batch of 100 inserts into a table of 1M documents takes 4.3 ms instead of 10.5 ms (100k: 4.4 instead of 7.8); patches stay at about 10.5 ms (1M) and 7.8 ms (100k); rebuilding 1M documents takes 2.2 s instead of 2.7 s. (These documents have no null fields; a document with one is read once more, to tell a missing value from one that didn't fit its column.)
+- A rebuild no longer holds one SQLite read transaction for a whole table: it copies `rebuild_chunk` documents per snapshot, so the WAL can be checkpointed meanwhile, and keeps applying new commits between chunks.
+- `query_as` deserializes rows straight from their values, without building a map per row.
+
 ## 0.20.2 - 2026-12-05
 
 ### Changed

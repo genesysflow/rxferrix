@@ -178,7 +178,7 @@ pub struct DayStats {
 pub async fn stats_by_day(ctx: &ActionCtx) -> Result<Vec<DayStats>> {
     ctx.olap
         .query_as::<DayStats>(
-            "SELECT strftime(to_timestamp(_creationTime / 1000), '%Y-%m-%d') AS day,
+            "SELECT strftime(_created, '%Y-%m-%d') AS day,
                     count(*) AS added,
                     count(*) FILTER (WHERE done) AS completed
              FROM todos GROUP BY day ORDER BY day",

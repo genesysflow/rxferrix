@@ -927,7 +927,9 @@ describe("Analytics page", () => {
   const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
   const status = {
     enabled: true, state: "ready", detail: null, appliedTs: 9, latestTs: 9, appliedTime: 1, lagMs: 0, sizeBytes: 1 << 20, rowsApplied: 30, rebuilds: 1,
-    tables: [{ name: "orders", rows: 30, columns: [{ name: "_id", typeName: "VARCHAR" }, { name: "amount", typeName: "DOUBLE" }] }],
+    tables: [{ name: "orders", rows: 30, columns: [{ name: "_id", typeName: "VARCHAR" }, { name: "amount", typeName: "DOUBLE" }], mismatches: { amount: 2 } }],
+    rebuilding: { reason: "its shape changed", full: false, tables: ["orders"], documentsCopied: 12, frozen: false },
+    queries: { queries: 5, failed: 1, timeouts: 0, unavailable: 0, exports: 2, exportsFailed: 0, slow: 1 },
   };
 
   beforeEach(() => localStorage.clear());
@@ -956,6 +958,11 @@ describe("Analytics page", () => {
     mounted = mount(Analytics, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     expect(target.querySelector("[data-testid=olap-status]")?.textContent).toContain("ready");
+    expect(target.querySelector("[data-testid=olap-queries]")?.textContent?.replace(/\s+/g, " ")).toContain("5 queries, 1 failed, 1 slow · 2 exports");
+    const rebuilding = target.querySelector("[data-testid=olap-rebuilding]")?.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(rebuilding).toContain("Rebuilding orders (its shape changed): 12 documents copied.");
+    expect(rebuilding).toContain("Queries read the current tables meanwhile.");
+    expect(target.querySelector("[data-testid=olap-mismatches]")?.textContent).toContain("2");
     // A table's "query" link fills the editor.
     button("query").click();
     flushSync();

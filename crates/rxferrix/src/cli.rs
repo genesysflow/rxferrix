@@ -1537,13 +1537,15 @@ mod tests {
             "5s",
             "--olap-max-lag",
             "64MB",
+            "--olap-temp-limit",
+            "1GB",
         ];
         let Some(Command::Serve(a)) = parse(&args).unwrap().command else { panic!("serve") };
         a.ops.apply(&mut options);
         let o = &options.olap;
         assert_eq!(
-            (o.enabled, o.memory_limit, o.threads, o.query_timeout, o.max_lag_bytes),
-            (true, Some(2 << 30), Some(3), Duration::from_secs(5), 64 << 20)
+            (o.enabled, o.memory_limit, o.threads, o.query_timeout, o.max_lag_bytes, o.max_temp_bytes),
+            (true, Some(2 << 30), Some(3), Duration::from_secs(5), 64 << 20, 1 << 30)
         );
         assert!(parse(&["serve", "--olap-memory", "1GB"]).is_err(), "needs --olap");
     }

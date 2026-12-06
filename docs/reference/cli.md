@@ -91,6 +91,7 @@ Run a command's `--help` for its full options. Always pass the same `--dir` used
 | `--backup-every 6h` | Enable scheduled backups. |
 | `--replicate-to LOCATION` | Enable continuous replication. |
 | `--olap` | Enable the analytics copy; also requires the `olap` Cargo feature. |
+| `--olap-memory 2GB`, `--olap-threads N`, `--olap-temp-limit 4GB` | DuckDB's memory, threads, and disk spill cap (defaults: a quarter of the memory, half the cores, 4 GB). |
 
 `codegen` defaults to `RXFERRIX_CODEGEN_OUT`, then `rxferrix-generated`. `serve --dev` generates only when `--codegen-out` or `RXFERRIX_CODEGEN_OUT` supplies a directory. Generated web projects set that variable in `.cargo/config.toml`.
 

@@ -1,6 +1,6 @@
 //! The analytics copy (`rxferrix::olap`, feature `olap`): typed columns, batches of inserts, patches and deletes, the
-//! copy matching the live data, restarts, rebuilds (restore, journal gap, shape change, falling behind), journal
-//! trimming, and the sandbox around `ctx.olap`.
+//! copy matching the live data, restarts, rebuilds (restore, journal gap, shape change, falling behind) and queries
+//! while they run, journal trimming, lag, query slots, and the sandbox around `ctx.olap`.
 #![cfg(feature = "olap")]
 
 use std::collections::BTreeMap;
@@ -81,6 +81,7 @@ pub mod fns {
             .into_iter()
             .map(|p| match p {
                 Value::Number(n) if n.is_i64() => n.as_i64().unwrap().into(),
+                Value::Number(n) if n.is_u64() => n.as_u64().unwrap().into(),
                 Value::Number(n) => n.as_f64().unwrap().into(),
                 Value::String(s) => s.into(),
                 Value::Bool(b) => b.into(),
@@ -148,6 +149,7 @@ async fn typed_columns_and_values() {
         [
             "_id",
             "_creationTime",
+            "_created",
             "_ts",
             "customer",
             "amount",
@@ -169,6 +171,7 @@ async fn typed_columns_and_values() {
     assert_eq!(types["address"], "STRUCT");
     assert_eq!(types["receipt"], "BLOB");
     assert_eq!(types["extra"], "JSON");
+    assert_eq!(types["_created"], "TIMESTAMP");
     let row = &out["rows"][0];
     assert_eq!(row["customer"], "ann");
     assert_eq!(row["amount"], 75.5);
@@ -187,6 +190,19 @@ async fn typed_columns_and_values() {
     // Struct fields and list functions work in SQL.
     let r = rows(&t, "SELECT address.city AS city, len(tags) AS n, tags[2] AS second FROM olap_orders").await;
     assert_eq!(r[0], json!({ "city": "city-ann", "n": 2, "second": "q3" }));
+    // `_created` is `_creationTime` as a UTC timestamp, for date functions.
+    let r = rows(
+        &t,
+        "SELECT epoch_us(_created) AS us, _creationTime AS ms, strftime(_created, '%Y') AS y,
+                date_trunc('day', _created)::DATE = _created::DATE AS day FROM olap_orders",
+    )
+    .await;
+    let (us, ms) = (r[0]["us"].as_f64().unwrap(), r[0]["ms"].as_f64().unwrap());
+    assert!((us - ms * 1000.0).abs() <= 1.0 && r[0]["day"] == json!(true), "{r:?}");
+    assert!(row["_created"].as_str().unwrap().ends_with('Z'), "{}", row["_created"]);
+    // Integers beyond i64 as parameters.
+    let r = t.action::<fns::sql>(("SELECT ? AS big".to_string(), vec![json!(u64::MAX)])).await.unwrap();
+    assert_eq!(r["rows"][0]["big"], json!(u64::MAX));
 }
 
 /// After random inserts, patches and deletes (applied in many batches), every aggregate matches the live data.
@@ -257,6 +273,7 @@ async fn the_copy_matches_the_data() {
     let ids = rows(&t, "SELECT _id FROM olap_orders ORDER BY _id").await;
     let ids: Vec<&str> = ids.iter().map(|r| r["_id"].as_str().unwrap()).collect();
     assert_eq!(ids, live.keys().map(String::as_str).collect::<Vec<_>>(), "exactly the live documents");
+    assert_no_duplicates(&t).await;
     // The journal was released: nothing waits in it.
     let status = t.app().olap().unwrap().status(t.app()).await;
     assert_eq!(
@@ -301,25 +318,231 @@ async fn restarts_resume_and_restores_rebuild() {
     assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 7);
 }
 
-#[tokio::test]
-async fn a_changed_shape_rebuilds_only_that_table() {
-    let t = TestApp::with_options(olap(false)).await.unwrap();
-    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
-    t.olap_sync().await.unwrap();
+/// Every live document exactly once in the copy.
+async fn assert_no_duplicates(t: &TestApp) {
+    let r = rows(t, "SELECT count(*) AS n, count(DISTINCT _id) AS ids FROM olap_orders").await;
+    assert_eq!(r[0]["n"], r[0]["ids"], "duplicate rows: {r:?}");
+}
+
+/// The copy of `olap_orders` holds exactly these documents, with these amounts.
+async fn assert_matches(t: &TestApp, live: &BTreeMap<String, f64>) {
+    let got = rows(t, "SELECT _id, amount FROM olap_orders ORDER BY _id").await;
+    let got: BTreeMap<String, f64> =
+        got.iter().map(|r| (r["_id"].as_str().unwrap().to_string(), r["amount"].as_f64().unwrap())).collect();
+    assert_eq!(&got, live);
+    assert_no_duplicates(t).await;
+}
+
+/// Stop, mark `olap_orders` in the copy as made for another type (keeping its plan, so it can still be followed, or
+/// not), and start again.
+async fn change_shape(t: TestApp, keep_plan: bool, options: AppOptions) -> TestApp {
     let dir = t.dir().to_path_buf();
     let t = t.restart_with(AppOptions { dev: true, ..Default::default() }).await.unwrap();
-    // As if the table's type had changed in code since the copy was made.
     {
         let duck = duckdb::Connection::open(dir.join("olap.duckdb")).unwrap();
         duck.execute("UPDATE _rxferrix_tables SET fingerprint = 'old' WHERE name = 'olap_orders'", []).unwrap();
+        if keep_plan {
+            duck.execute("UPDATE _rxferrix_plans SET fingerprint = 'old' WHERE name = 'olap_orders'", []).unwrap();
+        } else {
+            duck.execute("DELETE FROM _rxferrix_plans WHERE name = 'olap_orders'", []).unwrap();
+        }
     }
-    let t = t.restart_with(olap(false)).await.unwrap();
-    t.mutation::<add>(("bob".to_string(), 2.0, 2)).await.unwrap();
+    t.restart_with(options).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_changed_shape_rebuilds_only_that_table_while_it_is_queried() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
     t.olap_sync().await.unwrap();
-    let status = t.app().olap().unwrap().status(t.app()).await;
+    let t = change_shape(t, true, olap(false)).await;
+    let olap = t.app().olap().unwrap().clone();
+    let status = olap.status(t.app()).await;
+    let rebuilding = status.rebuilding.clone().expect("rebuilding");
+    assert_eq!((status.state.as_str(), rebuilding.full, rebuilding.frozen), ("ready", false, false), "{status:?}");
+    assert_eq!(rebuilding.tables, ["olap_orders"]);
+    // The old table is still queried, and follows the data while the new one is built.
+    t.mutation::<add>(("bob".to_string(), 2.0, 2)).await.unwrap();
+    olap.step(t.app()).await.unwrap();
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 2);
+    t.olap_sync().await.unwrap();
+    let status = olap.status(t.app()).await;
     assert_eq!(status.rebuilds, 1, "only olap_orders: {status:?}");
+    assert!(status.rebuilding.is_none());
     assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 2);
     assert_eq!(status.state, "ready");
+    // Its plan is kept for next time.
+    drop(olap);
+    let t = t.restart().await.unwrap();
+    assert!(t.app().olap().unwrap().status(t.app()).await.rebuilding.is_none());
+}
+
+/// A table copied by a version that kept no plan can't be followed: everything is rebuilt, and the old copy is served
+/// as of its commit meanwhile; waiting for a later one fails at once.
+#[tokio::test]
+async fn a_copy_without_plans_is_served_frozen_while_it_is_rebuilt() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let t = change_shape(t, false, olap(false)).await;
+    t.mutation::<add>(("bob".to_string(), 2.0, 2)).await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    olap.step(t.app()).await.unwrap();
+    let status = olap.status(t.app()).await;
+    let rebuilding = status.rebuilding.clone().expect("rebuilding");
+    assert_eq!((status.state.as_str(), rebuilding.full, rebuilding.frozen), ("ready", true, true), "{status:?}");
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 1, "as of the old commit");
+    let started = std::time::Instant::now();
+    let e = t.action::<add_then_count>(("cy".to_string(),)).await.unwrap_err();
+    assert_eq!(code(&e), "olap_unavailable", "{e:#}");
+    assert!(started.elapsed() < Duration::from_secs(5), "fails at once");
+    t.olap_sync().await.unwrap();
+    let status = olap.status(t.app()).await;
+    assert_eq!((status.rebuilds, status.rebuilding.is_none()), (1, true), "{status:?}");
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 3);
+}
+
+/// Writes on both sides of what a rebuild has copied so far (in chunks of 3), between its steps: once swapped in, the
+/// copy matches the data, each document once. Then the same for a single table's rebuild, and a restart in the middle
+/// of one.
+#[tokio::test]
+async fn rebuilds_in_chunks_match_writes_made_meanwhile() {
+    let mut options = olap(false);
+    options.olap.rebuild_chunk = 3;
+    let t = TestApp::with_options(options.clone()).await.unwrap();
+    let mut live: BTreeMap<String, f64> = BTreeMap::new();
+    for i in 0..30 {
+        let id = t.mutation::<add>((format!("c{}", i % 4), i as f64, i)).await.unwrap();
+        live.insert(id.to_string(), i as f64);
+    }
+    t.olap_sync().await.unwrap();
+    let mut seed = 11u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    async fn churn(t: &TestApp, live: &mut BTreeMap<String, f64>, r: u64) {
+        let ids: Vec<String> = live.keys().cloned().collect();
+        let id = &ids[(r as usize / 7) % ids.len()];
+        match r % 3 {
+            0 => {
+                let id = t.mutation::<add>(("new".to_string(), r as f64 % 100.0, 1)).await.unwrap();
+                live.insert(id.to_string(), r as f64 % 100.0);
+            }
+            1 => {
+                let amount = (r % 1000) as f64;
+                t.mutation::<set_amount>((id.parse::<rxferrix::Id<Order>>().unwrap(), amount)).await.unwrap();
+                live.insert(id.clone(), amount);
+            }
+            _ => {
+                t.mutation::<remove>((id.parse::<rxferrix::Id<Order>>().unwrap(),)).await.unwrap();
+                live.remove(id);
+            }
+        }
+    }
+    let olap = t.app().olap().unwrap().clone();
+    olap.request_rebuild("a test");
+    let mut steps = 0;
+    while olap.status(t.app()).await.rebuilding.is_some() {
+        olap.step(t.app()).await.unwrap();
+        for _ in 0..2 {
+            churn(&t, &mut live, next()).await;
+        }
+        steps += 1;
+        assert!(steps < 500, "the rebuild finishes");
+    }
+    assert!(steps > 5, "it took several chunks: {steps}");
+    t.olap_sync().await.unwrap();
+    assert_matches(&t, &live).await;
+
+    // One table rebuilt while the others follow.
+    drop(olap);
+    let t = change_shape(t, true, options.clone()).await;
+    let olap = t.app().olap().unwrap().clone();
+    let mut steps = 0;
+    while olap.status(t.app()).await.rebuilding.is_some() {
+        churn(&t, &mut live, next()).await;
+        olap.step(t.app()).await.unwrap();
+        assert_eq!(
+            rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"],
+            json!(live.len()),
+            "the old table follows the data"
+        );
+        steps += 1;
+        assert!(steps < 500);
+    }
+    t.olap_sync().await.unwrap();
+    assert_matches(&t, &live).await;
+
+    // A restart halfway through a rebuild of every table: the old copy is served as it was (never the old tables
+    // under the new copy's name), then the copy catches up, leaving nothing behind.
+    let frozen_at = olap.status(t.app()).await.applied_ts;
+    let frozen = live.clone();
+    olap.request_rebuild("a test");
+    for _ in 0..4 {
+        olap.step(t.app()).await.unwrap();
+        churn(&t, &mut live, next()).await;
+    }
+    assert!(olap.status(t.app()).await.rebuilding.is_some_and(|r| r.full && r.frozen));
+    drop(olap);
+    let t = t.restart().await.unwrap();
+    let out = sql(&t, "SELECT _id, amount FROM olap_orders ORDER BY _id").await.unwrap();
+    assert_eq!(out["asOfTs"], json!(frozen_at), "the copy as of its commit");
+    let got: BTreeMap<String, f64> = out["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["_id"].as_str().unwrap().to_string(), r["amount"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(got, frozen);
+    t.olap_sync().await.unwrap();
+    assert_matches(&t, &live).await;
+    let tables = rows(&t, "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '%rxferrix_rebuild'").await;
+    assert!(tables.is_empty(), "{tables:?}");
+}
+
+/// The lag is how long the oldest commit the copy doesn't have has been waiting (the journal row of the copy's own
+/// commit is gone by then).
+#[tokio::test]
+async fn lag_is_the_age_of_the_oldest_missing_commit() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    assert_eq!(olap.status(t.app()).await.lag_ms, 0.0);
+    t.mutation::<add>(("bob".to_string(), 1.0, 1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lag = olap.status(t.app()).await.lag_ms;
+    assert!((250.0..10_000.0).contains(&lag), "{lag}");
+    t.olap_sync().await.unwrap();
+    assert_eq!(olap.status(t.app()).await.lag_ms, 0.0);
+}
+
+/// The time a query waits for a free slot counts against its timeout: it ends by then, not that long after it got
+/// the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_query_slot_counts_against_the_timeout() {
+    let mut options = olap(false);
+    options.olap.max_concurrent_queries = 1;
+    options.olap.query_timeout = Duration::from_millis(1000);
+    let t = TestApp::with_options(options).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let endless = "SELECT count(*) FROM range(10000000) a, range(10000000) b";
+    let busy = {
+        let app = t.app().clone();
+        tokio::spawn(async move { app.action::<fns::sql>((endless.to_string(), Vec::<Value>::new())).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // It gets the slot when the first is interrupted, with 400 ms of its own second left.
+    let started = std::time::Instant::now();
+    let e = sql(&t, endless).await.unwrap_err();
+    assert_eq!(code(&e), "olap_timeout", "{e:#}");
+    assert!(started.elapsed() < Duration::from_millis(1350), "{:?}", started.elapsed());
+    assert_eq!(code(&busy.await.unwrap().unwrap_err()), "olap_timeout");
+    let stats = t.app().olap().unwrap().status(t.app()).await.queries;
+    assert_eq!((stats.queries, stats.timeouts), (2, 2), "{stats:?}");
 }
 
 #[tokio::test]
@@ -503,14 +726,20 @@ async fn status_rebuild_and_metrics_over_http() {
     let metrics = req(Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
     assert!(metrics.contains("rxferrix_olap_ready 1"), "{metrics}");
     assert!(metrics.contains("rxferrix_olap_lag_commits 0"), "{metrics}");
+    assert!(metrics.contains("rxferrix_olap_rebuilding 0"), "{metrics}");
+    assert!(metrics.contains("rxferrix_olap_query_duration_seconds_count 0"), "{metrics}");
 
     let r = req(Method::POST, "/api/admin/olap/rebuild").send().await.unwrap();
     assert_eq!(r.status(), 202);
     let st: Value = req(Method::GET, "/api/admin/olap").send().await.unwrap().json().await.unwrap();
-    assert_eq!(st["state"], "building");
+    assert_eq!(st["state"], "ready", "still answering: {st}");
+    assert_eq!(st["rebuilding"]["full"], true, "{st}");
+    let metrics = req(Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("rxferrix_olap_rebuilding 1"), "{metrics}");
     t.olap_sync().await.unwrap();
     let st: Value = req(Method::GET, "/api/admin/olap").send().await.unwrap().json().await.unwrap();
     assert_eq!((st["state"].clone(), st["rebuilds"].clone()), (json!("ready"), json!(2)));
+    assert_eq!(st["rebuilding"], Value::Null);
 }
 
 /// Writes keep coming while the copy is built, then rebuilt, in the background: once caught up, it matches.
@@ -701,4 +930,98 @@ async fn null_typed_columns_are_null() {
     let olap = t.app().olap().unwrap().clone();
     let export = olap.export("SELECT NULL AS x", vec![], rxferrix::olap::OlapExportFormat::Csv, &path).await.unwrap();
     assert_eq!(export.rows, 1);
+}
+
+#[cfg(feature = "chrono")]
+mod dates {
+    use super::*;
+    use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+    use rxferrix::prelude::*;
+
+    #[table(name = "olap_events")]
+    pub struct Event {
+        pub at: DateTime<FixedOffset>,
+        pub day: NaiveDate,
+    }
+
+    #[object]
+    #[derive(Debug, PartialEq)]
+    pub struct EventRow {
+        pub at: DateTime<Utc>,
+        pub day: NaiveDate,
+        pub hour: i64,
+    }
+
+    #[internal_mutation]
+    pub async fn add_event(ctx: &MutationCtx, at: String, day: String) -> Result<Id<Event>> {
+        let at = DateTime::parse_from_rfc3339(&at).map_err(|e| UserError::new("bad", e.to_string()))?;
+        let day = day.parse().map_err(|e: chrono::ParseError| UserError::new("bad", e.to_string()))?;
+        ctx.db.insert(Event { at, day }).await
+    }
+
+    #[internal_action]
+    pub async fn events_since(ctx: &ActionCtx, since: String) -> Result<Vec<EventRow>> {
+        let since: DateTime<Utc> =
+            since.parse().map_err(|e: chrono::ParseError| UserError::new("bad", e.to_string()))?;
+        ctx.olap
+            .query_as::<EventRow>(
+                "SELECT \"at\", day, hour(\"at\") AS hour FROM olap_events WHERE \"at\" >= ? ORDER BY \"at\"",
+                (since,),
+            )
+            .await
+    }
+
+    #[internal_action]
+    pub async fn events_on_or_after(ctx: &ActionCtx, day: String) -> Result<i64> {
+        let day: NaiveDate = day.parse().map_err(|e: chrono::ParseError| UserError::new("bad", e.to_string()))?;
+        #[object]
+        struct N {
+            n: i64,
+        }
+        let rows = ctx
+            .olap
+            .query_as::<N>(
+                "SELECT count(*) AS n FROM olap_events WHERE day >= ? AND day > ? - INTERVAL 1 YEAR",
+                (day, day),
+            )
+            .await?;
+        Ok(rows[0].n)
+    }
+
+    /// Date-time fields are UTC `TIMESTAMP` columns (their offset applied), dates `DATE`: date functions work on them,
+    /// a `DateTime` is a parameter, and both come back as what they were.
+    #[tokio::test]
+    async fn dates_and_times_are_typed() {
+        let t = TestApp::with_options(olap(false)).await.unwrap();
+        t.mutation::<add_event>(("2025-10-09T08:53:20.123+02:00".to_string(), "2025-10-09".to_string())).await.unwrap();
+        t.mutation::<add_event>(("2025-10-10T23:30:00Z".to_string(), "2025-10-10".to_string())).await.unwrap();
+        t.olap_sync().await.unwrap();
+        let out = sql(&t, "SELECT * FROM olap_events").await.unwrap();
+        let types: BTreeMap<String, String> = out["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap().into(), c["typeName"].as_str().unwrap().into()))
+            .collect();
+        assert_eq!((types["at"].as_str(), types["day"].as_str()), ("TIMESTAMP", "DATE"));
+        let r =
+            rows(&t, "SELECT strftime(date_trunc('day', \"at\"), '%Y-%m-%d') AS d FROM olap_events ORDER BY 1").await;
+        assert_eq!(r, [json!({ "d": "2025-10-09" }), json!({ "d": "2025-10-10" })]);
+        let got = t.action::<events_since>(("2025-10-09T07:00:00Z".to_string(),)).await.unwrap();
+        assert_eq!(
+            got,
+            [EventRow {
+                at: "2025-10-10T23:30:00Z".parse().unwrap(),
+                day: NaiveDate::from_ymd_opt(2025, 10, 10).unwrap(),
+                hour: 23
+            }]
+        );
+        let got = t.action::<events_since>(("2025-10-09T06:00:00Z".to_string(),)).await.unwrap();
+        assert_eq!(got[0].at, "2025-10-09T06:53:20.123Z".parse::<DateTime<Utc>>().unwrap(), "the offset applied");
+        assert_eq!(got[0].hour, 6);
+        let got = t.action::<events_on_or_after>(("2025-10-10".to_string(),)).await.unwrap();
+        assert_eq!(got, 1, "a date parameter compares as a date");
+        let got = t.action::<events_on_or_after>(("2025-10-09".to_string(),)).await.unwrap();
+        assert_eq!(got, 2);
+    }
 }

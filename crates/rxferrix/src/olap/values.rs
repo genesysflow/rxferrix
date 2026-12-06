@@ -11,9 +11,12 @@ pub(super) fn param(v: OlapValue) -> Db {
         OlapValue::Null => Db::Null,
         OlapValue::Bool(b) => Db::Boolean(b),
         OlapValue::Int(i) => Db::BigInt(i),
+        OlapValue::UInt(u) => Db::UBigInt(u),
         OlapValue::Float(f) => Db::Double(f),
         OlapValue::Text(s) => Db::Text(s),
         OlapValue::Bytes(b) => Db::Blob(b),
+        OlapValue::Timestamp(us) => Db::Timestamp(TimeUnit::Microsecond, us),
+        OlapValue::Date(days) => Db::Date32(days),
     }
 }
 

@@ -109,6 +109,16 @@ impl WriteLog {
         inner.entries.iter().rev().take_while(|(at, _)| now.duration_since(*at) <= window).count()
     }
 
+    /// When the first commit after `ts` was appended, if the log still holds every commit after `ts`.
+    pub fn committed_after(&self, ts: u64) -> Option<Instant> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if ts < inner.complete_after {
+            return None;
+        }
+        let i = inner.entries.partition_point(|(_, e)| e.ts <= ts);
+        inner.entries.get(i).map(|(at, _)| *at)
+    }
+
     /// A receiver that changes whenever a commit is appended.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.latest_tx.subscribe()

@@ -3,10 +3,11 @@
 //!
 //! The copy lives in `<data dir>/olap.duckdb` and follows the live database through the change journal
 //! (`crate::db::journal`, consumer `Olap`): batches of commits are applied in DuckDB transactions, a few hundred
-//! milliseconds behind. Each table has typed columns from its shape (`crate::shape`, [`columns`]) and is rebuilt from
-//! a snapshot when there is no copy yet, after a restore, when its shape changes, when the journal can't continue it,
-//! or when it falls more than [`OlapOptions::max_lag_bytes`] behind. Queries see whole commits and report the ts the
-//! copy is current to (`as_of_ts`).
+//! milliseconds behind. Each table has typed columns from its shape (`crate::shape`, [`columns`]) and is rebuilt when
+//! there is no copy yet, after a restore, when its shape changes, when the journal can't continue it, or when it falls
+//! more than [`OlapOptions::max_lag_bytes`] behind. A rebuild copies the data in chunks next to the tables queries
+//! read, which stay available meanwhile (see `engine`). Queries see whole commits and report the ts the copy is
+//! current to (`as_of_ts`).
 //!
 //! The DuckDB engine is behind the cargo feature `olap` (it adds ~32 MB to a static binary). Without it the API
 //! exists, so app code compiles either way, and `--olap` fails at startup; queries fail with `olap_unavailable`.
@@ -27,20 +28,30 @@ mod engine;
 #[cfg(feature = "olap")]
 mod values;
 
+use std::collections::BTreeMap;
+
 /// The analytics copy's settings (`AppOptions::olap`).
 #[derive(Debug, Clone)]
 pub struct OlapOptions {
     /// Keep the copy (`--olap`). Needs the `olap` cargo feature.
     pub enabled: bool,
-    /// DuckDB's memory limit in bytes (`--olap-memory`). Default: DuckDB's (80% of RAM).
+    /// DuckDB's memory limit in bytes (`--olap-memory`). Default: a quarter of the machine's memory (on Linux, of the
+    /// cgroup's limit when that is less), so analytics leave the rest of the process room.
     pub memory_limit: Option<u64>,
-    /// DuckDB's worker threads (`--olap-threads`). Default: one per core.
+    /// DuckDB's worker threads (`--olap-threads`). Default: half the cores.
     pub threads: Option<usize>,
-    /// A query still running after this long is interrupted (`--olap-timeout`; also the longest `at_least` waits).
-    /// Default: 30s.
+    /// The most a query may spill to disk, in `<data dir>/olap.duckdb.tmp`, when it doesn't fit in memory
+    /// (`--olap-temp-limit`); past it the query fails. Default: 4 GiB.
+    pub max_temp_bytes: u64,
+    /// The longest a query takes (`--olap-timeout`), waiting for `at_least` and for a free slot included; still
+    /// running then, it is interrupted. Default: 30s.
     pub query_timeout: Duration,
     /// Queries running at once; more wait. Default: 4.
     pub max_concurrent_queries: usize,
+    /// Exports (CSV, Parquet) running at once, apart from queries; more wait. Default: 1.
+    pub max_concurrent_exports: usize,
+    /// Queries and exports taking at least this long are logged (a warning with their SQL). Default: 1s.
+    pub slow_query: Duration,
     /// Rows a query may return; more is an error (add a `LIMIT`). Default: 100k.
     pub max_result_rows: usize,
     /// Past this many bytes of journal waiting to be applied, the copy gives up following and is rebuilt instead, so
@@ -56,6 +67,9 @@ pub struct OlapOptions {
     pub max_export_rows: u64,
     /// An export still running after this long is interrupted. Default: 5 minutes.
     pub export_timeout: Duration,
+    /// Documents a rebuild copies per snapshot: each chunk reads from a fresh one, so no read transaction stays open
+    /// for a whole table, and batches are applied between chunks. Default: 20k.
+    pub rebuild_chunk: usize,
 }
 
 impl Default for OlapOptions {
@@ -64,14 +78,18 @@ impl Default for OlapOptions {
             enabled: false,
             memory_limit: None,
             threads: None,
+            max_temp_bytes: 4 << 30,
             query_timeout: Duration::from_secs(30),
             max_concurrent_queries: 4,
+            max_concurrent_exports: 1,
+            slow_query: Duration::from_secs(1),
             max_result_rows: 100_000,
             max_lag_bytes: 512 << 20,
             apply_every: Duration::from_millis(250),
             background: true,
             max_export_rows: 10_000_000,
             export_timeout: Duration::from_secs(300),
+            rebuild_chunk: 20_000,
         }
     }
 }
@@ -82,6 +100,38 @@ pub const FILE: &str = "olap.duckdb";
 // ---------------------------------------------------------------------------------------------------------------------
 // Results and parameters
 // ---------------------------------------------------------------------------------------------------------------------
+
+/// A query's rows as values in column order (what [`Olap::query`] and [`Olap::query_as`] are made from).
+#[derive(Debug, Clone)]
+pub(crate) struct Rows {
+    pub columns: Vec<OlapColumn>,
+    pub rows: Vec<Vec<Value>>,
+    pub as_of_ts: u64,
+}
+
+impl Rows {
+    fn into_result(self) -> OlapResult {
+        let names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+        let rows = self.rows.into_iter().map(|values| names.iter().cloned().zip(values).collect()).collect();
+        OlapResult { columns: self.columns, rows, as_of_ts: self.as_of_ts }
+    }
+
+    /// Each row as `T`, its columns as the fields (no map of each row is built).
+    fn deserialize<T: DeserializeOwned>(self) -> Result<Vec<T>> {
+        use serde::de::value::MapDeserializer;
+        let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
+        self.rows
+            .into_iter()
+            .map(|values| {
+                let row = MapDeserializer::<_, serde_json::Error>::new(names.iter().copied().zip(values));
+                T::deserialize(row).map_err(|e| {
+                    UserError::new("olap_query_failed", format!("A row doesn't deserialize as the requested type: {e}"))
+                        .into()
+                })
+            })
+            .collect()
+    }
+}
 
 /// A query's result.
 #[derive(Debug, Clone, Serialize)]
@@ -145,9 +195,11 @@ impl OlapValue {
         match v {
             Value::Null => OlapValue::Null,
             Value::Bool(b) => OlapValue::Bool(b),
-            Value::Number(n) => {
-                n.as_i64().map_or_else(|| OlapValue::Float(n.as_f64().unwrap_or(f64::NAN)), OlapValue::Int)
-            }
+            Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+                (Some(i), _) => OlapValue::Int(i),
+                (None, Some(u)) => OlapValue::UInt(u),
+                (None, None) => OlapValue::Float(n.as_f64().unwrap_or(f64::NAN)),
+            },
             Value::String(s) => OlapValue::Text(s),
             other => OlapValue::Text(other.to_string()),
         }
@@ -160,9 +212,17 @@ pub enum OlapValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// An integer beyond `i64` (a `u64` or `usize`); DuckDB's `UBIGINT`.
+    UInt(u64),
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
+    /// A UTC date and time, in microseconds since the Unix epoch: DuckDB's `TIMESTAMP`, the type of `_created` and of
+    /// date-time fields (a `chrono::DateTime` converts to it).
+    Timestamp(i64),
+    /// A date, in days since 1970-01-01: DuckDB's `DATE`, the type of date fields (a `chrono::NaiveDate` converts to
+    /// it).
+    Date(i32),
 }
 
 macro_rules! olap_values {
@@ -176,9 +236,37 @@ macro_rules! olap_values {
 }
 olap_values!(Bool => bool);
 olap_values!(Int => i8, i16, i32, i64, u8, u16, u32);
+olap_values!(UInt => u64);
 olap_values!(Float => f32, f64);
 olap_values!(Text => String, &str, &String);
 olap_values!(Bytes => Vec<u8>);
+
+impl From<usize> for OlapValue {
+    fn from(v: usize) -> Self {
+        OlapValue::UInt(v as u64)
+    }
+}
+
+impl From<isize> for OlapValue {
+    fn from(v: isize) -> Self {
+        OlapValue::Int(v as i64)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl<Tz: chrono::TimeZone> From<chrono::DateTime<Tz>> for OlapValue {
+    fn from(t: chrono::DateTime<Tz>) -> Self {
+        OlapValue::Timestamp(t.timestamp_micros())
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl From<chrono::NaiveDate> for OlapValue {
+    fn from(d: chrono::NaiveDate) -> Self {
+        const EPOCH: chrono::NaiveDate = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        OlapValue::Date(d.signed_duration_since(EPOCH).num_days() as i32)
+    }
+}
 
 impl From<crate::Bytes> for OlapValue {
     fn from(b: crate::Bytes) -> Self {
@@ -271,23 +359,17 @@ impl Olap {
 
     /// Run one `SELECT` with positional `?` parameters.
     pub async fn query(&self, sql: &str, params: impl OlapParams) -> Result<OlapResult> {
-        let service = self.app.olap().ok_or_else(unavailable)?;
-        service.query(sql, params.into_params(), self.at_least).await
+        Ok(self.rows(sql, params).await?.into_result())
     }
 
     /// [`Olap::query`], each row deserialized as `T` (columns are the fields: alias them to match).
     pub async fn query_as<T: DeserializeOwned>(&self, sql: &str, params: impl OlapParams) -> Result<Vec<T>> {
-        let result = self.query(sql, params).await?;
-        result
-            .rows
-            .into_iter()
-            .map(|row| {
-                serde_json::from_value(Value::Object(row)).map_err(|e| {
-                    UserError::new("olap_query_failed", format!("A row doesn't deserialize as the requested type: {e}"))
-                        .into()
-                })
-            })
-            .collect()
+        self.rows(sql, params).await?.deserialize()
+    }
+
+    async fn rows(&self, sql: &str, params: impl OlapParams) -> Result<Rows> {
+        let service = self.app.olap().ok_or_else(unavailable)?;
+        service.query(sql, params.into_params(), self.at_least).await
     }
 }
 
@@ -308,24 +390,46 @@ fn unavailable() -> crate::Error {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OlapStatus {
-    /// `building` (no complete copy yet, or a table is being rebuilt), `ready`, or `failed` (retried).
+    /// `ready` (queries are answered, also while tables are rebuilt: see `rebuilding`), `building` (no copy of this
+    /// database yet), or `failed` (the last attempt to follow the data failed; retried).
     pub state: String,
     /// Why the copy is being built, or the last error.
     pub detail: Option<String>,
+    /// Tables being rebuilt next to the ones queries read.
+    pub rebuilding: Option<OlapRebuildStatus>,
     /// The copy reflects every commit up to this one.
     pub applied_ts: u64,
     /// The newest commit.
     pub latest_ts: u64,
-    /// Commit time (ms) of `applied_ts`, and how far behind the newest commit it is.
+    /// Commit time (ms) of `applied_ts`.
     pub applied_time: f64,
+    /// How long the oldest commit the copy doesn't reflect yet has been waiting (0 when it is current).
     pub lag_ms: f64,
+    /// The tables queries read.
     pub tables: Vec<OlapTableStatus>,
     /// Size of `olap.duckdb` (and its WAL).
     pub size_bytes: u64,
     /// Documents written into the copy since the server started (rebuilds included).
     pub rows_applied: u64,
-    /// Rebuilds (of every table, or of the tables whose shape changed) since the server started.
+    /// Rebuilds (of every table, or of a table whose shape changed) since the server started.
     pub rebuilds: u64,
+    /// Queries and exports since the server started.
+    pub queries: OlapQueryStats,
+}
+
+/// A rebuild in progress.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OlapRebuildStatus {
+    pub reason: String,
+    /// Every table is rebuilt (else only `tables`, while the others keep following the data).
+    pub full: bool,
+    pub tables: Vec<String>,
+    /// Documents copied so far.
+    pub documents_copied: u64,
+    /// The tables queries read don't follow the data until it is done: they stay as of `applied_ts`, and a query
+    /// waiting for a later commit (`latest()`, `at_least`) fails at once with `olap_unavailable`.
+    pub frozen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -334,6 +438,48 @@ pub struct OlapTableStatus {
     pub name: String,
     pub rows: u64,
     pub columns: Vec<OlapColumn>,
+    /// Values written into the column that didn't fit its type, so it holds `NULL` instead, per column (since the
+    /// table was last built).
+    pub mismatches: BTreeMap<String, u64>,
+}
+
+/// Counts of queries (app and admin) and exports, and how long queries took.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OlapQueryStats {
+    pub queries: u64,
+    /// Queries that failed with `olap_query_failed` (bad SQL, too many rows, ...).
+    pub failed: u64,
+    /// Queries that failed with `olap_timeout`.
+    pub timeouts: u64,
+    /// Queries that failed with `olap_unavailable`.
+    pub unavailable: u64,
+    pub exports: u64,
+    pub exports_failed: u64,
+    /// Queries and exports that took at least `OlapOptions::slow_query`.
+    pub slow: u64,
+    #[serde(skip)]
+    pub(crate) durations: crate::ops::metrics::Histogram,
+}
+
+impl OlapQueryStats {
+    #[cfg_attr(not(feature = "olap"), allow(dead_code))]
+    pub(crate) fn record(&mut self, export: bool, ok: bool, code: Option<&str>, took: Duration, slow: bool) {
+        self.slow += slow as u64;
+        if export {
+            self.exports += 1;
+            self.exports_failed += !ok as u64;
+            return;
+        }
+        self.queries += 1;
+        match code {
+            _ if ok => {}
+            Some("olap_timeout") => self.timeouts += 1,
+            Some("olap_unavailable") => self.unavailable += 1,
+            _ => self.failed += 1,
+        }
+        self.durations.observe(took.as_secs_f64());
+    }
 }
 
 /// The running copy (`App::olap`).
@@ -368,7 +514,7 @@ pub(crate) async fn start(app: &App) -> Result<Option<Arc<OlapService>>> {
 }
 
 impl OlapService {
-    async fn query(&self, sql: &str, params: Vec<OlapValue>, at_least: u64) -> Result<OlapResult> {
+    async fn query(&self, sql: &str, params: Vec<OlapValue>, at_least: u64) -> Result<Rows> {
         #[cfg(feature = "olap")]
         {
             self.engine.query(sql, params, at_least).await
@@ -402,7 +548,22 @@ impl OlapService {
 
     /// Run one SELECT for an admin (the dashboard's console): the same sandbox as [`Olap::query`].
     pub async fn admin_query(&self, sql: &str, params: Vec<OlapValue>) -> Result<OlapResult> {
-        self.query(sql, params, 0).await
+        Ok(self.query(sql, params, 0).await?.into_result())
+    }
+
+    /// One unit of the follow loop's work (apply a few batches, copy one chunk of a rebuild, swap in what is done).
+    /// Returns whether it did anything. For tests that interleave writes with a rebuild.
+    #[doc(hidden)]
+    pub async fn step(&self, app: &App) -> Result<bool> {
+        #[cfg(feature = "olap")]
+        {
+            self.engine.step_once(app).await
+        }
+        #[cfg(not(feature = "olap"))]
+        {
+            let _ = app;
+            Ok(false)
+        }
     }
 
     /// Bring the copy up to the newest commit now (building it first if needed). For tests and shutdown.
@@ -430,8 +591,8 @@ impl OlapService {
         }
     }
 
-    /// Ask for every table to be rebuilt from a snapshot; the background loop (or the next [`OlapService::sync`])
-    /// does it.
+    /// Ask for every table to be rebuilt; the background loop (or the next [`OlapService::sync`]) does it. Queries
+    /// keep reading the current copy (as of its commit) until the new one replaces it.
     pub fn request_rebuild(&self, why: &str) {
         #[cfg(feature = "olap")]
         self.engine.request_rebuild(why);
@@ -439,7 +600,7 @@ impl OlapService {
         let _ = why;
     }
 
-    /// Rebuild every table from a snapshot now (admin; also what a restore or a journal gap does).
+    /// Rebuild every table now (admin; also what a restore or a journal gap does).
     pub async fn rebuild(&self, app: &App) -> Result<()> {
         #[cfg(feature = "olap")]
         {

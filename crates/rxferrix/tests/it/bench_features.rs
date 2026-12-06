@@ -12,6 +12,7 @@
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_writes -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_backup -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_freshness -- --ignored --nocapture
+//! cargo test --release -p rxferrix --features olap --test it bench_olap_table_size -- --ignored --nocapture
 //! ```
 //!
 //! `bench_aggregates`: the same one-document inserts into a table without aggregates and into one with three (16
@@ -37,6 +38,9 @@
 //! `--olap` or replication running): how long it takes and how big the archive is.
 //! `bench_olap_freshness`: one insert every 300 ms (the copy idle in between), then an action querying the copy
 //! `at_least` its commit: how long until the copy has it.
+//! `bench_olap_table_size`: for tables of `BENCH_SIZES` (100k and 1M) documents, the copy driven by hand: a rebuild
+//! of the table from a snapshot, then 50 rounds of one commit (100 inserts, or 100 patches of existing documents)
+//! applied on its own: what one applied batch costs as the table grows.
 
 use std::time::{Duration, Instant};
 
@@ -659,4 +663,49 @@ async fn bench_olap_freshness() {
         lat[lat.len() / 2],
         lat[lat.len() - 1]
     );
+}
+
+#[cfg(feature = "olap")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
+async fn bench_olap_table_size() {
+    let sizes: Vec<i64> = std::env::var("BENCH_SIZES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![100_000, 1_000_000]);
+    for docs in sizes {
+        let olap = rxferrix::olap::OlapOptions { enabled: true, background: false, ..Default::default() };
+        let t = TestApp::with_options(AppOptions { olap, ..Default::default() }).await.unwrap();
+        for from in (0..docs).step_by(1000) {
+            t.mutation::<fns::insert_plains>((from, (docs - from).min(1000))).await.unwrap();
+        }
+        t.olap_sync().await.unwrap();
+        let service = t.app().olap().unwrap().clone();
+        let started = Instant::now();
+        service.rebuild(t.app()).await.unwrap();
+        let rebuild = started.elapsed();
+        let rounds = 50;
+        let mut inserts = Duration::ZERO;
+        for r in 0..rounds {
+            t.mutation::<fns::insert_plains>((docs + r * 100, 100)).await.unwrap();
+            let started = Instant::now();
+            t.olap_sync().await.unwrap();
+            inserts += started.elapsed();
+        }
+        let ids = t.query::<fns::plain_ids>((2000u32,)).await.unwrap();
+        let mut patches = Duration::ZERO;
+        for r in 0..rounds {
+            let batch: Vec<_> = ids[(r as usize * 100) % ids.len()..][..100].to_vec();
+            t.mutation::<fns::patch_plains>((batch, 100u32, r as f64)).await.unwrap();
+            let started = Instant::now();
+            t.olap_sync().await.unwrap();
+            patches += started.elapsed();
+        }
+        println!(
+            "olap, {docs:>8} documents: rebuild {rebuild:>8.2?} ({:.0}/s); one batch of 100 inserts {:>8.2?}, of 100 patches {:>8.2?}",
+            docs as f64 / rebuild.as_secs_f64(),
+            inserts / rounds as u32,
+            patches / rounds as u32,
+        );
+    }
 }

@@ -23,6 +23,10 @@ pub enum Shape {
     Text,
     /// [`crate::Bytes`]: `{"$bytes": "<base64>"}`.
     Bytes,
+    /// A date and time as an RFC 3339 string with an offset (chrono's `DateTime<Tz>`).
+    Timestamp,
+    /// A date as `YYYY-MM-DD` (chrono's `NaiveDate`).
+    Date,
     /// `null` or the inner shape (a missing field reads as `null` too).
     Optional(Box<Shape>),
     List(Box<Shape>),
@@ -158,11 +162,14 @@ shapes!(Shape::Json => serde_json::Value, serde_json::Map<String, serde_json::Va
 #[cfg(feature = "chrono")]
 impl<Tz: chrono::TimeZone> HasShape for chrono::DateTime<Tz> {
     fn shape() -> Shape {
-        Shape::Text
+        Shape::Timestamp
     }
 }
 #[cfg(feature = "chrono")]
-shapes!(Shape::Text => chrono::NaiveDate, chrono::NaiveDateTime, chrono::NaiveTime);
+shapes!(Shape::Date => chrono::NaiveDate);
+// Without an offset, the instant they name is unknown: kept as text.
+#[cfg(feature = "chrono")]
+shapes!(Shape::Text => chrono::NaiveDateTime, chrono::NaiveTime);
 #[cfg(feature = "uuid")]
 shapes!(Shape::Text => uuid::Uuid);
 

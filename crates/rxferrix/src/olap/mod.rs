@@ -524,14 +524,9 @@ impl Olap {
     /// `ctx.storage.store(file.bytes, Some(file.format.content_type()))` and use `ctx.storage.get_download_url`.
     pub async fn export(&self, sql: &str, params: impl OlapParams, format: OlapExportFormat) -> Result<OlapFile> {
         let service = self.app.olap().ok_or_else(unavailable)?;
-        // Written by DuckDB to a temporary file next to the data (deleted when dropped), then read back.
-        let file = tempfile::Builder::new()
-            .prefix(".olap-export-")
-            .suffix(&format!(".{}", format.extension()))
-            .tempfile_in(self.app.dir())?;
-        // Capped while it is written: a larger one fails before filling the disk.
-        let export = service.export_at(sql, params.into_params(), format, file.path(), self.at_least).await?;
-        let bytes = tokio::fs::read(file.path()).await?;
+        // Written to a temporary file next to the data (capped while written), then read back.
+        let (export, bytes) =
+            service.export_bytes(sql, params.into_params(), format, self.app.dir(), self.at_least).await?;
         Ok(OlapFile { bytes, format, rows: export.rows, columns: export.columns, as_of_ts: export.as_of_ts })
     }
 
@@ -731,7 +726,7 @@ impl OlapService {
     ) -> Result<OlapExport> {
         #[cfg(feature = "olap")]
         {
-            self.engine.export(sql, params, format, path.to_path_buf(), 0, None).await
+            Ok(self.engine.export(sql, params, format, engine::ExportTo::File(path.to_path_buf()), 0).await?.0)
         }
         #[cfg(not(feature = "olap"))]
         {
@@ -740,21 +735,24 @@ impl OlapService {
         }
     }
 
-    async fn export_at(
+    /// [`OlapService::export`] into memory, at most [`MAX_APP_EXPORT_BYTES`], through a temporary file in `dir`.
+    async fn export_bytes(
         &self,
         sql: &str,
         params: Vec<OlapValue>,
         format: OlapExportFormat,
-        path: &std::path::Path,
+        dir: &std::path::Path,
         at_least: u64,
-    ) -> Result<OlapExport> {
+    ) -> Result<(OlapExport, Vec<u8>)> {
         #[cfg(feature = "olap")]
         {
-            self.engine.export(sql, params, format, path.to_path_buf(), at_least, Some(MAX_APP_EXPORT_BYTES)).await
+            let to = engine::ExportTo::Memory { dir: dir.to_path_buf(), max_bytes: MAX_APP_EXPORT_BYTES };
+            let (export, bytes) = self.engine.export(sql, params, format, to, at_least).await?;
+            Ok((export, bytes.unwrap_or_default()))
         }
         #[cfg(not(feature = "olap"))]
         {
-            let _ = (sql, params, format, path, at_least);
+            let _ = (sql, params, format, dir, at_least);
             Err(unavailable())
         }
     }

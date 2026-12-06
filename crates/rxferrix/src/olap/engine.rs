@@ -390,10 +390,14 @@ impl Engine {
                     let mut stmt = conn.prepare("SELECT name, fingerprint, plan, mismatches FROM _rxferrix_plans")?;
                     let mut rows = stmt.query([])?;
                     while let Some(r) = rows.next()? {
-                        let plan = r.get::<_, Option<String>>(2)?.and_then(|p| serde_json::from_str(&p).ok());
+                        let plan: Option<TablePlan> =
+                            r.get::<_, Option<String>>(2)?.and_then(|p| serde_json::from_str(&p).ok());
+                        // An earlier version's counts (of every value written, not of the rows holding one) aren't
+                        // kept: its table, without `_mismatches`, is rebuilt and recounted.
                         let mismatches = r
                             .get::<_, Option<String>>(3)?
                             .and_then(|m| serde_json::from_str(&m).ok())
+                            .filter(|_| plan.as_ref().is_some_and(TablePlan::has_mismatches))
                             .unwrap_or_default();
                         plans.insert(r.get::<_, String>(0)?, (r.get::<_, String>(1)?, plan, mismatches));
                     }
@@ -1033,15 +1037,27 @@ impl Engine {
         sql: &str,
         params: Vec<OlapValue>,
         format: OlapExportFormat,
-        path: PathBuf,
+        to: ExportTo,
         at_least: u64,
-        max_bytes: Option<u64>,
-    ) -> crate::Result<OlapExport> {
+    ) -> crate::Result<(OlapExport, Option<Vec<u8>>)> {
         let started = Instant::now();
         let (owned, max_rows) = (sql.to_string(), self.options.max_export_rows);
         let result = self
-            .sandboxed(at_least, self.options.export_timeout, &self.export_permits, move |conn| {
-                run_export(conn, &owned, params, format, &path, (max_rows, max_bytes))
+            .sandboxed(at_least, self.options.export_timeout, &self.export_permits, move |conn| match to {
+                ExportTo::File(path) => {
+                    let create = || std::fs::File::create(&path);
+                    Ok((run_export(conn, &owned, params, format, create, (max_rows, None))?, None))
+                }
+                ExportTo::Memory { dir, max_bytes } => {
+                    // Owned by this task, which deletes it whether or not the caller still waits.
+                    let temp = tempfile::Builder::new()
+                        .prefix(".olap-export-")
+                        .suffix(&format!(".{}", format.extension()))
+                        .tempfile_in(&dir)?;
+                    let create = || temp.as_file().try_clone();
+                    let export = run_export(conn, &owned, params, format, create, (max_rows, Some(max_bytes)))?;
+                    Ok((export, Some(std::fs::read(temp.path())?)))
+                }
             })
             .await
             .map_err(|e| self.explain_missing_table(e));
@@ -1280,9 +1296,9 @@ impl Counted for Rows {
     }
 }
 
-impl Counted for OlapExport {
+impl<T> Counted for (OlapExport, T) {
     fn rows(&self) -> u64 {
-        self.rows
+        self.0.rows
     }
 }
 
@@ -1821,22 +1837,30 @@ fn in_read_transaction<T>(conn: &Connection, sql: &str, f: impl FnOnce(u64) -> c
     })
 }
 
+/// Where an export goes: a file (created once the query is checked and prepared), or memory, through a temporary file
+/// in `dir` of at most `max_bytes`.
+pub(super) enum ExportTo {
+    File(PathBuf),
+    Memory { dir: PathBuf, max_bytes: u64 },
+}
+
+/// Write the result of `sql` to the file `create` opens (once the query is checked and prepared), as `format`, up to
+/// `max_rows` rows and `max_bytes` bytes.
 fn run_export(
     conn: &Connection,
     sql: &str,
     params: Vec<OlapValue>,
     format: OlapExportFormat,
-    path: &Path,
+    create: impl FnOnce() -> std::io::Result<std::fs::File>,
     (max_rows, max_bytes): (u64, Option<u64>),
 ) -> crate::Result<OlapExport> {
     use std::io::Write;
     let too_many = || query_failed(format!("The export has more than {max_rows} rows: add a LIMIT"));
-    let file =
-        Capped { inner: std::fs::File::create(path)?, left: max_bytes.unwrap_or(u64::MAX), over: Arc::default() };
-    let over = file.over.clone();
+    let over = Arc::new(AtomicBool::new(false));
     let result = in_read_transaction(conn, sql, |as_of| {
         let mut stmt = conn.prepare(sql).map_err(query_failed)?;
         let params: Vec<duckdb::types::Value> = params.into_iter().map(super::values::param).collect();
+        let file = Capped { inner: create()?, left: max_bytes.unwrap_or(u64::MAX), over: over.clone() };
         let file = std::io::BufWriter::new(file);
         match format {
             OlapExportFormat::Csv => {
@@ -1987,10 +2011,11 @@ mod tests {
         let path = dir.path().join("out");
         let sql = "SELECT i, repeat('x', 100) AS pad FROM range(100000) t(i)";
         for format in [OlapExportFormat::Csv, OlapExportFormat::Parquet] {
-            let e = run_export(&conn, sql, vec![], format, &path, (u64::MAX, Some(64 << 10))).unwrap_err();
+            let create = || std::fs::File::create(&path);
+            let e = run_export(&conn, sql, vec![], format, create, (u64::MAX, Some(64 << 10))).unwrap_err();
             assert!(e.to_string().contains("larger than ctx.olap.export holds"), "{format:?}: {e}");
             assert!(std::fs::metadata(&path).unwrap().len() <= 64 << 10, "{format:?}");
-            let done = run_export(&conn, sql, vec![], format, &path, (u64::MAX, None)).unwrap();
+            let done = run_export(&conn, sql, vec![], format, create, (u64::MAX, None)).unwrap();
             assert_eq!(done.rows, 100_000);
             assert!(std::fs::metadata(&path).unwrap().len() > 64 << 10, "{format:?}");
         }

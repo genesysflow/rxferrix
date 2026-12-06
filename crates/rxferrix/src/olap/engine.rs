@@ -191,10 +191,15 @@ fn system_memory() -> Option<u64> {
         Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
     })?;
     let limit = |p: &str| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u64>().ok());
-    // cgroup v2: the process's own group (`0::/path`); v1: the memory controller's.
+    // cgroup v2: the least limit of the process's group (`0::/path`) and its ancestors (a capped slice above an
+    // uncapped service caps it too; "max" is none); v1: the memory controller's.
     let v2 = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| {
-        let path = c.lines().find_map(|l| l.strip_prefix("0::"))?.to_string();
-        limit(&format!("/sys/fs/cgroup{path}/memory.max")).or_else(|| limit("/sys/fs/cgroup/memory.max"))
+        let path = c.lines().find_map(|l| l.strip_prefix("0::"))?.trim_end_matches('/').to_string();
+        let mut groups = vec![String::new()];
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            groups.push(format!("{}/{part}", groups.last().unwrap()));
+        }
+        groups.iter().filter_map(|g| limit(&format!("/sys/fs/cgroup{g}/memory.max"))).min()
     });
     let v1 = limit("/sys/fs/cgroup/memory/memory.limit_in_bytes");
     Some([Some(total), v2, v1].into_iter().flatten().filter(|&b| b > 0).min().unwrap_or(total))
@@ -616,10 +621,15 @@ impl Engine {
         if snapshot.ts <= cursor {
             return Ok(false);
         }
-        let check_lag = self.state().last_lag_check.is_none_or(|t| t.elapsed() >= LAG_CHECK_EVERY);
-        if check_lag {
-            self.state().last_lag_check = Some(Instant::now());
-        }
+        // Not during a rebuild of every table: it starts the copy over anyway, and restarting it would never let it end.
+        let check_lag = {
+            let mut st = self.state();
+            let due = st.full.is_none() && st.last_lag_check.is_none_or(|t| t.elapsed() >= LAG_CHECK_EVERY);
+            if due {
+                st.last_lag_check = Some(Instant::now());
+            }
+            due
+        };
         // Reading and parsing the journal is CPU work: off the async threads, where the writers' tasks run.
         let max_lag = self.options.max_lag_bytes;
         let batch = tokio::task::spawn_blocking(move || read_batch(&snapshot, cursor, check_lag, max_lag)).await??;
@@ -954,11 +964,15 @@ impl Engine {
                 )));
             }
         }
-        if let Some(why) = self.state().unserved.clone() {
-            let why = match self.state().error.clone() {
+        // One guard, dropped before returning (a second `self.state()` inside an `if let` on the first deadlocks).
+        let unserved = {
+            let st = self.state();
+            st.unserved.clone().map(|why| match &st.error {
                 Some(e) => format!("building it failed ({e}); retrying"),
                 None => format!("it is being built ({why})"),
-            };
+            })
+        };
+        if let Some(why) = unserved {
             return Err(unavailable(why));
         }
         let permit = tokio::time::timeout_at(deadline, permits.clone().acquire_owned()).await;
@@ -1536,6 +1550,20 @@ fn check_select(conn: &Connection, sql: &str) -> crate::Result<()> {
         return Err(query_failed(format!(
             "Analytics queries run exactly one SELECT statement (WITH ... SELECT included){detail}"
         )));
+    }
+    // A table being rebuilt holds newer data than the commit queries report (DuckDB's names ignore case).
+    fn reads_rebuild(v: &Value) -> bool {
+        match v {
+            Value::Object(m) => m.iter().any(|(k, v)| {
+                (k == "table_name" && v.as_str().is_some_and(|t| t.to_ascii_lowercase().starts_with(SHADOW)))
+                    || reads_rebuild(v)
+            }),
+            Value::Array(a) => a.iter().any(reads_rebuild),
+            _ => false,
+        }
+    }
+    if reads_rebuild(&parsed) {
+        return Err(query_failed("Tables being rebuilt (`_rxferrix_rebuild_*`) can't be queried".to_string()));
     }
     Ok(())
 }

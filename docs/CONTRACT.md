@@ -2056,7 +2056,7 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   rebuilt alone still follows the data; in a rebuild of every table the old copy stays as of its commit (`frozen`),
   and a query that must see a later commit (`latest()`, `at_least`) fails at once with `olap_unavailable` instead
   of waiting. Only with no copy of this database at all (none yet, or after a restore) do queries fail until the
-  first one is built. A batch deletes the rows it replaces only when one may exist (a document id at most the
+  first one is built. The tables being built (`_rxferrix_rebuild_<name>`) can't be queried. A batch deletes the rows it replaces only when one may exist (a document id at most the
   table's largest; new documents are just inserted). The copy is derived data: backups and replication skip it;
   deleting the file rebuilds it. The first start after upgrading from 0.20 rebuilds every table once (new columns),
   serving the old copy meanwhile.

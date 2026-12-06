@@ -118,7 +118,6 @@ impl Rows {
 
     /// Each row as `T`, its columns as the fields (no map of each row is built).
     fn deserialize<T: DeserializeOwned>(self) -> Result<Vec<T>> {
-        use serde::de::value::MapDeserializer;
         let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
         // A name repeated (a join's `SELECT *`): the last column wins, as in `query`'s objects.
         let keep: Vec<bool> = (0..names.len()).map(|i| !names[i + 1..].contains(&names[i])).collect();
@@ -127,13 +126,44 @@ impl Rows {
             .into_iter()
             .map(|values| {
                 let fields = names.iter().copied().zip(values).zip(&keep).filter(|(_, k)| all || **k).map(|(f, _)| f);
-                let row = MapDeserializer::<_, serde_json::Error>::new(fields);
-                T::deserialize(row).map_err(|e| {
+                T::deserialize(RowDeserializer(fields)).map_err(|e| {
                     UserError::new("olap_query_failed", format!("A row doesn't deserialize as the requested type: {e}"))
                         .into()
                 })
             })
             .collect()
+    }
+}
+
+/// A row as a JSON object would deserialize (what `query_as` did through `serde_json::Value`): a map, also inside an
+/// `Option` (`Some`) or a newtype struct, without building the object.
+struct RowDeserializer<I>(I);
+
+impl<'de, 'a, I: Iterator<Item = (&'a str, Value)>> serde::Deserializer<'de> for RowDeserializer<I> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let mut map = serde::de::value::MapDeserializer::new(self.0);
+        let value = visitor.visit_map(&mut map)?;
+        map.end()?;
+        Ok(value)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
     }
 }
 
@@ -639,6 +669,13 @@ mod tests {
         };
         let got: Vec<Row> = rows().deserialize().unwrap();
         assert_eq!(got, [Row { a: 3, b: "x".into() }, Row { a: 6, b: "y".into() }]);
+        // Wrapped as a JSON object would be.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Wrapped(Row);
+        let got: Vec<Option<Wrapped>> = rows().deserialize().unwrap();
+        assert_eq!(got[1], Some(Wrapped(Row { a: 6, b: "y".into() })));
+        let got: Vec<serde_json::Map<String, Value>> = rows().deserialize().unwrap();
+        assert_eq!(got[0], json!({ "a": 3, "b": "x" }).as_object().unwrap().clone());
         // `query`'s objects agree.
         assert_eq!(rows().into_result().rows[0], json!({ "a": 3, "b": "x" }).as_object().unwrap().clone());
     }

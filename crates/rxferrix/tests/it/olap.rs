@@ -365,6 +365,14 @@ async fn a_changed_shape_rebuilds_only_that_table_while_it_is_queried() {
     t.mutation::<add>(("bob".to_string(), 2.0, 2)).await.unwrap();
     olap.step(t.app()).await.unwrap();
     assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 2);
+    // The table being built holds newer data than the commit queries report: it can't be read.
+    for q in [
+        "SELECT * FROM _rxferrix_rebuild_olap_orders",
+        "SELECT 1 FROM (SELECT * FROM main.\"_RXFERRIX_REBUILD_olap_orders\")",
+    ] {
+        let e = sql(&t, q).await.unwrap_err();
+        assert_eq!(code(&e), "olap_query_failed", "{q}: {e:?}");
+    }
     t.olap_sync().await.unwrap();
     let status = olap.status(t.app()).await;
     assert_eq!(status.rebuilds, 1, "only olap_orders: {status:?}");
@@ -375,6 +383,24 @@ async fn a_changed_shape_rebuilds_only_that_table_while_it_is_queried() {
     drop(olap);
     let t = t.restart().await.unwrap();
     assert!(t.app().olap().unwrap().status(t.app()).await.rebuilding.is_none());
+}
+
+/// Before there is any copy, queries and exports answer `olap_unavailable` at once (and leave the engine usable).
+#[tokio::test]
+async fn queries_before_the_first_copy_are_unavailable() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    assert_eq!(olap.status(t.app()).await.state, "building");
+    let e = tokio::time::timeout(Duration::from_secs(10), sql(&t, "SELECT 1")).await.expect("no hang").unwrap_err();
+    assert_eq!(code(&e), "olap_unavailable", "{e:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("x.csv");
+    let export = olap.export("SELECT 1", Vec::new(), rxferrix::olap::OlapExportFormat::Csv, &out);
+    let e = tokio::time::timeout(Duration::from_secs(10), export).await.expect("no hang").unwrap_err();
+    assert_eq!(code(&e), "olap_unavailable", "{e:?}");
+    tokio::time::timeout(Duration::from_secs(60), t.olap_sync()).await.expect("no hang").unwrap();
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 1);
 }
 
 /// A table copied by a version that kept no plan can't be followed: everything is rebuilt, and the old copy is served

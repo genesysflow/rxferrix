@@ -479,9 +479,10 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
 - **Cursors** are opaque strings naming a position in the query's index range, in its scan direction: just past
   an index key, or the end of the range. Format: URL-safe base64 (no padding) of
   `[1][fingerprint: 8 bytes][0 + key bytes | 1 (end)]`, where the fingerprint is a blake3 hash of the index id, the
-  order, the range bounds and the key encoding version. A cursor that is not valid base64 or not in this format fails with
-  `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args) or
-  order fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
+  order, the range bounds, the key encoding version and the index's key layout (its fields, and those keyed by instant).
+  A cursor that is not valid base64 or not in this format fails with
+  `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args),
+  order, or before the index's fields changed fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
 - **Without `end_cursor`**: the page holds the first `num_items` matching documents after `cursor`.
   `continue_cursor` points just past the last *scanned* document (a document rejected by `filter` can be the last
   one scanned). When the range is exhausted, `continue_cursor` is the end-of-range cursor and `is_done = true`; a

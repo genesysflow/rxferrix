@@ -72,7 +72,15 @@ impl TestApp {
     /// temp directory; the web files and `on_start` hooks are left out. `#[rxferrix::test]` builds its app this way from the
     /// `#[rxferrix::app]` function.
     pub async fn configured(app: RxFerrix) -> crate::Result<TestApp> {
-        Self::with_options(app.into_test_options(test_options())).await
+        Self::configured_with(app, |_| {}).await
+    }
+
+    /// [`TestApp::configured`], with the options changed first: `TestApp::configured_with(app::configure(), |o| {
+    /// o.olap.enabled = true; }).await` for an app whose tests use `ctx.olap` (`#[rxferrix::test(olap)]` does that).
+    pub async fn configured_with(app: RxFerrix, options: impl FnOnce(&mut AppOptions)) -> crate::Result<TestApp> {
+        let mut o = app.into_test_options(test_options());
+        options(&mut o);
+        Self::with_options(o).await
     }
 
     pub async fn with_options(options: AppOptions) -> crate::Result<TestApp> {

@@ -91,6 +91,52 @@ pub mod fns {
         Ok(serde_json::to_value(ctx.olap.query(&sql, params).await?)?)
     }
 
+    /// The whole result as a CSV file in file storage: (rows, stored file's size, its first line).
+    #[internal_action]
+    pub async fn export_orders(ctx: &ActionCtx, customer: String) -> Result<(u64, u64, String)> {
+        let file = ctx
+            .olap
+            .latest()
+            .export(
+                "SELECT customer, quantity FROM olap_orders WHERE customer = ? ORDER BY quantity",
+                (customer,),
+                rxferrix::olap::OlapExportFormat::Csv,
+            )
+            .await?;
+        let first = String::from_utf8_lossy(&file.bytes).lines().next().unwrap_or_default().to_string();
+        let id = ctx.storage.store(file.bytes, Some(file.format.content_type())).await?;
+        let meta = ctx.storage.get_metadata(id).await?.expect("stored");
+        Ok((file.rows, meta.value.size, first))
+    }
+
+    /// Customers among `names` (a list parameter), counted, with the commit the copy was at.
+    #[internal_action]
+    pub async fn count_customers(ctx: &ActionCtx, names: Vec<String>) -> Result<(i64, u64)> {
+        #[object]
+        struct N {
+            n: i64,
+        }
+        let olap = ctx.olap.clone();
+        let r = olap
+            .query_as_result::<N>(
+                "SELECT count(*) AS n FROM olap_orders WHERE list_contains(?, customer)",
+                (rxferrix::olap::OlapValue::list(names),),
+            )
+            .await?;
+        Ok((r.rows[0].n, r.as_of_ts))
+    }
+
+    /// `query_as` into a type whose field a value didn't fit.
+    #[internal_action]
+    pub async fn typed_null(ctx: &ActionCtx) -> Result<i64> {
+        #[object]
+        struct Row {
+            quantity: i64,
+        }
+        let rows = ctx.olap.query_as::<Row>("SELECT NULL::BIGINT AS quantity", ()).await?;
+        Ok(rows[0].quantity)
+    }
+
     /// Read-your-writes: insert, then query at the mutation's commit.
     #[internal_action]
     pub async fn add_then_count(ctx: &ActionCtx, customer: String) -> Result<i64> {
@@ -659,6 +705,22 @@ async fn a_requested_rebuild_keeps_following_the_data() {
     assert_eq!((status.rebuilds, status.rebuilding.is_none()), (2, true), "the first build, then this one: {status:?}");
     assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 11);
     assert_no_duplicates(&t).await;
+
+    // Interrupted by a restart, it starts over, still following; once done, it isn't resumed again.
+    olap.request_rebuild("a test");
+    olap.step(t.app()).await.unwrap();
+    olap.step(t.app()).await.unwrap();
+    drop(olap);
+    let t = t.restart().await.unwrap();
+    let olap = t.app().olap().unwrap().clone();
+    let rebuilding = olap.status(t.app()).await.rebuilding.expect("resumed");
+    assert_eq!((rebuilding.full, rebuilding.frozen, rebuilding.reason.as_str()), (true, false, "a test"));
+    t.olap_sync().await.unwrap();
+    assert_eq!(olap.status(t.app()).await.rebuilds, 1);
+    drop(olap);
+    let t = t.restart().await.unwrap();
+    assert!(t.app().olap().unwrap().status(t.app()).await.rebuilding.is_none());
+    assert_eq!(rows(&t, "SELECT count(*) AS n FROM olap_orders").await[0]["n"], 11);
 }
 
 /// The time a query waits for a free slot counts against its timeout: it ends by then, not that long after it got
@@ -1072,6 +1134,93 @@ async fn null_typed_columns_are_null() {
     let olap = t.app().olap().unwrap().clone();
     let export = olap.export("SELECT NULL AS x", vec![], rxferrix::olap::OlapExportFormat::Csv, &path).await.unwrap();
     assert_eq!(export.rows, 1);
+}
+
+/// Running out of memory, or of the disk a query may spill to, names the server's settings (DuckDB's own advice is
+/// a `SET` queries can't run).
+#[tokio::test]
+async fn out_of_memory_names_the_server_settings() {
+    let mut options = olap(false);
+    options.olap.memory_limit = Some(64 << 20);
+    options.olap.threads = Some(1);
+    options.olap.max_temp_bytes = 1 << 20;
+    let t = TestApp::with_options(options).await.unwrap();
+    t.olap_sync().await.unwrap();
+    let e = sql(&t, "SELECT list(range) AS l FROM range(30000000)").await.unwrap_err();
+    assert_eq!(code(&e), "olap_query_failed", "{e:#}");
+    assert!(e.to_string().contains("--olap-memory"), "{e:#}");
+    let e = sql(&t, "SELECT range % 1000003 AS k, count(*) FROM range(30000000) GROUP BY k ORDER BY k LIMIT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "olap_query_failed", "{e:#}");
+    assert!(e.to_string().contains("--olap-temp-limit") || e.to_string().contains("--olap-memory"), "{e:#}");
+}
+
+/// `ctx.olap.export`: a whole result as a file for app code (here stored in file storage); list parameters; the
+/// commit a typed result is as of; a `query_as` error naming its column.
+#[tokio::test]
+async fn app_exports_list_parameters_and_typed_results() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    for (i, c) in ["ann", "bob", "ann", "cy"].iter().enumerate() {
+        t.mutation::<add>((c.to_string(), 1.0, i as i64)).await.unwrap();
+    }
+    t.olap_sync().await.unwrap();
+    let (rows, size, first) = t.action::<export_orders>(("ann".to_string(),)).await.unwrap();
+    assert_eq!((rows, first.as_str()), (2, "customer,quantity"));
+    assert_eq!(size, "customer,quantity\r\nann,0\r\nann,2\r\n".len() as u64);
+    let leftovers: Vec<_> = std::fs::read_dir(t.dir())
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".olap-export-"))
+        .collect();
+    assert!(leftovers.is_empty(), "the temporary file is gone: {leftovers:?}");
+
+    // Storing the file was a commit of its own.
+    t.olap_sync().await.unwrap();
+    let latest = t.app().db().write_log().latest();
+    let names = |n: &[&str]| (n.iter().map(|s| s.to_string()).collect::<Vec<_>>(),);
+    assert_eq!(t.action::<count_customers>(names(&["ann", "cy"])).await.unwrap(), (3, latest));
+    assert_eq!(t.action::<count_customers>(names(&[])).await.unwrap(), (0, latest), "an empty list");
+
+    let e = t.action::<typed_null>(()).await.unwrap_err();
+    assert_eq!(code(&e), "olap_query_failed");
+    assert!(e.to_string().contains("(column `quantity`): invalid type: null"), "{e:#}");
+}
+
+/// Time zones work (ICU is compiled in), and the session's zone is UTC whatever the machine's, unchangeable.
+#[tokio::test]
+async fn time_zones_in_utc_sessions() {
+    let t = TestApp::with_options(olap(false)).await.unwrap();
+    t.mutation::<add>(("ann".to_string(), 1.0, 1)).await.unwrap();
+    t.olap_sync().await.unwrap();
+    // The copy's date-time columns are UTC `TIMESTAMP`s: `timezone(zone, col::TIMESTAMPTZ)` is their local time.
+    let r = rows(
+        &t,
+        "SELECT current_setting('TimeZone') AS tz,
+                timezone('Europe/Berlin', TIMESTAMP '2026-11-30 23:30:00'::TIMESTAMPTZ)::VARCHAR AS berlin,
+                date_trunc('day', timezone('America/New_York', TIMESTAMP '2026-12-01 03:00:00'::TIMESTAMPTZ))::VARCHAR
+                    AS ny_day,
+                (TIMESTAMPTZ '2026-12-01 10:00:00+00')::VARCHAR AS shown,
+                now() - INTERVAL 4 HOUR < now() AS earlier",
+    )
+    .await;
+    assert_eq!(
+        r[0],
+        json!({
+            "tz": "UTC",
+            "berlin": "2026-12-01 00:30:00",
+            "ny_day": "2026-11-30 00:00:00",
+            "shown": "2026-12-01 10:00:00+00",
+            "earlier": true
+        })
+    );
+    // On a real column: the document's creation, an hour on in Berlin (winter).
+    let r = rows(
+        &t,
+        "SELECT (timezone('Europe/Berlin', _created::TIMESTAMPTZ) - _created)::VARCHAR AS ahead FROM olap_orders",
+    )
+    .await;
+    assert_eq!(r[0]["ahead"], "01:00:00", "{r:?}");
 }
 
 #[cfg(feature = "chrono")]

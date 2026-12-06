@@ -945,6 +945,46 @@ fn attr_test_with_should_panic_marks_its_setup() {
 }
 
 #[test]
+fn attr_test_olap_runs_the_analytics_copy() {
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    let out = pretty(
+        expand_test(
+            quote!(olap),
+            quote!(
+                async fn counts(t: TestApp) {}
+            ),
+        )
+        .unwrap(),
+    );
+    let setup = flat("::rxferrix::__private::TestSetup { olap: true");
+    assert!(flat(&out).contains(&format!("run_test_with({setup}")), "{out}");
+    let out = pretty(
+        expand_test(
+            quote!(olap),
+            quote!(
+                #[should_panic]
+                async fn boom(t: TestApp) {
+                    panic!("boom")
+                }
+            ),
+        )
+        .unwrap(),
+    );
+    assert!(flat(&out).contains(&format!("run_test_should_panic_with({setup}")), "{out}");
+    assert!(flat(&out).contains("::core::option::Option::None,__rxferrix_test_body"), "{out}");
+    for bad in [quote!(x), quote!(olap, x), quote!("olap")] {
+        let e = expand_test(
+            bad,
+            quote!(
+                async fn t(t: TestApp) {}
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "#[rxferrix::test] takes no arguments, or `olap`");
+    }
+}
+
+#[test]
 fn app_and_test_errors() {
     let cases = [
         errors(expand_app(

@@ -1975,8 +1975,8 @@ pub struct MigrationReport {   // camelCase JSON
 
 ### 1.11 Analytics (OLAP)
 
-With `AppOptions::olap.enabled` (`serve --olap`) and the cargo feature `olap` (DuckDB, built from source; ~32 MB more
-in a static binary), the app keeps a **columnar copy** of its data in `<data dir>/olap.duckdb` and actions query it
+With `AppOptions::olap.enabled` (`serve --olap`) and the cargo feature `olap` (DuckDB with its ICU extension, built from
+source; ~34 MB more in a static binary), the app keeps a **columnar copy** of its data in `<data dir>/olap.duckdb` and actions query it
 with read-only SQL. Without the feature the API below still compiles and `--olap` fails at startup.
 
 ```rust
@@ -1994,17 +1994,26 @@ pub async fn stats_by_day(ctx: &ActionCtx, since: f64) -> Result<Vec<DayStats>> 
 }
 
 impl ActionCtx { pub olap: rxferrix::olap::Olap }
+#[derive(Clone)] pub struct Olap;
 impl Olap {
     pub async fn query(&self, sql: &str, params: impl OlapParams) -> Result<OlapResult>;
     pub async fn query_as<T: DeserializeOwned>(&self, sql: &str, params: impl OlapParams) -> Result<Vec<T>>;
+    pub async fn query_as_result<T: DeserializeOwned>(&self, sql: &str, params: impl OlapParams)
+        -> Result<OlapResultOf<T>>;   // query_as, with the columns and as_of_ts
+    // The whole result as a file, in memory (at most MAX_APP_EXPORT_BYTES, 256 MiB): see Exports below.
+    pub async fn export(&self, sql: &str, params: impl OlapParams, format: OlapExportFormat) -> Result<OlapFile>;
     pub fn at_least(&self, ts: u64) -> Olap;   // wait (up to the timeout) until the copy has applied commit `ts`
     pub fn latest(&self) -> Olap;              // at_least(the newest commit)
 }
 pub struct OlapResult { pub columns: Vec<OlapColumn>, pub rows: Vec<Map<String, Value>>, pub as_of_ts: u64 }
+pub struct OlapResultOf<T> { pub rows: Vec<T>, pub columns: Vec<OlapColumn>, pub as_of_ts: u64 }
+pub struct OlapFile { pub bytes: Vec<u8>, pub format: OlapExportFormat, pub rows: u64, pub columns: Vec<OlapColumn>,
+                      pub as_of_ts: u64 }
 pub struct OlapColumn { pub name: String, pub type_name: String }
 // OlapParams: (), tuples of up to 8 `Into<OlapValue>` (bool, integers of any width, usize, f32, f64, strings,
 // Id<T>, Bytes, Vec<u8>, Option<_>; with the `chrono` feature `DateTime<Tz>` as a TIMESTAMP and `NaiveDate` as a
-// date), Vec<OlapValue>. Positional `?` placeholders.
+// date), Vec<OlapValue>. Positional `?` placeholders. `OlapValue::list(values)` is a LIST parameter
+// (`list_contains(?, col)`; an empty list matches nothing). `OlapValue` and `OlapExportFormat` are in the prelude.
 ```
 - **Actions only**, not queries or mutations: the copy lags the data (a few hundred milliseconds) and is not
   reactive. `as_of_ts`: the copy reflects every commit up to it and none after (a query sees whole commits). After
@@ -2018,7 +2027,9 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   (JSON when nested), Timestamp (chrono's `DateTime<Tz>`) → TIMESTAMP in UTC (the offset applied), Date (`NaiveDate`)
   → DATE, List → `T[]`, a closed non-empty Struct → `STRUCT(...)` (fields in order), Json, open or empty structs →
   JSON; Optional is the inner type, nullable. `NaiveDateTime` and `NaiveTime` stay VARCHAR (without an offset the
-  instant is unknown). Fields starting with `_` are skipped; of names equal but for case (DuckDB's column names
+  instant is unknown). DuckDB's ICU extension is compiled in, and every session's `TimeZone` is UTC whatever the
+  machine's (set before anything is written, and locked): `timezone('Europe/Berlin', col::TIMESTAMPTZ)` is a UTC
+  column's local time. Fields starting with `_` are skipped; of names equal but for case (DuckDB's column names
   aren't case-sensitive), the first is a column and the others go to `_extra`. A table whose shape is open also gets
   `_extra` JSON with the keys that have no column. Each document is parsed once (DuckDB's `json_transform` with the
   whole table's structure), and its values converted as DuckDB casts them: `true` into a number column reads as 1, a
@@ -2041,7 +2052,8 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   table that is new and still being built, a column only the rebuilt version of a table has, or `at_least` /
   `latest()` while the copy is frozen by a rebuild, including one already waiting when the rebuild starts),
   `olap_query_failed` (not one SELECT, DuckDB's message, more than `max_result_rows` rows, or a row `query_as` can't
-  deserialize), `olap_timeout` (interrupted, no slot came free, or `at_least` waited too long).
+  deserialize, naming the column: "A row doesn't deserialize as the requested type (column `x`): ..."; out of memory
+  or of spill space, with a note naming `--olap-memory` / `--olap-temp-limit`), `olap_timeout` (interrupted, no slot came free, or `at_least` waited too long).
 - **How the copy follows the data.** It reads the change journal (§4.4, consumer `olap`) as soon as a commit
   arrives, but at most once every `apply_every` (250ms) while it keeps finding work (so commits arriving together
   are applied together; with nothing new it still looks every `apply_every`), and applies each batch (the final state
@@ -2070,7 +2082,9 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   (`--olap-max-lag 512MB`), `max_concurrent_queries`, `max_concurrent_exports` (1), `slow_query` (1s),
   `max_result_rows`, `max_export_rows` (10M), `export_timeout` (5 min), `rebuild_chunk` (20k), `apply_every`,
   `background` (off: tests drive it with `TestApp::olap_sync()`).
-- **Exports**: `OlapService::export(sql, params, OlapExportFormat::Csv | Parquet, path) -> OlapExport { rows,
+- **Exports**: `ctx.olap.export(sql, params, format)` writes to a temporary file in the data directory (deleted
+  after), and returns it read into memory (`olap_query_failed` beyond `MAX_APP_EXPORT_BYTES`); it honours
+  `at_least` / `latest()`. `OlapService::export(sql, params, OlapExportFormat::Csv | Parquet, path) -> OlapExport { rows,
   columns, as_of_ts }` writes a whole result (the dashboard's downloads, `POST /api/admin/olap/query`).
 - **Operations**: `GET /api/admin/olap` (`{ enabled: false }` or the status: `state` building / ready / failed
   (`ready` during a rebuild that still serves queries), `detail`, `rebuilding` (null or `{ reason, full, tables,
@@ -2195,6 +2209,8 @@ async fn adding_needs_text(t: TestApp) {
 - `#[rxferrix::test]` on `async fn name(<pattern>: TestApp) [-> R]`: a `#[test]` that runs the body on its own
   current-thread tokio runtime (the app needs no tokio dependency) with a fresh `TestApp::configured(configure())`.
   Other attributes (`#[ignore]`, docs, lints) and the return type (`-> Result<()>`, for `?`) are kept.
+  `#[rxferrix::test(olap)]` also enables the analytics copy (`AppOptions::olap.enabled`, following the data in the
+  background: `latest()` works; `t.olap_sync()` brings it up to date).
   It panics when the binary has no `#[rxferrix::app]` function, or more than one. `#[should_panic]` is checked around
   the body only, so a failed setup fails such a test too; it can't sit in a `cfg_attr`, and the test returns `()`. Neither macro is in the prelude
   (a glob-imported `test` would replace the built-in `#[test]`).
@@ -2204,6 +2220,8 @@ async fn adding_needs_text(t: TestApp) {
   the dev mailer (`AuthConfig::dev_mailer` when set, else the log), and the storage backend is reset to
   `<data dir>/storage` in the temp directory, without a URL signer. The web files (`static_dir`, `embed_static`,
   routes) and the `on_start` hooks are left out. `restart()` keeps the configuration.
+- `TestApp::configured_with(builder, |options: &mut AppOptions| ..)`: `configured`, with the options changed first
+  (`|o| o.olap.enabled = true`).
 - `TestApp::new()` is a bare app (no auth configuration, crons or guard); `with_auth`, `with_options` as before.
 - `AssertUserError::assert_user_error(self, code: &str) -> UserError` on `Result<T>` (`#[track_caller]`): the
   `UserError` with that code (from `UserError::of`), else a panic: "expected the user error `code`, but the call
@@ -2283,6 +2301,11 @@ pub fn run_test<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(body: F) 
 /// For a #[should_panic] test: the same setup (a panic there fails the test), then the body under catch_unwind: no
 /// panic fails ("test did not panic as expected"), as does a panic message without `expected` in it.
 pub fn run_test_should_panic<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = ()>>(expected: Option<&str>, body: F);
+/// #[rxferrix::test(olap)]: the same, the app opened with TestApp::configured_with (olap.enabled when `olap`).
+#[derive(Clone, Copy, Default)] pub struct TestSetup { pub olap: bool }
+pub fn run_test_with<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(setup: TestSetup, body: F) -> R;
+pub fn run_test_should_panic_with<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = ()>>(setup: TestSetup,
+    expected: Option<&str>, body: F);
 #[linkme::distributed_slice] pub static WORKFLOWS: [WorkflowDef];
 pub type WorkflowHandler = fn(WorkflowCtx, serde_json::Value) -> BoxFuture<'static, Result<serde_json::Value>>;
 pub struct WorkflowDef { pub module_path: &'static str, pub name: &'static str, pub handler: WorkflowHandler }
@@ -2670,8 +2693,8 @@ static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__p
 };
 ```
 
-`#[rxferrix::test]` (no arguments) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with exactly one
-parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
+`#[rxferrix::test]` (no arguments, or `olap`) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with
+exactly one parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
 
 ```rust
 /// Adds a task.                     // the fn's attributes, kept
@@ -2683,9 +2706,12 @@ fn adds_a_task() -> Result<()> {
 }
 // With #[should_panic] / #[should_panic = "x"] / #[should_panic(expected = "x")]: the attribute is taken off (the
 // harness doesn't see it) and the call is run_test_should_panic(None | Some("x"), __rxferrix_test_body).
+// With `olap`: run_test_with(::rxferrix::__private::TestSetup { olap: true }, __rxferrix_test_body), and
+// run_test_should_panic_with(TestSetup { olap: true }, None | Some("x"), __rxferrix_test_body).
 ```
 
-Compile errors: arguments to either attribute; `#[rxferrix::app]` on an async fn, or one with generics or
+Compile errors: arguments to `#[rxferrix::app]`, and to `#[rxferrix::test]` other than `olap` ("takes no arguments,
+or `olap`"); `#[rxferrix::app]` on an async fn, or one with generics or
 parameters; `#[rxferrix::test]` on a fn that isn't async, a method, or a fn with generics or not exactly one
 parameter; `#[should_panic]` twice, with something other than `expected = ".."`, inside a `cfg_attr`, or on a test
 that returns a value.

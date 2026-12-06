@@ -13,5 +13,11 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# With analytics (`rxferrix = { ..., features = ["olap"] }`): DuckDB optimized and without debug info runs queries
+# at release speed in debug builds and halves the debug binary (1.5 GB to 0.75 GB for the todo example).
+# [profile.dev.package.libduckdb-sys]
+# opt-level = 3
+# debug = false
+
 # Its own workspace, also when created inside another one.
 [workspace]

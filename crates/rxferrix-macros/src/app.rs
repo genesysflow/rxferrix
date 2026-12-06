@@ -50,7 +50,12 @@ pub fn expand_app(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
 /// `#[rxferrix::test] async fn name(t: TestApp) { .. }`: a `#[test]` running the body on its own runtime, with a test
 /// app built from the `#[rxferrix::app]` function.
 pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    no_args(attr, "rxferrix::test")?;
+    // `#[rxferrix::test(olap)]`: the app runs the analytics copy.
+    let olap = match syn::parse2::<Option<syn::Ident>>(attr.clone()) {
+        Ok(None) => false,
+        Ok(Some(i)) if i == "olap" => true,
+        _ => return Err(syn::Error::new(attr.span(), "#[rxferrix::test] takes no arguments, or `olap`")),
+    };
     let ItemFn { attrs, vis, sig, block } = syn::parse2(item)?;
     let shape = "#[rxferrix::test] goes on `async fn name(t: TestApp)`";
     if sig.asyncness.is_none() {
@@ -103,12 +108,22 @@ pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
     // The body in an inner `async fn` with the declared return type, so `?` and `return` work as written; a parameter
     // type other than `TestApp` is a type error at `run_test`.
     let body = format_ident!("__rxferrix_test_body");
-    let run = match expected_panic {
-        None => quote!(::rxferrix::__private::run_test(#body)),
-        Some(None) => quote!(::rxferrix::__private::run_test_should_panic(::core::option::Option::None, #body)),
-        Some(Some(expected)) => {
-            quote!(::rxferrix::__private::run_test_should_panic(::core::option::Option::Some(#expected), #body))
+    let expected = match &expected_panic {
+        Some(None) => quote!(::core::option::Option::None),
+        Some(Some(expected)) => quote!(::core::option::Option::Some(#expected)),
+        None => quote!(),
+    };
+    let run = match (&expected_panic, olap) {
+        (None, false) => quote!(::rxferrix::__private::run_test(#body)),
+        (Some(_), false) => quote!(::rxferrix::__private::run_test_should_panic(#expected, #body)),
+        (None, true) => {
+            quote!(::rxferrix::__private::run_test_with(::rxferrix::__private::TestSetup { olap: true }, #body))
         }
+        (Some(_), true) => quote!(::rxferrix::__private::run_test_should_panic_with(
+            ::rxferrix::__private::TestSetup { olap: true },
+            #expected,
+            #body
+        )),
     };
     Ok(quote! {
         #(#kept)*

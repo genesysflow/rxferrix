@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -639,7 +640,8 @@ impl Engine {
                 return Ok(true);
             }
         }
-        let next = self.state().shadows.iter().find(|(_, s)| !s.copied_all).map(|(n, _)| n.clone());
+        // A rebuild requested meanwhile (`request_rebuild_following`) has no table yet: the next step creates it.
+        let next = self.state().shadows.iter().find(|(_, s)| s.created && !s.copied_all).map(|(n, _)| n.clone());
         if let Some(name) = next {
             self.copy_chunk(app, &name).await?;
             worked = true;
@@ -789,7 +791,9 @@ impl Engine {
                     });
                 }
             }
-            for (name, s) in &st.shadows {
+            // One without its table yet (requested since `create_shadows`) has nothing to update: its chunks will
+            // read these changes.
+            for (name, s) in st.shadows.iter().filter(|(_, s)| s.created) {
                 targets.push(Target {
                     table: shadow_name(name),
                     plan: s.plan.clone(),
@@ -1031,12 +1035,13 @@ impl Engine {
         format: OlapExportFormat,
         path: PathBuf,
         at_least: u64,
+        max_bytes: Option<u64>,
     ) -> crate::Result<OlapExport> {
         let started = Instant::now();
         let (owned, max_rows) = (sql.to_string(), self.options.max_export_rows);
         let result = self
             .sandboxed(at_least, self.options.export_timeout, &self.export_permits, move |conn| {
-                run_export(conn, &owned, params, format, &path, max_rows)
+                run_export(conn, &owned, params, format, &path, (max_rows, max_bytes))
             })
             .await
             .map_err(|e| self.explain_missing_table(e));
@@ -1822,14 +1827,17 @@ fn run_export(
     params: Vec<OlapValue>,
     format: OlapExportFormat,
     path: &Path,
-    max_rows: u64,
+    (max_rows, max_bytes): (u64, Option<u64>),
 ) -> crate::Result<OlapExport> {
     use std::io::Write;
     let too_many = || query_failed(format!("The export has more than {max_rows} rows: add a LIMIT"));
-    in_read_transaction(conn, sql, |as_of| {
+    let file =
+        Capped { inner: std::fs::File::create(path)?, left: max_bytes.unwrap_or(u64::MAX), over: Arc::default() };
+    let over = file.over.clone();
+    let result = in_read_transaction(conn, sql, |as_of| {
         let mut stmt = conn.prepare(sql).map_err(query_failed)?;
         let params: Vec<duckdb::types::Value> = params.into_iter().map(super::values::param).collect();
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let file = std::io::BufWriter::new(file);
         match format {
             OlapExportFormat::Csv => {
                 let mut out = file;
@@ -1884,7 +1892,38 @@ fn run_export(
                 Ok(OlapExport { rows: count, columns, as_of_ts: as_of })
             }
         }
-    })
+    });
+    match max_bytes {
+        Some(max) if over.load(Ordering::Relaxed) => Err(query_failed(format!(
+            "The export is larger than ctx.olap.export holds in memory ({} MiB): narrow it, or write it to a file \
+             from an app route (OlapService::export)",
+            max >> 20
+        ))),
+        _ => result,
+    }
+}
+
+/// A file that takes at most `left` more bytes: past them, writes fail and `over` is set.
+struct Capped {
+    inner: std::fs::File,
+    left: u64,
+    over: Arc<AtomicBool>,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            self.over.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, "the export is too large"));
+        }
+        let n = self.inner.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn run_query(conn: &Connection, sql: &str, params: Vec<OlapValue>, max_rows: usize) -> crate::Result<Rows> {
@@ -1933,6 +1972,27 @@ mod tests {
                 params![format!("id{i}"), d],
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_export_past_its_byte_limit_stops_writing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _rxferrix_meta (k VARCHAR PRIMARY KEY, v VARCHAR);
+             CREATE TABLE _rxferrix_tables (name VARCHAR PRIMARY KEY, fingerprint VARCHAR, applied_ts BIGINT);",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let sql = "SELECT i, repeat('x', 100) AS pad FROM range(100000) t(i)";
+        for format in [OlapExportFormat::Csv, OlapExportFormat::Parquet] {
+            let e = run_export(&conn, sql, vec![], format, &path, (u64::MAX, Some(64 << 10))).unwrap_err();
+            assert!(e.to_string().contains("larger than ctx.olap.export holds"), "{format:?}: {e}");
+            assert!(std::fs::metadata(&path).unwrap().len() <= 64 << 10, "{format:?}");
+            let done = run_export(&conn, sql, vec![], format, &path, (u64::MAX, None)).unwrap();
+            assert_eq!(done.rows, 100_000);
+            assert!(std::fs::metadata(&path).unwrap().len() > 64 << 10, "{format:?}");
         }
     }
 

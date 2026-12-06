@@ -547,7 +547,11 @@ async fn values_that_dont_fit_are_kept_and_counted_while_they_are_there() {
     };
     let n = |k: u64| BTreeMap::from([("n".to_string(), k)]);
     assert_eq!(counts(olap.status(t.app()).await), n(2), "an explicit null is no value");
-    let found = rows(&t, "SELECT _id, n, _mismatches FROM olap_loose WHERE _mismatches IS NOT NULL ORDER BY _id").await;
+    let found = rows(
+        &t,
+        "SELECT _id, n, _mismatches FROM olap_loose WHERE _mismatches IS NOT NULL ORDER BY _mismatches::VARCHAR",
+    )
+    .await;
     assert_eq!(
         found,
         [

@@ -529,20 +529,8 @@ impl Olap {
             .prefix(".olap-export-")
             .suffix(&format!(".{}", format.extension()))
             .tempfile_in(self.app.dir())?;
+        // Capped while it is written: a larger one fails before filling the disk.
         let export = service.export_at(sql, params.into_params(), format, file.path(), self.at_least).await?;
-        let size = tokio::fs::metadata(file.path()).await?.len();
-        if size > MAX_APP_EXPORT_BYTES {
-            return Err(UserError::new(
-                "olap_query_failed",
-                format!(
-                    "The export is {} MiB, more than ctx.olap.export holds in memory ({} MiB): narrow it, or write it \
-                     to a file from an app route (OlapService::export)",
-                    size >> 20,
-                    MAX_APP_EXPORT_BYTES >> 20
-                ),
-            )
-            .into());
-        }
         let bytes = tokio::fs::read(file.path()).await?;
         Ok(OlapFile { bytes, format, rows: export.rows, columns: export.columns, as_of_ts: export.as_of_ts })
     }
@@ -553,21 +541,21 @@ impl Olap {
     }
 }
 
-/// Warn about columns a `query_as` type ignores that look meant for one of its fields (once per SQL text checked,
-/// for at most a thousand of them).
+/// Warn about columns a `query_as` type ignores that look meant for one of its fields (once per SQL text warned
+/// about, for at most a thousand of them).
 fn warn_unused<T: DeserializeOwned>(sql: &str, rows: &Rows) {
-    static CHECKED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
-    {
-        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        let checked = checked.get_or_insert_default();
-        if checked.len() >= 1000 || !checked.insert(sql.to_string()) {
-            return;
-        }
-    }
+    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
     let Some(fields) = struct_fields::<T>() else { return };
     let misses = near_misses(&rows.columns, fields);
     if misses.is_empty() {
         return;
+    }
+    {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        let warned = warned.get_or_insert_default();
+        if warned.len() >= 1000 || !warned.insert(sql.to_string()) {
+            return;
+        }
     }
     tracing::warn!(
         columns = ?misses,
@@ -743,7 +731,7 @@ impl OlapService {
     ) -> Result<OlapExport> {
         #[cfg(feature = "olap")]
         {
-            self.engine.export(sql, params, format, path.to_path_buf(), 0).await
+            self.engine.export(sql, params, format, path.to_path_buf(), 0, None).await
         }
         #[cfg(not(feature = "olap"))]
         {
@@ -762,7 +750,7 @@ impl OlapService {
     ) -> Result<OlapExport> {
         #[cfg(feature = "olap")]
         {
-            self.engine.export(sql, params, format, path.to_path_buf(), at_least).await
+            self.engine.export(sql, params, format, path.to_path_buf(), at_least, Some(MAX_APP_EXPORT_BYTES)).await
         }
         #[cfg(not(feature = "olap"))]
         {

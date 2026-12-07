@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Security
+
+- **serde_json 1.0.157** (the minimum rxferrix requires now): fixes RUSTSEC-2026-0650, which applied here. A client could abort the server with a single WebSocket message of about 130 KB, before authenticating: JSON text nested inside `"$serde_json::private::RawValue"` strings got past serde_json's nesting limit (with its `raw_value` feature, which rxferrix enables) and overflowed the stack. An app gets 1.0.157 when it updates to this version of rxferrix (`cargo update -p serde_json` gets it sooner). The other advisory, RUSTSEC-2026-0649 (a `RawValue` deserialized from a `Map` skips validation), doesn't apply: rxferrix only reads `RawValue` from JSON text.
+
 ## 0.20.2 - 2026-12-05
 
 ### Changed

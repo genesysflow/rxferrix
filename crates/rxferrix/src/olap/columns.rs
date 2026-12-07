@@ -22,6 +22,13 @@ pub const SYSTEM_TABLES: &[&str] =
 /// column, so no field takes the name.
 pub const RAW: &str = "_rxferrix_doc";
 
+/// The column holding a row's values that didn't fit their columns, as they were stored: a JSON object (field → the
+/// document's value), NULL when every value fits.
+pub const MISMATCHES: &str = "_mismatches";
+
+/// The document's values for the typed fields, as JSON (inside [`TablePlan::select_sql`]).
+const PRESENT: &str = "_rxferrix_present";
+
 /// Whether the copy includes the table `name`.
 pub fn copied(name: &str) -> bool {
     !name.starts_with('_') || SYSTEM_TABLES.contains(&name)
@@ -118,6 +125,15 @@ impl TablePlan {
                 field: false,
             });
         }
+        {
+            // Computed after the others (`select_sql`); always NULL in a table without a typed field.
+            columns.push(Column {
+                name: MISMATCHES.into(),
+                sql_type: "JSON".into(),
+                expr: String::new(),
+                field: false,
+            });
+        }
         let transform = object(&transform);
         let presence = object(&presence);
         let fingerprint = format!(
@@ -133,15 +149,59 @@ impl TablePlan {
         format!("CREATE TABLE {} ({})", ident(table), cols.join(", "))
     }
 
+    /// Whether the table has the [`MISMATCHES`] column (a plan stored by an earlier version may not).
+    pub fn has_mismatches(&self) -> bool {
+        self.columns.iter().any(|c| c.name == MISMATCHES)
+    }
+
+    /// Whether a value can fail to fit a column: the table has a typed field column (not JSON).
+    pub fn checks(&self) -> bool {
+        self.columns.iter().any(|c| c.field)
+    }
+
     /// The rows for the staged documents of `stage` matching `filter`: every column (named), then the document's JSON
     /// as [`RAW`].
     pub fn select_sql(&self, stage: &str, filter: &str) -> String {
-        let exprs: Vec<String> =
-            self.columns.iter().map(|c| format!("CAST({} AS {}) AS {}", c.expr, c.sql_type, ident(&c.name))).collect();
-        format!(
+        let exprs: Vec<String> = self
+            .columns
+            .iter()
+            .filter(|c| c.name != MISMATCHES)
+            .map(|c| format!("CAST({} AS {}) AS {}", c.expr, c.sql_type, ident(&c.name)))
+            .collect();
+        let rows = format!(
             "SELECT {}, doc AS {RAW} FROM (SELECT doc, ts, extra, json_transform(doc, {}) AS j FROM {stage} WHERE {filter})",
             exprs.join(", "),
             literal(&self.transform)
+        );
+        if !self.has_mismatches() {
+            return rows;
+        }
+        if !self.checks() {
+            return format!("SELECT *, NULL::JSON AS {} FROM ({rows})", ident(MISMATCHES));
+        }
+        // A NULL is a value that didn't fit only where the document has one (not `null`): only rows with a NULL in a
+        // typed field column read their document once more, for those values.
+        let checked: Vec<&str> = self.columns.iter().filter(|c| c.field).map(|c| c.name.as_str()).collect();
+        let any_null: Vec<String> = checked.iter().map(|c| format!("{} IS NULL", ident(c))).collect();
+        let entries: Vec<String> = checked
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{'k': {}, 'v': CASE WHEN {} IS NULL THEN struct_extract({PRESENT}, {}) END}}",
+                    literal(c),
+                    ident(c),
+                    literal(c)
+                )
+            })
+            .collect();
+        format!(
+            "SELECT * EXCLUDE ({PRESENT}), CASE WHEN {PRESENT} IS NOT NULL THEN nullif(to_json(map_from_entries(\
+             list_filter([{}], lambda e: e.v IS NOT NULL))), '{{}}') END::JSON AS {}
+             FROM (SELECT *, CASE WHEN {} THEN json_transform({RAW}, {}) END AS {PRESENT} FROM ({rows}))",
+            entries.join(", "),
+            ident(MISMATCHES),
+            any_null.join(" OR "),
+            literal(&self.presence)
         )
     }
 
@@ -305,6 +365,7 @@ mod tests {
                 ("o'k/~x", "VARCHAR"),
                 ("at", "TIMESTAMP"),
                 ("day", "DATE"),
+                ("_mismatches", "JSON"),
             ]
         );
         assert!(!plan.open);
@@ -318,7 +379,7 @@ mod tests {
             plan.transform,
             r#"{"_id":"VARCHAR","_creationTime":"DOUBLE","text":"VARCHAR","n":"BIGINT","done":"BOOLEAN","tags":["VARCHAR"],"place":{"lat":"DOUBLE","label":"VARCHAR"},"raw":{"$bytes":"VARCHAR"},"any":"JSON","o'k/~x":"VARCHAR","at":"TIMESTAMPTZ","day":"DATE"}"#
         );
-        assert!(plan.create_sql("t").ends_with(", \"day\" DATE)"), "{}", plan.create_sql("t"));
+        assert!(plan.create_sql("t").ends_with(", \"day\" DATE, \"_mismatches\" JSON)"), "{}", plan.create_sql("t"));
         let back: TablePlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(back, plan, "plans are kept as JSON");
     }
@@ -334,7 +395,7 @@ mod tests {
         s.field("pair", Shape::Struct(nested));
         let plan = TablePlan::new("t", &Shape::Struct(s));
         let cols: Vec<(&str, &str)> = plan.columns.iter().map(|c| (c.name.as_str(), c.sql_type.as_str())).collect();
-        assert_eq!(&cols[4..], [("name", "VARCHAR"), ("pair", "JSON"), ("_extra", "JSON")]);
+        assert_eq!(&cols[4..], [("name", "VARCHAR"), ("pair", "JSON"), ("_extra", "JSON"), ("_mismatches", "JSON")]);
         assert!(plan.open && !plan.known.contains("Name"));
         assert_eq!(plan.extra(r#"{"name":"x","Name":"y"}"#).as_deref(), Some(r#"{"Name":"y"}"#));
     }
@@ -343,7 +404,9 @@ mod tests {
     fn open_shapes_keep_unknown_keys() {
         let plan = TablePlan::new("t", &Shape::unknown());
         assert!(plan.open);
-        assert_eq!(plan.columns.last().unwrap().name, "_extra");
+        let last: Vec<&str> = plan.columns.iter().rev().take(2).map(|c| c.name.as_str()).collect();
+        assert_eq!(last, [MISMATCHES, "_extra"], "every table has `_mismatches`, NULL without a typed column");
+        assert!(!plan.checks());
         assert_eq!(plan.extra(r#"{"_id":"x","_creationTime":1,"a":1}"#).as_deref(), Some(r#"{"a":1}"#));
         assert_eq!(plan.extra(r#"{"_id":"x"}"#), None);
         assert_eq!(TablePlan::new("t", &shape()).extra(r#"{"zzz":1}"#), None, "closed: no _extra");

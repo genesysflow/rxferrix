@@ -69,7 +69,7 @@
   }
 
   async function rebuild() {
-    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries read the current copy, as of its commit, until the new one replaces it.")) return;
+    if (!confirm("Rebuild every table of the analytics copy from a snapshot? Queries keep reading the current tables, which follow the data, until each new one replaces its old version.")) return;
     try {
       await olapRebuild(ctx.auth);
       ctx.toast("Rebuilding the analytics copy");
@@ -150,7 +150,7 @@
               </button>
               <span class="faint small">{t.rows}</span>
               {#if t.mismatches && Object.keys(t.mismatches).length}
-                <span class="warn-text small" title="Values that didn't fit their column's type, so the column holds null" data-testid="olap-mismatches"
+                <span class="warn-text small" title="Rows with values that didn't fit their column's type: the column holds null, and _mismatches the value as stored (SELECT * FROM {t.name} WHERE _mismatches IS NOT NULL)" data-testid="olap-mismatches"
                   >⚠ {Object.values(t.mismatches).reduce((n, m) => n + m, 0)}</span
                 >
               {/if}
@@ -161,7 +161,7 @@
                 {#each t.columns as c (c.name)}
                   <li>
                     <button class="link" onclick={() => insert(quoted(c.name))}>{c.name}</button> <span class="faint">{c.typeName}</span>
-                    {#if t.mismatches?.[c.name]}<span class="warn-text" title="Values that didn't fit the type, so the column holds null">{t.mismatches[c.name]} misfits</span>{/if}
+                    {#if t.mismatches?.[c.name]}<span class="warn-text" title="Rows whose value didn't fit the type: the column holds null, _mismatches the value as stored">{t.mismatches[c.name]} misfits</span>{/if}
                   </li>
                 {/each}
               </ul>

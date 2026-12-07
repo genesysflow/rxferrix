@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
-use super::columns::{RAW, TablePlan, copied, ident, literal};
+use super::columns::{MISMATCHES, TablePlan, copied, ident, literal};
 use super::{
     OlapColumn, OlapExport, OlapExportFormat, OlapOptions, OlapQueryStats, OlapRebuildStatus, OlapStatus,
     OlapTableStatus, OlapValue, Rows,
@@ -41,12 +42,6 @@ use crate::runtime::{App, WeakApp};
 
 /// Documents on their way in (a temporary table of the writer's connection).
 const STAGE: &str = "_rxferrix_batch";
-/// The rows made from them, before they go into their table (for a rebuild's chunk, see [`insert_rows`]).
-const ROWS: &str = "_rxferrix_rows";
-/// Documents from which [`insert_rows`] makes the rows once in [`ROWS`].
-const MATERIALIZE_FROM: usize = 1000;
-/// The keys a document has, next to its row in [`insert_rows`] (no field starts with `_`).
-const PRESENT: &str = "_rxferrix_present";
 /// The prefix of a table being rebuilt: a copied table's name starts with `_` only if it is a system table, never
 /// with `_rxferrix`.
 const SHADOW: &str = "_rxferrix_rebuild_";
@@ -96,7 +91,8 @@ struct Shadow {
     ahead: HashSet<String>,
     copied: u64,
     max_id: Option<String>,
-    mismatches: BTreeMap<String, u64>,
+    /// Part of a rebuild of every table that keeps following the data: counted once, when its last table is in.
+    whole: bool,
 }
 
 impl Shadow {
@@ -112,7 +108,7 @@ impl Shadow {
             ahead: HashSet::new(),
             copied: 0,
             max_id: None,
-            mismatches: BTreeMap::new(),
+            whole: false,
         }
     }
 }
@@ -144,6 +140,8 @@ struct State {
     cursor: u64,
     cursor_time: f64,
     shadows: BTreeMap<String, Shadow>,
+    /// The documents copied by the tables of a requested rebuild of every table already swapped in (its progress).
+    whole_copied: u64,
     /// Every table is being rebuilt, for this reason.
     full: Option<String>,
     request: Option<FullRequest>,
@@ -178,7 +176,20 @@ fn unavailable(why: impl std::fmt::Display) -> crate::Error {
 }
 
 fn query_failed(e: impl std::fmt::Display) -> crate::Error {
-    UserError::new("olap_query_failed", e.to_string()).into()
+    let mut message = e.to_string();
+    // DuckDB suggests settings a query can't change (`SET memory_limit`, `PRAGMA temp_directory`): name the server's.
+    if message.contains("max_temp_directory_size") {
+        message.push_str(
+            "\n\nThe disk space a query may spill to is the server's --olap-temp-limit (OlapOptions::max_temp_bytes); \
+             queries can't change settings.",
+        );
+    } else if message.contains("Out of Memory") {
+        message.push_str(
+            "\n\nThe analytics copy's memory is the server's --olap-memory (OlapOptions::memory_limit; a quarter of \
+             the machine's by default); queries can't change settings.",
+        );
+    }
+    UserError::new("olap_query_failed", message).into()
 }
 
 fn timeout(message: String) -> crate::Error {
@@ -223,20 +234,29 @@ fn open_file(path: &Path, options: &OlapOptions) -> anyhow::Result<Connection> {
         }
         Ok(c)
     };
-    match Connection::open_with_flags(path, config()?) {
-        Ok(conn) => Ok(conn),
+    let conn = match Connection::open_with_flags(path, config()?) {
+        Ok(conn) => conn,
         // Another process has it open (a DuckDB shell, say): not a reason to throw the copy away.
         Err(e) if e.to_string().contains("lock") => {
-            Err(anyhow::anyhow!(e).context(format!("{} is in use by another process", path.display())))
+            return Err(anyhow::anyhow!(e).context(format!("{} is in use by another process", path.display())));
         }
         Err(e) => {
             tracing::warn!("olap: {} can't be opened ({e}); starting a new copy", path.display());
             for p in [path.to_path_buf(), path.with_extension("duckdb.wal")] {
                 let _ = std::fs::remove_file(p);
             }
-            Ok(Connection::open_with_flags(path, config()?)?)
+            Connection::open_with_flags(path, config()?)?
         }
-    }
+    };
+    in_utc(&conn)?;
+    Ok(conn)
+}
+
+/// Time zones (ICU, compiled in) default to the machine's: UTC instead, for every connection of the database, before
+/// anything is written (casting a document's `TIMESTAMPTZ` to the columns' UTC `TIMESTAMP` follows it), and so that
+/// `now()::DATE` or `AT TIME ZONE` mean the same on every server. Queries can't change it (`lock_configuration`).
+fn in_utc(conn: &Connection) -> duckdb::Result<()> {
+    conn.execute_batch("SET GLOBAL TimeZone = 'UTC'")
 }
 
 fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
@@ -262,6 +282,9 @@ fn set_applied(conn: &Connection, ts: u64, time: f64) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `_rxferrix_meta` key: why every table is being rebuilt while the copy keeps following (see `create_shadows`).
+const WHOLE_REBUILD: &str = "rebuild_following";
 
 fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()> {
     // An UPDATE leaves the key's index alone (`INSERT OR REPLACE` deletes and inserts): ~1ms less on every batch.
@@ -303,6 +326,8 @@ struct Existing {
     cursor: u64,
     /// The time of the commit at `cursor` (0: unknown, a copy made by an earlier version).
     cursor_time: f64,
+    /// A requested rebuild of every table that was under way.
+    whole: Option<String>,
     /// name → (fingerprint, applied ts)
     tables: HashMap<String, (String, u64)>,
     /// name → (fingerprint, plan, mismatches)
@@ -351,6 +376,7 @@ impl Engine {
                     conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", ident(&t)))?;
                 }
                 let copy_id = meta(&conn, "copy_id")?;
+                let whole = meta(&conn, WHOLE_REBUILD)?;
                 let cursor = meta(&conn, "applied_ts")?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 let cursor_time = meta(&conn, "applied_time")?.and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
                 let mut tables = HashMap::new();
@@ -366,19 +392,23 @@ impl Engine {
                     let mut stmt = conn.prepare("SELECT name, fingerprint, plan, mismatches FROM _rxferrix_plans")?;
                     let mut rows = stmt.query([])?;
                     while let Some(r) = rows.next()? {
-                        let plan = r.get::<_, Option<String>>(2)?.and_then(|p| serde_json::from_str(&p).ok());
+                        let plan: Option<TablePlan> =
+                            r.get::<_, Option<String>>(2)?.and_then(|p| serde_json::from_str(&p).ok());
+                        // An earlier version's counts (of every value written, not of the rows holding one) aren't
+                        // kept: its table, without `_mismatches`, is rebuilt and recounted.
                         let mismatches = r
                             .get::<_, Option<String>>(3)?
                             .and_then(|m| serde_json::from_str(&m).ok())
+                            .filter(|_| plan.as_ref().is_some_and(TablePlan::has_mismatches))
                             .unwrap_or_default();
                         plans.insert(r.get::<_, String>(0)?, (r.get::<_, String>(1)?, plan, mismatches));
                     }
                 }
-                Ok((conn, Existing { copy_id, cursor, cursor_time, tables, plans }))
+                Ok((conn, Existing { copy_id, cursor, cursor_time, whole, tables, plans }))
             })
             .await??
         };
-        let Existing { copy_id: duck_id, cursor: duck_cursor, cursor_time: duck_time, tables: existing, plans } =
+        let Existing { copy_id: duck_id, cursor: duck_cursor, cursor_time: duck_time, whole, tables: existing, plans } =
             existing;
 
         // Whether the copy can be served at all.
@@ -448,6 +478,13 @@ impl Engine {
                         shadows.insert(plan.name.clone(), Shadow::new(plan.clone(), *number, "it is new"));
                     }
                 }
+            }
+        }
+        // A requested rebuild of every table, interrupted: it starts over (unless the whole copy is rebuilt anyway).
+        if let Some(why) = whole.filter(|_| request.is_none()) {
+            for (plan, number) in &targets {
+                shadows.entry(plan.name.clone()).or_insert_with(|| Shadow::new(plan.clone(), *number, &why)).whole =
+                    true;
             }
         }
         let (conn, base, live) = {
@@ -523,6 +560,7 @@ impl Engine {
                 live_ts: cursor,
                 live_time: cursor_time,
                 behind_since: None,
+                whole_copied: 0,
                 cursor,
                 cursor_time,
                 shadows,
@@ -541,6 +579,33 @@ impl Engine {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rebuild every table next to the ones queries read, which keep following the data; each replaces its old
+    /// version when complete (like a table whose shape changed). A copy that can't be followed meanwhile (not served
+    /// yet, a table without a plan, a full rebuild already under way or asked for) is rebuilt whole instead.
+    pub(super) fn request_rebuild_following(&self, why: &str) {
+        let following = {
+            let mut st = self.state();
+            let st = &mut *st;
+            let followable = st.unserved.is_none()
+                && st.following
+                && st.full.is_none()
+                && st.request.is_none()
+                && st.live.values().all(|l| l.plan.is_some());
+            if followable {
+                for (plan, number) in &self.targets {
+                    st.shadows
+                        .entry(plan.name.clone())
+                        .or_insert_with(|| Shadow::new(plan.clone(), *number, why))
+                        .whole = true;
+                }
+            }
+            followable
+        };
+        if !following {
+            self.request_rebuild(why);
+        }
     }
 
     /// Rebuild every table; the copy queries read stays served (as of its commit) until the new one replaces it.
@@ -582,7 +647,8 @@ impl Engine {
                 return Ok(true);
             }
         }
-        let next = self.state().shadows.iter().find(|(_, s)| !s.copied_all).map(|(n, _)| n.clone());
+        // A rebuild requested meanwhile (`request_rebuild_following`) has no table yet: the next step creates it.
+        let next = self.state().shadows.iter().find(|(_, s)| s.created && !s.copied_all).map(|(n, _)| n.clone());
         if let Some(name) = next {
             self.copy_chunk(app, &name).await?;
             worked = true;
@@ -636,6 +702,7 @@ impl Engine {
             st.cursor = ts;
             st.cursor_time = time;
             st.last_lag_check = None;
+            st.whole_copied = 0;
             st.shadows = self
                 .targets
                 .iter()
@@ -649,8 +716,14 @@ impl Engine {
 
     /// Create the tables of the rebuilds that haven't started (dropping what an earlier attempt left).
     async fn create_shadows(&self) -> crate::Result<()> {
-        let pending: Vec<TablePlan> =
-            self.state().shadows.values().filter(|s| !s.created).map(|s| s.plan.clone()).collect();
+        let (pending, whole): (Vec<TablePlan>, Option<String>) = {
+            let st = self.state();
+            let pending = st.shadows.values().filter(|s| !s.created);
+            (
+                pending.clone().map(|s| s.plan.clone()).collect(),
+                pending.filter(|s| s.whole).map(|s| s.why.clone()).next(),
+            )
+        };
         if pending.is_empty() {
             return Ok(());
         }
@@ -658,6 +731,10 @@ impl Engine {
         let names: Vec<String> = pending.iter().map(|p| p.name.clone()).collect();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = writer.lock().unwrap_or_else(|e| e.into_inner());
+            // A requested rebuild of every table survives a restart (which drops what was built of it).
+            if let Some(why) = &whole {
+                set_meta(&conn, WHOLE_REBUILD, why)?;
+            }
             // Statements prepared for a table of the same name read the dropped one.
             conn.flush_prepared_statement_cache();
             for plan in &pending {
@@ -722,7 +799,9 @@ impl Engine {
                     });
                 }
             }
-            for (name, s) in &st.shadows {
+            // One without its table yet (requested since `create_shadows`) has nothing to update: its chunks will
+            // read these changes.
+            for (name, s) in st.shadows.iter().filter(|(_, s)| s.created) {
                 targets.push(Target {
                     table: shadow_name(name),
                     plan: s.plan.clone(),
@@ -749,7 +828,6 @@ impl Engine {
                     add_mismatches(&mut live.mismatches, &w.mismatches);
                 } else if let Some(s) = st.shadows.get_mut(&target.plan.name) {
                     s.max_id = s.max_id.take().max(w.max_id.clone());
-                    add_mismatches(&mut s.mismatches, &w.mismatches);
                 }
             }
             // Documents written beyond what a rebuild has copied: its chunk covering them replaces them.
@@ -824,7 +902,6 @@ impl Engine {
         s.snapshot_ts = s.snapshot_ts.max(snapshot_ts);
         s.copied += n;
         s.max_id = s.max_id.take().max(written.max_id);
-        add_mismatches(&mut s.mismatches, &written.mismatches);
         for id in &replaced {
             s.ahead.remove(id);
         }
@@ -834,15 +911,15 @@ impl Engine {
     /// Swap in the rebuilt tables that have caught up: one by one while the others follow, or all at once (with the
     /// copy's commit and id) for a full rebuild.
     async fn swap_ready(&self) -> crate::Result<bool> {
-        let (ready, full, cursor, time, copy_id) = {
+        let (ready, full, cursor, time, copy_id, ends_whole) = {
             let st = self.state();
-            let ready: Vec<(TablePlan, BTreeMap<String, u64>)> = st
-                .shadows
-                .values()
-                .filter(|s| s.created && s.copied_all && st.cursor >= s.snapshot_ts)
-                .map(|s| (s.plan.clone(), s.mismatches.clone()))
-                .collect();
-            (ready, st.full.is_some(), st.cursor, st.cursor_time, st.copy_id.clone())
+            let is_ready = |s: &Shadow| s.created && s.copied_all && st.cursor >= s.snapshot_ts;
+            let ready: Vec<(TablePlan, bool)> =
+                st.shadows.values().filter(|s| is_ready(s)).map(|s| (s.plan.clone(), s.whole)).collect();
+            // The last tables of a requested rebuild of every table: it is no longer to resume after a restart.
+            let ends_whole =
+                st.shadows.values().any(|s| s.whole) && st.shadows.values().all(|s| !s.whole || is_ready(s));
+            (ready, st.full.is_some(), st.cursor, st.cursor_time, st.copy_id.clone(), ends_whole)
         };
         let waiting = self.state().shadows.len() - ready.len();
         if (full && waiting > 0) || (!full && ready.is_empty()) {
@@ -850,20 +927,34 @@ impl Engine {
         }
         let writer = self.writer.clone();
         let swapped = {
-            let ready = ready.clone();
-            tokio::task::spawn_blocking(move || swap(&writer, &ready, full, cursor, time, &copy_id)).await??
+            let ready: Vec<TablePlan> = ready.iter().map(|(p, _)| p.clone()).collect();
+            tokio::task::spawn_blocking(move || swap(&writer, &ready, full || ends_whole, full, cursor, time, &copy_id))
+                .await??
         };
         let mut st = self.state();
-        for ((plan, mismatches), (rows, max_id, columns)) in ready.into_iter().zip(swapped) {
+        let mut whole = false;
+        for ((plan, part), (rows, max_id, columns, mismatches)) in ready.into_iter().zip(swapped) {
             let name = plan.name.clone();
-            if mismatches.values().any(|n| *n > 0) {
-                tracing::warn!(table = name, ?mismatches, "olap: values that don't fit their column are NULL");
+            if !mismatches.is_empty() {
+                tracing::warn!(
+                    table = name,
+                    ?mismatches,
+                    "olap: values that don't fit their column are NULL (as stored: the _mismatches column)"
+                );
             }
-            st.shadows.remove(&name);
+            if let Some(s) = st.shadows.remove(&name).filter(|s| s.whole) {
+                st.whole_copied += s.copied;
+            }
             st.live.insert(name, Live { plan: Some(plan), columns, rows, max_id, mismatches });
-            if !full {
+            whole |= part;
+            if !full && !part {
                 st.rebuilds += 1;
             }
+        }
+        let whole_done = !full && whole && !st.shadows.values().any(|s| s.whole);
+        if whole_done {
+            st.rebuilds += 1;
+            st.whole_copied = 0;
         }
         if full {
             let keep: HashSet<String> = self.targets.iter().map(|(p, _)| p.name.clone()).collect();
@@ -953,13 +1044,27 @@ impl Engine {
         sql: &str,
         params: Vec<OlapValue>,
         format: OlapExportFormat,
-        path: PathBuf,
-    ) -> crate::Result<OlapExport> {
+        to: ExportTo,
+        at_least: u64,
+    ) -> crate::Result<(OlapExport, Option<Vec<u8>>)> {
         let started = Instant::now();
         let (owned, max_rows) = (sql.to_string(), self.options.max_export_rows);
         let result = self
-            .sandboxed(0, self.options.export_timeout, &self.export_permits, move |conn| {
-                run_export(conn, &owned, params, format, &path, max_rows)
+            .sandboxed(at_least, self.options.export_timeout, &self.export_permits, move |conn| match to {
+                ExportTo::File(path) => {
+                    let create = || std::fs::File::create(&path);
+                    Ok((run_export(conn, &owned, params, format, create, (max_rows, None))?, None))
+                }
+                ExportTo::Memory { dir, max_bytes } => {
+                    // Owned by this task, which deletes it whether or not the caller still waits.
+                    let temp = tempfile::Builder::new()
+                        .prefix(".olap-export-")
+                        .suffix(&format!(".{}", format.extension()))
+                        .tempfile_in(&dir)?;
+                    let create = || temp.as_file().try_clone();
+                    let export = run_export(conn, &owned, params, format, create, (max_rows, Some(max_bytes)))?;
+                    Ok((export, Some(std::fs::read(temp.path())?)))
+                }
             })
             .await
             .map_err(|e| self.explain_missing_table(e));
@@ -1058,7 +1163,7 @@ impl Engine {
             return Err(unavailable(why));
         }
         let permit = tokio::time::timeout_at(deadline, permits.clone().acquire_owned()).await;
-        let _permit = match permit {
+        let permit = match permit {
             Ok(p) => p.map_err(|e| anyhow::anyhow!(e))?,
             Err(_) => {
                 return Err(timeout(format!("No analytics query slot became free within {timeout_after:?}")));
@@ -1066,9 +1171,17 @@ impl Engine {
         };
         let conn = self.base.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
         let interrupt = conn.interrupt_handle();
-        let mut task = tokio::task::spawn_blocking(move || f(&conn));
+        // The caller gone (its future dropped), the query is interrupted; its slot stays taken until it has stopped.
+        let mut cancelled = InterruptOnDrop(Some(interrupt.clone()));
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(&conn)
+        });
         match tokio::time::timeout_at(deadline, &mut task).await {
-            Ok(joined) => joined.map_err(|e| anyhow::anyhow!(e))?,
+            Ok(joined) => {
+                cancelled.0 = None;
+                joined.map_err(|e| anyhow::anyhow!(e))?
+            }
             Err(_) => {
                 // Running: interrupted. Still waiting for a blocking thread: never started.
                 interrupt.interrupt();
@@ -1117,9 +1230,9 @@ impl Engine {
                         .or_else(|| st.request.as_ref().map(|r| r.why.clone()))
                         .or_else(|| st.shadows.values().next().map(|s| s.why.clone()))
                         .unwrap_or_default(),
-                    full: st.full.is_some() || st.request.is_some(),
+                    full: st.full.is_some() || st.request.is_some() || st.shadows.values().any(|s| s.whole),
                     tables: st.shadows.keys().cloned().collect(),
-                    documents_copied: st.shadows.values().map(|s| s.copied).sum(),
+                    documents_copied: st.shadows.values().map(|s| s.copied).sum::<u64>() + st.whole_copied,
                     frozen: !st.following || st.request.is_some(),
                 }),
             };
@@ -1198,16 +1311,18 @@ impl Counted for Rows {
     }
 }
 
-impl Counted for OlapExport {
+impl<T> Counted for (OlapExport, T) {
     fn rows(&self) -> u64 {
-        self.rows
+        self.0.rows
     }
 }
 
-fn add_mismatches(total: &mut BTreeMap<String, u64>, new: &[(String, u64)]) {
-    for (column, n) in new {
-        if *n > 0 {
-            *total.entry(column.clone()).or_default() += n;
+fn add_mismatches(total: &mut BTreeMap<String, u64>, change: &BTreeMap<String, i64>) {
+    for (column, n) in change {
+        let entry = total.entry(column.clone()).or_default();
+        *entry = entry.saturating_add_signed(*n);
+        if *entry == 0 {
+            total.remove(column);
         }
     }
 }
@@ -1343,65 +1458,46 @@ struct Written {
     deleted: u64,
     /// The greatest id written.
     max_id: Option<String>,
-    mismatches: Vec<(String, u64)>,
+    /// How the counts of values that didn't fit changed, per column (counted for tables queries read only).
+    mismatches: BTreeMap<String, i64>,
 }
 
 fn clear_stage(conn: &Connection) -> duckdb::Result<usize> {
     conn.prepare_cached(&format!("DELETE FROM {STAGE}"))?.execute([])
 }
 
-/// Make rows of the `docs` staged documents matching `filter` and insert them into `table`; count the values that didn't
-/// fit their column. Inside the caller's transaction.
-///
-/// A batch of a few hundred documents runs two statements prepared once per table (planning them takes longer than
-/// running them), the count transforming again only documents with a NULL. A rebuild's chunk makes its rows once, in a
-/// temporary table, so counting doesn't transform every document a second time.
-fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, docs: usize) -> anyhow::Result<Written> {
-    let materialize = docs >= MATERIALIZE_FROM;
-    let select = plan.select_sql(STAGE, filter);
-    let source = if materialize {
-        conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {ROWS} AS {select}"))?;
-        ROWS.to_string()
+/// Insert the staged documents matching `filter` into `table` as rows (their values that don't fit their columns in
+/// its `_mismatches`), in one statement prepared once per table and filter (planning takes longer than running it).
+/// `count`: also count those values as they go in (a table queries read; a rebuilt one is counted when swapped in).
+/// Inside the caller's transaction.
+fn insert_rows(conn: &Connection, plan: &TablePlan, table: &str, filter: &str, count: bool) -> anyhow::Result<Written> {
+    let mut insert =
+        format!("INSERT INTO {} SELECT {} FROM ({})", ident(table), plan.column_list(), plan.select_sql(STAGE, filter));
+    let mut written = Written::default();
+    if count && plan.checks() {
+        // Each row's fields that didn't fit (NULL for most): counted as they go in.
+        insert.push_str(&format!(" RETURNING json_keys({})", ident(MISMATCHES)));
+        let mut stmt = conn.prepare_cached(&insert)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            written.inserted += 1;
+            count_keys(&mut written.mismatches, row.get(0)?, 1);
+        }
     } else {
-        format!("({select})")
-    };
-    let insert = format!("INSERT INTO {} SELECT {} FROM {source}", ident(table), plan.column_list());
-    let inserted =
-        if materialize { conn.execute(&insert, [])? } else { conn.prepare_cached(&insert)?.execute([])? } as u64;
-    let checked: Vec<&str> = plan.columns.iter().filter(|c| c.field).map(|c| c.name.as_str()).collect();
-    let mut mismatches = Vec::new();
-    if !checked.is_empty() {
-        // A NULL is a value that didn't fit only where the document has one: read those documents' keys once more.
-        let counts: Vec<String> = checked
-            .iter()
-            .map(|c| {
-                format!(
-                    "count(*) FILTER (WHERE {} IS NULL AND struct_extract({PRESENT}, {}) IS NOT NULL)",
-                    ident(c),
-                    literal(c)
-                )
-            })
-            .collect();
-        let any_null: Vec<String> = checked.iter().map(|c| format!("{} IS NULL", ident(c))).collect();
-        let sql = format!(
-            "SELECT {} FROM (SELECT *, json_transform({RAW}, {}) AS {PRESENT} FROM {source} WHERE {})",
-            counts.join(", "),
-            literal(&plan.presence),
-            any_null.join(" OR ")
-        );
-        let read = |r: &duckdb::Row<'_>| (0..checked.len()).map(|i| r.get::<_, i64>(i)).collect::<Result<Vec<_>, _>>();
-        let found = if materialize {
-            conn.query_row(&sql, [], read)?
-        } else {
-            conn.prepare_cached(&sql)?.query_row([], read)?
-        };
-        mismatches =
-            checked.iter().zip(found).filter(|(_, n)| *n > 0).map(|(c, n)| (c.to_string(), n as u64)).collect();
+        written.inserted = conn.prepare_cached(&insert)?.execute([])? as u64;
     }
-    if materialize {
-        conn.execute_batch(&format!("DROP TABLE IF EXISTS {ROWS}"))?;
+    Ok(written)
+}
+
+/// Add `sign` to the count of each field in `keys` (a row's `json_keys(_mismatches)`).
+fn count_keys(counts: &mut BTreeMap<String, i64>, keys: duckdb::types::Value, sign: i64) {
+    if let duckdb::types::Value::List(keys) = keys {
+        for key in keys {
+            if let duckdb::types::Value::Text(k) = key {
+                *counts.entry(k).or_default() += sign;
+            }
+        }
     }
-    Ok(Written { inserted, deleted: 0, max_id: None, mismatches })
 }
 
 /// Apply a batch's documents to `targets`, in one transaction that, while the copy queries read follows, also moves it
@@ -1424,7 +1520,6 @@ fn apply_batch(
     clear_stage(&conn)?;
     let result = (|| -> anyhow::Result<Vec<Written>> {
         let mut staged = vec![(false, false); targets.len()];
-        let mut docs = vec![0usize; targets.len()];
         {
             let mut appender = conn.appender(STAGE)?;
             for (k, target) in targets.iter().enumerate() {
@@ -1433,7 +1528,6 @@ fn apply_batch(
                     let extra = c.doc.as_deref().and_then(|d| target.plan.extra(d));
                     appender.append_row(params![k as i32, c.id, c.ts as i64, c.doc, extra, replace])?;
                     staged[k].0 |= c.doc.is_some();
-                    docs[k] += c.doc.is_some() as usize;
                     staged[k].1 |= replace;
                 }
             }
@@ -1442,21 +1536,44 @@ fn apply_batch(
         let mut out = Vec::with_capacity(targets.len());
         for (k, target) in targets.iter().enumerate() {
             let (inserts, replaces) = staged[k];
-            let deleted = if replaces {
+            // Counted for a table queries read: what the rows it replaces held comes off its counts (read back only
+            // when it has any).
+            let count = target.mismatches.is_some() && target.plan.checks();
+            let mut removed = BTreeMap::new();
+            let deleted = if !replaces {
+                0
+            } else if count && target.mismatches.as_ref().is_some_and(|m| !m.is_empty()) {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "DELETE FROM {} WHERE _id IN (SELECT id FROM {STAGE} WHERE tgt = {k} AND replace) RETURNING \
+                     json_keys({})",
+                    ident(&target.table),
+                    ident(MISMATCHES)
+                ))?;
+                let mut rows = stmt.query([])?;
+                let mut n = 0;
+                while let Some(row) = rows.next()? {
+                    n += 1;
+                    count_keys(&mut removed, row.get(0)?, -1);
+                }
+                n
+            } else {
                 conn.prepare_cached(&format!(
                     "DELETE FROM {} WHERE _id IN (SELECT id FROM {STAGE} WHERE tgt = {k} AND replace)",
                     ident(&target.table)
                 ))?
                 .execute([])? as u64
-            } else {
-                0
             };
             let mut written = if inserts {
-                insert_rows(&conn, &target.plan, &target.table, &format!("tgt = {k} AND doc IS NOT NULL"), docs[k])?
+                let filter = format!("tgt = {k} AND doc IS NOT NULL");
+                insert_rows(&conn, &target.plan, &target.table, &filter, count)?
             } else {
                 Written::default()
             };
             written.deleted = deleted;
+            for (column, n) in removed {
+                *written.mismatches.entry(column).or_default() += n;
+            }
+            written.mismatches.retain(|_, n| *n != 0);
             written.max_id = by_table
                 .get(target.plan.name.as_str())
                 .into_iter()
@@ -1465,7 +1582,7 @@ fn apply_batch(
                 .map(|c| c.id.clone())
                 .max();
             if let Some(total) = &target.mismatches
-                && written.mismatches.iter().any(|(_, n)| *n > 0)
+                && !written.mismatches.is_empty()
             {
                 let mut total = total.clone();
                 add_mismatches(&mut total, &written.mismatches);
@@ -1566,7 +1683,7 @@ fn write_chunk(
         let mut written = if docs.is_empty() {
             Written::default()
         } else {
-            insert_rows(&conn, plan, &table, "doc IS NOT NULL", docs.len())?
+            insert_rows(&conn, plan, &table, "doc IS NOT NULL", false)?
         };
         written.deleted = deleted;
         written.max_id = docs.last().map(|(id, _, _)| id.encode());
@@ -1581,13 +1698,28 @@ fn write_chunk(
 }
 
 /// A table swapped in: its rows, greatest id and columns.
-type Swapped = (u64, Option<String>, Vec<OlapColumn>);
+/// How many rows of `table` have a value that didn't fit, per column (from its [`MISMATCHES`] column).
+fn count_mismatches(conn: &Connection, table: &str) -> anyhow::Result<BTreeMap<String, u64>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT k, count(*) FROM (SELECT unnest(json_keys({})) AS k FROM {} WHERE {} IS NOT NULL) GROUP BY k",
+        ident(MISMATCHES),
+        ident(table),
+        ident(MISMATCHES)
+    ))?;
+    let counts = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
+    Ok(counts.collect::<Result<_, _>>()?)
+}
+
+/// A table swapped in: rows, largest id, columns, counts of values that didn't fit.
+type Swapped = (u64, Option<String>, Vec<OlapColumn>, BTreeMap<String, u64>);
 
 /// Swap rebuilt tables in, in one transaction: each replaces the table of its name. `full`: they are the whole copy
 /// now (every other table goes), at `cursor`, with id `copy_id`. Returns each table's rows, greatest id and columns.
+#[allow(clippy::too_many_arguments)]
 fn swap(
     writer: &Mutex<Connection>,
-    ready: &[(TablePlan, BTreeMap<String, u64>)],
+    ready: &[TablePlan],
+    ends_whole: bool,
     full: bool,
     cursor: u64,
     time: f64,
@@ -1595,10 +1727,11 @@ fn swap(
 ) -> anyhow::Result<Vec<Swapped>> {
     let conn = writer.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    for (plan, _) in ready {
+    for plan in ready {
         let table = shadow_name(&plan.name);
         let (rows, max_id) = table_size(&conn, &table)?;
-        out.push((rows, max_id, Vec::new()));
+        let mismatches = if plan.has_mismatches() { count_mismatches(&conn, &table)? } else { BTreeMap::new() };
+        out.push((rows, max_id, Vec::new(), mismatches));
     }
     let old: Vec<String> = if full {
         conn.prepare(
@@ -1620,7 +1753,7 @@ fn swap(
     if full {
         sql.push_str("DELETE FROM _rxferrix_tables; DELETE FROM _rxferrix_plans;\n");
     }
-    for (plan, mismatches) in ready {
+    for (plan, (_, _, _, mismatches)) in ready.iter().zip(&out) {
         sql.push_str(&format!(
             "DROP TABLE IF EXISTS {name};
              ALTER TABLE {tmp} RENAME TO {name};
@@ -1644,6 +1777,9 @@ fn swap(
             literal(copy_id)
         ));
     }
+    if ends_whole {
+        sql.push_str(&format!("DELETE FROM _rxferrix_meta WHERE k = {};\n", literal(WHOLE_REBUILD)));
+    }
     sql.push_str("COMMIT;");
     // Statements prepared for the tables replaced (or renamed) read them no more.
     conn.flush_prepared_statement_cache();
@@ -1651,7 +1787,7 @@ fn swap(
         let _ = conn.execute_batch("ROLLBACK");
         return Err(e).context("swapping in the rebuilt tables");
     }
-    for ((plan, _), entry) in ready.iter().zip(&mut out) {
+    for (plan, entry) in ready.iter().zip(&mut out) {
         entry.2 = table_columns(&conn, &plan.name)?;
     }
     Ok(out)
@@ -1716,20 +1852,31 @@ fn in_read_transaction<T>(conn: &Connection, sql: &str, f: impl FnOnce(u64) -> c
     })
 }
 
+/// Where an export goes: a file (created once the query is checked and prepared), or memory, through a temporary file
+/// in `dir` of at most `max_bytes`.
+pub(super) enum ExportTo {
+    File(PathBuf),
+    Memory { dir: PathBuf, max_bytes: u64 },
+}
+
+/// Write the result of `sql` to the file `create` opens (once the query is checked and prepared), as `format`, up to
+/// `max_rows` rows and `max_bytes` bytes.
 fn run_export(
     conn: &Connection,
     sql: &str,
     params: Vec<OlapValue>,
     format: OlapExportFormat,
-    path: &Path,
-    max_rows: u64,
+    create: impl FnOnce() -> std::io::Result<std::fs::File>,
+    (max_rows, max_bytes): (u64, Option<u64>),
 ) -> crate::Result<OlapExport> {
     use std::io::Write;
     let too_many = || query_failed(format!("The export has more than {max_rows} rows: add a LIMIT"));
-    in_read_transaction(conn, sql, |as_of| {
+    let over = Arc::new(AtomicBool::new(false));
+    let result = in_read_transaction(conn, sql, |as_of| {
         let mut stmt = conn.prepare(sql).map_err(query_failed)?;
         let params: Vec<duckdb::types::Value> = params.into_iter().map(super::values::param).collect();
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let file = Capped { inner: create()?, left: max_bytes.unwrap_or(u64::MAX), over: over.clone() };
+        let file = std::io::BufWriter::new(file);
         match format {
             OlapExportFormat::Csv => {
                 let mut out = file;
@@ -1784,7 +1931,49 @@ fn run_export(
                 Ok(OlapExport { rows: count, columns, as_of_ts: as_of })
             }
         }
-    })
+    });
+    match max_bytes {
+        Some(max) if over.load(Ordering::Relaxed) => Err(query_failed(format!(
+            "The export is larger than ctx.olap.export holds in memory ({} MiB): narrow it, or write it to a file \
+             from an app route (OlapService::export)",
+            max >> 20
+        ))),
+        _ => result,
+    }
+}
+
+/// Interrupts the query of a connection when dropped while it holds the handle.
+struct InterruptOnDrop(Option<Arc<duckdb::InterruptHandle>>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.interrupt();
+        }
+    }
+}
+
+/// A file that takes at most `left` more bytes: past them, writes fail and `over` is set.
+struct Capped {
+    inner: std::fs::File,
+    left: u64,
+    over: Arc<AtomicBool>,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.left {
+            self.over.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, "the export is too large"));
+        }
+        let n = self.inner.write(buf)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn run_query(conn: &Connection, sql: &str, params: Vec<OlapValue>, max_rows: usize) -> crate::Result<Rows> {
@@ -1800,7 +1989,10 @@ fn run_query(conn: &Connection, sql: &str, params: Vec<OlapValue>, max_rows: usi
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(query_failed)? {
             if out.len() >= max_rows {
-                return Err(query_failed(format!("The query returned more than {max_rows} rows: add a LIMIT")));
+                return Err(query_failed(format!(
+                    "The query returned more than {max_rows} rows: add a LIMIT, or export the whole result as a file \
+                     (ctx.olap.export)"
+                )));
             }
             let mut values = Vec::with_capacity(n);
             for (i, json) in json_typed.iter().enumerate() {
@@ -1834,8 +2026,31 @@ mod tests {
     }
 
     #[test]
+    fn an_export_past_its_byte_limit_stops_writing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _rxferrix_meta (k VARCHAR PRIMARY KEY, v VARCHAR);
+             CREATE TABLE _rxferrix_tables (name VARCHAR PRIMARY KEY, fingerprint VARCHAR, applied_ts BIGINT);",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let sql = "SELECT i, repeat('x', 100) AS pad FROM range(100000) t(i)";
+        for format in [OlapExportFormat::Csv, OlapExportFormat::Parquet] {
+            let create = || std::fs::File::create(&path);
+            let e = run_export(&conn, sql, vec![], format, create, (u64::MAX, Some(64 << 10))).unwrap_err();
+            assert!(e.to_string().contains("larger than ctx.olap.export holds"), "{format:?}: {e}");
+            assert!(std::fs::metadata(&path).unwrap().len() <= 64 << 10, "{format:?}");
+            let done = run_export(&conn, sql, vec![], format, create, (u64::MAX, None)).unwrap();
+            assert_eq!(done.rows, 100_000);
+            assert!(std::fs::metadata(&path).unwrap().len() > 64 << 10, "{format:?}");
+        }
+    }
+
+    #[test]
     fn rows_from_documents_and_values_that_dont_fit() {
         let conn = Connection::open_in_memory().unwrap();
+        in_utc(&conn).unwrap();
         let mut at = StructShape::default();
         at.field("when", Shape::Timestamp);
         let mut s = StructShape::default();
@@ -1860,19 +2075,32 @@ mod tests {
                 r#"{"_id":"c","_creationTime":3,"N":5,"day":"2025-01-01","times":[],"nested":{"when":"2025-10-09T00:00:00Z"}}"#,
             ],
         );
-        // A batch's two prepared statements, and a rebuild chunk's rows made once: the same rows and counts.
+        // Counted as they go in (a table queries read) or not (a rebuild's chunk): the same rows.
         conn.execute_batch("CREATE TABLE t2 AS SELECT * FROM t").unwrap();
-        for (table, docs) in [("t", 0), ("t2", MATERIALIZE_FROM)] {
-            let written = insert_rows(&conn, &plan, table, "doc IS NOT NULL", docs).unwrap();
+        for (table, count) in [("t", true), ("t2", false)] {
+            let written = insert_rows(&conn, &plan, table, "doc IS NOT NULL", count).unwrap();
             assert_eq!(written.inserted, 3);
-            let mut mismatches = written.mismatches.clone();
-            mismatches.sort();
-            // `b`: n, day and raw don't fit. `c`: `N` is not `n` (keys are matched exactly), so `n` has no value.
+            // `b`: n, day, raw and p don't fit. `c`: `N` is not `n` (keys are matched exactly), so `n` has no value;
+            // `label: null` is no value either.
+            let expected: BTreeMap<String, i64> =
+                [("day", 1), ("n", 1), ("p", 1), ("raw", 1)].into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+            assert_eq!(written.mismatches, if count { expected.clone() } else { BTreeMap::new() });
             assert_eq!(
-                mismatches,
-                [("day".to_string(), 1), ("n".to_string(), 1), ("p".to_string(), 1), ("raw".to_string(), 1)]
+                count_mismatches(&conn, table).unwrap(),
+                expected.iter().map(|(k, n)| (k.clone(), *n as u64)).collect()
             );
         }
+        // The values as stored, in the row; NULL where every value fits.
+        let stored: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT _id, _mismatches::VARCHAR FROM t ORDER BY _id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let b: Value = serde_json::from_str(stored[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(b, serde_json::json!({ "n": "many", "day": "someday", "raw": { "$bytes": "%%%" }, "p": "seven" }));
+        assert_eq!((stored[0].1.as_deref(), stored[2].1.as_deref()), (None, None));
         let differ: i64 = conn
             .query_row("SELECT count(*) FROM (SELECT * FROM t EXCEPT ALL SELECT * FROM t2)", [], |r| r.get(0))
             .unwrap();

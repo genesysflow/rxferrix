@@ -17,6 +17,7 @@ pub(super) fn param(v: OlapValue) -> Db {
         OlapValue::Bytes(b) => Db::Blob(b),
         OlapValue::Timestamp(us) => Db::Timestamp(TimeUnit::Microsecond, us),
         OlapValue::Date(days) => Db::Date32(days),
+        OlapValue::List(values) => Db::List(values.into_iter().map(param).collect()),
     }
 }
 

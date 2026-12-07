@@ -4,11 +4,14 @@
 //! - new tables get the next table number (tables are never deleted automatically);
 //! - every table has the built-in `by_id` (no `index_entries` rows; it still has an id so that read sets and write
 //!   logs can name it) and `by_creation_time` (`["_creationTime"]`) indexes;
-//! - new indexes, and indexes whose fields changed, are rebuilt by a synchronous backfill;
+//! - new indexes, and indexes whose fields changed, are rebuilt by a synchronous backfill; so are indexes whose fields
+//!   keyed by instant changed (`_indexes.timestamp_fields`: the fields of shape `Shape::Timestamp` among the index's,
+//!   [`keys::encode_field`]), which re-keys an index written before timestamps were keyed by instant;
 //! - indexes removed from code lose their entries;
 //! - a database written with an older key encoding (`keys::KEY_ENCODING_VERSION`, in `_meta`) has its indexes
 //!   rebuilt first (v1 → every index, search and vector ones included; v2 → the ordinary indexes, whose keys gained
-//!   the trailing `_creationTime`).
+//!   the trailing `_creationTime`; v3 → nothing here: its indexes keyed no field by instant, as their
+//!   `timestamp_fields` say, and the step above re-keys those that should).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -21,6 +24,7 @@ use crate::db::search::{self, SearchIndexInfo};
 use crate::db::storage;
 use crate::keys;
 use crate::schema::{BY_CREATION_TIME, BY_ID, CREATION_TIME_FIELD, TableDef};
+use crate::shape::Shape;
 
 pub type IndexId = u32;
 
@@ -33,9 +37,17 @@ pub struct IndexInfo {
     /// The fields the keys are made of (before the trailing id): `fields`, then `_creationTime`
     /// ([`keys::index_key_fields`]). Range constraints apply to these, in order.
     pub key_fields: Vec<String>,
+    /// The fields among `fields` whose keys hold the instant their value names ([`keys::encode_field`]): those of
+    /// shape `Shape::Timestamp` when the entries were written (`_indexes.timestamp_fields`).
+    pub timestamps: Vec<String>,
 }
 
 impl IndexInfo {
+    /// The key of `doc` (id `id`) in this index.
+    pub fn key(&self, doc: &serde_json::Map<String, Value>, id: &[u8; 16]) -> Vec<u8> {
+        keys::index_key(doc, &self.key_fields, &self.timestamps, id)
+    }
+
     pub fn is_by_id(&self) -> bool {
         self.name == BY_ID
     }
@@ -174,14 +186,16 @@ impl Catalog {
                 );
             }
         }
-        let mut stmt = conn.prepare("SELECT index_id, table_number, name, fields FROM _indexes ORDER BY index_id")?;
+        let mut stmt = conn
+            .prepare("SELECT index_id, table_number, name, fields, timestamp_fields FROM _indexes ORDER BY index_id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let table_number: u32 = r.get(1)?;
             let fields: String = r.get(3)?;
             let fields: Vec<String> = serde_json::from_str(&fields)?;
+            let timestamps: Vec<String> = serde_json::from_str(&r.get::<_, String>(4)?)?;
             let key_fields = keys::index_key_fields(&fields);
-            let info = IndexInfo { id: r.get(0)?, name: r.get(2)?, fields, key_fields };
+            let info = IndexInfo { id: r.get(0)?, name: r.get(2)?, fields, key_fields, timestamps };
             if let Some(t) = tables.get_mut(&table_number) {
                 t.indexes.push(info);
             }
@@ -248,6 +262,7 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     search::ensure_schema(&tx)?;
     super::aggregate::ensure_schema(&tx)?;
+    ensure_timestamp_fields_column(&tx)?;
     upgrade_key_encoding(&tx)?;
     let names: HashMap<u32, String> = tx
         .prepare("SELECT table_number, name FROM _tables")?
@@ -275,14 +290,28 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
             vec![(BY_ID.to_string(), vec![]), (BY_CREATION_TIME.to_string(), vec![CREATION_TIME_FIELD.to_string()])];
         desired
             .extend(def.indexes.iter().map(|i| (i.name.to_string(), i.fields.iter().map(|f| f.to_string()).collect())));
+        let table_timestamps = timestamp_fields(def);
 
         for (name, fields) in &desired {
             let fields_json = serde_json::to_string(fields)?;
+            let timestamps: Vec<String> = fields.iter().filter(|f| table_timestamps.contains(f)).cloned().collect();
+            let timestamps_json = serde_json::to_string(&timestamps)?;
             let rebuild_id = match current_indexes.iter().find(|i| &i.name == name) {
-                Some(cur) if &cur.fields == fields => None,
+                Some(cur) if &cur.fields == fields && cur.timestamps == timestamps => None,
                 Some(cur) => {
-                    tracing::info!(table = def.name, index = %name, "index fields changed; rebuilding");
-                    tx.execute("UPDATE _indexes SET fields = ?1 WHERE index_id = ?2", params![fields_json, cur.id])?;
+                    if &cur.fields == fields {
+                        tracing::info!(
+                            table = def.name,
+                            index = %name,
+                            "the index's fields keyed by instant (date and time fields) changed; rebuilding"
+                        );
+                    } else {
+                        tracing::info!(table = def.name, index = %name, "index fields changed; rebuilding");
+                    }
+                    tx.execute(
+                        "UPDATE _indexes SET fields = ?1, timestamp_fields = ?2 WHERE index_id = ?3",
+                        params![fields_json, timestamps_json, cur.id],
+                    )?;
                     tx.execute("DELETE FROM index_entries WHERE index_id = ?1", [cur.id])?;
                     Some(cur.id)
                 }
@@ -290,8 +319,9 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
                     let id = next_index;
                     next_index += 1;
                     tx.execute(
-                        "INSERT INTO _indexes (index_id, table_number, name, fields) VALUES (?1, ?2, ?3, ?4)",
-                        params![id, number, name, fields_json],
+                        "INSERT INTO _indexes (index_id, table_number, name, fields, timestamp_fields)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![id, number, name, fields_json, timestamps_json],
                     )?;
                     Some(id)
                 }
@@ -299,7 +329,7 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
             if let Some(id) = rebuild_id
                 && name != BY_ID
             {
-                backfill(&tx, (def.name, number), (name, id), &keys::index_key_fields(fields))?;
+                backfill(&tx, (def.name, number), (name, id), (&keys::index_key_fields(fields), &timestamps))?;
             }
         }
 
@@ -311,10 +341,39 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
             }
         }
         search::reconcile_table(&tx, def, number)?;
-        super::aggregate::reconcile_table(&tx, def, number)?;
+        super::aggregate::reconcile_table(&tx, def, number, &table_timestamps)?;
     }
     tx.commit()?;
     Catalog::load(conn, &defs)
+}
+
+/// The fields of `def`'s table whose index and aggregate keys hold the instant their value names
+/// ([`keys::encode_field`]): its fields of shape `Shape::Timestamp` (chrono's `DateTime`), optional or not.
+pub(crate) fn timestamp_fields(def: &TableDef) -> Vec<String> {
+    let Shape::Struct(shape) = (def.shape)() else { return Vec::new() };
+    shape
+        .fields
+        .into_iter()
+        .filter(|(_, shape)| match shape {
+            Shape::Optional(inner) => **inner == Shape::Timestamp,
+            shape => *shape == Shape::Timestamp,
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Add `_indexes.timestamp_fields` to a database from before it (key encoding v3 and older): no index of theirs keys
+/// a field by instant.
+fn ensure_timestamp_fields_column(conn: &Connection) -> anyhow::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('_indexes') WHERE name = 'timestamp_fields')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        conn.execute("ALTER TABLE _indexes ADD COLUMN timestamp_fields TEXT NOT NULL DEFAULT '[]'", [])?;
+    }
+    Ok(())
 }
 
 /// `_meta` key holding the key encoding version the index entries were written with (absent = 1).
@@ -322,7 +381,9 @@ pub const META_KEY_ENCODING: &str = "key_encoding";
 
 /// Rebuild the indexes (also of tables no longer defined in code) if the database was written with an older key
 /// encoding, then record the current version: from v1 every index (the Bytes tag also changed the search and vector
-/// indexes' filter encoding), from v2 the ordinary ones (their keys gained the trailing `_creationTime`).
+/// indexes' filter encoding), from v2 the ordinary ones (their keys gained the trailing `_creationTime`). From v3
+/// nothing: what changed is the keys of timestamp fields, and `reconcile` re-keys the indexes and aggregates that have
+/// such fields (their stored definitions don't list any).
 fn upgrade_key_encoding(conn: &Connection) -> anyhow::Result<()> {
     let stored = match storage::read_meta_u64(conn, META_KEY_ENCODING)? {
         0 => 1,
@@ -339,27 +400,30 @@ fn upgrade_key_encoding(conn: &Connection) -> anyhow::Result<()> {
         );
     }
     let has_documents: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM documents)", [], |r| r.get(0))?;
-    if has_documents {
+    if has_documents && stored < 3 {
         tracing::info!(
             from = stored,
             to = keys::KEY_ENCODING_VERSION,
             "index key encoding changed; rebuilding every index"
         );
         conn.execute("DELETE FROM index_entries", [])?;
-        let indexes: Vec<(IndexId, u32, String, String, String)> = conn
+        let indexes: Vec<(IndexId, u32, String, String, String, String)> = conn
             .prepare(
-                "SELECT i.index_id, i.table_number, t.name, i.name, i.fields FROM _indexes i
+                "SELECT i.index_id, i.table_number, t.name, i.name, i.fields, i.timestamp_fields FROM _indexes i
                  JOIN _tables t ON t.table_number = i.table_number ORDER BY i.index_id",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<Result<_, _>>()?;
-        for (id, table_number, table, name, fields) in indexes {
+        for (id, table_number, table, name, fields, timestamps) in indexes {
             if name != BY_ID {
                 backfill(
                     conn,
                     (&table, table_number),
                     (&name, id),
-                    &keys::index_key_fields(&serde_json::from_str::<Vec<String>>(&fields)?),
+                    (
+                        &keys::index_key_fields(&serde_json::from_str::<Vec<String>>(&fields)?),
+                        &serde_json::from_str::<Vec<String>>(&timestamps)?,
+                    ),
                 )?;
             }
         }
@@ -388,12 +452,13 @@ const LONG_KEY_ADVICE: &str = "Entries with keys that long don't fit in a page o
                                and lookups about 2x. Index a shorter value instead (a prefix of the long one, or a hash \
                                of it when only equality matters).";
 
-/// Write the entries of the index `index` (id `index_id`) of `table`; `key_fields` as in [`IndexInfo::key_fields`].
+/// Write the entries of the index `index` (id `index_id`) of `table`; `key_fields` and `timestamps` as in
+/// [`IndexInfo`].
 fn backfill(
     conn: &Connection,
     (table, table_number): (&str, u32),
     (index, index_id): (&str, IndexId),
-    key_fields: &[String],
+    (key_fields, timestamps): (&[String], &[String]),
 ) -> anyhow::Result<()> {
     let docs = storage::count_documents(conn, table_number)?;
     if docs > 0 {
@@ -403,7 +468,7 @@ fn backfill(
     storage::for_each_document(conn, table_number, |id, json| {
         let doc: Value = serde_json::from_str(json)?;
         let obj = doc.as_object().context("stored document is not an object")?;
-        let key = keys::index_key(obj, key_fields, &id);
+        let key = keys::index_key(obj, key_fields, timestamps, &id);
         if key.len() > super::WARN_KEY_BYTES {
             long += 1;
             longest = longest.max(key.len());

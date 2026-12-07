@@ -21,6 +21,8 @@ mod catalog;
 mod codegen;
 mod contract;
 mod dashboard;
+#[cfg(feature = "chrono")]
+mod datetime_index;
 mod determinism;
 mod diff_fixtures;
 mod dx;

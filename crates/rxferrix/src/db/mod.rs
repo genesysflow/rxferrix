@@ -49,7 +49,6 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::db::catalog::{Catalog, IndexId, TableInfo};
 use crate::id::DocId;
-use crate::keys;
 use crate::schema::{CREATION_TIME_FIELD, ID_FIELD, TableDef};
 use crate::writelog::{CommitEntry, WriteLog};
 
@@ -470,7 +469,7 @@ impl Database {
                     storage::for_each_document(conn, table.number, |id, json| {
                         let doc: Value = serde_json::from_str(json)?;
                         let obj = doc.as_object().context("document is not an object")?;
-                        expected.push((keys::index_key(obj, &index.key_fields, &id), id.to_vec()));
+                        expected.push((index.key(obj, &id), id.to_vec()));
                         Ok(())
                     })?;
                     expected.sort();
@@ -1341,8 +1340,8 @@ impl WriteState {
         let special = search::SpecialWrites::prepare(table, old, new)?;
         let aggregates = aggregate::Writes::prepare(table, old, new);
         for index in table.stored_indexes() {
-            let old_key = old.map(|d| keys::index_key(d, &index.key_fields, &id.0));
-            let new_key = new.map(|d| keys::index_key(d, &index.key_fields, &id.0));
+            let old_key = old.map(|d| index.key(d, &id.0));
+            let new_key = new.map(|d| index.key(d, &id.0));
             if old_key != new_key {
                 if let Some(k) = &old_key {
                     storage::delete_index_entry(&self.conn, index.id, k)?;

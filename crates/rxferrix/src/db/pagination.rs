@@ -32,7 +32,7 @@ use anyhow::{anyhow, bail};
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 
-use crate::db::catalog::IndexId;
+use crate::db::catalog::{IndexId, IndexInfo};
 use crate::db::query::{Decode, SCAN_BATCH, ScanPlan};
 use crate::db::readset::KeyRange;
 use crate::db::storage;
@@ -170,18 +170,36 @@ enum Position {
     End,
 }
 
-/// Identifies the (index, order, range) a cursor belongs to.
-fn fingerprint(index_id: IndexId, order: Order, range: &KeyRange) -> [u8; FINGERPRINT_LEN] {
-    fingerprint_for(Some(keys::KEY_ENCODING_VERSION), index_id, order, range)
+/// Identifies the (index, order, range) a cursor belongs to, and the layout of the index's keys: its fields, and
+/// which are keyed by instant (an index whose fields change keeps its id, but not its keys).
+fn fingerprint(index: &IndexInfo, order: Order, range: &KeyRange) -> [u8; FINGERPRINT_LEN] {
+    let layout = (index.key_fields.as_slice(), index.timestamps.as_slice());
+    fingerprint_for(Some(keys::KEY_ENCODING_VERSION), index.id, Some(layout), order, range)
 }
 
-/// [`fingerprint`] for a key encoding version; `None` is how cursors were fingerprinted up to v2 (no version).
-fn fingerprint_for(version: Option<u64>, index_id: IndexId, order: Order, range: &KeyRange) -> [u8; FINGERPRINT_LEN] {
+/// [`fingerprint`] for a key encoding version; `None` is how cursors were fingerprinted up to v2 (no version), and
+/// up to v3 without the index's `layout`.
+fn fingerprint_for(
+    version: Option<u64>,
+    index_id: IndexId,
+    layout: Option<(&[String], &[String])>,
+    order: Order,
+    range: &KeyRange,
+) -> [u8; FINGERPRINT_LEN] {
     let mut h = blake3::Hasher::new();
     h.update(b"rxferrix-cursor");
     // Keys of another layout would name wrong positions within an unchanged range.
     if let Some(version) = version {
         h.update(&version.to_be_bytes());
+    }
+    if let Some((fields, timestamps)) = layout {
+        for list in [fields, timestamps] {
+            h.update(&(list.len() as u64).to_be_bytes());
+            for f in list {
+                h.update(&(f.len() as u64).to_be_bytes());
+                h.update(f.as_bytes());
+            }
+        }
     }
     h.update(&index_id.to_be_bytes());
     h.update(&[matches!(order, Order::Desc) as u8]);
@@ -302,7 +320,7 @@ pub(super) async fn paginate<D: Send>(
     filter: Option<&(dyn Fn(&D) -> bool + Send + Sync + '_)>,
 ) -> crate::Result<PaginationResult<D>> {
     let ScanPlan { db, table, index, range, order } = plan;
-    let fp = fingerprint(index.id, order, &range);
+    let fp = fingerprint(&index, order, &range);
     let start = opts.cursor.as_deref().map(|c| decode_cursor(c, "cursor", &fp, &range)).transpose()?;
     let end = opts.end_cursor.as_deref().map(|c| decode_cursor(c, "endCursor", &fp, &range)).transpose()?;
     if let (Some(s), Some(e)) = (&start, &end)
@@ -388,9 +406,21 @@ mod tests {
         KeyRange { start: vec![3], end: Some(vec![7]) }
     }
 
+    /// An index `id` on the field `at` (keyed by instant if `timestamp`).
+    fn index(id: IndexId, timestamp: bool) -> IndexInfo {
+        let fields = vec!["at".to_string()];
+        IndexInfo {
+            id,
+            name: "by_at".into(),
+            key_fields: keys::index_key_fields(&fields),
+            timestamps: if timestamp { fields.clone() } else { vec![] },
+            fields,
+        }
+    }
+
     #[test]
     fn cursor_round_trip_and_validation() {
-        let fp = fingerprint(4, Order::Asc, &range());
+        let fp = fingerprint(&index(4, false), Order::Asc, &range());
         for pos in [Position::After(vec![3, 1]), Position::After(vec![6, 255, 0]), Position::End] {
             let s = encode_cursor(&fp, &pos);
             assert!(s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{s}");
@@ -408,18 +438,26 @@ mod tests {
         // Another index, order or range: rejected.
         let s = encode_cursor(&fp, &Position::After(vec![4]));
         for other in [
-            fingerprint(5, Order::Asc, &range()),
-            fingerprint(4, Order::Desc, &range()),
-            fingerprint(4, Order::Asc, &KeyRange { start: vec![3], end: None }),
+            fingerprint(&index(5, false), Order::Asc, &range()),
+            fingerprint(&index(4, false), Order::Desc, &range()),
+            fingerprint(&index(4, false), Order::Asc, &KeyRange { start: vec![3], end: None }),
+            // The field became a DateTime: same index, new keys.
+            fingerprint(&index(4, true), Order::Asc, &range()),
+            fingerprint(&IndexInfo { key_fields: vec!["other".into()], ..index(4, false) }, Order::Asc, &range()),
         ] {
             assert!(err(&s, &other).contains("does not belong to this query"));
         }
         // A cursor from before the key layout changed (fingerprinted without a version): rejected, although its
         // index, order and range are the same.
-        let legacy = encode_cursor(&fingerprint_for(None, 4, Order::Asc, &range()), &Position::After(vec![4]));
+        let legacy = encode_cursor(&fingerprint_for(None, 4, None, Order::Asc, &range()), &Position::After(vec![4]));
         assert!(err(&legacy, &fp).contains("does not belong to this query"));
-        let v2 = encode_cursor(&fingerprint_for(Some(2), 4, Order::Asc, &range()), &Position::After(vec![4]));
-        assert!(err(&v2, &fp).contains("does not belong to this query"));
+        for version in [2, 3] {
+            let old = encode_cursor(
+                &fingerprint_for(Some(version), 4, None, Order::Asc, &range()),
+                &Position::After(vec![4]),
+            );
+            assert!(err(&old, &fp).contains("does not belong to this query"), "v{version}");
+        }
         // A key outside the range (forged): rejected.
         let s = encode_cursor(&fp, &Position::After(vec![9]));
         assert!(err(&s, &fp).contains("does not belong"));

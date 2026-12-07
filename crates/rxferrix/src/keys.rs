@@ -1,9 +1,17 @@
 //! Memcomparable (order-preserving) key encoding for index keys.
 //!
 //! Every value starts with a type tag, so values of different types order by tag:
-//! `Undefined (missing) < Null < Int64 < Float64 < Bool < String < Bytes < Array < Object`.
+//! `Undefined (missing) < Null < Int64 < Float64 < Bool < String < Bytes < Array < Object < Timestamp`.
 //! Bytes are JSON objects in the tagged form `{"$bytes": "<base64>"}` ([`crate::Bytes`]); any other object (including
 //! one whose `$bytes` is not canonical base64) is an Object.
+//!
+//! Timestamps exist only in the fields an index (or aggregate) keys by instant: the fields of shape
+//! [`crate::shape::Shape::Timestamp`] (chrono's `DateTime`), optional or not ([`encode_field`]). Their values are RFC
+//! 3339 strings, and as text they don't sort by time: chrono writes as many fraction digits as needed
+//! (`22:00:00.500Z` sorts before `22:00:00Z`, `.` being below `Z`) and keeps the offset (`23:00:00+02:00` is
+//! `21:00:00Z`). In those fields a string that parses as a date and time is encoded as the instant it names, so keys
+//! order by time and two offsets of one instant are equal keys; any other value (missing, null, a string that isn't a
+//! date and time) is encoded as anywhere else.
 //! Each encoding is *self-delimiting* (no encoding is a proper prefix of another), which gives two properties the
 //! query engine relies on:
 //!
@@ -28,11 +36,13 @@ pub const TAG_STRING: u8 = 0x06;
 pub const TAG_BYTES: u8 = 0x07;
 pub const TAG_ARRAY: u8 = 0x08;
 pub const TAG_OBJECT: u8 = 0x09;
+pub const TAG_TIMESTAMP: u8 = 0x0A;
 
 /// Version of this encoding, stored in `_meta` (`key_encoding`). Version 1 had no Bytes tag (arrays were 0x07,
-/// objects 0x08); version 2 ended user index keys in the id alone (no `_creationTime`). Opening a database written
-/// with an older version rebuilds its indexes (`db::catalog`).
-pub const KEY_ENCODING_VERSION: u64 = 3;
+/// objects 0x08); version 2 ended user index keys in the id alone (no `_creationTime`); version 3 keyed timestamp
+/// fields by their text (no Timestamp tag). Opening a database written with an older version rebuilds its indexes
+/// (`db::catalog`).
+pub const KEY_ENCODING_VERSION: u64 = 4;
 
 /// The fields an index key is made of, before the id: the declared fields, then `_creationTime` (unless the index
 /// already ends with it, as the built-in `by_creation_time` does).
@@ -148,6 +158,30 @@ pub fn encode_opt(v: Option<&Value>, out: &mut Vec<u8>) {
     }
 }
 
+/// The instant an RFC 3339 string names, as `(seconds since the Unix epoch, nanoseconds)`: whatever chrono's
+/// `DateTime` types read (their `FromStr`, which their `Deserialize` uses), in any offset. A leap second has
+/// nanoseconds from 1_000_000_000 up, as in chrono.
+pub fn parse_timestamp(s: &str) -> Option<(i64, u32)> {
+    let t = s.parse::<chrono::DateTime<chrono::FixedOffset>>().ok()?;
+    Some((t.timestamp(), t.timestamp_subsec_nanos()))
+}
+
+/// Append the encoding of the value of a field, keyed by instant if `timestamp` (see the module docs): a string that
+/// [`parse_timestamp`] reads is `TAG_TIMESTAMP`, then the seconds (`i64`, sign bit flipped) and the nanoseconds
+/// (`u32`), both big-endian; anything else is [`encode_opt`].
+pub fn encode_field(v: Option<&Value>, timestamp: bool, out: &mut Vec<u8>) {
+    if timestamp
+        && let Some(Value::String(s)) = v
+        && let Some((secs, nanos)) = parse_timestamp(s)
+    {
+        out.push(TAG_TIMESTAMP);
+        out.extend_from_slice(&((secs as u64) ^ SIGN).to_be_bytes());
+        out.extend_from_slice(&nanos.to_be_bytes());
+        return;
+    }
+    encode_opt(v, out);
+}
+
 /// Encode one value into a fresh buffer.
 pub fn encode(v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
@@ -156,11 +190,12 @@ pub fn encode(v: &Value) -> Vec<u8> {
 }
 
 /// The index key of a document: the values of `fields` (looked up by JSON name, missing = Undefined; pass an index's
-/// key fields, [`index_key_fields`]) followed by the 16 id bytes.
-pub fn index_key(doc: &Map<String, Value>, fields: &[String], id: &[u8; 16]) -> Vec<u8> {
+/// key fields, [`index_key_fields`]) followed by the 16 id bytes. The fields listed in `timestamps` are keyed by
+/// instant ([`encode_field`]).
+pub fn index_key(doc: &Map<String, Value>, fields: &[String], timestamps: &[String], id: &[u8; 16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
     for f in fields {
-        encode_opt(doc.get(f), &mut out);
+        encode_field(doc.get(f), timestamps.contains(f), &mut out);
     }
     out.extend_from_slice(id);
     out
@@ -190,7 +225,9 @@ pub fn immediate_successor(key: &[u8]) -> Vec<u8> {
 /// A decoded key component: `None` = Undefined (missing field).
 pub type Decoded = Option<Value>;
 
-/// Decode one value from the front of `bytes`; returns the value and the remaining bytes.
+/// Decode one value from the front of `bytes`; returns the value and the remaining bytes. A timestamp
+/// ([`encode_field`]) decodes as the RFC 3339 string of its instant in UTC (`2026-11-30T21:00:00.500Z`): the offset it
+/// was written with isn't in the key.
 pub fn decode_value(bytes: &[u8]) -> Result<(Decoded, &[u8]), String> {
     let (&tag, rest) = bytes.split_first().ok_or("unexpected end of key")?;
     match tag {
@@ -232,6 +269,17 @@ pub fn decode_value(bytes: &[u8]) -> Result<(Decoded, &[u8]), String> {
                     }
                 }
             }
+        }
+        TAG_TIMESTAMP => {
+            let (raw, rest) = take8(rest)?;
+            if rest.len() < 4 {
+                return Err("unexpected end of key".into());
+            }
+            let (nanos, rest) = rest.split_at(4);
+            let nanos = u32::from_be_bytes(nanos.try_into().unwrap());
+            let t =
+                chrono::DateTime::from_timestamp((raw ^ SIGN) as i64, nanos).ok_or("timestamp out of range in key")?;
+            Ok((Some(Value::String(t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))), rest))
         }
         TAG_OBJECT => {
             let mut map = Map::new();
@@ -572,6 +620,117 @@ mod tests {
         assert!(next >= end);
     }
 
+    /// A timestamp's RFC 3339 text, in some offset and with some number of fraction digits.
+    fn arb_timestamp() -> impl Strategy<Value = ((i64, u32), String)> {
+        let secs =
+            prop_oneof![Just(0i64), Just(-1), -100_000_000_000i64..100_000_000_000, 1_700_000_000i64..1_900_000_000,];
+        let nanos = prop_oneof![Just(0u32), Just(500_000_000), Just(999_999_999), 0u32..1_000_000_000];
+        // Whole minutes, as RFC 3339 writes them (chrono drops an offset's seconds from the text, and writes
+        // -23:59:59 as -24:00, which no parser reads back).
+        let offset =
+            prop_oneof![Just(0i32), (-1439i32..1440).prop_map(|m| m * 60), (-47i32..48).prop_map(|h| h * 1800)];
+        let format = prop_oneof![
+            Just(chrono::SecondsFormat::AutoSi),
+            Just(chrono::SecondsFormat::Secs),
+            Just(chrono::SecondsFormat::Millis),
+            Just(chrono::SecondsFormat::Nanos),
+        ];
+        (secs, nanos, offset, format, any::<bool>()).prop_map(|(secs, nanos, offset, format, z)| {
+            let t = chrono::DateTime::from_timestamp(secs, nanos).unwrap();
+            let t = t.with_timezone(&chrono::FixedOffset::east_opt(offset).unwrap());
+            // A format that drops digits names another instant: compare with what the text names.
+            let text = t.to_rfc3339_opts(format, z);
+            (parse_timestamp(&text).unwrap(), text)
+        })
+    }
+
+    fn enc_ts(v: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_field(Some(v), true, &mut out);
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn timestamps_order_by_instant((a, ta) in arb_timestamp(), (b, tb) in arb_timestamp()) {
+            let (ka, kb) = (enc_ts(&json!(ta)), enc_ts(&json!(tb)));
+            prop_assert_eq!(ka.cmp(&kb), a.cmp(&b), "{} vs {}", ta, tb);
+            prop_assert_eq!(ka[0], TAG_TIMESTAMP);
+            // Fixed width, so a timestamp followed by more fields compares field by field.
+            prop_assert_eq!(ka.len(), 13);
+            let (decoded, rest) = decode_value(&ka).unwrap();
+            prop_assert!(rest.is_empty());
+            prop_assert_eq!(parse_timestamp(decoded.unwrap().as_str().unwrap()), Some(a));
+        }
+    }
+
+    #[test]
+    fn timestamp_fields_keep_other_values_as_they_are() {
+        let plain = |v: Option<&Value>| {
+            let mut out = Vec::new();
+            encode_opt(v, &mut out);
+            out
+        };
+        for v in [
+            json!(null),
+            json!("not a date"),
+            json!("2026-11-30"),
+            json!("1969-12-31T00:00:01-24:00"),
+            json!(5),
+            json!(["2026-11-30T22:00:00Z"]),
+        ] {
+            let mut out = Vec::new();
+            encode_field(Some(&v), true, &mut out);
+            assert_eq!(out, plain(Some(&v)), "{v}");
+        }
+        let mut out = Vec::new();
+        encode_field(None, true, &mut out);
+        assert_eq!(out, [TAG_UNDEFINED]);
+        // Not a timestamp field: the text.
+        let mut out = Vec::new();
+        encode_field(Some(&json!("2026-11-30T22:00:00Z")), false, &mut out);
+        assert_eq!(out, encode(&json!("2026-11-30T22:00:00Z")));
+
+        // Missing < null < text that isn't a date < every instant.
+        let ordered = [None, Some(json!(null)), Some(json!("pending")), Some(json!("0001-01-01T00:00:00Z"))];
+        let keys: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|v| {
+                let mut out = Vec::new();
+                encode_field(v.as_ref(), true, &mut out);
+                out
+            })
+            .collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn timestamps_around_a_whole_second_and_across_offsets() {
+        let ordered = [
+            "2026-11-30T21:59:59.999999999Z",
+            "2026-11-30T22:00:00Z",
+            "2026-11-30T22:00:00.000000001Z",
+            "2026-11-30T22:00:00.5Z",
+            "2026-11-30T23:59:59Z",
+            // A leap second sorts after the second before it and before the next one.
+            "2026-11-30T23:59:60.5Z",
+            "2026-12-01T00:00:00Z",
+        ];
+        for w in ordered.windows(2) {
+            assert!(enc_ts(&json!(w[0])) < enc_ts(&json!(w[1])), "{} < {}", w[0], w[1]);
+        }
+        let same = ["2026-11-30T21:00:00Z", "2026-11-30T23:00:00+02:00", "2026-11-30T21:00:00.000+00:00"];
+        for t in same {
+            assert_eq!(enc_ts(&json!(t)), enc_ts(&json!(same[0])), "{t}");
+        }
+        assert_eq!(
+            decode_value(&enc_ts(&json!("2026-11-30T23:00:00.5+02:00"))).unwrap().0.unwrap(),
+            "2026-11-30T21:00:00.500Z"
+        );
+    }
+
     #[test]
     fn key_fields_end_in_creation_time() {
         let f = |v: &[&str]| index_key_fields(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -585,9 +744,19 @@ mod tests {
     #[test]
     fn index_key_missing_fields_are_undefined() {
         let doc = json!({"a": 1}).as_object().unwrap().clone();
-        let k = index_key(&doc, &["a".into(), "b".into()], &[7; 16]);
+        let k = index_key(&doc, &["a".into(), "b".into()], &[], &[7; 16]);
         let mut expected = encode(&json!(1));
         expected.push(TAG_UNDEFINED);
+        expected.extend_from_slice(&[7; 16]);
+        assert_eq!(k, expected);
+    }
+
+    #[test]
+    fn index_key_keys_the_listed_fields_by_instant() {
+        let doc = json!({"at": "2026-11-30T22:00:00Z", "label": "2026-11-30T22:00:00Z"}).as_object().unwrap().clone();
+        let k = index_key(&doc, &["at".into(), "label".into()], &["at".into()], &[7; 16]);
+        let mut expected = enc_ts(&json!("2026-11-30T22:00:00Z"));
+        expected.extend(encode(&json!("2026-11-30T22:00:00Z")));
         expected.extend_from_slice(&[7; 16]);
         assert_eq!(k, expected);
     }

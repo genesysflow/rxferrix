@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS aggregate_values (agg_id INTEGER NOT NULL, key BLOB N
 pub struct AggregateSpec {
     pub group_fields: Vec<String>,
     pub sum_fields: Vec<String>,
+    /// The group fields keyed by instant ([`keys::encode_field`]): those of shape `Shape::Timestamp`. Absent from
+    /// the definitions stored before timestamps were keyed by instant, so those aggregates differ from their
+    /// definition in code and are rebuilt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timestamp_fields: Vec<String>,
 }
 
 /// An aggregate of a table, as the catalog knows it.
@@ -221,12 +226,24 @@ pub(crate) fn validate_def(def: &TableDef) -> anyhow::Result<()> {
 }
 
 /// Bring the table's aggregates in line with its definition: create, rebuild (changed) or delete (removed) them.
-pub(crate) fn reconcile_table(conn: &Connection, def: &TableDef, table_number: u32) -> anyhow::Result<()> {
+/// `timestamps`: the table's fields keyed by instant (`catalog::timestamp_fields`).
+pub(crate) fn reconcile_table(
+    conn: &Connection,
+    def: &TableDef,
+    table_number: u32,
+    timestamps: &[String],
+) -> anyhow::Result<()> {
     let existing: Vec<AggregateInfo> = load(conn)?.remove(&table_number).unwrap_or_default();
     for a in &def.aggregates {
         let spec = AggregateSpec {
             group_fields: a.group_fields.iter().map(|s| s.to_string()).collect(),
             sum_fields: a.sum_fields.iter().map(|s| s.to_string()).collect(),
+            timestamp_fields: a
+                .group_fields
+                .iter()
+                .filter(|f| timestamps.iter().any(|t| t == *f))
+                .map(|s| s.to_string())
+                .collect(),
         };
         let info = match existing.iter().find(|e| e.name == a.name) {
             Some(e) if e.spec == spec => continue,
@@ -353,7 +370,7 @@ fn parse_sums(text: &str) -> anyhow::Result<Vec<Sum>> {
 fn contribution(spec: &AggregateSpec, doc: &Map<String, Value>) -> (Vec<u8>, Vec<Sum>) {
     let mut key = Vec::new();
     for f in &spec.group_fields {
-        keys::encode_opt(doc.get(f), &mut key);
+        keys::encode_field(doc.get(f), spec.timestamp_fields.contains(f), &mut key);
     }
     (key, spec.sum_fields.iter().map(|f| Sum::of(doc.get(f))).collect())
 }
@@ -444,7 +461,8 @@ impl QueryDb {
             .find(|a| a.name == name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("table `{table}` has no aggregate `{name}`"))?;
-        let range = ops.to_range(t, &info.spec.group_fields, &format!("aggregate `{name}`"))?;
+        let range =
+            ops.to_range(t, (&info.spec.group_fields, &info.spec.timestamp_fields), &format!("aggregate `{name}`"))?;
         Ok((info, range))
     }
 
@@ -612,7 +630,8 @@ mod tests {
 
     #[test]
     fn a_write_that_changes_nothing_aggregated_is_no_change() {
-        let spec = AggregateSpec { group_fields: vec!["g".into()], sum_fields: vec!["n".into()] };
+        let spec =
+            AggregateSpec { group_fields: vec!["g".into()], sum_fields: vec!["n".into()], timestamp_fields: vec![] };
         let table = TableInfo {
             name: "t".into(),
             number: 1,

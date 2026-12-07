@@ -407,6 +407,28 @@ mod tests {
         assert!(serde_json::from_str::<ClientMessage>(r#"{ "type": "Nope" }"#).is_err());
     }
 
+    /// RUSTSEC-2026-0650: with serde_json's `raw_value` feature (which rxferrix enables), JSON text nested inside
+    /// `"$serde_json::private::RawValue"` strings escaped the depth limit, and a 127 KB message overflowed a 2 MiB
+    /// stack (tokio's workers'), aborting the server. serde_json 1.0.157 refuses it.
+    #[test]
+    fn nested_raw_value_strings_do_not_overflow_the_stack() {
+        let mut nested = "1".to_string();
+        for _ in 0..100 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let message = format!(r#"{{ "type": "Mutation", "requestId": 1, "udfPath": "todos:add", "args": {nested} }}"#);
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || serde_json::from_str::<ClientMessage>(&message).is_ok())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!parsed);
+    }
+
     #[test]
     fn response_text_matches_the_json_form() {
         let error = ClientError { kind: crate::error::ErrorKind::User, message: "no".into(), data: Some(json!(1)) };

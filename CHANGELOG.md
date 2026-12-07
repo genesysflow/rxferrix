@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Security
+
+- **serde_json 1.0.157** (the minimum rxferrix requires now): fixes RUSTSEC-2026-0650, which applied here. A client could abort the server with a single WebSocket message of about 130 KB, before authenticating: JSON text nested inside `"$serde_json::private::RawValue"` strings got past serde_json's nesting limit (with its `raw_value` feature, which rxferrix enables) and overflowed the stack. An app gets 1.0.157 when it updates to this version of rxferrix (`cargo update -p serde_json` gets it sooner). The other advisory, RUSTSEC-2026-0649 (a `RawValue` deserialized from a `Map` skips validation), doesn't apply: rxferrix only reads `RawValue` from JSON text. (#146)
+
 ### Added
 
 - **Date columns in the analytics copy.** Every table has `_created`, the document's creation time as a UTC `TIMESTAMP`, so reports group by day with `date_trunc('day', _created)` instead of converting `_creationTime`. With the `chrono` feature, `DateTime<Tz>` fields are `TIMESTAMP` columns in UTC (the offset applied) and `NaiveDate` fields `DATE` columns; `DateTime` and `NaiveDate` are query parameters, and come back through `query_as`. `u64`, `usize` and `isize` are parameters too. (#142)

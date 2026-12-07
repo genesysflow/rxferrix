@@ -12,6 +12,7 @@
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_writes -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_backup -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_freshness -- --ignored --nocapture
+//! cargo test --release -p rxferrix --features olap --test it bench_olap_table_size -- --ignored --nocapture
 //! ```
 //!
 //! `bench_aggregates`: the same one-document inserts into a table without aggregates and into one with three (16
@@ -37,6 +38,9 @@
 //! `--olap` or replication running): how long it takes and how big the archive is.
 //! `bench_olap_freshness`: one insert every 300 ms (the copy idle in between), then an action querying the copy
 //! `at_least` its commit: how long until the copy has it.
+//! `bench_olap_table_size`: for tables of `BENCH_SIZES` (100k and 1M) documents, the copy driven by hand: a rebuild
+//! of the table from a snapshot, then 50 rounds of one commit (100 inserts, or 100 patches of existing documents)
+//! applied on its own: what one applied batch costs as the table grows.
 
 use std::time::{Duration, Instant};
 
@@ -52,6 +56,16 @@ pub mod fns {
         pub group: String,
         pub amount: f64,
         pub quantity: i64,
+    }
+
+    /// Mostly-null fields: every row of the analytics copy has NULLs to check (`bench_olap_table_size`, BENCH_SPARSE).
+    #[table(name = "bench_sparse")]
+    pub struct Sparse {
+        pub group: String,
+        pub amount: Option<f64>,
+        pub quantity: Option<i64>,
+        pub note: Option<String>,
+        pub done: Option<bool>,
     }
 
     #[table(name = "bench_aggregated")]
@@ -217,6 +231,29 @@ pub mod fns {
     pub async fn insert_plains(ctx: &MutationCtx, from: i64, n: i64) -> Result<()> {
         for i in from..from + n {
             ctx.db.insert(Plain { group: format!("g{}", i % 100), amount: i as f64, quantity: i }).await?;
+        }
+        Ok(())
+    }
+
+    /// `n` sparse rows in one transaction.
+    #[internal_mutation]
+    pub async fn insert_sparses(ctx: &MutationCtx, from: i64, n: i64) -> Result<()> {
+        for i in from..from + n {
+            let s = Sparse { group: format!("g{}", i % 100), amount: None, quantity: None, note: None, done: None };
+            ctx.db.insert(s).await?;
+        }
+        Ok(())
+    }
+
+    #[internal_query]
+    pub async fn sparse_ids(ctx: &QueryCtx, n: u32) -> Result<Vec<Id<Sparse>>> {
+        Ok(ctx.db.query::<Sparse>().take(n as usize).await?.into_iter().map(|d| d.id).collect())
+    }
+
+    #[internal_mutation]
+    pub async fn patch_sparses(ctx: &MutationCtx, ids: Vec<Id<Sparse>>, n: u32, group: String) -> Result<()> {
+        for i in 0..n as usize {
+            ctx.db.patch(ids[i % ids.len()], json!({ "group": group })).await?;
         }
         Ok(())
     }
@@ -659,4 +696,68 @@ async fn bench_olap_freshness() {
         lat[lat.len() / 2],
         lat[lat.len() - 1]
     );
+}
+
+#[cfg(feature = "olap")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
+async fn bench_olap_table_size() {
+    let sizes: Vec<i64> = std::env::var("BENCH_SIZES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![100_000, 1_000_000]);
+    // Mostly-null rows instead (BENCH_SPARSE=1).
+    let sparse = std::env::var("BENCH_SPARSE").is_ok_and(|v| v == "1");
+    let insert = |t: &TestApp, from: i64, n: i64| {
+        let app = t.app().clone();
+        async move {
+            if sparse {
+                app.mutation::<fns::insert_sparses>((from, n)).await
+            } else {
+                app.mutation::<fns::insert_plains>((from, n)).await
+            }
+        }
+    };
+    for docs in sizes {
+        let olap = rxferrix::olap::OlapOptions { enabled: true, background: false, ..Default::default() };
+        let t = TestApp::with_options(AppOptions { olap, ..Default::default() }).await.unwrap();
+        for from in (0..docs).step_by(1000) {
+            insert(&t, from, (docs - from).min(1000)).await.unwrap();
+        }
+        t.olap_sync().await.unwrap();
+        let service = t.app().olap().unwrap().clone();
+        let started = Instant::now();
+        service.rebuild(t.app()).await.unwrap();
+        let rebuild = started.elapsed();
+        let rounds = 50;
+        let mut inserts = Duration::ZERO;
+        for r in 0..rounds {
+            insert(&t, docs + r * 100, 100).await.unwrap();
+            let started = Instant::now();
+            t.olap_sync().await.unwrap();
+            inserts += started.elapsed();
+        }
+        let ids = t.query::<fns::plain_ids>((2000u32,)).await.unwrap();
+        let sparse_ids = t.query::<fns::sparse_ids>((2000u32,)).await.unwrap();
+        let mut patches = Duration::ZERO;
+        for r in 0..rounds {
+            if sparse {
+                let batch: Vec<_> = sparse_ids[(r as usize * 100) % sparse_ids.len()..][..100].to_vec();
+                t.mutation::<fns::patch_sparses>((batch, 100u32, format!("p{r}"))).await.unwrap();
+            } else {
+                let batch: Vec<_> = ids[(r as usize * 100) % ids.len()..][..100].to_vec();
+                t.mutation::<fns::patch_plains>((batch, 100u32, r as f64)).await.unwrap();
+            }
+            let started = Instant::now();
+            t.olap_sync().await.unwrap();
+            patches += started.elapsed();
+        }
+        println!(
+            "olap{}, {docs:>8} documents: rebuild {rebuild:>8.2?} ({:.0}/s); one batch of 100 inserts {:>8.2?}, of 100 patches {:>8.2?}",
+            if sparse { " (sparse)" } else { "" },
+            docs as f64 / rebuild.as_secs_f64(),
+            inserts / rounds as u32,
+            patches / rounds as u32,
+        );
+    }
 }

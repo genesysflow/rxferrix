@@ -67,13 +67,17 @@ pub struct OpsServeArgs {
     /// (`ctx.olap`). Needs a binary built with the `olap` feature.
     #[arg(long, env = "RXFERRIX_OLAP")]
     pub olap: bool,
-    /// With --olap: DuckDB's memory limit, e.g. `2GB` (default: 80% of RAM).
+    /// With --olap: DuckDB's memory limit, e.g. `2GB` (default: a quarter of the memory; of the container's limit
+    /// when that is less).
     #[arg(long, value_name = "SIZE", requires = "olap", value_parser = crate::cli::parse_size)]
     pub olap_memory: Option<u64>,
-    /// With --olap: DuckDB's worker threads (default: one per core).
+    /// With --olap: DuckDB's worker threads (default: half the cores).
     #[arg(long, value_name = "N", requires = "olap")]
     pub olap_threads: Option<usize>,
-    /// With --olap: interrupt an analytics query after this long.
+    /// With --olap: the most a query may spill to disk (`<data dir>/olap.duckdb.tmp`) when it doesn't fit in memory.
+    #[arg(long, value_name = "SIZE", default_value = "4GB", value_parser = crate::cli::parse_size)]
+    pub olap_temp_limit: u64,
+    /// With --olap: the longest an analytics query takes, waiting for a free slot included (then it is interrupted).
     #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = super::parse_duration)]
     pub olap_timeout: Duration,
     /// With --olap: past this much journal waiting to be applied, rebuild the copy instead of following it.
@@ -150,6 +154,7 @@ impl OpsServeArgs {
             options.olap.threads = self.olap_threads;
             options.olap.query_timeout = self.olap_timeout.max(Duration::from_millis(100));
             options.olap.max_lag_bytes = self.olap_max_lag;
+            options.olap.max_temp_bytes = self.olap_temp_limit;
         }
         if let Some(every) = self.backup_every {
             let schedule = ScheduledBackup {

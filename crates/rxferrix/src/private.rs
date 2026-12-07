@@ -167,7 +167,23 @@ where
     F: FnOnce(crate::testing::TestApp) -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let (runtime, app) = test_setup();
+    run_test_with(TestSetup::default(), body)
+}
+
+/// How `#[rxferrix::test(..)]` sets up its app beyond the `#[rxferrix::app]` configuration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TestSetup {
+    /// `#[rxferrix::test(olap)]`: the analytics copy runs (following the data in the background).
+    pub olap: bool,
+}
+
+/// [`run_test`] with a [`TestSetup`].
+pub fn run_test_with<F, Fut, R>(setup: TestSetup, body: F) -> R
+where
+    F: FnOnce(crate::testing::TestApp) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    let (runtime, app) = test_setup(setup);
     runtime.block_on(body(app))
 }
 
@@ -178,7 +194,16 @@ where
     F: FnOnce(crate::testing::TestApp) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (runtime, app) = test_setup();
+    run_test_should_panic_with(TestSetup::default(), expected, body)
+}
+
+/// [`run_test_should_panic`] with a [`TestSetup`].
+pub fn run_test_should_panic_with<F, Fut>(setup: TestSetup, expected: Option<&str>, body: F)
+where
+    F: FnOnce(crate::testing::TestApp) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (runtime, app) = test_setup(setup);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(body(app))));
     let payload = match run {
         Ok(()) => panic!("test did not panic as expected"),
@@ -201,13 +226,13 @@ where
 
 /// The runtime and app of an `#[rxferrix::test]`. `configure()` runs outside the runtime, as `main` runs it before
 /// `RxFerrix::run` starts one.
-fn test_setup() -> (tokio::runtime::Runtime, crate::testing::TestApp) {
+fn test_setup(setup: TestSetup) -> (tokio::runtime::Runtime, crate::testing::TestApp) {
     let builder = configured_app();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("#[rxferrix::test]: building the tokio runtime");
-    let app = runtime.block_on(open_test_app(builder));
+    let app = runtime.block_on(open_test_app(builder, setup));
     (runtime, app)
 }
 
@@ -229,8 +254,13 @@ fn configured_app() -> crate::RxFerrix {
 }
 
 /// The test app of an `#[rxferrix::test]`, or a panic.
-async fn open_test_app(builder: crate::RxFerrix) -> crate::testing::TestApp {
-    match crate::testing::TestApp::configured(builder).await {
+async fn open_test_app(builder: crate::RxFerrix, setup: TestSetup) -> crate::testing::TestApp {
+    let opened = crate::testing::TestApp::configured_with(builder, |options| {
+        if setup.olap {
+            options.olap.enabled = true;
+        }
+    });
+    match opened.await {
         Ok(app) => app,
         Err(e) => panic!("#[rxferrix::test]: opening the test app: {e:#}"),
     }

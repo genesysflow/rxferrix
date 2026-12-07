@@ -493,8 +493,13 @@ async fn secrets_are_masked_and_system_tables_protected() {
         .map(|c| (c["name"].as_str().unwrap().into(), c["sqlType"].as_str().unwrap().into()))
         .collect();
     assert_eq!(
-        &columns[..3],
-        &[("_id".into(), "VARCHAR".into()), ("_creationTime".into(), "DOUBLE".into()), ("_ts".into(), "BIGINT".into())]
+        &columns[..4],
+        &[
+            ("_id".into(), "VARCHAR".into()),
+            ("_creationTime".into(), "DOUBLE".into()),
+            ("_created".into(), "TIMESTAMP".into()),
+            ("_ts".into(), "BIGINT".into())
+        ]
     );
     assert!(columns.contains(&("rank".into(), "BIGINT".into())), "{columns:?}");
     assert_eq!(

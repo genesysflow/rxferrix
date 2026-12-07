@@ -103,6 +103,19 @@ async fn assert_user_error_panics_on_another_code(t: TestApp) {
     t.mutation::<counter::add>(String::new()).await.assert_user_error("other");
 }
 
+/// `#[rxferrix::test(olap)]`: the configured app, with the analytics copy following the data (so `latest()` works).
+#[cfg(feature = "olap")]
+#[rxferrix::test(olap)]
+async fn olap_tests_get_the_analytics_copy(t: TestApp) {
+    use rxferrix::olap::OlapValue;
+    assert!(!t.app().auth().signups_allowed(), "still the app's configuration");
+    t.advance_time(Duration::from_secs(61)).await.unwrap();
+    let olap = t.app().olap().expect("analytics on").clone();
+    t.olap_sync().await.unwrap();
+    let r = olap.admin_query("SELECT count(*) AS n FROM test_attr_ticks", Vec::<OlapValue>::new()).await.unwrap();
+    assert!(r.rows[0]["n"].as_i64().unwrap() >= 1, "{r:?}");
+}
+
 /// `#[should_panic]` is checked around the body: it must panic, with the expected text.
 #[test]
 fn should_panic_is_checked_around_the_body() {

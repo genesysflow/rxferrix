@@ -86,7 +86,7 @@ rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-l
 # DuckDB, compiled from its bundled C++ sources (feature `olap`). Pinned to one minor version: the duckdb crate makes
 # breaking changes in minor releases (1.20001 made the Arrow stream yield `Result`s), and a caret range let new apps
 # resolve a version this code doesn't build with.
-duckdb = { version = "~1.20001.0", features = ["bundled", "json"], optional = true }
+duckdb = { version = "~1.20001.0", features = ["bundled", "json", "bundled-icu"], optional = true }
 # Parquet exports of analytics queries, written from DuckDB's Arrow batches (same Arrow major version as duckdb's).
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"], optional = true }
 # The global allocator (feature `mimalloc`). musl's own malloc, which the release binaries (`scripts/release.sh`) would

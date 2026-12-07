@@ -1975,8 +1975,8 @@ pub struct MigrationReport {   // camelCase JSON
 
 ### 1.11 Analytics (OLAP)
 
-With `AppOptions::olap.enabled` (`serve --olap`) and the cargo feature `olap` (DuckDB, built from source; ~32 MB more
-in a static binary), the app keeps a **columnar copy** of its data in `<data dir>/olap.duckdb` and actions query it
+With `AppOptions::olap.enabled` (`serve --olap`) and the cargo feature `olap` (DuckDB with its ICU extension, built from
+source; ~34 MB more in a static binary), the app keeps a **columnar copy** of its data in `<data dir>/olap.duckdb` and actions query it
 with read-only SQL. Without the feature the API below still compiles and `--olap` fails at startup.
 
 ```rust
@@ -1986,7 +1986,7 @@ pub struct DayStats { pub day: String, pub added: i64, pub completed: i64 }
 #[action]
 pub async fn stats_by_day(ctx: &ActionCtx, since: f64) -> Result<Vec<DayStats>> {
     ctx.olap.query_as::<DayStats>(
-        "SELECT strftime(to_timestamp(_creationTime / 1000), '%Y-%m-%d') AS day,
+        "SELECT strftime(_created, '%Y-%m-%d') AS day,
                 count(*) AS added, count(*) FILTER (WHERE done) AS completed
          FROM todos WHERE _creationTime >= ? GROUP BY day ORDER BY day",
         (since,),
@@ -1994,17 +1994,26 @@ pub async fn stats_by_day(ctx: &ActionCtx, since: f64) -> Result<Vec<DayStats>> 
 }
 
 impl ActionCtx { pub olap: rxferrix::olap::Olap }
+#[derive(Clone)] pub struct Olap;
 impl Olap {
     pub async fn query(&self, sql: &str, params: impl OlapParams) -> Result<OlapResult>;
     pub async fn query_as<T: DeserializeOwned>(&self, sql: &str, params: impl OlapParams) -> Result<Vec<T>>;
+    pub async fn query_as_result<T: DeserializeOwned>(&self, sql: &str, params: impl OlapParams)
+        -> Result<OlapResultOf<T>>;   // query_as, with the columns and as_of_ts
+    // The whole result as a file, in memory (at most MAX_APP_EXPORT_BYTES, 256 MiB): see Exports below.
+    pub async fn export(&self, sql: &str, params: impl OlapParams, format: OlapExportFormat) -> Result<OlapFile>;
     pub fn at_least(&self, ts: u64) -> Olap;   // wait (up to the timeout) until the copy has applied commit `ts`
     pub fn latest(&self) -> Olap;              // at_least(the newest commit)
 }
 pub struct OlapResult { pub columns: Vec<OlapColumn>, pub rows: Vec<Map<String, Value>>, pub as_of_ts: u64 }
+pub struct OlapResultOf<T> { pub rows: Vec<T>, pub columns: Vec<OlapColumn>, pub as_of_ts: u64 }
+pub struct OlapFile { pub bytes: Vec<u8>, pub format: OlapExportFormat, pub rows: u64, pub columns: Vec<OlapColumn>,
+                      pub as_of_ts: u64 }
 pub struct OlapColumn { pub name: String, pub type_name: String }
-// OlapParams: (), tuples of up to 8 `Into<OlapValue>` (bool, i8..i64, u8..u32, f32, f64, strings, Id<T>, Bytes,
-// Vec<u8>, Option<_>; no u64/usize),
-// Vec<OlapValue>. Positional `?` placeholders.
+// OlapParams: (), tuples of up to 8 `Into<OlapValue>` (bool, integers of any width, usize, f32, f64, strings,
+// Id<T>, Bytes, Vec<u8>, Option<_>; with the `chrono` feature `DateTime<Tz>` as a TIMESTAMP and `NaiveDate` as a
+// date), Vec<OlapValue>. Positional `?` placeholders. `OlapValue::list(values)` is a LIST parameter
+// (`list_contains(?, col)`; an empty list matches nothing). `OlapValue` and `OlapExportFormat` are in the prelude.
 ```
 - **Actions only**, not queries or mutations: the copy lags the data (a few hundred milliseconds) and is not
   reactive. `as_of_ts`: the copy reflects every commit up to it and none after (a query sees whole commits). After
@@ -2012,13 +2021,25 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
 - **Tables** are named like rxferrix's: every user table, and the system tables `_users`, `_accounts`, `_storage`,
   `_scheduled_jobs`, `_crons`, `_workflows`, `_workflow_steps`, `_migrations`. The others hold secrets (password and
   token hashes, settings) or admin-only history (`_audit_log`) and are never copied. Columns: `_id` VARCHAR,
-  `_creationTime` DOUBLE (ms), `_ts` BIGINT (the document's commit ts), then the fields in declaration order, typed
-  from the table's shape (§3.1 "Shapes"): Bool → BOOLEAN, Int → BIGINT, UInt → UBIGINT, Float → DOUBLE, Text →
-  VARCHAR, Bytes → BLOB (JSON when nested), List → `T[]`, a closed non-empty Struct → `STRUCT(...)` (fields in
-  order), Json, open or empty structs → JSON; Optional is the inner type, nullable. Fields starting with `_` and
-  repeated names are skipped. A table whose shape is open also gets `_extra` JSON with the keys that have no column.
-  Values are converted by DuckDB (`TRY_CAST`, `json_transform`): one that doesn't fit its column reads as NULL.
-  Unit-only enums (`#[object]` ones, and `state` / `kind` of system tables) are VARCHAR; other enums are JSON.
+  `_creationTime` DOUBLE (ms), `_created` TIMESTAMP (the same instant, UTC, for date functions: `date_trunc('day',
+  _created)`), `_ts` BIGINT (the document's commit ts), then the fields in declaration order, typed from the table's
+  shape (§3.1 "Shapes"): Bool → BOOLEAN, Int → BIGINT, UInt → UBIGINT, Float → DOUBLE, Text → VARCHAR, Bytes → BLOB
+  (JSON when nested), Timestamp (chrono's `DateTime<Tz>`) → TIMESTAMP in UTC (the offset applied), Date (`NaiveDate`)
+  → DATE, List → `T[]`, a closed non-empty Struct → `STRUCT(...)` (fields in order), Json, open or empty structs →
+  JSON; Optional is the inner type, nullable. `NaiveDateTime` and `NaiveTime` stay VARCHAR (without an offset the
+  instant is unknown). DuckDB's ICU extension is compiled in, and every session's `TimeZone` is UTC whatever the
+  machine's (set before anything is written, and locked): `timezone('Europe/Berlin', col::TIMESTAMPTZ)` is a UTC
+  column's local time. Fields starting with `_` are skipped; of names equal but for case (DuckDB's column names
+  aren't case-sensitive), the first is a column and the others go to `_extra`. A table whose shape is open also gets
+  `_extra` JSON with the keys that have no column. Each document is parsed once (DuckDB's `json_transform` with the
+  whole table's structure), and its values converted as DuckDB casts them: `true` into a number column reads as 1, a
+  number into VARCHAR as its text. A value that doesn't fit its column reads as NULL; the row's `_mismatches` JSON
+  holds it as stored (`{"field": value}` for each such field, NULL when every value fits; an explicit `null` fits;
+  every table has it, always NULL in one with only JSON columns),
+  and the table's `mismatches` (per column, in the status) counts the rows that hold one now: written with the
+  rows' changes (from `RETURNING`), counted again from the column when a rebuilt table is swapped in, kept in
+  `_rxferrix_plans`. A table whose stored plan predates the column (until its rebuild) isn't counted. Unit-only enums
+  (`#[object]` ones, and `state` / `kind` of system tables) are VARCHAR; other enums are JSON.
 - **Results**: one object per row keyed by column name; lists and structs as arrays and objects; top-level JSON
   columns parsed (JSON nested in a list or struct comes back as JSON text); DATE / TIMESTAMP / TIME as ISO 8601
   strings; BLOB as `{"$bytes": "<base64>"}`; HUGEINT as an integer (a float beyond 64 bits), DECIMAL as a float;
@@ -2027,11 +2048,16 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   `json_serialize_sql`), run in a transaction that is rolled back, on a database with `enable_external_access =
   false` (no files, no network: `read_csv`, `glob`, `COPY`, `ATTACH` fail), extension installing and autoloading off,
   and the configuration locked. At most `max_result_rows` rows (100k; more is an error asking for a LIMIT), at most
-  `max_concurrent_queries` at once (4), interrupted after `query_timeout` (30s).
-- **Errors** are user errors: `olap_unavailable` (off, not built with the feature, or the copy is being built),
+  `max_concurrent_queries` at once (4; exports have their own `max_concurrent_exports`, 1, so a long download doesn't
+  hold a query's slot). `query_timeout` (30s) is the whole call's deadline: waiting for `at_least`, waiting for a
+  free slot, and running (interrupted then). A query or export taking at least `slow_query` (1s) is logged as a
+  warning with its SQL and counted.
+- **Errors** are user errors: `olap_unavailable` (off, not built with the feature, no copy of this database yet, a
+  table that is new and still being built, a column only the rebuilt version of a table has, or `at_least` /
+  `latest()` while the copy is frozen by a rebuild, including one already waiting when the rebuild starts),
   `olap_query_failed` (not one SELECT, DuckDB's message, more than `max_result_rows` rows, or a row `query_as` can't
-  deserialize), `olap_timeout` (interrupted, or `at_least` waited too
-  long).
+  deserialize, naming the column: "A row doesn't deserialize as the requested type (column `x`): ..."; out of memory
+  or of spill space, with a note naming `--olap-memory` / `--olap-temp-limit`), `olap_timeout` (interrupted, no slot came free, or `at_least` waited too long).
 - **How the copy follows the data.** It reads the change journal (§4.4, consumer `olap`) as soon as a commit
   arrives, but at most once every `apply_every` (250ms) while it keeps finding work (so commits arriving together
   are applied together; with nothing new it still looks every `apply_every`), and applies each batch (the final state
@@ -2040,18 +2066,36 @@ pub struct OlapColumn { pub name: String, pub type_name: String }
   journaling is on while any is. A table is **rebuilt** from one snapshot when there is no copy yet, after a restore (`journal::scrub`
   removes the copy's id), when the journal can't continue the copy (commits made without `--olap` or replication),
   when more than `max_lag_bytes` (512 MiB) of journal wait to be applied, or alone when its shape changed (a
-  fingerprint per table). Queries during a rebuild fail with `olap_unavailable`. The copy is derived data: backups
-  and replication skip it; deleting the file rebuilds it.
+  fingerprint per table) or it is new. A rebuild writes new tables next to the ones queries read, `rebuild_chunk`
+  (20k) documents at a time, each chunk from a fresh snapshot (no read transaction stays open for a whole table, so
+  SQLite's WAL can be checkpointed meanwhile), applying the journal between chunks; when every table it rebuilds is
+  complete they replace the old ones in one transaction. Queries keep reading the old tables meanwhile: a table
+  rebuilt alone still follows the data, and so does every table in a rebuild an administrator asks for
+  (`OlapService::request_rebuild`, the dashboard), each replacing its old version when complete. A rebuild of every
+  table the copy needs (it fell behind by `max_lag_bytes`, the journal has a gap, or a table has no stored plan)
+  keeps the old copy as of its commit (`frozen`), and a query that must see a later commit (`latest()`,
+  `at_least`) fails at once with `olap_unavailable` instead of waiting. Only with no copy of this database at all (none yet, or after a restore) do queries fail until the
+  first one is built. The tables being built (`_rxferrix_rebuild_<name>`) can't be queried. A batch deletes the rows it replaces only when one may exist (a document id at most the
+  table's largest; new documents are just inserted). The copy is derived data: backups and replication skip it;
+  deleting the file rebuilds it. The first start after upgrading from 0.20 rebuilds every table once (new columns),
+  serving the old copy meanwhile.
 - **Options** (`AppOptions::olap: OlapOptions`; flags): `enabled` (`--olap`, `RXFERRIX_OLAP`), `memory_limit`
-  (`--olap-memory 2GB`; default DuckDB's, 80% of RAM), `threads` (`--olap-threads`), `query_timeout`
-  (`--olap-timeout 30s`), `max_lag_bytes` (`--olap-max-lag 512MB`), `max_concurrent_queries`, `max_result_rows`,
-  `max_export_rows` (10M), `export_timeout` (5 min), `apply_every`, `background` (off: tests drive it with
-  `TestApp::olap_sync()`).
-- **Exports**: `OlapService::export(sql, params, OlapExportFormat::Csv | Parquet, path) -> OlapExport { rows,
+  (`--olap-memory 2GB`; default a quarter of the machine's memory, or of the cgroup's limit when less), `threads`
+  (`--olap-threads`; default half the cores), `max_temp_bytes` (`--olap-temp-limit 4GB`: what a query may spill to
+  `<data dir>/olap.duckdb.tmp`; past it the query fails), `query_timeout` (`--olap-timeout 30s`), `max_lag_bytes`
+  (`--olap-max-lag 512MB`), `max_concurrent_queries`, `max_concurrent_exports` (1), `slow_query` (1s),
+  `max_result_rows`, `max_export_rows` (10M), `export_timeout` (5 min), `rebuild_chunk` (20k), `apply_every`,
+  `background` (off: tests drive it with `TestApp::olap_sync()`).
+- **Exports**: `ctx.olap.export(sql, params, format)` writes to a temporary file in the data directory (deleted
+  after), and returns it read into memory (`olap_query_failed` beyond `MAX_APP_EXPORT_BYTES`); it honours
+  `at_least` / `latest()`. `OlapService::export(sql, params, OlapExportFormat::Csv | Parquet, path) -> OlapExport { rows,
   columns, as_of_ts }` writes a whole result (the dashboard's downloads, `POST /api/admin/olap/query`).
-- **Operations**: `GET /api/admin/olap` (`{ enabled: false }` or the status: `state` building / ready / failed,
-  `detail`, `appliedTs`, `appliedTime`, `latestTs`, `lagMs`, tables with row counts and columns, `sizeBytes`, `rowsApplied`,
-  `rebuilds`), `POST /api/admin/olap/rebuild` (202; rebuilds every table in the background; audited),
+- **Operations**: `GET /api/admin/olap` (`{ enabled: false }` or the status: `state` building / ready / failed
+  (`ready` during a rebuild that still serves queries), `detail`, `rebuilding` (null or `{ reason, full, tables,
+  documentsCopied, frozen }`), `appliedTs`, `appliedTime`, `latestTs`, `lagMs` (how long the oldest commit the copy
+  doesn't reflect yet has waited; 0 when current), tables with row counts, columns and `mismatches`, `sizeBytes`,
+  `rowsApplied`, `rebuilds`, `queries: { queries, failed, timeouts, unavailable, exports, exportsFailed, slow }`;
+  read from memory, it doesn't touch DuckDB), `POST /api/admin/olap/rebuild` (202; rebuilds every table in the background; audited),
   `POST /api/admin/olap/query` (SQL as an administrator, JSON or a CSV / Parquet download; audited), the
   `rxferrix_olap_*` metrics (§4.2, `GET /metrics`), `olap` in `/api/admin/stats`, the dashboard Overview and its Analytics page, and
   each table's analytics columns in `_system/dashboard:tables` (`analytics`, `columns: [{ name, sqlType }]`).
@@ -2169,6 +2213,8 @@ async fn adding_needs_text(t: TestApp) {
 - `#[rxferrix::test]` on `async fn name(<pattern>: TestApp) [-> R]`: a `#[test]` that runs the body on its own
   current-thread tokio runtime (the app needs no tokio dependency) with a fresh `TestApp::configured(configure())`.
   Other attributes (`#[ignore]`, docs, lints) and the return type (`-> Result<()>`, for `?`) are kept.
+  `#[rxferrix::test(olap)]` also enables the analytics copy (`AppOptions::olap.enabled`, following the data in the
+  background: `latest()` works; `t.olap_sync()` brings it up to date).
   It panics when the binary has no `#[rxferrix::app]` function, or more than one. `#[should_panic]` is checked around
   the body only, so a failed setup fails such a test too; it can't sit in a `cfg_attr`, and the test returns `()`. Neither macro is in the prelude
   (a glob-imported `test` would replace the built-in `#[test]`).
@@ -2178,6 +2224,8 @@ async fn adding_needs_text(t: TestApp) {
   the dev mailer (`AuthConfig::dev_mailer` when set, else the log), and the storage backend is reset to
   `<data dir>/storage` in the temp directory, without a URL signer. The web files (`static_dir`, `embed_static`,
   routes) and the `on_start` hooks are left out. `restart()` keeps the configuration.
+- `TestApp::configured_with(builder, |options: &mut AppOptions| ..)`: `configured`, with the options changed first
+  (`|o| o.olap.enabled = true`).
 - `TestApp::new()` is a bare app (no auth configuration, crons or guard); `with_auth`, `with_options` as before.
 - `AssertUserError::assert_user_error(self, code: &str) -> UserError` on `Result<T>` (`#[track_caller]`): the
   `UserError` with that code (from `UserError::of`), else a panic: "expected the user error `code`, but the call
@@ -2257,6 +2305,11 @@ pub fn run_test<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(body: F) 
 /// For a #[should_panic] test: the same setup (a panic there fails the test), then the body under catch_unwind: no
 /// panic fails ("test did not panic as expected"), as does a panic message without `expected` in it.
 pub fn run_test_should_panic<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = ()>>(expected: Option<&str>, body: F);
+/// #[rxferrix::test(olap)]: the same, the app opened with TestApp::configured_with (olap.enabled when `olap`).
+#[derive(Clone, Copy, Default)] pub struct TestSetup { pub olap: bool }
+pub fn run_test_with<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = R>, R>(setup: TestSetup, body: F) -> R;
+pub fn run_test_should_panic_with<F: FnOnce(TestApp) -> Fut, Fut: Future<Output = ()>>(setup: TestSetup,
+    expected: Option<&str>, body: F);
 #[linkme::distributed_slice] pub static WORKFLOWS: [WorkflowDef];
 pub type WorkflowHandler = fn(WorkflowCtx, serde_json::Value) -> BoxFuture<'static, Result<serde_json::Value>>;
 pub struct WorkflowDef { pub module_path: &'static str, pub name: &'static str, pub handler: WorkflowHandler }
@@ -2361,7 +2414,9 @@ compiles. Field names follow serde: the struct's `rename_all` (camelCase for tab
 `HasShape` is implemented for `bool` (Bool), `i8`..`i64`, `u8`..`u32`, `isize` (Int), `u64`, `usize` (UInt), `f32`,
 `f64` (Float), `String`, `str`, `char`, `Id<T>` (Text), `Bytes` (Bytes), `Option<T>` (Optional), `Vec`, `VecDeque`,
 `BTreeSet`, `HashSet`, slices and arrays (List), `Box`, `Arc`, `&T` (as `T`), `Doc<T>` (system fields, then the
-table's), and `serde_json::Value`, maps, `i128`, `u128`, `()` (Json).
+table's), and `serde_json::Value`, maps, `i128`, `u128`, `()` (Json). With the `chrono` feature: `DateTime<Tz>`
+(Timestamp: RFC 3339 with an offset), `NaiveDate` (Date), `NaiveDateTime`, `NaiveTime` (Text); with `uuid`, `Uuid`
+(Text).
 
 **Aggregates.** `#[aggregate(name, group = [f, ...], sum = [f, ...])]` (consumed; `group` and `sum` optional, any
 order) adds `::rxferrix::AggregateDef { name: "name", group_fields: vec!["f"], sum_fields: vec!["f"] }` (JSON names) to
@@ -2642,8 +2697,8 @@ static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__p
 };
 ```
 
-`#[rxferrix::test]` (no arguments) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with exactly one
-parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
+`#[rxferrix::test]` (no arguments, or `olap`) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with
+exactly one parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
 
 ```rust
 /// Adds a task.                     // the fn's attributes, kept
@@ -2655,9 +2710,12 @@ fn adds_a_task() -> Result<()> {
 }
 // With #[should_panic] / #[should_panic = "x"] / #[should_panic(expected = "x")]: the attribute is taken off (the
 // harness doesn't see it) and the call is run_test_should_panic(None | Some("x"), __rxferrix_test_body).
+// With `olap`: run_test_with(::rxferrix::__private::TestSetup { olap: true }, __rxferrix_test_body), and
+// run_test_should_panic_with(TestSetup { olap: true }, None | Some("x"), __rxferrix_test_body).
 ```
 
-Compile errors: arguments to either attribute; `#[rxferrix::app]` on an async fn, or one with generics or
+Compile errors: arguments to `#[rxferrix::app]`, and to `#[rxferrix::test]` other than `olap` ("takes no arguments,
+or `olap`"); `#[rxferrix::app]` on an async fn, or one with generics or
 parameters; `#[rxferrix::test]` on a fn that isn't async, a method, or a fn with generics or not exactly one
 parameter; `#[should_panic]` twice, with something other than `expected = ".."`, inside a `cfg_attr`, or on a test
 that returns a value.
@@ -2979,7 +3037,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `GET /api/admin/restore` | `{ pendingRestore: PendingRestore \| null, restart: { available: boolean, exitCode: number \| null } }`. `PendingRestore` = `{ source, stagedAt, stagedBy (admin id), backupCreatedAt, ts, rxferrixVersion, includesAux, blobs, bytes, secretIgnored, error, pointInTime }`; `pointInTime` (null for an archive) = `PointInTimeInfo` `{ generation, snapshot, snapshotTs, requestedTs, requestedTime, ts, time, replayed, segments, reached }` (`reached: false`: the point asked for is beyond the newest replicated commit, which was restored instead); `error` is set when the last start found the staged files changed and didn't apply them. `restart.available`: the server runs with `--restart-exit-code`. |
 | `POST /api/admin/restore/point-in-time` | Body `{ toTs?, toTime? (RFC 3339 string or ms), generation? }` (all optional: the newest point) → `{ pendingRestore, restart }`: ships what is unshipped (best effort), rebuilds the point from the replication target (§4.4 "Continuous replication"), checks it like an archive and stages it. 404 `replication_off` without `--replicate-to`; 400 `invalid_point_in_time` (before the oldest snapshot, an unknown generation, both `toTs` and `toTime`), 400 `invalid_backup` when the rebuilt point fails the checks, 400 `invalid_request` for a malformed body; 409 `restore_pending`. Audited (`restore_stage`, with `pointInTime`). |
 | `GET /api/admin/olap` | `{ enabled: false }` without `--olap`, else `{ enabled: true, ...OlapStatus }` = `{ state ("building" \| "ready" \| "failed"), detail, appliedTs, latestTs, appliedTime, lagMs, tables: [{ name, rows, columns: [{ name, typeName }] }], sizeBytes, rowsApplied, rebuilds }` (§1.11). |
-| `POST /api/admin/olap/rebuild` | 202 `{ rebuilding: true }`: every table of the analytics copy is rebuilt from a snapshot in the background (audited `olap_rebuild`); 404 `olap_off` without `--olap`. |
+| `POST /api/admin/olap/rebuild` | 202 `{ rebuilding: true }`: every table of the analytics copy is rebuilt from a snapshot in the background, next to the tables queries read, which keep following the data (audited `olap_rebuild`); 404 `olap_off` without `--olap`. |
 | `POST /api/admin/olap/query` | Body `{ sql, params?: Json[], format?: "json" \| "csv" \| "parquet" }`: one SELECT over the analytics copy in the sandbox of `ctx.olap` (§1.11). `json` (default): an `OlapResult` `{ columns: [{ name, typeName }], rows, asOfTs }` (at most `max_result_rows`; audited `olap_query`). `csv` / `parquet`: the whole result as a download (`query.csv`, RFC 4180 with a header, nested values as JSON; `query.parquet`, zstd, DuckDB's types nested), headers `x-rxferrix-rows` and `x-rxferrix-as-of-ts`, at most `max_export_rows` (10M) rows within `export_timeout` (5 min); written to a temporary file in the data directory by rxferrix (DuckDB itself has no file access), streamed, then deleted (audited `olap_export`). 400 `olap_query_failed` / `olap_timeout` / `olap_unavailable`, 404 `olap_off`. |
 | `GET /api/admin/replication` | `{ enabled: false }` without `--replicate-to`, else `{ enabled: true, ...ReplicationStatus }` = `{ target, everyMs, jobsEveryMs, snapshotEveryMs, keepMs, generation, currentTs, currentTime, shippedTs, shippedTime, lagCommits, lagMs (age of the oldest unshipped commit; 0 when caught up), pendingBytes, maxPendingBytes, journaling, lastSegment: { name, from, to, entries, bytes, shippedAt } \| null, lastSnapshot: SnapshotInfo \| null, nextSnapshotAt, segmentsShipped, snapshotsTaken, lastSuccessAt, lastError, lastErrorAt, failures, generations: [{ id, createdAt, current, snapshots: SnapshotInfo[], segments, fromTs, toTs, fromTime, toTime }] }`, `SnapshotInfo` = `{ name, ts, createdAt, bytes }`. Built from memory and one reader snapshot (no call to the target). |
 | `POST /api/admin/replication/snapshot` | 201 `SnapshotInfo`: a snapshot of the current generation now (after shipping), then retention. 404 `replication_off`. Audited (`replication_snapshot`). |

@@ -143,6 +143,7 @@ pub trait SchedulableFunction: FunctionRef {}
 pub mod prelude {
     pub use crate::auth::SignedIn;
     pub use crate::migrations::DocChange;
+    pub use crate::olap::{OlapExportFormat, OlapValue};
     pub use crate::time::{TimeSpan, TimeUnits};
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{

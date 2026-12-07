@@ -297,7 +297,9 @@
               <div class="value small-value">{a.state}</div>
               <div class="sub">
                 {a.latestTs - a.appliedTs} commits behind{a.lagMs > 0 ? ` (${formatSpan(a.lagMs)})` : ""} ·
-                {a.tables.reduce((n, t) => n + t.rows, 0)} rows · {formatBytes(a.sizeBytes)}
+                {a.tables.reduce((n, t) => n + t.rows, 0)} rows · {formatBytes(a.sizeBytes)}{a.rebuilding
+                  ? ` · rebuilding ${a.rebuilding.full ? "every table" : a.rebuilding.tables.join(", ")}`
+                  : ""}
               </div>
             </Panel>
           {/if}

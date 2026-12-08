@@ -328,16 +328,22 @@ async fn upload_flow_end_to_end() {
     assert_eq!((res.status().as_u16(), res.headers()["content-length"].to_str().unwrap()), (200, "0"));
     assert_eq!(s.metadata(empty).await.sha256, sha256_hex(b""));
 
-    // A bad content type is refused: one media type, with well-formed parameters.
-    for bad in ["not a type", "application/pdf;,text/html", "text/plain, text/html", "image/png; x", "text/plain;a=b,c"] {
+    // A bad content type is refused: one media type.
+    for bad in ["not a type", "text/plain, text/html"] {
         let url = s.upload_url().await;
         let (status, body) = s.post(&url, b"x".to_vec(), Some(bad)).await;
         assert_eq!((status, code_of(&body)), (400, "invalid_content_type"), "{bad}: {body}");
     }
-    // Parameters other than the charset are not served back.
-    let pdf = s.upload(b"%PDF-1.4", "Application/PDF; name=\"a b\"", None).await;
-    let res = s.get(pdf, &[]).await;
-    assert_eq!(res.headers()["content-type"], "application/pdf");
+    // Parameters other than the charset are neither kept nor served back.
+    for (given, kept) in [
+        ("Application/PDF; name=\"a b\"", "application/pdf"),
+        ("application/pdf;,text/html", "application/pdf"),
+        ("video/webm;codecs=vp9,opus", "video/webm"),
+    ] {
+        let file = s.upload(b"%PDF-1.4", given, None).await;
+        assert_eq!(s.metadata(file).await.content_type.as_deref(), Some(kept));
+        assert_eq!(s.get(file, &[]).await.headers()["content-type"], kept);
+    }
 
     // Unknown ids, ids of other tables and garbage are 404s.
     let attachment_table_id = s.t.mutation::<app::attach>(("x".to_string(), id)).await.unwrap();

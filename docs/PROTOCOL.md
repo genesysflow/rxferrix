@@ -429,7 +429,8 @@ implements the client side of the upload.
 
 The URL comes from `ctx.storage.generate_upload_url()` (a mutation or action returns it to the client). The body is
 the raw file content (not multipart form data); `Content-Type` is stored as the file's type (optional; must be a valid
-`type/subtype[; params]` of at most 255 printable ASCII bytes). `filename` is optional; only its last path segment is
+`type/subtype[; params]` of at most 255 printable ASCII bytes; the media type is kept lowercased, with its `charset`
+parameter only). `filename` is optional; only its last path segment is
 kept (control characters removed, at most 255 characters). No `Authorization` is needed: the token is the
 credential, and `createdBy` is whoever generated the URL.
 
@@ -459,7 +460,7 @@ signature is refused, so signed URLs are the only way to read files.
 - **403** `signature_required` (private storage, no `exp`/`sig`; also for unknown ids), `invalid_signature`
   (malformed, tampered with, or for another file; also when only one of `exp`/`sig` is given), `url_expired`.
   Checked before anything else.
-- **200** the content, streamed, with `Content-Type` (as uploaded, else `application/octet-stream`),
+- **200** the content, streamed, with `Content-Type` (as stored, else `application/octet-stream`),
   `Content-Length`, `ETag: "<sha256>"`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=2592000, immutable`
   (a file's content never changes), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
   `Content-Disposition`.

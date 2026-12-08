@@ -57,12 +57,13 @@ struct UploadParams {
     filename: Option<String>,
 }
 
-/// A `Content-Type` worth storing: printable ASCII, at most 255 bytes, one `type/subtype` followed by `; name=value`
-/// parameters whose values are tokens or quoted strings. No commas anywhere: a header value is one media type.
+/// The `Content-Type` stored for an upload: printable ASCII, at most 255 bytes, whose part before the first `;` is one
+/// `type/subtype`. What is stored is that media type, lowercased, plus its `charset` parameter if it has a
+/// well-formed one; other parameters are dropped, so a stored type never holds a comma.
 pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     let ct = ct.trim();
     let bad = || format!("`{ct}` is not a valid content type");
-    if ct.is_empty() || ct.len() > 255 || ct.contains(',') || !ct.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    if ct.is_empty() || ct.len() > 255 || !ct.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return Err(bad());
     }
     let mut parts = ct.split(';');
@@ -71,44 +72,23 @@ pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     if !essence.split_once('/').is_some_and(|(t, s)| name(t) && name(s)) {
         return Err(bad());
     }
-    for param in parts {
-        let Some((n, v)) = param.split_once('=') else { return Err(bad()) };
-        if !http_token(n.trim()) || !(http_token(v.trim()) || quoted_string(v.trim()).is_some()) {
-            return Err(bad());
-        }
-    }
-    Ok(ct.to_string())
-}
-
-/// An HTTP token (RFC 9110 §5.6.2).
-fn http_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-/// The contents of a quoted string without escapes (`"..."`).
-fn quoted_string(s: &str) -> Option<&str> {
-    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
-    (!inner.contains(['"', '\\'])).then_some(inner)
-}
-
-/// The `Content-Type` a stored file is served with: its media type, lowercased, and its `charset` parameter if it has
-/// one; no other parameters. A missing or invalid stored type (rows written before [`validate_content_type`] was this
-/// strict included) is `application/octet-stream`.
-pub(crate) fn served_content_type(stored: Option<&str>) -> String {
-    const OCTETS: &str = "application/octet-stream";
-    let Some(ct) = stored.and_then(|ct| validate_content_type(ct).ok()) else { return OCTETS.to_string() };
-    let mut parts = ct.split(';');
-    let mut served = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let mut stored = essence.to_ascii_lowercase();
     let charset = parts.filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("charset"));
     if let Some((_, v)) = charset {
         let v = v.trim();
-        let v = quoted_string(v).unwrap_or(v);
-        if http_token(v) {
-            served.push_str("; charset=");
-            served.push_str(v);
+        let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+            stored.push_str("; charset=");
+            stored.push_str(v);
         }
     }
-    served
+    Ok(stored)
+}
+
+/// The `Content-Type` a stored file is served with: the stored type as [`validate_content_type`] keeps it (rows stored
+/// before it dropped parameters are normalised the same way), else `application/octet-stream`.
+pub(crate) fn served_content_type(stored: Option<&str>) -> String {
+    stored.and_then(|ct| validate_content_type(ct).ok()).unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
 /// The last path segment of a client-supplied file name, without control characters, at most 255 characters.
@@ -633,16 +613,15 @@ mod tests {
         assert!(validate_content_type("png").is_err());
         assert!(validate_content_type("text/\u{e9}").is_err());
         assert!(validate_content_type("a b/c").is_err());
-        assert!(validate_content_type("text/plain; charset=\"utf-8\"").is_ok());
-        for bad in ["application/pdf;,text/html", "text/html, text/plain", "image/png; x", "text/plain; a=\"b"] {
-            assert!(validate_content_type(bad).is_err(), "{bad}");
-        }
-        assert_eq!(served_content_type(Some("Text/Plain; Charset=\"UTF-8\"; x=y")), "text/plain; charset=UTF-8");
-        assert_eq!(served_content_type(Some("application/pdf; name=a")), "application/pdf");
-        // Rows stored before the stricter check are served as opaque bytes.
-        assert_eq!(served_content_type(Some("application/pdf;,text/html")), "application/octet-stream");
+        assert_eq!(validate_content_type("Text/Plain; Charset=\"UTF-8\"; x=y").unwrap(), "text/plain; charset=UTF-8");
+        assert_eq!(validate_content_type("video/webm;codecs=vp9,opus").unwrap(), "video/webm");
+        assert_eq!(validate_content_type("application/pdf;,text/html").unwrap(), "application/pdf");
+        assert_eq!(validate_content_type("text/plain; charset=a,b").unwrap(), "text/plain");
+        assert!(validate_content_type("text/html, text/plain").is_err());
+        // Rows stored before parameters were dropped are served normalised.
+        assert_eq!(served_content_type(Some("text/plain;a=b,text/html")), "text/plain");
+        assert_eq!(served_content_type(Some("text/html, text/plain")), "application/octet-stream");
         assert_eq!(served_content_type(None), "application/octet-stream");
-        assert!(!inline_safe(Some(&served_content_type(Some("application/pdf;,text/html")))));
         assert!(
             inline_safe(Some("IMAGE/PNG"))
                 && inline_safe(Some("video/mp4"))

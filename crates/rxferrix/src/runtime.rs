@@ -783,6 +783,11 @@ impl App {
         &self.inner.auth
     }
 
+    /// Whether a client may run the query at `path` (public, and not dev-only outside dev mode).
+    pub(crate) fn client_may_query(&self, path: &str) -> bool {
+        self.lookup(path, FunctionKind::Query, Origin::Client).is_ok()
+    }
+
     /// Look up a function of `kind`. Internal functions are only found when `origin` allows them; dev-only functions
     /// are refused (whoever calls) unless the app runs in dev mode.
     fn lookup(&self, path: &str, kind: FunctionKind, origin: Origin) -> crate::Result<&'static FunctionDef> {
@@ -904,12 +909,14 @@ impl App {
         }
         let run = self.call_query(path, args.clone(), identity, origin).await;
         // A run that skipped the guard (server code) must not answer a client's call later, which would skip it too.
-        let unguarded = def.is_ok_and(|d| {
+        let unguarded = def.as_ref().is_ok_and(|d| {
             self.options().guard.is_some()
                 && Origin::Client.guarded(path, d.visibility)
                 && !origin.guarded(path, d.visibility)
         });
-        if !unguarded {
+        // Only results a client may subscribe to are shared: an internal query's must stay with server code.
+        let public = def.as_ref().is_ok_and(|d| d.visibility == Visibility::Public);
+        if public && !unguarded {
             self.subscriptions().offer(path, &args, identity, &run);
         }
         QueryOutcome::Ran(run)

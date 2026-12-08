@@ -1230,6 +1230,14 @@ async fn ops_admin_backup_export_and_import_flows() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "never the secret over HTTP");
+    // Not even in an archive the CLI wrote to the same place.
+    let target = backup::BackupTarget::for_app(a.t.app()).unwrap();
+    let with_secret = BackupSpec { include_aux: false, include_files: false, include_secret: true };
+    let secret_name = backup::create(a.t.app(), &with_secret, &target, false).await.unwrap().name;
+    let r = a.req(Method::GET, &format!("/api/admin/backups/{secret_name}"), Some(&a.admin)).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.json::<Value>().await.unwrap()["errorData"]["code"], "secret_in_backup");
+    assert!(target.delete(&secret_name).await.unwrap());
     let list: Value =
         a.req(Method::GET, "/api/admin/backups", Some(&a.admin)).send().await.unwrap().json().await.unwrap();
     assert_eq!(list["backups"][0]["name"], name.as_str());

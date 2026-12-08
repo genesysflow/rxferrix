@@ -717,6 +717,19 @@ fn entry_kind(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether an archive holds `auth_secret.key` (blocking; reads the whole archive, extracting nothing).
+pub(crate) fn holds_secret(archive: &Path) -> crate::Result<bool> {
+    let file = std::fs::File::open(archive).with_context(|| format!("opening {}", archive.display()))?;
+    let decoder = zstd::Decoder::new(file).context("not a zstd archive")?;
+    let mut tar = tar::Archive::new(decoder);
+    for entry in tar.entries().context("reading the archive")? {
+        if entry.context("reading the archive")?.path()?.as_os_str() == SECRET_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Extract and check an archive into `staging` (blocking). Returns the manifest.
 fn extract(archive: &Path, staging: &Path) -> crate::Result<Manifest> {
     let file = std::fs::File::open(archive).with_context(|| format!("opening {}", archive.display()))?;

@@ -188,11 +188,53 @@ async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) 
 async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     admin!(app, headers);
     let target = try_or!(BackupTarget::for_app(&app));
-    let Some((size, stream)) = try_or!(target.open(&name).await) else {
+    let Some((_, mut stream)) = try_or!(target.open(&name).await) else {
         return not_found(format!("Backup {name} does not exist"));
     };
-    let body = Body::from_stream(stream.map(|r| r.map_err(std::io::Error::other)));
-    let mut response = Response::new(body);
+    // A copy is checked before it is served: an archive written with `backup --include-secret` holds
+    // auth_secret.key, which never leaves the server over HTTP.
+    let copy = try_or!(tempfile::Builder::new().prefix(".rxferrix-download-").tempfile_in(app.dir()));
+    {
+        let mut out = try_or!(tokio::fs::File::create(copy.path()).await.map_err(crate::Error::from));
+        while let Some(chunk) = stream.next().await {
+            let chunk = try_or!(chunk.map_err(crate::Error::from));
+            try_or!(tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await.map_err(crate::Error::from));
+        }
+        try_or!(tokio::io::AsyncWriteExt::flush(&mut out).await.map_err(crate::Error::from));
+    }
+    let path = copy.path().to_path_buf();
+    match tokio::task::spawn_blocking(move || backup::holds_secret(&path)).await {
+        Ok(Ok(false)) => {}
+        Ok(Ok(true)) => {
+            return AuthFailure::new(
+                403,
+                "secret_in_backup",
+                format!("{name} holds auth_secret.key: it can only be copied from the server's disk"),
+            )
+            .into_response();
+        }
+        Ok(Err(e)) => return failure(e),
+        Err(e) => return failure(anyhow::anyhow!("checking the archive: {e}")),
+    }
+    let mut file = try_or!(tokio::fs::File::open(copy.path()).await.map_err(crate::Error::from));
+    let size = try_or!(file.metadata().await.map_err(crate::Error::from)).len();
+    // The open file outlives its name.
+    drop(copy);
+    let body = futures::stream::poll_fn(move |cx| {
+        let mut buf = vec![0u8; 64 << 10];
+        let mut read = tokio::io::ReadBuf::new(&mut buf);
+        match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut file), cx, &mut read) {
+            std::task::Poll::Ready(Ok(())) if read.filled().is_empty() => std::task::Poll::Ready(None),
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read.filled().len();
+                buf.truncate(n);
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(buf))))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    });
+    let mut response = Response::new(Body::from_stream(body));
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zstd"));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));

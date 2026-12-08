@@ -22,7 +22,7 @@ pub fn configure() -> RxFerrix {
 
 `password()` enables email/password accounts. `magic_link()` adds email-code/link sign-in. For email codes and links only, start from `AuthConfig::passwordless()` instead: the password endpoints then answer 404 `not_enabled`. The redirect URL is the frontend users return to after following a link or completing OAuth.
 
-In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings. Email-code sign-in and password resets need one in production: without a mailer outside `--dev`, `requestMagicLink` and `requestPasswordReset` fail with `email_not_configured`.
+In development without SMTP, auth email codes and links appear in the backend log. For delivery, configure `--smtp-url` and `--smtp-from`, a custom mailer, or the dashboard's SMTP settings. `smtps://` connects over TLS; `smtp://` upgrades with STARTTLS and refuses a server that doesn't offer it, except to a loopback host such as a local Mailpit. Add `?tls=none` to send in clear on purpose, or `?tls=opportunistic` to use STARTTLS only when offered. Email-code sign-in and password resets need one in production: without a mailer outside `--dev`, `requestMagicLink` and `requestPasswordReset` fail with `email_not_configured`.
 
 Set the backend's `--public-url` in production so email links and OAuth callbacks use its public address. Keep allowed frontend return URLs in `redirect_url(...)`, `--auth-redirect-url`, or dashboard settings.
 

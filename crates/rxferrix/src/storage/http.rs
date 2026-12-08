@@ -57,19 +57,58 @@ struct UploadParams {
     filename: Option<String>,
 }
 
-/// A `Content-Type` worth storing: printable ASCII, `type/subtype[; params]`, at most 255 bytes.
+/// A `Content-Type` worth storing: printable ASCII, at most 255 bytes, one `type/subtype` followed by `; name=value`
+/// parameters whose values are tokens or quoted strings. No commas anywhere: a header value is one media type.
 pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     let ct = ct.trim();
     let bad = || format!("`{ct}` is not a valid content type");
-    if ct.is_empty() || ct.len() > 255 || !ct.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    if ct.is_empty() || ct.len() > 255 || ct.contains(',') || !ct.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return Err(bad());
     }
-    let essence = ct.split(';').next().unwrap_or_default().trim();
-    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
-    match essence.split_once('/') {
-        Some((t, s)) if token(t) && token(s) => Ok(ct.to_string()),
-        _ => Err(bad()),
+    let mut parts = ct.split(';');
+    let essence = parts.next().unwrap_or_default().trim();
+    let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    if !essence.split_once('/').is_some_and(|(t, s)| name(t) && name(s)) {
+        return Err(bad());
     }
+    for param in parts {
+        let Some((n, v)) = param.split_once('=') else { return Err(bad()) };
+        if !http_token(n.trim()) || !(http_token(v.trim()) || quoted_string(v.trim()).is_some()) {
+            return Err(bad());
+        }
+    }
+    Ok(ct.to_string())
+}
+
+/// An HTTP token (RFC 9110 §5.6.2).
+fn http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// The contents of a quoted string without escapes (`"..."`).
+fn quoted_string(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.contains(['"', '\\'])).then_some(inner)
+}
+
+/// The `Content-Type` a stored file is served with: its media type, lowercased, and its `charset` parameter if it has
+/// one; no other parameters. A missing or invalid stored type (rows written before [`validate_content_type`] was this
+/// strict included) is `application/octet-stream`.
+pub(crate) fn served_content_type(stored: Option<&str>) -> String {
+    const OCTETS: &str = "application/octet-stream";
+    let Some(ct) = stored.and_then(|ct| validate_content_type(ct).ok()) else { return OCTETS.to_string() };
+    let mut parts = ct.split(';');
+    let mut served = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let charset = parts.filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("charset"));
+    if let Some((_, v)) = charset {
+        let v = v.trim();
+        let v = quoted_string(v).unwrap_or(v);
+        if http_token(v) {
+            served.push_str("; charset=");
+            served.push_str(v);
+        }
+    }
+    served
 }
 
 /// The last path segment of a client-supplied file name, without control characters, at most 255 characters.
@@ -346,9 +385,9 @@ async fn serve_file(
         Ok(None) => return not_found(),
         Err(e) => return internal(e),
     };
-    let content_type = file.content_type.as_deref();
+    let content_type = served_content_type(file.content_type.as_deref());
     let download = params.download.as_deref().is_some_and(|v| v != "0" && v != "false");
-    let inline = !download && (thumb.is_some() || inline_safe(content_type));
+    let inline = !download && (thumb.is_some() || inline_safe(Some(&content_type)));
 
     let mut h = HeaderMap::new();
     // A signed URL's response is cached at most until the URL expires.
@@ -370,12 +409,12 @@ async fn serve_file(
     if none_match(&headers, &etag) {
         return respond(StatusCode::NOT_MODIFIED, h, Body::empty());
     }
-    let pdf = content_type.is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/pdf"));
+    let pdf = content_type == "application/pdf" || content_type.starts_with("application/pdf;");
     if !(inline && pdf) {
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_CSP));
     }
     set(&mut h, header::CONTENT_DISPOSITION, &content_disposition(inline, file.filename.as_deref()));
-    let content_type = content_type.unwrap_or("application/octet-stream");
+    let content_type = content_type.as_str();
 
     // A Range applies unless If-Range names another version (with immutable content, only another ETag can).
     let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v.trim() == etag);
@@ -594,6 +633,16 @@ mod tests {
         assert!(validate_content_type("png").is_err());
         assert!(validate_content_type("text/\u{e9}").is_err());
         assert!(validate_content_type("a b/c").is_err());
+        assert!(validate_content_type("text/plain; charset=\"utf-8\"").is_ok());
+        for bad in ["application/pdf;,text/html", "text/html, text/plain", "image/png; x", "text/plain; a=\"b"] {
+            assert!(validate_content_type(bad).is_err(), "{bad}");
+        }
+        assert_eq!(served_content_type(Some("Text/Plain; Charset=\"UTF-8\"; x=y")), "text/plain; charset=UTF-8");
+        assert_eq!(served_content_type(Some("application/pdf; name=a")), "application/pdf");
+        // Rows stored before the stricter check are served as opaque bytes.
+        assert_eq!(served_content_type(Some("application/pdf;,text/html")), "application/octet-stream");
+        assert_eq!(served_content_type(None), "application/octet-stream");
+        assert!(!inline_safe(Some(&served_content_type(Some("application/pdf;,text/html")))));
         assert!(
             inline_safe(Some("IMAGE/PNG"))
                 && inline_safe(Some("video/mp4"))

@@ -1157,9 +1157,17 @@ async fn password_guesses_are_limited_per_account_as_well_as_per_address() {
             .await
             .unwrap()
     };
+    // One address runs out before the account does: it can't keep the owner out.
+    for _ in 0..3 {
+        assert_eq!(attempt("/api/auth/signin", "203.0.113.1", "ana@example.com").await.status(), 401);
+    }
+    assert_eq!(attempt("/api/auth/signin", "203.0.113.1", "ana@example.com").await.status(), 429);
+    assert_eq!(attempt("/api/auth/signin", "203.0.113.2", "ana@example.com").await.status(), 401);
     // Guesses at one account from different addresses: each address has budget left, the account doesn't.
-    for ip in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
-        assert_eq!(attempt("/api/auth/signin", ip, "Ana@example.com").await.status(), 401);
+    for ip in ["203.0.113.2", "203.0.113.3"] {
+        for _ in 0..(if ip == "203.0.113.2" { 2 } else { 3 }) {
+            assert_eq!(attempt("/api/auth/signin", ip, "Ana@example.com").await.status(), 401);
+        }
     }
     let res = attempt("/api/auth/signin", "203.0.113.4", "ana@example.com").await;
     assert_eq!(res.status(), 429);
@@ -1168,11 +1176,18 @@ async fn password_guesses_are_limited_per_account_as_well_as_per_address() {
     // The limit is on the account: the same address can still try another one.
     assert_eq!(attempt("/api/auth/signin", "203.0.113.4", "bo@example.com").await.status(), 401);
 
-    // Administrators too.
+    // Administrators too, with a budget of their own: guesses at a user with the admin's email don't count.
     for ip in ["203.0.113.5", "203.0.113.6", "203.0.113.7"] {
-        assert_eq!(attempt("/api/auth/admin/signin", ip, "root@example.com").await.status(), 401);
+        for _ in 0..3 {
+            assert_eq!(attempt("/api/auth/signin", ip, "root@example.com").await.status(), 401);
+        }
     }
-    assert_eq!(attempt("/api/auth/admin/signin", "203.0.113.8", "root@example.com").await.status(), 429);
+    for ip in ["203.0.113.8", "203.0.113.9", "203.0.113.10"] {
+        for _ in 0..3 {
+            assert_eq!(attempt("/api/auth/admin/signin", ip, "root@example.com").await.status(), 401);
+        }
+    }
+    assert_eq!(attempt("/api/auth/admin/signin", "203.0.113.11", "root@example.com").await.status(), 429);
 }
 
 #[tokio::test]

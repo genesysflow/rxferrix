@@ -309,8 +309,9 @@ JSON bodies with camelCase keys. Success: the JSON object below. Failure: `{ "st
 "errorData": { "code", "data": null } }` with an HTTP status; a 429 has `{ "retryAfterSecs": n }` as `data` (whole
 seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Control: no-store`. Endpoints
 that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
-email sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess
-rate spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `serve --dev` turns
+email sending is also limited per address, and password sign-ins per account (users and administrators separately;
+three times the per-address burst and twice its rate), so a guess rate spread over many addresses still meets a budget,
+while one address can't keep an account locked. Sign-out shares the refresh budget. `serve --dev` turns
 these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
 
 | Endpoint | Body | Response / notes |

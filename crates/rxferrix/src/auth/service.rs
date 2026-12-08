@@ -217,15 +217,19 @@ impl From<UserError> for AuthFailure {
 pub type AuthResult<T> = Result<T, AuthFailure>;
 
 /// Endpoint groups for rate limiting.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
     /// Credential checks, per client IP.
     Credentials,
     Email,
     Refresh,
-    /// Password checks per account (keyed by the email), so a distributed attacker gets no steady guess rate
-    /// against one account either. Same budget as `Credentials`.
+    /// Password checks per user account (keyed by the email), so a distributed attacker gets no steady guess rate
+    /// against one account either. Three times the `Credentials` burst and twice its rate: one address runs out of
+    /// its own budget before it can keep an account locked.
     Account,
+    /// The same, per administrator account: a budget of its own, so guesses at a user account with the same email
+    /// don't lock the administrator out.
+    AdminAccount,
 }
 
 /// Auth state of an [`App`]. Get it with `app.auth()`.
@@ -433,8 +437,13 @@ impl AuthService {
             }
             Limit::Email => ("email", Rule { burst: limits.email_burst, per_minute: limits.email_per_minute }),
             Limit::Refresh => ("refresh", Rule { burst: limits.refresh_burst, per_minute: limits.refresh_per_minute }),
-            Limit::Account => {
-                ("account", Rule { burst: limits.credential_burst, per_minute: limits.credential_per_minute })
+            Limit::Account | Limit::AdminAccount => {
+                let name = if group == Limit::Account { "account" } else { "admin_account" };
+                let rule = Rule {
+                    burst: limits.credential_burst.saturating_mul(3),
+                    per_minute: limits.credential_per_minute.saturating_mul(2),
+                };
+                (name, rule)
             }
         };
         self.limiter.check(name, key, rule).map_err(|retry| AuthFailure {
@@ -1168,7 +1177,7 @@ impl AuthService {
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit(Limit::Account, &email)?;
+        self.limit(Limit::AdminAccount, &email)?;
         let admin = store::admin_by_email(app, email).await?;
         let stored = admin.as_ref().map(|a| a.password_hash.clone());
         if !password::verify(password, stored).await {

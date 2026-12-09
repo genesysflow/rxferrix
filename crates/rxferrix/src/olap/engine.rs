@@ -1614,6 +1614,11 @@ struct Chunk {
     complete: bool,
 }
 
+/// [`read_chunk`]'s statement. The `+` keeps SQLite from reading the table through `documents_by_table` instead of the
+/// id range, which would read every document of the table and sort them for each chunk.
+const READ_CHUNK: &str =
+    "SELECT id, json, ts FROM documents WHERE id > ?1 AND id < ?2 AND +table_number = ?3 ORDER BY id LIMIT ?4";
+
 /// Read up to `limit` documents of table `number` after `after` (by id), and at most [`BATCH_BYTES`] of JSON.
 fn read_chunk(
     snapshot: &crate::db::Snapshot,
@@ -1628,9 +1633,7 @@ fn read_chunk(
         None => vec![0xff; 17],
     };
     snapshot.with_conn(|sq| {
-        let mut stmt = sq.prepare_cached(
-            "SELECT id, json, ts FROM documents WHERE id > ?1 AND id < ?2 AND table_number = ?3 ORDER BY id LIMIT ?4",
-        )?;
+        let mut stmt = sq.prepare_cached(READ_CHUNK)?;
         let mut rows = stmt.query(rusqlite::params![from, until, number, limit as i64])?;
         let (mut docs, mut bytes, mut full) = (Vec::new(), 0usize, false);
         while let Some(r) = rows.next()? {
@@ -2010,6 +2013,15 @@ fn run_query(conn: &Connection, sql: &str, params: Vec<OlapValue>, max_rows: usi
 mod tests {
     use super::*;
     use crate::shape::{Shape, StructShape};
+
+    #[test]
+    fn chunks_read_a_range_of_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::storage::open_writer(&dir.path().join("data.db")).unwrap();
+        let nulls = [rusqlite::types::Null; 4];
+        let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {READ_CHUNK}"), nulls, |r| r.get(3)).unwrap();
+        assert_eq!(plan, "SEARCH documents USING INDEX sqlite_autoindex_documents_1 (id>? AND id<?)");
+    }
 
     fn stage(conn: &Connection, docs: &[&str]) {
         conn.execute_batch(&format!(

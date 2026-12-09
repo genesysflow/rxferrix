@@ -7,8 +7,17 @@
 //! runner (`run_function`; for a mutation, inside the mutation's own transaction).
 //!
 //! An entry has the admin's id and email (as they were), the action, the target table and document id, a
-//! before/after diff (only the fields that changed for updates; whole documents for inserts and deletes) with
-//! secrets masked by the same rule as the data browser (`dashboard::secrets`), free-form `details`, and a timestamp.
+//! before/after diff of the fields an update changed, with secrets masked by the same rule as the data browser
+//! (`dashboard::secrets`), free-form `details`, and a timestamp.
+//!
+//! **Size.** Entries don't copy documents: an insert or a delete records the table and the id only (an inserted
+//! document is in its table; a deleted one is gone, as it was meant to be), so an image stored in a document isn't
+//! stored again, in a table kept for 90 days, each time an admin writes it. Each of `before`, `after` and `details`
+//! keeps at most [`MAX_VALUE_BYTES`] of JSON: past that, its largest fields (or the whole value, when it isn't an
+//! object or that isn't enough) are replaced by `{"$omitted": {"bytes": n, "sha256": "…"}}`. The digest still shows
+//! whether a value changed and which one it was: for a string, the length and SHA-256 of its UTF-8 text; for anything
+//! else, of its JSON. `revoke_session` and `delete_user` keep the session or user they removed (system documents of
+//! a fixed shape, to show whose it was).
 //!
 //! **Tamper resistance.** `_audit_log` is a system table: the dashboard's generic writes refuse it, and no system
 //! function edits or deletes entries; the only deletion is retention (entries older than
@@ -18,7 +27,8 @@
 
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::auth::tables::Admin;
 use crate::db::query::MutationDb;
@@ -40,7 +50,8 @@ pub struct AuditEntry {
     pub action: String,
     pub target_table: Option<String>,
     pub target_id: Option<String>,
-    // The changed fields before and after (whole documents for insert/delete), secrets masked.
+    // The changed fields before and after (none for insert/delete), secrets masked; values too large to keep are
+    // `{ $omitted: { bytes, sha256 } }`.
     #[ts(type = "any")]
     pub before: Option<Value>,
     #[ts(type = "any")]
@@ -73,7 +84,7 @@ impl Record {
         self
     }
 
-    /// Whole documents (secrets masked for system tables).
+    /// Whole system documents (`revoke_session`, `delete_user`), secrets masked; not used for app documents.
     pub fn documents(mut self, table: &str, before: Option<Value>, after: Option<Value>) -> Self {
         self.before = before.map(|d| crate::dashboard::secrets::mask(table, d));
         self.after = after.map(|d| crate::dashboard::secrets::mask(table, d));
@@ -113,6 +124,71 @@ pub(crate) fn diff(before: &Value, after: &Value) -> (Value, Value) {
     (Value::Object(out_b), Value::Object(out_a))
 }
 
+/// The most JSON kept for each of an entry's `before`, `after` and `details` (see the module docs): an entry stays
+/// well under the size at which a document is reported as large (`db::WARN_DOC_BYTES`, 64 KiB).
+pub const MAX_VALUE_BYTES: usize = 16 << 10;
+
+/// `value` with at most [`MAX_VALUE_BYTES`] of JSON: an object's largest fields are replaced by [`omitted`] markers
+/// until it fits, and a value that isn't an object, or an object that can't be made to fit that way, is replaced as a
+/// whole.
+pub(crate) fn bound(value: Value) -> Value {
+    let len = json_len(&value);
+    if len <= MAX_VALUE_BYTES {
+        return value;
+    }
+    let Value::Object(mut fields) = value else { return omitted(&value) };
+    // A marker is about 110 bytes, so only larger fields are worth replacing.
+    const MARKER_BYTES: usize = 128;
+    let mut sizes: Vec<(String, usize)> = fields.iter().map(|(k, v)| (k.clone(), json_len(v))).collect();
+    sizes.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let (mut total, mut replace) = (len, 0);
+    for &(_, n) in &sizes {
+        if total <= MAX_VALUE_BYTES || n <= MARKER_BYTES {
+            break;
+        }
+        total = total - n + MARKER_BYTES;
+        replace += 1;
+    }
+    if total > MAX_VALUE_BYTES {
+        return omitted(&Value::Object(fields));
+    }
+    for (key, _) in &sizes[..replace] {
+        let v = fields.get_mut(key).expect("a key of the map");
+        *v = omitted(v);
+    }
+    Value::Object(fields)
+}
+
+/// What a value too large to keep is replaced by: its size and SHA-256 (of the text for a string, of the JSON for
+/// anything else).
+fn omitted(value: &Value) -> Value {
+    let (bytes, digest) = match value {
+        Value::String(s) => (s.len(), Sha256::digest(s.as_bytes())),
+        v => {
+            let json = serde_json::to_vec(v).expect("a JSON value serializes");
+            (json.len(), Sha256::digest(&json))
+        }
+    };
+    json!({ "$omitted": { "bytes": bytes, "sha256": data_encoding::HEXLOWER.encode(&digest) } })
+}
+
+/// The length of `value` as compact JSON.
+fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("a JSON value serializes");
+    count.0
+}
+
 /// Append an entry in `db`'s transaction (so it commits or rolls back with the write it describes).
 pub(crate) async fn record(db: &MutationDb, admin: Option<Id<Admin>>, rec: Record) -> Result<()> {
     let admin_email = match admin {
@@ -126,9 +202,9 @@ pub(crate) async fn record(db: &MutationDb, admin: Option<Id<Admin>>, rec: Recor
         action: rec.action.to_string(),
         target_table: rec.target_table,
         target_id: rec.target_id,
-        before: rec.before,
-        after: rec.after,
-        details: rec.details,
+        before: rec.before.map(bound),
+        after: rec.after.map(bound),
+        details: rec.details.map(bound),
         at: db.txn().now(),
     })
     .await?;
@@ -234,5 +310,44 @@ mod tests {
         let (b, a) = diff(&json!({ "a": 1, "b": 2, "c": 3 }), &json!({ "a": 1, "b": 5, "d": 4 }));
         assert_eq!(b, json!({ "b": 2, "c": 3, "d": null }));
         assert_eq!(a, json!({ "b": 5, "c": null, "d": 4 }));
+    }
+
+    #[test]
+    fn large_values_are_replaced_by_their_size_and_digest() {
+        let fits = |v: &Value| json_len(v) <= MAX_VALUE_BYTES;
+        // Small values are kept as they are.
+        let small = json!({ "title": "a", "tags": ["x", "y"], "n": 1 });
+        assert_eq!(bound(small.clone()), small);
+
+        // A large field: only it is replaced, by its length and the SHA-256 of its text.
+        let picture = "A".repeat(1_250_000);
+        let out = bound(json!({ "title": "a", "picture": picture }));
+        assert!(fits(&out), "{}", json_len(&out));
+        assert_eq!(out["title"], "a");
+        let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(picture.as_bytes()));
+        assert_eq!(out["picture"], json!({ "$omitted": { "bytes": 1_250_000, "sha256": digest } }));
+        // A different picture of the same size has a different digest.
+        let other = bound(json!({ "title": "a", "picture": "B".repeat(1_250_000) }));
+        assert_ne!(other["picture"], out["picture"]);
+
+        // Nested: the top-level field that holds it is replaced.
+        let out = bound(json!({ "title": "a", "profile": { "name": "b", "avatar": ["C".repeat(100_000)] } }));
+        assert!(fits(&out) && out["title"] == "a" && out["profile"]["$omitted"]["bytes"].as_u64() > Some(100_000));
+
+        // Several fields of medium size: the largest go first, until the rest fits.
+        let doc: Map<String, Value> = (0..10).map(|i| (format!("f{i}"), json!("D".repeat(1000 + i * 1000)))).collect();
+        let out = bound(Value::Object(doc));
+        assert!(fits(&out), "{}", json_len(&out));
+        assert_eq!(out["f0"], json!("D".repeat(1000)));
+        assert!(out["f9"]["$omitted"].is_object());
+
+        // Many small fields, none worth replacing: the whole value is.
+        let doc: Map<String, Value> = (0..500).map(|i| (format!("f{i}"), json!("E".repeat(60)))).collect();
+        let out = bound(Value::Object(doc));
+        assert!(fits(&out) && out["$omitted"]["bytes"].as_u64() > Some(30_000), "{out}");
+
+        // Not an object: replaced whole.
+        let out = bound(json!(vec![0.5; 5000]));
+        assert!(out["$omitted"]["sha256"].is_string());
     }
 }

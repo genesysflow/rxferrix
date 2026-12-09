@@ -19,18 +19,64 @@ use crate::id::Id;
 use crate::runtime::App;
 use crate::schema::Doc;
 
-pub(crate) const DDL: &str = "
-CREATE TABLE IF NOT EXISTS _job_history (
-    id TEXT PRIMARY KEY,             -- the job's id
+/// A rowid table, not `WITHOUT ROWID`: the B-tree searched by id is the `UNIQUE` index, which holds only ids and
+/// rowids, so finding a job never reads another job's `doc` (a job's args and result can be large, and in a `WITHOUT
+/// ROWID` table SQLite reads a whole row, overflow pages included, to compare an id with it; see `db::storage` for
+/// `documents`, which had the same layout). The other indexes hold the rowid, and a page of the history reads each
+/// job's row by it.
+macro_rules! job_history_columns {
+    () => {
+        "(
+    id TEXT NOT NULL UNIQUE,         -- the job's id
     completed_at REAL NOT NULL,      -- ms since the unix epoch
     state TEXT NOT NULL,             -- success | failed | canceled
     path TEXT NOT NULL,
     doc TEXT NOT NULL                -- the `_scheduled_jobs` document, as JSON
-) WITHOUT ROWID;
+)"
+    };
+}
+
+const DDL: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS _job_history ",
+    job_history_columns!(),
+    ";
 CREATE INDEX IF NOT EXISTS _job_history_by_completed ON _job_history (completed_at, id);
 CREATE INDEX IF NOT EXISTS _job_history_by_state ON _job_history (state, completed_at, id);
 CREATE INDEX IF NOT EXISTS _job_history_by_path ON _job_history (path, completed_at, id);
-";
+"
+);
+
+/// Create the history's table in `aux.db`, or rebuild it as a rowid table if an earlier version created it `WITHOUT
+/// ROWID` (one transaction; the jobs are copied in the order they finished).
+pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(DDL)?;
+    let without_rowid: bool =
+        conn.query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = '_job_history'", [], |r| {
+            r.get(0)
+        })?;
+    if without_rowid {
+        let started = std::time::Instant::now();
+        conn.execute_batch(concat!(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE _job_history_rowid ",
+            job_history_columns!(),
+            ";
+             INSERT INTO _job_history_rowid (id, completed_at, state, path, doc)
+                 SELECT id, completed_at, state, path, doc FROM _job_history ORDER BY completed_at, id;
+             DROP TABLE _job_history;
+             ALTER TABLE _job_history_rowid RENAME TO _job_history;"
+        ))?;
+        // The new table's indexes, then commit (or roll everything back).
+        match conn.execute_batch(DDL).and_then(|()| conn.execute_batch("COMMIT")) {
+            Ok(()) => tracing::info!(elapsed = ?started.elapsed(), "rebuilt the job history table"),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Default and maximum [`HistoryFilter::limit`].
 pub const DEFAULT_LIMIT: usize = 50;
@@ -125,5 +171,81 @@ impl App {
                     .optional()?)
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table as earlier versions created it.
+    const EARLIER_DDL: &str = "
+        CREATE TABLE _job_history (
+            id TEXT PRIMARY KEY, completed_at REAL NOT NULL, state TEXT NOT NULL, path TEXT NOT NULL, doc TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX _job_history_by_completed ON _job_history (completed_at, id);
+        CREATE INDEX _job_history_by_state ON _job_history (state, completed_at, id);
+        CREATE INDEX _job_history_by_path ON _job_history (path, completed_at, id);";
+
+    fn rows(conn: &Connection) -> Vec<(String, f64, String, String, String)> {
+        conn.prepare("SELECT id, completed_at, state, path, doc FROM _job_history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn schema(conn: &Connection) -> Vec<(String, Option<String>)> {
+        conn.prepare("SELECT name, sql FROM sqlite_master WHERE tbl_name = '_job_history' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))
+            .unwrap()
+            .map(|r| {
+                let (name, sql) = r.unwrap();
+                // `ALTER TABLE .. RENAME` writes the new name quoted.
+                (name, sql.map(|sql| sql.replace("\"_job_history\"", "_job_history")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_earlier_without_rowid_table_is_rebuilt() {
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure_schema(&fresh).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(EARLIER_DDL).unwrap();
+        for i in 0..50 {
+            // Now and then a job with a large result.
+            let doc = if i % 10 == 0 { "r".repeat(100_000) } else { format!("{{\"n\":{i}}}") };
+            let state = if i % 3 == 0 { "failed" } else { "success" };
+            conn.execute(
+                "INSERT INTO _job_history VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![format!("job{i:02}"), 1000.0 - i as f64, state, "app:work", doc],
+            )
+            .unwrap();
+        }
+        let before = rows(&conn);
+        ensure_schema(&conn).unwrap();
+        let wr: bool =
+            conn.query_row("SELECT wr FROM pragma_table_list WHERE name = '_job_history'", [], |r| r.get(0)).unwrap();
+        assert!(!wr);
+        assert_eq!(rows(&conn), before);
+        assert_eq!(schema(&conn), schema(&fresh));
+        // Rowids follow completion times.
+        let first: String =
+            conn.query_row("SELECT id FROM _job_history ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(first, "job49");
+        let ids: Vec<String> = conn
+            .prepare("SELECT id FROM _job_history WHERE state = 'failed' ORDER BY completed_at DESC, id DESC LIMIT 2")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids, ["job00", "job03"]);
+        // Again: nothing to do.
+        ensure_schema(&conn).unwrap();
+        assert_eq!(rows(&conn), before);
     }
 }

@@ -24,6 +24,10 @@
 //! - `GET /api/admin/stats/writer?since=<ms>&until=<ms>&limit=<n>`: the functions whose mutations held the writer
 //!   longest in the window (default the last hour), longest first, at most `limit` (5, at most 50): `{ holders:
 //!   [WriterHolder] }`.
+//! - `GET /api/admin/stats/documents?limit=<n>`: how large each table's documents are and the largest documents, at
+//!   one snapshot: `{ ts, warnBytes, tables: [{ table, documents, bytes, largest }], largest: [{ table, id, bytes }]
+//!   }` (bytes of JSON; `tables` by `bytes`, largest first; `largest` at most `limit`, default 20, at most 200).
+//!   Reads every document's length (not its JSON), so it takes a moment on a large database; not polled.
 //! - `GET /api/admin/reruns?ts=<commit ts>`: the subscription queries the mutation that committed at `ts` made run
 //!   again, as far as the subscription manager could tell, kept in memory for the last 5000 reruns
 //!   (`crate::sync::subscriptions::Reruns`): `{ ts, total, partial, reruns: [Rerun] }`.
@@ -83,6 +87,7 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/stats/timeseries", get(timeseries))
         .route("/api/admin/stats/phases", get(phases))
         .route("/api/admin/stats/writer", get(writer_holders))
+        .route("/api/admin/stats/documents", get(document_sizes))
         .route("/api/admin/reruns", get(reruns))
         .route("/api/admin/job-history", get(job_history))
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
@@ -436,6 +441,63 @@ async fn stats(
         Ok(body) => (no_store(), axum::Json(body)).into_response(),
         Err(e) => {
             tracing::error!("admin stats failed: {e:#}");
+            AuthFailure::new(500, "server_error", "Server Error").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DocumentSizesQuery {
+    limit: Option<usize>,
+}
+
+/// Default and maximum `limit` of `GET /api/admin/stats/documents`.
+const LARGEST_DOCUMENTS: usize = 20;
+const MAX_LARGEST_DOCUMENTS: usize = 200;
+
+async fn document_sizes(
+    State(app): State<App>,
+    headers: HeaderMap,
+    q: Result<Query<DocumentSizesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Err(failure) = require_admin(&app, &headers).await {
+        return failure.into_response();
+    }
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(e) => return bad_query(e),
+    };
+    let limit = q.limit.unwrap_or(LARGEST_DOCUMENTS).min(MAX_LARGEST_DOCUMENTS);
+    let result: crate::Result<serde_json::Value> = async {
+        let snapshot = app.db().snapshot().await?;
+        let ts = snapshot.ts;
+        // A scan of every document: off the async threads.
+        let (mut tables, largest) = tokio::task::spawn_blocking(move || {
+            snapshot.with_conn(|conn| crate::db::storage::document_sizes(conn, limit))
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let catalog = app.db().catalog();
+        let name = |number: u32| catalog.table_by_number(number).map_or_else(|| format!("#{number}"), |t| t.name.clone());
+        tables.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.table_number.cmp(&b.table_number)));
+        let tables: Vec<_> = tables
+            .iter()
+            .map(|t| json!({ "table": name(t.table_number), "documents": t.documents, "bytes": t.bytes, "largest": t.largest }))
+            .collect();
+        let largest: Vec<_> = largest
+            .into_iter()
+            .map(|(table, id, bytes)| {
+                json!({ "table": name(table), "id": crate::id::DocId(id).to_string(), "bytes": bytes })
+            })
+            .collect();
+        Ok(json!({ "ts": ts, "warnBytes": crate::db::WARN_DOC_BYTES, "tables": tables, "largest": largest }))
+    }
+    .await;
+    match result {
+        Ok(body) => (no_store(), axum::Json(body)).into_response(),
+        Err(e) => {
+            tracing::error!("admin document sizes failed: {e:#}");
             AuthFailure::new(500, "server_error", "Server Error").into_response()
         }
     }

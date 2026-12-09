@@ -9,6 +9,7 @@ import type {
   BackupListing,
   ClientIp,
   CommitReruns,
+  DocumentSizes,
   ExportFormat,
   Impersonation,
   ImportMode,
@@ -99,6 +100,12 @@ export async function retryFromHistory(auth: RxFerrixAuth, id: string): Promise<
 export async function fetchStats(auth: RxFerrixAuth, opts: { excludeBackground?: boolean } = {}): Promise<Stats> {
   const res = await adminFetch(auth, `/api/admin/stats${opts.excludeBackground ? "?excludeBackground=true" : ""}`);
   return (await res.json()) as Stats;
+}
+
+/** `GET /api/admin/stats/documents`: each table's document sizes and the largest documents (a scan; not polled). */
+export async function fetchDocumentSizes(auth: RxFerrixAuth, limit = 20): Promise<DocumentSizes> {
+  const res = await adminFetch(auth, `/api/admin/stats/documents?limit=${limit}`);
+  return (await res.json()) as DocumentSizes;
 }
 
 /** `GET /api/admin/client-ip`: this request's client IP as the server resolves it, and the proxy headers it carried. */

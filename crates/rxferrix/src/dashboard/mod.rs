@@ -377,8 +377,8 @@ pub async fn insert_document(ctx: &MutationCtx, table: String, document: Value) 
     secrets::forbid_system_write(&table, "insert")?;
     let fields = user_fields(document, None)?;
     let id = ctx.db.insert_raw(&table, fields).await.map_err(input_error("invalid_document"))?;
-    let after = ctx.db.get_raw(&id).await?.map(|(_, d)| d);
-    let rec = audit::Record::new("insert").target(&table, Some(id.clone())).documents(&table, None, after);
+    // The document itself is in the table (see `audit` on why entries don't copy it).
+    let rec = audit::Record::new("insert").target(&table, Some(id.clone()));
     audit::record(&ctx.db, Some(admin), rec).await?;
     Ok(id)
 }
@@ -474,20 +474,17 @@ pub async fn replace_document(ctx: &MutationCtx, id: String, document: Value) ->
 #[mutation]
 pub async fn delete_documents(ctx: &MutationCtx, ids: Vec<String>) -> Result<u32> {
     let admin = ctx.auth.require_admin()?;
+    let mut tables = Vec::with_capacity(ids.len());
     for id in &ids {
-        secrets::forbid_system_write(&table_of(&ctx.db, id)?.name, "delete")?;
+        let table = table_of(&ctx.db, id)?;
+        secrets::forbid_system_write(&table.name, "delete")?;
+        tables.push(table);
     }
-    for id in &ids {
-        let before = ctx.db.get_raw(id).await?;
+    for (id, table) in ids.iter().zip(tables) {
         ctx.db.delete_raw(id).await.map_err(input_error("not_found"))?;
-        if let Some((table, doc)) = before {
-            let rec = audit::Record::new("delete").target(&table.name, Some(id.clone())).documents(
-                &table.name,
-                Some(doc),
-                None,
-            );
-            audit::record(&ctx.db, Some(admin), rec).await?;
-        }
+        // The table and id only: no copy of the document (see `audit`).
+        let rec = audit::Record::new("delete").target(&table.name, Some(id.clone()));
+        audit::record(&ctx.db, Some(admin), rec).await?;
     }
     Ok(ids.len() as u32)
 }

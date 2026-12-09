@@ -60,6 +60,8 @@ A subscribed query reruns in full when a write touches a document or index range
 
 Use equality prefixes, index ranges, and `.take(n)` to bound reads. `.filter(...)` still reads candidates in its range. Prefer `.count()` over collecting documents just to count them, and paginate lists that can keep growing.
 
+Keep documents small. A read of a document reads all of it, the part of a large one that doesn't fit in a database page is read from disk each time, and a subscribed query that returns it sends it again after every change. Store images, files and other large data in [file storage](/guide/file-storage) and keep the `Id<StoredFile>` in the document. The server warns when a document over 64 KiB is written, and the dashboard's Overview lists the largest documents of every table.
+
 Every index adds write work and storage. Long index keys can spill into extra B-tree pages; the server warns above 960 bytes. Index a short prefix or a suitable hash when you do not need ordering on the full value.
 
 One writer serializes all mutations. Avoid external I/O and long CPU work in mutations, and monitor their duration. The runtime does not sandbox Rust code.

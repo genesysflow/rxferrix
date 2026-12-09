@@ -34,7 +34,7 @@ You can run as a user through a short-lived, audited impersonation session. The 
 
 | Page | Use it to |
 | --- | --- |
-| Overview | Inspect connections, commits, reruns, busy/failing functions, cache reuse, database sizes, and service state. |
+| Overview | Inspect connections, commits, reruns, busy/failing functions, cache reuse, database sizes, the largest documents, and service state. |
 | Users | Inspect app accounts and sessions, revoke access sessions, reset a lost second factor, delete users, or open an audited session as a user. |
 | Files | Upload, preview, download, or delete stored files, including with private storage. |
 | Scheduler | Inspect crons, run a cron now, cancel jobs, retry failures, and browse finished-job history. |

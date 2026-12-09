@@ -264,6 +264,26 @@ pub mod fns {
         Ok(ctx.db.query::<Plain>().take(n as usize).await?.into_iter().map(|d| d.id).collect())
     }
 
+    /// `n` plain rows, every `every`th with a `group` of `bytes` bytes (an image stored in a field); returns the ids of
+    /// the others.
+    #[internal_mutation]
+    pub async fn insert_plains_next_to_large(
+        ctx: &MutationCtx,
+        n: i64,
+        every: i64,
+        bytes: u32,
+    ) -> Result<Vec<Id<Plain>>> {
+        let mut small = Vec::new();
+        for i in 0..n {
+            let group = if i % every == 0 { "z".repeat(bytes as usize) } else { format!("g{}", i % 100) };
+            let id = ctx.db.insert(Plain { group, amount: i as f64, quantity: i }).await?;
+            if i % every != 0 {
+                small.push(id);
+            }
+        }
+        Ok(small)
+    }
+
     /// `n` point reads, round robin over `ids`.
     #[internal_query]
     pub async fn get_plains(ctx: &QueryCtx, ids: Vec<Id<Plain>>, n: u32) -> Result<i64> {
@@ -563,6 +583,24 @@ async fn bench_db_calls() {
             per.as_nanos() as f64 / n as f64
         );
     }
+
+    // Small documents next to large ones (one of 500 KB in every 20 documents of the same table).
+    let t = TestApp::with_options(AppOptions::default()).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..10 {
+        ids.extend(t.mutation::<fns::insert_plains_next_to_large>((100, 20, 500_000)).await.unwrap());
+    }
+    let n = 200u32;
+    let (started, mut runs) = (Instant::now(), 0u32);
+    while started.elapsed().as_secs_f64() < secs {
+        t.query_run::<fns::get_plains>((ids.clone(), n)).await.unwrap().result.unwrap();
+        runs += 1;
+    }
+    let per = started.elapsed() / runs;
+    println!(
+        "db calls: get x{n:<3} next to large documents {per:>9.2?} per query, {:>7.0}ns per get",
+        per.as_nanos() as f64 / n as f64
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

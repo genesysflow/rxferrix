@@ -107,6 +107,9 @@ pub struct Catalog {
     migrating: std::sync::RwLock<std::collections::BTreeSet<String>>,
     /// When a key longer than [`super::WARN_KEY_BYTES`] was last reported, per index ([`Catalog::check_key_len`]).
     long_keys: std::sync::Mutex<HashMap<IndexId, std::time::Instant>>,
+    /// When a document larger than [`super::WARN_DOC_BYTES`] was last reported, per table number
+    /// ([`Catalog::check_doc_len`]).
+    large_docs: std::sync::Mutex<HashMap<u32, std::time::Instant>>,
 }
 
 impl Catalog {
@@ -150,6 +153,27 @@ impl Catalog {
             key.len(),
             super::WARN_KEY_BYTES,
             index.name
+        );
+    }
+
+    /// Log a warning if a document of `table` just written is larger than [`super::WARN_DOC_BYTES`] as JSON (at most
+    /// once an hour per table).
+    pub(crate) fn check_doc_len(&self, table: &TableInfo, json_bytes: usize) {
+        if json_bytes <= super::WARN_DOC_BYTES {
+            return;
+        }
+        let mut warned = self.large_docs.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.get(&table.number).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3600)) {
+            return;
+        }
+        warned.insert(table.number, std::time::Instant::now());
+        tracing::warn!(
+            table = %table.name,
+            doc_bytes = json_bytes,
+            "a {json_bytes}-byte document (over {} KiB) was written to the table `{}`. {}",
+            super::WARN_DOC_BYTES >> 10,
+            table.name,
+            large_doc_advice(&table.name)
         );
     }
 
@@ -279,6 +303,7 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
             Some(t) => (t.number, t.indexes.clone()),
             None => {
                 let n = next_table;
+                anyhow::ensure!(n <= storage::MAX_TABLE_NUMBER, "too many tables (the largest number is {n})");
                 next_table += 1;
                 tx.execute("INSERT INTO _tables (table_number, name) VALUES (?1, ?2)", params![n, def.name])?;
                 tracing::info!(table = def.name, number = n, "created table");
@@ -446,6 +471,26 @@ fn upgrade_key_encoding(conn: &Connection) -> anyhow::Result<()> {
     storage::write_meta(conn, META_KEY_ENCODING, (keys::KEY_ENCODING_VERSION as i64).into())
 }
 
+/// Why the large-document warning matters, and what it recommends for the app's own tables.
+const LARGE_DOC_COST: &str = "Every read of a document reads all of it, SQLite reads the part that doesn't fit in a \
+                              page from disk each time rather than from its cache, and every subscribed query that \
+                              returns the document sends it again after each change.";
+const LARGE_DOC_ADVICE: &str = "Keep images, files and other large data in file storage (`ctx.storage`) and store the \
+                                file's `Id<StoredFile>` in the document.";
+
+/// What the large-document warning for `table` recommends: the system tables that hold the arguments and results
+/// of scheduled functions and workflows are filled from the app's calls, so the advice is about those.
+fn large_doc_advice(table: &str) -> String {
+    match table {
+        "_scheduled_jobs" | "_crons" | "_workflows" | "_workflow_steps" => format!(
+            "The table holds the arguments and results of scheduled functions and workflows. Pass the id of a \
+             document or of a stored file (`ctx.storage`) instead of the data itself, and return an id rather than \
+             the data. {LARGE_DOC_COST}"
+        ),
+        _ => format!("{LARGE_DOC_COST} {LARGE_DOC_ADVICE}"),
+    }
+}
+
 /// What the long-key warnings recommend (measured by `bench_index_key_length` in the integration tests).
 const LONG_KEY_ADVICE: &str = "Entries with keys that long don't fit in a page of the index's B-tree: each one \
                                spills into an overflow page, which makes reading a range of the index about 10x slower \
@@ -465,7 +510,7 @@ fn backfill(
         tracing::info!(table, index, docs, "backfilling index");
     }
     let (mut long, mut longest) = (0, 0);
-    storage::for_each_document(conn, table_number, |id, json| {
+    storage::for_each_row(conn, table_number, |rid, id, json| {
         let doc: Value = serde_json::from_str(json)?;
         let obj = doc.as_object().context("stored document is not an object")?;
         let key = keys::index_key(obj, key_fields, timestamps, &id);
@@ -473,7 +518,7 @@ fn backfill(
             long += 1;
             longest = longest.max(key.len());
         }
-        storage::insert_index_entry(conn, index_id, &key, &id)
+        storage::insert_index_entry(conn, index_id, &key, rid)
     })?;
     if long > 0 {
         tracing::warn!(

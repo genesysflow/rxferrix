@@ -3000,15 +3000,18 @@ field whose name contains `password`, `secret` or `token` (case-insensitive) and
 Defined in `crates/rxferrix/src/audit.rs`. **`_audit_log`** (`AuditEntry`): `{ admin: string | null, adminEmail,
 action, targetTable, targetId, before, after, details, at }` with indexes `by_at = [at]`, `by_admin = [admin, at]`,
 `by_action = [action, at]`, `by_table = [targetTable, at]`, `by_target = [targetId, at]`. Actions: `insert`, `patch`,
-`replace`, `delete` (target: the document; `before` / `after`: the changed fields only for updates, the whole document
-for inserts and deletes), `revoke_session` (`before`: the session, hashes masked), `delete_user` (`before`: the user,
+`replace`, `delete` (target: the document; `before` / `after`: the changed fields for updates, null for inserts and
+deletes, which don't copy the document), `revoke_session` (`before`: the session, hashes masked), `delete_user` (`before`: the user,
 `details`: the counts), `reset_mfa` (target: the user), `mfa_enable` / `mfa_disable` (target: the administrator who
 turned their own second factor on or off), `settings_update`, `impersonate` (target: the user; `details`: `purpose` (`run_function` or
 `open_app`), `sessionId`, `expiresAt`), `run_function` (`details` as in §4.1), `restore_stage` / `restore_cancel` /
 `restore_restart` (staged restores, §4.2; `details`: the backup's `source`, its `ts`, `secretIgnored`, `pointInTime`;
 the canceled `source`; or the `exitCode`), `replication_snapshot` (`details`: the snapshot's name and ts),
 `olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `env_create` / `env_update` /
-`env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. The operations entries (`restore_*`, `replication_snapshot`,
+`env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
+16 KiB of JSON: past that, its largest top-level fields (or the whole value, when it isn't an object or that isn't
+enough) are replaced by `{ "$omitted": { "bytes", "sha256" } }`, the length and lowercase-hex SHA-256 of the value's
+UTF-8 text for a string and of its compact JSON otherwise. The operations entries (`restore_*`, `replication_snapshot`,
 `olap_*`) are written right after the action, best effort.
 
 Each entry is written in the same transaction as the write it describes. The table is a system table, so the
@@ -3075,6 +3078,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `GET /api/admin/stats/timeseries?path=&bucket=&since=&until=&excludeBackground=` | `{ path, bucket, since, until, points: TimePoint[] }`: the executions of `path` (every app function, system ones excluded, without it; background work excluded with `excludeBackground`, as for the logs) that started in `[since, until)`, in buckets of `bucket` (ms, or `30s` / `1m` / `15m` / `1h` / `1d`; default `1m`), oldest first, only buckets with executions. `TimePoint` = `{ t (bucket start), calls, errors, userErrors, serverErrors, p50Us, p95Us, maxUs }` (nearest-rank percentiles). `since` is rounded down to a multiple of `bucket` (the returned `since`); defaults: `until` now, `since` an hour before. At most 1500 buckets, else 400 `invalid_request` (also for a malformed bucket or `until <= since`). From the execution log (`Logs::timeseries`), so only as far back as its retention. For the Functions page's charts. |
 | `GET /api/admin/stats/phases?path=&bucket=&since=&until=&excludeBackground=` | `PhaseSeries` with `{ path, bucket, since, until }` (§1.4, `Logs::phases`): where one function's time went, per bucket (the average execution and the average of its slowest 5%) and over the window (the executions around the median, and the slowest 5%). Parameters as for `timeseries`; `path` is required (400 `invalid_request` without it). For the Functions page's "where the time goes". |
 | `GET /api/admin/stats/writer?since=&until=&limit=` | `{ holders: WriterHolder[] }` (`Logs::writer_holders`): the functions whose mutations held the writer longest in `[since, until)` (default: the last hour), longest first, at most `limit` (default 5, at most 50). Explains a writer-wait spike. |
+| `GET /api/admin/stats/documents?limit=` | `{ ts, warnBytes, tables: [{ table, documents, bytes, largest }], largest: [{ table, id, bytes }] }`: how large each table's documents are (bytes of JSON, system tables included; `tables` largest total first) and the `limit` largest documents (default 20, at most 200), at one snapshot (`ts`). `warnBytes` is the size over which writing a document logs a warning (64 KiB). Reads every document's length but not its JSON; not meant to be polled. For the Overview's "Largest documents". |
 | `GET /api/admin/reruns?ts=` | `CommitReruns` (§1.4, Reruns): the subscription queries the mutation that committed at `ts` (its log entry's `commitTs`) made run again, from the subscription manager's memory of the last 5000 reruns. 400 `invalid_request` without a numeric `ts`. |
 | `GET /api/admin/client-ip` | `{ ip, header, peer, proxyHeaders: { name, value }[] }`: the caller's IP as RxFerrix resolves it with the trusted proxy headers in effect (`trustedProxy`), to check them from the dashboard. `header`: the trusted header it came from (null: the peer address); `proxyHeaders`: the well-known client IP headers (`cf-connecting-ip`, `true-client-ip`, `fly-client-ip`, `fastly-client-ip`, `x-real-ip`, `x-client-ip`, `x-cluster-client-ip`, `x-envoy-external-address`, `x-forwarded-for`, `forwarded`) and trusted ones present on the request, as received (lines joined with `, `). |
 

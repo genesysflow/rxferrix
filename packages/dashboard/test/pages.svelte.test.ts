@@ -678,6 +678,53 @@ describe("Overview page", () => {
     expect(card).toContain("3.0 MB");
   });
 
+  it("lists the largest documents on request", async () => {
+    const overview = {
+      now: Date.now(), startedAt: Date.now() - 1000, version: "0.1.0", dev: false, ts: 42, commitTime: Date.now(),
+      tables: 3, documents: 10, registeredFunctions: 5, sockets: 0, subscriptions: 0, droppedLogEntries: 0,
+      files: [], commitsPerSecond: 0, queueDepth: 0, runningJobs: 0, metricsEnabled: false,
+    };
+    const sizes = {
+      ts: 41,
+      warnBytes: 65536,
+      tables: [
+        { table: "pictures", documents: 2, bytes: 1_300_000, largest: 1_250_000 },
+        { table: "notes", documents: 8, bytes: 900, largest: 200 },
+      ],
+      largest: [
+        { table: "pictures", id: "000001aaaaaaaaaaaaaaaaaaaa", bytes: 1_250_000 },
+        { table: "notes", id: "000002aaaaaaaaaaaaaaaaaaaa", bytes: 200 },
+      ],
+    };
+    const fetch = vi.fn(async (url: string) =>
+      url.startsWith("/api/admin/stats/documents")
+        ? new Response(JSON.stringify(sizes))
+        : url.startsWith("/api/admin/stats?") || url === "/api/admin/stats"
+          ? new Response(JSON.stringify({ since: 0, functions: [], overview }))
+          : new Response(JSON.stringify({ points: [] })),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    const panel = () => target.querySelector("[data-testid=document-sizes]")!;
+    // Not read until asked: it scans every document.
+    expect(fetch.mock.calls.some(([url]) => String(url).startsWith("/api/admin/stats/documents"))).toBe(false);
+    const scan = [...panel().querySelectorAll("button")].find((b) => b.textContent === "Scan")!;
+    scan.click();
+    await settle();
+    const rows = [...panel().querySelectorAll("tbody tr")].map((r) => r.textContent?.replace(/\s+/g, " ").trim());
+    expect(rows).toEqual([
+      "pictures000001aaaaaaaaaaaaaaaaaaaa1.2 MB",
+      "notes000002aaaaaaaaaaaaaaaaaaaa200 B",
+      "pictures21.2 MB1.2 MB",
+      "notes8900 B200 B",
+    ]);
+    expect(panel().querySelector(".warn-text")?.textContent).toBe("1.2 MB");
+    expect(panel().textContent).toContain("At commit ts 41.");
+    expect([...panel().querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Scan again"]);
+  });
+
   it("counts the cached queries apart from the shared ones serving subscriptions", async () => {
     const overview = {
       now: Date.now(), startedAt: Date.now() - 1000, version: "0.1.0", dev: false, ts: 42, commitTime: Date.now(),

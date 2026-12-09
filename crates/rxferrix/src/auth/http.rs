@@ -653,14 +653,16 @@ async fn oauth_complete(
     let https = callback_url(&app, &headers, &provider_id).starts_with("https://");
     let same_site = if posted && https { "None; Secure" } else { "Lax" };
     let clear_cookie = format!("{STATE_COOKIE}=; Path=/api/auth/oauth; HttpOnly; SameSite={same_site}; Max-Age=0");
-    // After a POST, the redirect must turn into a GET of the app URL.
-    let redirect = |location: &str| {
-        let mut r = redirect_response(location, Some(&clear_cookie));
+    // After a POST, the redirect must turn into a GET of the app URL. The cookie is cleared once the callback was for
+    // its flow; one that wasn't (an old callback) leaves it to the sign-in it belongs to.
+    let redirect_with = |location: &str, clear: bool| {
+        let mut r = redirect_response(location, clear.then_some(clear_cookie.as_str()));
         if posted {
             *r.status_mut() = StatusCode::SEE_OTHER;
         }
         r
     };
+    let redirect = |location: &str| redirect_with(location, true);
     let state = q.state.as_deref().unwrap_or_default();
     // The flow comes from the sealed cookie; the app URL to report a failure to, from it or from the server's memory
     // of recent states. Without either there is no trusted app URL to go back to: answer with a plain error.
@@ -676,7 +678,11 @@ async fn oauth_complete(
     // The cookie must hold this flow, checked before the state is spent: a callback replayed into another browser
     // (no cookie, or another flow's) doesn't spend the sign-in of the browser that started it.
     let Some(pending) = flow.filter(|f| ct_eq(&f.state, state)) else {
-        return fail("state_mismatch", "The sign-in was started in another browser or has expired");
+        let pairs = [
+            ("rxferrix_error", "state_mismatch"),
+            ("rxferrix_error_description", "The sign-in was started in another browser or has expired"),
+        ];
+        return redirect_with(&with_fragment(&redirect_to, &pairs), false);
     };
     if pending.provider != provider_id || !auth.oauth.spend(state) {
         return fail("oauth_failed", "This sign-in link is invalid or has expired");

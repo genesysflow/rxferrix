@@ -66,23 +66,72 @@ pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     if ct.is_empty() || ct.len() > 255 || !ct.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return Err(bad());
     }
-    let mut parts = ct.split(';');
-    let essence = parts.next().unwrap_or_default().trim();
+    let essence = ct.split(';').next().unwrap_or_default().trim();
     let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
     if !essence.split_once('/').is_some_and(|(t, s)| name(t) && name(s)) {
         return Err(bad());
     }
     let mut stored = essence.to_ascii_lowercase();
-    let charset = parts.filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case("charset"));
-    if let Some((_, v)) = charset {
-        let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
-        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
-            stored.push_str("; charset=");
-            stored.push_str(v);
-        }
+    let rest = &ct[ct.find(';').unwrap_or(ct.len())..];
+    let charset = parameters(rest).into_iter().find(|(n, _)| n.eq_ignore_ascii_case("charset"));
+    if let Some((_, v)) = charset
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        stored.push_str("; charset=");
+        stored.push_str(&v);
     }
     Ok(stored)
+}
+
+/// The `name=value` parameters of `; a=b; c="d;e"`: semicolons inside a quoted value don't separate parameters, and
+/// a quoted value is unescaped. Malformed parts are skipped.
+fn parameters(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    loop {
+        // Up to the name's `=` (or the next `;`).
+        let mut name = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ';' {
+                break;
+            }
+            name.push(c);
+            chars.next();
+        }
+        let has_value = chars.peek() == Some(&'=');
+        if has_value {
+            chars.next();
+        }
+        let mut value = String::new();
+        while chars.peek() == Some(&' ') {
+            chars.next();
+        }
+        if has_value && chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => value.extend(chars.next()),
+                    '"' => break,
+                    c => value.push(c),
+                }
+            }
+        }
+        while let Some(&c) = chars.peek() {
+            if c == ';' {
+                break;
+            }
+            value.push(c);
+            chars.next();
+        }
+        let name = name.trim().trim_start_matches(';').trim();
+        if has_value && !name.is_empty() {
+            out.push((name.to_string(), value.trim().to_string()));
+        }
+        if chars.next().is_none() {
+            return out;
+        }
+    }
 }
 
 /// The `Content-Type` a stored file is served with: the stored type as [`validate_content_type`] keeps it (rows stored
@@ -617,6 +666,9 @@ mod tests {
         assert_eq!(validate_content_type("video/webm;codecs=vp9,opus").unwrap(), "video/webm");
         assert_eq!(validate_content_type("application/pdf;,text/html").unwrap(), "application/pdf");
         assert_eq!(validate_content_type("text/plain; charset=a,b").unwrap(), "text/plain");
+        let quoted = r#"text/plain; name="a;charset=iso-8859-1;b"; charset=utf-8"#;
+        assert_eq!(validate_content_type(quoted).unwrap(), "text/plain; charset=utf-8");
+        assert_eq!(validate_content_type(r#"text/plain;charset="utf-8""#).unwrap(), "text/plain; charset=utf-8");
         assert!(validate_content_type("text/html, text/plain").is_err());
         // Rows stored before parameters were dropped are served normalised.
         assert_eq!(served_content_type(Some("text/plain;a=b,text/html")), "text/plain");

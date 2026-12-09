@@ -859,6 +859,19 @@ async fn oauth_with_mock_oidc_provider() {
     let replayed = oauth_flow(&http, &mock, json!({ "sub": "u-2" }), "http://app.test/", false).await;
     assert_eq!(fragment(&replayed)["rxferrix_error"], "state_mismatch");
     assert!(!fragment(&replayed).contains_key("rxferrix_access_token"));
+    // An old callback arriving with the cookie of a newer sign-in leaves that cookie to its own flow.
+    let start = http.client.get(format!("{}/api/auth/oauth/mock?redirect_to=http://app.test/", http.base)).send().await;
+    let cookie = start.unwrap().headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let old = http
+        .client
+        .get(format!("{}/api/auth/oauth/mock/callback?code=x&state=old", http.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 302);
+    assert!(old.headers()["location"].to_str().unwrap().contains("rxferrix_error=state_mismatch"));
+    assert!(!old.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
 
     // Redirects outside the allowlist are refused before leaving for the provider.
     let res = http

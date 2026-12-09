@@ -178,6 +178,13 @@ fn s3_store(
 ) -> Result<std::sync::Arc<dyn object_store::ObjectStore>> {
     use anyhow::Context as _;
     use object_store::aws::AmazonS3Builder;
+    // As `from_input` checks: settings saved before it did may still name another endpoint.
+    if access_key_id.as_deref().is_none_or(str::is_empty)
+        && let Some(e) = endpoint.as_deref().filter(|e| !e.is_empty())
+        && !server_endpoints().iter().any(|own| own.trim_end_matches('/') == e.trim_end_matches('/'))
+    {
+        anyhow::bail!("S3 bucket `{bucket}`: the endpoint `{e}` needs an access key id of its own");
+    }
     let mut b = match access_key_id.as_deref().filter(|k| !k.is_empty()) {
         Some(key) => {
             AmazonS3Builder::new().with_access_key_id(key).with_secret_access_key(secret.clone().unwrap_or_default())

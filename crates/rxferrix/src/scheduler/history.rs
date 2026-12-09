@@ -36,20 +36,70 @@ macro_rules! job_history_columns {
     };
 }
 
+/// The history's indexes, on `$table`. Their names differ from those of earlier versions (`_job_history_by_*`), so a
+/// rebuild can create them on the new table while the old one, with its own, is still in use.
+macro_rules! job_history_indexes {
+    ($table:literal) => {
+        concat!(
+            "CREATE INDEX IF NOT EXISTS _job_history_completed ON ",
+            $table,
+            " (completed_at, id);
+CREATE INDEX IF NOT EXISTS _job_history_state ON ",
+            $table,
+            " (state, completed_at, id);
+CREATE INDEX IF NOT EXISTS _job_history_path ON ",
+            $table,
+            " (path, completed_at, id);"
+        )
+    };
+}
+
 const DDL: &str = concat!(
     "CREATE TABLE IF NOT EXISTS _job_history ",
     job_history_columns!(),
-    ";
-CREATE INDEX IF NOT EXISTS _job_history_by_completed ON _job_history (completed_at, id);
-CREATE INDEX IF NOT EXISTS _job_history_by_state ON _job_history (state, completed_at, id);
-CREATE INDEX IF NOT EXISTS _job_history_by_path ON _job_history (path, completed_at, id);
-"
+    ";\n",
+    job_history_indexes!("_job_history")
 );
 
+/// While an earlier version's table is rebuilt: the new table, its indexes, and triggers that repeat every write to the
+/// old table on the new one, so whoever writes the old table meanwhile (a running server, during a takeover) loses
+/// nothing. With `REPLACE`, SQLite deletes the conflicting row without firing delete triggers (`recursive_triggers` is
+/// off), so the insert trigger covers it.
+const REBUILD_START: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS _job_history_rowid ",
+    job_history_columns!(),
+    ";\n",
+    job_history_indexes!("_job_history_rowid"),
+    "
+CREATE TRIGGER IF NOT EXISTS _job_history_copy_insert AFTER INSERT ON _job_history BEGIN
+    INSERT OR REPLACE INTO _job_history_rowid (id, completed_at, state, path, doc)
+        VALUES (new.id, new.completed_at, new.state, new.path, new.doc);
+END;
+CREATE TRIGGER IF NOT EXISTS _job_history_copy_update AFTER UPDATE ON _job_history BEGIN
+    DELETE FROM _job_history_rowid WHERE id = old.id;
+    INSERT OR REPLACE INTO _job_history_rowid (id, completed_at, state, path, doc)
+        VALUES (new.id, new.completed_at, new.state, new.path, new.doc);
+END;
+CREATE TRIGGER IF NOT EXISTS _job_history_copy_delete AFTER DELETE ON _job_history BEGIN
+    DELETE FROM _job_history_rowid WHERE id = old.id;
+END;"
+);
+
+/// The new table takes the old one's place.
+const REBUILD_FINISH: &str = "DROP TRIGGER _job_history_copy_insert;
+DROP TRIGGER _job_history_copy_update;
+DROP TRIGGER _job_history_copy_delete;
+DROP TABLE _job_history;
+ALTER TABLE _job_history_rowid RENAME TO _job_history;";
+
+/// Jobs copied per transaction by a rebuild.
+const REBUILD_BATCH: i64 = 500;
+
 /// [`ensure_schema`] on the `aux.db` at `path` while a running server uses it: a takeover does this before the
-/// handover, so the copy happens while the old server still serves (it can use the rebuilt table) rather than in the
-/// pause after it, and a failure abandons the takeover. Meanwhile the old server's writes to `aux.db` wait (its busy
-/// timeout is 5 s). Nothing if there is no `aux.db` yet.
+/// handover, so the copy happens while the old server still serves rather than in the pause after it, and a failure
+/// abandons the takeover. The copy goes in short transactions with a pause between them, so the old server's writes to
+/// `aux.db` (the execution log, the history itself) wait a batch at most. Earlier versions can use the rebuilt table.
+/// Nothing if there is no `aux.db` yet.
 pub(crate) fn ensure_schema_at(path: &std::path::Path) -> anyhow::Result<()> {
     use rusqlite::OpenFlags;
     if !path.exists() {
@@ -57,39 +107,74 @@ pub(crate) fn ensure_schema_at(path: &std::path::Path) -> anyhow::Result<()> {
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
-    ensure_schema(&conn)
+    ensure_schema_pausing(&conn, std::time::Duration::from_millis(5))
 }
 
 /// Create the history's table in `aux.db`, or rebuild it as a rowid table if an earlier version created it `WITHOUT
-/// ROWID` (one transaction; the jobs are copied in the order they finished).
+/// ROWID` (the jobs are copied in the order they finished, a batch per transaction; a rebuild cut short carries on
+/// at the next start).
 pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute_batch(DDL)?;
-    let without_rowid: bool =
-        conn.query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = '_job_history'", [], |r| {
-            r.get(0)
+    ensure_schema_pausing(conn, std::time::Duration::ZERO)
+}
+
+fn ensure_schema_pausing(conn: &Connection, pause: std::time::Duration) -> anyhow::Result<()> {
+    let without_rowid: Option<bool> = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = '_job_history'", [], |r| r.get(0))
+        .optional()?;
+    if without_rowid != Some(true) {
+        conn.execute_batch(DDL)?;
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    transaction(conn, |conn| Ok(conn.execute_batch(REBUILD_START)?))?;
+    // Copy in (completed_at, id) order, through the old table's index on them. A job the triggers copied already is
+    // newer than the old table's row was when this started: `OR IGNORE` keeps it.
+    let mut after: (f64, String) = (f64::NEG_INFINITY, String::new());
+    loop {
+        let last: Option<(f64, String)> = transaction(conn, |conn| {
+            let last: Option<(f64, String)> = conn
+                .query_row(
+                    "SELECT completed_at, id FROM _job_history WHERE (completed_at, id) > (?1, ?2)
+                     ORDER BY completed_at, id LIMIT 1 OFFSET ?3",
+                    params![after.0, after.1, REBUILD_BATCH - 1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (to_at, to_id) = last.clone().unwrap_or((f64::INFINITY, String::new()));
+            conn.execute(
+                "INSERT OR IGNORE INTO _job_history_rowid (id, completed_at, state, path, doc)
+                 SELECT id, completed_at, state, path, doc FROM _job_history
+                 WHERE (completed_at, id) > (?1, ?2) AND (completed_at < ?3 OR (completed_at = ?3 AND id <= ?4))
+                 ORDER BY completed_at, id",
+                params![after.0, after.1, to_at, to_id],
+            )?;
+            Ok(last)
         })?;
-    if without_rowid {
-        let started = std::time::Instant::now();
-        conn.execute_batch(concat!(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE _job_history_rowid ",
-            job_history_columns!(),
-            ";
-             INSERT INTO _job_history_rowid (id, completed_at, state, path, doc)
-                 SELECT id, completed_at, state, path, doc FROM _job_history ORDER BY completed_at, id;
-             DROP TABLE _job_history;
-             ALTER TABLE _job_history_rowid RENAME TO _job_history;"
-        ))?;
-        // The new table's indexes, then commit (or roll everything back).
-        match conn.execute_batch(DDL).and_then(|()| conn.execute_batch("COMMIT")) {
-            Ok(()) => tracing::info!(elapsed = ?started.elapsed(), "rebuilt the job history table"),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(e.into());
-            }
+        match last {
+            Some(last) => after = last,
+            None => break,
+        }
+        std::thread::sleep(pause);
+    }
+    transaction(conn, |conn| Ok(conn.execute_batch(REBUILD_FINISH)?))?;
+    tracing::info!(elapsed = ?started.elapsed(), "rebuilt the job history table");
+    Ok(())
+}
+
+/// `f` in an immediate transaction, rolled back if it fails.
+fn transaction<T>(conn: &Connection, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = f(conn).and_then(|v| {
+        conn.execute_batch("COMMIT")?;
+        Ok(v)
+    });
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
         }
     }
-    Ok(())
 }
 
 /// Default and maximum [`HistoryFilter::limit`].
@@ -261,6 +346,42 @@ mod tests {
         // Again: nothing to do.
         ensure_schema(&conn).unwrap();
         assert_eq!(rows(&conn), before);
+    }
+
+    /// A rebuild copies several batches (jobs that finished at the same time included), and keeps what was written to
+    /// the old table while it was under way: here, a rebuild cut short after its first step, then writes, then the
+    /// next start.
+    #[test]
+    fn a_rebuild_keeps_writes_made_while_it_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(EARLIER_DDL).unwrap();
+        let n = 3 * REBUILD_BATCH + 7;
+        for i in 0..n {
+            conn.execute(
+                "INSERT INTO _job_history VALUES (?1, ?2, 'success', 'app:work', ?3)",
+                params![format!("job{i:04}"), (i / 3) as f64, format!("{{\"n\":{i}}}")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(REBUILD_START).unwrap();
+        // The old table is written meanwhile: a new job, a job written again, a job trimmed.
+        conn.execute("INSERT OR REPLACE INTO _job_history VALUES ('job9999', 1e9, 'failed', 'app:late', '{}')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO _job_history VALUES ('job0005', 1, 'failed', 'app:work', '{\"again\":1}')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE _job_history SET state = 'canceled' WHERE id = 'job0010'", []).unwrap();
+        conn.execute("DELETE FROM _job_history WHERE id = 'job0001'", []).unwrap();
+        let before = rows(&conn);
+        assert_eq!(before.len() as i64, n);
+        ensure_schema(&conn).unwrap();
+        assert_eq!(rows(&conn), before);
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '_job_history_copy%' OR name = '_job_history_rowid'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// A takeover rebuilds the history in the running server's `aux.db`, which that server keeps writing (the way

@@ -27,7 +27,8 @@
 //! - `GET /api/admin/stats/documents?limit=<n>`: how large each table's documents are and the largest documents, at
 //!   one snapshot: `{ ts, warnBytes, tables: [{ table, documents, bytes, largest }], largest: [{ table, id, bytes }]
 //!   }` (bytes of JSON; `tables` by `bytes`, largest first; `largest` at most `limit`, default 20, at most 200).
-//!   Reads every document's length (not its JSON), so it takes a moment on a large database; not polled.
+//!   Reads every document's length (not its JSON), so it takes a moment on a large database: one scan at a time, on a
+//!   connection of its own rather than a query reader; not polled.
 //! - `GET /api/admin/reruns?ts=<commit ts>`: the subscription queries the mutation that committed at `ts` made run
 //!   again, as far as the subscription manager could tell, kept in memory for the last 5000 reruns
 //!   (`crate::sync::subscriptions::Reruns`): `{ ts, total, partial, reruns: [Rerun] }`.
@@ -456,6 +457,9 @@ struct DocumentSizesQuery {
 const LARGEST_DOCUMENTS: usize = 20;
 const MAX_LARGEST_DOCUMENTS: usize = 200;
 
+/// Held while `GET /api/admin/stats/documents` scans the database.
+static DOCUMENT_SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn document_sizes(
     State(app): State<App>,
     headers: HeaderMap,
@@ -470,11 +474,14 @@ async fn document_sizes(
     };
     let limit = q.limit.unwrap_or(LARGEST_DOCUMENTS).min(MAX_LARGEST_DOCUMENTS);
     let result: crate::Result<serde_json::Value> = async {
-        let snapshot = app.db().snapshot().await?;
-        let ts = snapshot.ts;
-        // A scan of every document: off the async threads.
-        let (mut tables, largest) = tokio::task::spawn_blocking(move || {
-            snapshot.with_conn(|conn| crate::db::storage::document_sizes(conn, limit))
+        // A scan of every document: one at a time, off the async threads, on a connection of its own rather than one
+        // of the query readers (a long scan would keep queries waiting for a reader).
+        let _one = DOCUMENT_SCAN.lock().await;
+        let dir = app.dir().to_path_buf();
+        let (ts, mut tables, largest) = tokio::task::spawn_blocking(move || -> crate::Result<_> {
+            let txn = crate::ops::export::ReadTxn::open(&dir)?;
+            let (tables, largest) = crate::db::storage::document_sizes(txn.conn(), limit)?;
+            Ok((txn.ts()?, tables, largest))
         })
         .await
         .map_err(anyhow::Error::from)??;

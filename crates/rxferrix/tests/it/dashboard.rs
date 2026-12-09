@@ -216,6 +216,9 @@ async fn document_sizes_list_the_largest_documents() {
     assert_eq!(items["largest"], largest[0]["bytes"]);
     assert!(items["documents"].as_u64().unwrap() >= 3);
     assert!(tables.windows(2).all(|w| w[0]["bytes"].as_u64() >= w[1]["bytes"].as_u64()));
+    // Tables without documents are listed too.
+    let mfa = tables.iter().find(|t| t["table"] == "_mfa_factors").unwrap();
+    assert_eq!((&mfa["documents"], &mfa["bytes"]), (&json!(0), &json!(0)), "{b}");
     // The audit log keeps no copy of an inserted document, and only the size and digest of a large changed field.
     let audit = tables.iter().find(|t| t["table"] == "_audit_log").unwrap();
     assert!(audit["largest"].as_u64().unwrap() < 1_000, "{b}");

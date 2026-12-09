@@ -144,7 +144,7 @@ fn ensure_schema_pausing(conn: &Connection, pause: std::time::Duration) -> anyho
             conn.execute(
                 "INSERT OR IGNORE INTO _job_history_rowid (id, completed_at, state, path, doc)
                  SELECT id, completed_at, state, path, doc FROM _job_history
-                 WHERE (completed_at, id) > (?1, ?2) AND (completed_at < ?3 OR (completed_at = ?3 AND id <= ?4))
+                 WHERE (completed_at, id) > (?1, ?2) AND (completed_at, id) <= (?3, ?4)
                  ORDER BY completed_at, id",
                 params![after.0, after.1, to_at, to_id],
             )?;

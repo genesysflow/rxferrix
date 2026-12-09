@@ -457,8 +457,10 @@ struct DocumentSizesQuery {
 const LARGEST_DOCUMENTS: usize = 20;
 const MAX_LARGEST_DOCUMENTS: usize = 200;
 
-/// Held while `GET /api/admin/stats/documents` scans the database.
-static DOCUMENT_SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held while `GET /api/admin/stats/documents` scans the database (by the scan itself, which goes on if the request is
+/// dropped).
+static DOCUMENT_SCAN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(Default::default);
 
 async fn document_sizes(
     State(app): State<App>,
@@ -476,9 +478,10 @@ async fn document_sizes(
     let result: crate::Result<serde_json::Value> = async {
         // A scan of every document: one at a time, off the async threads, on a connection of its own rather than one
         // of the query readers (a long scan would keep queries waiting for a reader).
-        let _one = DOCUMENT_SCAN.lock().await;
+        let one = DOCUMENT_SCAN.clone().lock_owned().await;
         let dir = app.dir().to_path_buf();
         let (ts, mut tables, largest) = tokio::task::spawn_blocking(move || -> crate::Result<_> {
+            let _one = one;
             let txn = crate::ops::export::ReadTxn::open(&dir)?;
             let (tables, largest) = crate::db::storage::document_sizes(txn.conn(), limit)?;
             Ok((txn.ts()?, tables, largest))
@@ -487,6 +490,17 @@ async fn document_sizes(
         .map_err(anyhow::Error::from)??;
         let catalog = app.db().catalog();
         let name = |number: u32| catalog.table_by_number(number).map_or_else(|| format!("#{number}"), |t| t.name.clone());
+        // Tables without documents too.
+        for table in catalog.tables() {
+            if !tables.iter().any(|t| t.table_number == table.number) {
+                tables.push(crate::db::storage::TableSize {
+                    table_number: table.number,
+                    documents: 0,
+                    bytes: 0,
+                    largest: 0,
+                });
+            }
+        }
         tables.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.table_number.cmp(&b.table_number)));
         let tables: Vec<_> = tables
             .iter()

@@ -3010,7 +3010,7 @@ the canceled `source`; or the `exitCode`), `replication_snapshot` (`details`: th
 `olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `env_create` / `env_update` /
 `env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
 16 KiB of JSON: past that, its largest top-level fields (or the whole value, when it isn't an object or that isn't
-enough) are replaced by `{ "$omitted": { "bytes", "sha256" } }`, the length and lowercase-hex SHA-256 of the value's
+enough) are replaced by `{ "$omitted": { "type", "bytes", "sha256" } }` (`type`: `string`, `object`, `array` or `other`), the length and lowercase-hex SHA-256 of the value's
 UTF-8 text for a string and of its compact JSON otherwise. The operations entries (`restore_*`, `replication_snapshot`,
 `olap_*`) are written right after the action, best effort.
 

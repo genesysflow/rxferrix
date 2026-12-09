@@ -11,8 +11,10 @@
 //!    replayed elsewhere.
 //! 2. The new process copies the database (`VACUUM INTO <dir>/takeover/data.db`, a consistent snapshot that doesn't
 //!    block writers) and opens the copy with its own tables: catalog reconcile (new and changed indexes, search and
-//!    vector indexes and aggregates are built here), the schema check, migration coverage. Any failure: it closes the
-//!    socket, which the running server takes as "abandoned" (journal back off), and exits with the report.
+//!    vector indexes and aggregates are built here), the schema check, migration coverage. It also rebuilds the job
+//!    history in `aux.db`, which both processes share, if an earlier version laid it out differently (the running
+//!    server can use the rebuilt table). Any failure: it closes the socket, which the running server takes as
+//!    "abandoned" (journal back off), and exits with the report.
 //! 3. It replays the journal rows written since the copy into it (`Database::replay_checked`: each document must
 //!    match the new types unless its table is migrating), until it has nearly caught up.
 //! 4. `{"op":"handover"}` → the reply carries the listening sockets (`SCM_RIGHTS`). The running server stops
@@ -360,6 +362,14 @@ pub async fn take_over_with(
         e.context("this version can't take over (the running server carries on, unaffected)")
     };
     let staged = Staged::create(dir, tables).await.map_err(abort)?;
+    // The job history in `aux.db` (not copied: both processes use the same file) is rebuilt now if an earlier version
+    // laid it out differently, while the running server still serves, rather than after the handover.
+    let aux = dir.join("aux.db");
+    tokio::task::spawn_blocking(move || crate::scheduler::history::ensure_schema_at(&aux))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .map_err(abort)?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         migrating = ?staged.migrating,

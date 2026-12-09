@@ -709,7 +709,7 @@ export interface AuditEntry {
   targetId: string | null;
   /**
    * The changed fields before and after (null for inserts and deletes), secrets masked. Values too large to keep (over
-   * 16 KiB per side) are `{ $omitted: { bytes, sha256 } }`.
+   * 16 KiB per side) are `{ $omitted: { type, bytes, sha256 } }`.
    */
   before: Json | null;
   after: Json | null;

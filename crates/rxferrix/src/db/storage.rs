@@ -323,8 +323,11 @@ pub fn insert_document(
         })
 }
 
+/// The range is the table's own: `(t << 40, t << 40 | (2^40 - 1)]`, an upper bound that doesn't overflow for
+/// [`MAX_TABLE_NUMBER`] (`(t + 1) << 40` would).
 const INSERT_DOCUMENT: &str = "INSERT INTO documents (rid, id, table_number, json, ts)
-     VALUES ((SELECT IFNULL(MAX(rid), ?2 << ?5) + 1 FROM documents WHERE rid > ?2 << ?5 AND rid < (?2 + 1) << ?5),
+     VALUES ((SELECT IFNULL(MAX(rid), ?2 << ?5) + 1 FROM documents
+              WHERE rid > ?2 << ?5 AND rid <= (?2 << ?5) | ((1 << ?5) - 1)),
              ?1, ?2, ?3, ?4)
      RETURNING rid";
 
@@ -579,6 +582,9 @@ mod tests {
         assert_eq!(rids, vec![rid(2, 1), rid(1, 1), rid(2, 2), rid(2, 3), rid(max, 1), rid(1, 2)]);
         assert_eq!(rid(max, (1 << RID_TABLE_SHIFT) - 1), i64::MAX);
         assert!(insert_document(&conn, &id(max + 1, 0), max + 1, "{}", 1).is_err());
+        // The last table's range ends at i64::MAX: its next rids are found too.
+        assert_eq!(insert_document(&conn, &id(max, 7), max, "{}", 1).unwrap(), rid(max, 2));
+        assert_eq!(insert_document(&conn, &id(max, 8), max, "{}", 1).unwrap(), rid(max, 3));
         // The next number follows the last document of the table, also after a delete.
         delete_document(&conn, &id(2, 3)).unwrap();
         assert_eq!(insert_document(&conn, &id(2, 9), 2, "{}", 1).unwrap(), rid(2, 3));

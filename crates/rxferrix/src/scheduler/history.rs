@@ -46,6 +46,20 @@ CREATE INDEX IF NOT EXISTS _job_history_by_path ON _job_history (path, completed
 "
 );
 
+/// [`ensure_schema`] on the `aux.db` at `path` while a running server uses it: a takeover does this before the
+/// handover, so the copy happens while the old server still serves (it can use the rebuilt table) rather than in the
+/// pause after it, and a failure abandons the takeover. Meanwhile the old server's writes to `aux.db` wait (its busy
+/// timeout is 5 s). Nothing if there is no `aux.db` yet.
+pub(crate) fn ensure_schema_at(path: &std::path::Path) -> anyhow::Result<()> {
+    use rusqlite::OpenFlags;
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    ensure_schema(&conn)
+}
+
 /// Create the history's table in `aux.db`, or rebuild it as a rowid table if an earlier version created it `WITHOUT
 /// ROWID` (one transaction; the jobs are copied in the order they finished).
 pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
@@ -247,5 +261,42 @@ mod tests {
         // Again: nothing to do.
         ensure_schema(&conn).unwrap();
         assert_eq!(rows(&conn), before);
+    }
+
+    /// A takeover rebuilds the history in the running server's `aux.db`, which that server keeps writing (the way
+    /// earlier versions write it: `INSERT OR REPLACE` by id); it creates no `aux.db` where there is none.
+    #[test]
+    fn a_running_servers_history_is_rebuilt_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aux.db");
+        ensure_schema_at(&path).unwrap();
+        assert!(!path.exists());
+        let running = Connection::open(&path).unwrap();
+        running.pragma_update(None, "journal_mode", "WAL").unwrap();
+        running.execute_batch(EARLIER_DDL).unwrap();
+        let write = |id: &str, doc: &str| {
+            running
+                .execute(
+                    "INSERT OR REPLACE INTO _job_history (id, completed_at, state, path, doc) VALUES (?1, 1, 'success', 'app:work', ?2)",
+                    params![id, doc],
+                )
+                .unwrap()
+        };
+        write("job1", "{}");
+        ensure_schema_at(&path).unwrap();
+        let wr: bool = running
+            .query_row("SELECT wr FROM pragma_table_list WHERE name = '_job_history'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!wr);
+        write("job1", "{\"again\":1}");
+        write("job2", "{}");
+        let docs: Vec<(String, String)> = running
+            .prepare("SELECT id, doc FROM _job_history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(docs, [("job1".into(), "{\"again\":1}".into()), ("job2".into(), "{}".into())]);
     }
 }

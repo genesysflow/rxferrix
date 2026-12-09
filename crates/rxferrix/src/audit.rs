@@ -14,7 +14,7 @@
 //! document is in its table; a deleted one is gone, as it was meant to be), so an image stored in a document isn't
 //! stored again, in a table kept for 90 days, each time an admin writes it. Each of `before`, `after` and `details`
 //! keeps at most [`MAX_VALUE_BYTES`] of JSON: past that, its largest fields (or the whole value, when it isn't an
-//! object or that isn't enough) are replaced by `{"$omitted": {"bytes": n, "sha256": "…"}}`. The digest still shows
+//! object or that isn't enough) are replaced by `{"$omitted": {"type": "string", "bytes": n, "sha256": "…"}}`. The digest still shows
 //! whether a value changed and which one it was: for a string, the length and SHA-256 of its UTF-8 text; for anything
 //! else, of its JSON. `revoke_session` and `delete_user` keep the session or user they removed (system documents of
 //! a fixed shape, to show whose it was).
@@ -51,7 +51,7 @@ pub struct AuditEntry {
     pub target_table: Option<String>,
     pub target_id: Option<String>,
     // The changed fields before and after (none for insert/delete), secrets masked; values too large to keep are
-    // `{ $omitted: { bytes, sha256 } }`.
+    // `{ $omitted: { type, bytes, sha256 } }`.
     #[ts(type = "any")]
     pub before: Option<Value>,
     #[ts(type = "any")]
@@ -159,17 +159,23 @@ pub(crate) fn bound(value: Value) -> Value {
     Value::Object(fields)
 }
 
-/// What a value too large to keep is replaced by: its size and SHA-256 (of the text for a string, of the JSON for
-/// anything else).
+/// What a value too large to keep is replaced by: its JSON type, size and SHA-256 (of the text for a string, of the
+/// JSON for anything else; the type tells a string from the object or array whose JSON it holds).
 fn omitted(value: &Value) -> Value {
-    let (bytes, digest) = match value {
-        Value::String(s) => (s.len(), Sha256::digest(s.as_bytes())),
+    let (kind, bytes, digest) = match value {
+        Value::String(s) => ("string", s.len(), Sha256::digest(s.as_bytes())),
         v => {
+            let kind = match v {
+                Value::Object(_) => "object",
+                Value::Array(_) => "array",
+                _ => "other",
+            };
             let json = serde_json::to_vec(v).expect("a JSON value serializes");
-            (json.len(), Sha256::digest(&json))
+            (kind, json.len(), Sha256::digest(&json))
         }
     };
-    json!({ "$omitted": { "bytes": bytes, "sha256": data_encoding::HEXLOWER.encode(&digest) } })
+    let sha256 = data_encoding::HEXLOWER.encode(&digest);
+    json!({ "$omitted": { "type": kind, "bytes": bytes, "sha256": sha256 } })
 }
 
 /// The length of `value` as compact JSON.
@@ -325,7 +331,12 @@ mod tests {
         assert!(fits(&out), "{}", json_len(&out));
         assert_eq!(out["title"], "a");
         let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(picture.as_bytes()));
-        assert_eq!(out["picture"], json!({ "$omitted": { "bytes": 1_250_000, "sha256": digest } }));
+        assert_eq!(out["picture"], json!({ "$omitted": { "type": "string", "bytes": 1_250_000, "sha256": digest } }));
+        // An object and a string holding its JSON have the same digest, but not the same type.
+        let object = json!({ "data": "F".repeat(20_000) });
+        let (a, b) = (bound(json!({ "v": object })), bound(json!({ "v": object.to_string() })));
+        assert_eq!(a["v"]["$omitted"]["sha256"], b["v"]["$omitted"]["sha256"]);
+        assert_eq!((&a["v"]["$omitted"]["type"], &b["v"]["$omitted"]["type"]), (&json!("object"), &json!("string")));
         // A different picture of the same size has a different digest.
         let other = bound(json!({ "title": "a", "picture": "B".repeat(1_250_000) }));
         assert_ne!(other["picture"], out["picture"]);

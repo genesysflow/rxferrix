@@ -20,6 +20,15 @@ Include what you can of:
 
 You will get an answer once the report has been read, and credit in the release notes unless you prefer otherwise.
 
+## What administrators can do
+
+A dashboard administrator is trusted with the app's data and configuration. Some of that reach is by design, and reports about it alone are not vulnerabilities:
+
+- **Backups.** An archive holds `data.db` as it is, password hashes included, and restoring a hand-made archive replaces any table, administrators included. Archives that hold `auth_secret.key` are never made or served over HTTP.
+- **Outgoing connections.** The SMTP server, OAuth and OIDC providers, and S3 backup endpoints set in the dashboard are reached from the server's network, and their error messages are shown to the administrator. The server's own S3 credentials are only sent to the endpoint it was configured with.
+- **Sign-in providers.** An OIDC provider added in the dashboard is trusted for the email addresses it vouches for: it can sign in as any user whose verified email it asserts (two-factor authentication still applies).
+- **Impersonation** issues sessions as a user, marked as such and audited, unless the app turns it off.
+
 ## What counts
 
 The server, the CLI, the client packages, the dashboard, and the files under `deploy/`. Findings that need an administrator's token are still worth reporting; say so in the report.

@@ -4,6 +4,27 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Security
+
+Hardening across file serving, the live-query cache, sign-in and operations. Upgrading is recommended.
+
+- Stored files are served with their media type and charset only; an upload's other content-type parameters are dropped when it is stored.
+- Live-query subscriptions only ever share results of public queries.
+- Archives that hold `auth_secret.key` are not served over HTTP (`403 secret_in_backup`).
+- Wrong email codes also count over a week (30), not only per hour.
+- Per-account sign-in budgets are larger than one address's, and administrators have their own.
+- A started OAuth sign-in lives in a sealed cookie rather than a server-side table.
+- Data, storage and backup directories the server creates are 0700, new database files 0600; the Docker image's `/data` is 0700.
+- CI actions are pinned to commits, and the Docker build checks zig's checksum.
+
+### Changed: check these when upgrading
+
+- **SMTP:** an `smtp://` URL to any host but a loopback one requires STARTTLS. A relay without it needs `?tls=none` (in clear) or `?tls=opportunistic`.
+- **S3 backups set in the dashboard:** a custom `endpoint` needs an access key id, unless it is the server's own `AWS_ENDPOINT` / `AWS_ENDPOINT_URL`.
+- **Uploads:** the stored `content_type` is the lowercased media type plus its charset; other parameters are dropped.
+- **Backup downloads** from the dashboard are copied into the data directory and checked before the first byte is sent, so they need that much free space there and start later for large archives.
+- **Internal queries** run by server code (`ctx.run_query`) are no longer answered from the query cache.
+
 ## 0.21.0 - 2026-12-07
 
 ### Security

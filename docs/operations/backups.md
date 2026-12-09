@@ -18,7 +18,7 @@ This creates a consistent database snapshot while the server runs. Optional cont
 | `--with-files` | Local file blobs. |
 | `--include-secret` | `auth_secret.key`, which signs sessions and encrypts secrets. |
 
-Keep an independent secure copy of `auth_secret.key` even if you exclude it from archives. Without the original key, a restore elsewhere signs users out and cannot decrypt the app's stored secrets. Protect archives that include it accordingly. A restored key gets mode 0600. A restore that leaves the data directory without a key prints a warning: copy the original key there before starting the server.
+Keep an independent secure copy of `auth_secret.key` even if you exclude it from archives. Without the original key, a restore elsewhere signs users out and cannot decrypt the app's stored secrets. Protect archives that include it accordingly. A restored key gets mode 0600. Directories the server creates for data, file storage and backups are 0700 and new database files 0600, whatever the umask; an existing directory keeps its mode, so check that one made beforehand isn't readable by other users (`chmod 700`). A restore that leaves the data directory without a key prints a warning: copy the original key there before starting the server.
 
 For S3-backed files, preserve the bucket contents separately. The analytics copy is derived and does not need backup.
 

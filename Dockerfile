@@ -36,8 +36,8 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     PACKAGE="${PACKAGE}" WEB="${WEB}" OUT=/out scripts/release.sh
-# The data directory, owned by the unprivileged user the server runs as.
-RUN mkdir -p /data && chown 65532:65532 /data
+# The data directory, owned by the unprivileged user the server runs as, and closed to anyone else.
+RUN mkdir -p /data && chown 65532:65532 /data && chmod 700 /data
 
 FROM scratch
 ARG PACKAGE=todo-server

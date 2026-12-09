@@ -571,7 +571,9 @@ impl App {
         let retention = options.log_retention.clone();
         let (db, logs) = tokio::task::spawn_blocking(move || -> crate::Result<_> {
             let db = Database::open_with_migrations(&dir, &tables, &open_options, &migrations)?;
-            let logs = Logs::open(&dir.join("aux.db"), retention)?;
+            let aux = dir.join("aux.db");
+            crate::ops::backup::create_private_file(&aux)?;
+            let logs = Logs::open(&aux, retention)?;
             Ok((db, logs))
         })
         .await??;

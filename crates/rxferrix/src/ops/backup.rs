@@ -1183,6 +1183,33 @@ pub(crate) fn sync_dir(dir: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// [`create_dir_all_synced`] for a directory that holds data (the data directory, local file storage, backups): when
+/// it is created here, only its owner may enter it (0700), whatever the umask. An existing directory is left as it is.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.is_dir();
+    create_dir_all_synced(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create `path` empty, readable by its owner only (0600), unless it exists: SQLite then opens it as a new database,
+/// and gives its `-wal` and `-shm` files the same mode.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// `create_dir_all`, then persist the entry of every directory it created in its parent: without that, a power loss
 /// can take a new directory away with every file in it, however durably those were written. Directories that already
 /// existed are left alone.
@@ -1213,6 +1240,26 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn data_dirs_and_files_are_private_when_created_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = root.path().join("a/data");
+        create_private_dir_all(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let db = dir.join("data.db");
+        create_private_file(&db).unwrap();
+        assert_eq!((mode(&db), std::fs::metadata(&db).unwrap().len()), (0o600, 0));
+        // Existing ones are left alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&db, b"x").unwrap();
+        create_private_dir_all(&dir).unwrap();
+        create_private_file(&db).unwrap();
+        assert_eq!((mode(&dir), std::fs::read(&db).unwrap()), (0o750, b"x".to_vec()));
+    }
 
     #[test]
     fn create_dir_all_synced_creates_missing_levels_only() {

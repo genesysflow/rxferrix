@@ -355,7 +355,7 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
     }
     let given = args.backup.clone().context("which backup to restore?")?;
     runtime()?.block_on(async {
-        std::fs::create_dir_all(&args.dir)?;
+        super::backup::create_private_dir_all(&args.dir)?;
         let work = tempfile::Builder::new().prefix(".rxferrix-download-").tempdir_in(&args.dir)?;
         let archive = match given.strip_prefix("s3://") {
             Some(rest) => {
@@ -423,7 +423,7 @@ fn time_str(ms: f64) -> String {
 
 /// `restore --from <replica> [--to-ts N | --to-time T] [--generation G] [--list]`.
 async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreOptions) -> crate::Result<()> {
-    std::fs::create_dir_all(&args.dir)?;
+    super::backup::create_private_dir_all(&args.dir)?;
     let target = BackupTarget::parse(from, &args.dir)?;
     if args.list {
         let generations = super::replicate::list_generations(&target).await?;

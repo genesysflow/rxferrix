@@ -188,11 +188,12 @@ impl Database {
         options: &OpenOptions,
         migrations: &[(String, String)],
     ) -> anyhow::Result<Database> {
-        crate::ops::backup::create_dir_all_synced(dir)
+        crate::ops::backup::create_private_dir_all(dir)
             .with_context(|| format!("creating data dir {}", dir.display()))?;
         configure_sqlite();
         search::vector::register_extension();
         let path = dir.join("data.db");
+        crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = storage::open_writer(&path)?;
         if options.fsync_commits {
             writer.pragma_update(None, "synchronous", "FULL")?;

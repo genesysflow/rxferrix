@@ -3157,7 +3157,8 @@ createdAt, rxferrixVersion, ts, commitTime (ms of that commit; 0 in older archiv
 { everySecs: number | null (60 s – 30 days; null: no schedule), keep? (1–1000, default 7), includeAux?, includeFiles?,
 destination, secretAccessKey? } }` where `destination` is `{ kind: "default" }` (`<data dir>/backups`), `{ kind:
 "local", path }` (absolute) or `{ kind: "s3", bucket, prefix?, region?, endpoint?, accessKeyId? }` (without
-`accessKeyId`, the server's `AWS_*` environment; with it, `secretAccessKey` is required the first time and kept when
+`accessKeyId`, the server's `AWS_*` environment, then only with AWS's own endpoints or the server's `AWS_ENDPOINT` /
+`AWS_ENDPOINT_URL`, never an endpoint chosen here; with it, `secretAccessKey` is required the first time and kept when
 omitted or `"••••"`; stored as the row's encrypted part, never in the cron's arguments). `clear: ["backups"]` removes
 it. Applied at startup and after every change: the `rxferrix-backup` cron is declared, rescheduled or withdrawn at
 runtime (`_crons` updated at once; it then runs with `{ schedule: { to: null, keep, includeAux, includeFiles } }`

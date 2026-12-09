@@ -159,6 +159,15 @@ impl StoredBackups {
     }
 }
 
+/// The endpoints the server's environment names for its own S3 credentials.
+fn server_endpoints() -> Vec<String> {
+    ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .filter(|e| !e.trim().is_empty())
+        .collect()
+}
+
 #[cfg(feature = "s3")]
 fn s3_store(
     bucket: &str,
@@ -255,6 +264,17 @@ pub(crate) fn from_input(input: BackupsInput, stored: Option<&StoredBackups>) ->
             let access_key_id = trimmed(access_key_id);
             if access_key_id.as_ref().is_some_and(|k| k.len() > 128) {
                 return Err(invalid("backups: the access key id is too long"));
+            }
+            // The server's own credentials only go to the endpoint it was configured with: an endpoint chosen in
+            // the dashboard brings its own key.
+            if access_key_id.is_none()
+                && let Some(e) = &endpoint
+                && !server_endpoints().iter().any(|own| own.trim_end_matches('/') == e.trim_end_matches('/'))
+            {
+                return Err(invalid(format!(
+                    "backups: an access key id is needed with the endpoint `{e}`: the server's AWS_* credentials are \
+                     only used with AWS or the server's AWS_ENDPOINT"
+                )));
             }
             if access_key_id.is_some() {
                 let kept = stored.and_then(|s| s.secret_access_key.as_ref());

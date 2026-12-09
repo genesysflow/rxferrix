@@ -46,7 +46,8 @@ pub struct Keys {
 impl Keys {
     /// Load `<dir>/auth_secret.key`, creating it (0600) if missing.
     pub fn load_or_create(dir: &Path) -> crate::Result<Keys> {
-        crate::ops::backup::create_private_dir_all(dir).with_context(|| format!("creating data dir {}", dir.display()))?;
+        crate::ops::backup::create_private_dir_all(dir)
+            .with_context(|| format!("creating data dir {}", dir.display()))?;
         let path = dir.join(SECRET_FILE);
         let secret = match std::fs::read(&path) {
             Ok(bytes) => {

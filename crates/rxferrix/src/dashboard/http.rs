@@ -490,9 +490,11 @@ async fn document_sizes(
         .map_err(anyhow::Error::from)??;
         let catalog = app.db().catalog();
         let name = |number: u32| catalog.table_by_number(number).map_or_else(|| format!("#{number}"), |t| t.name.clone());
-        // Tables without documents too.
+        // The app's tables without documents too (not the system tables: most of them are empty in most apps).
         for table in catalog.tables() {
-            if !tables.iter().any(|t| t.table_number == table.number) {
+            if !crate::dashboard::secrets::is_system_table(&table.name)
+                && !tables.iter().any(|t| t.table_number == table.number)
+            {
                 tables.push(crate::db::storage::TableSize {
                     table_number: table.number,
                     documents: 0,

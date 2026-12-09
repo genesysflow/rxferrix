@@ -420,4 +420,79 @@ mod tests {
             .collect();
         assert_eq!(docs, [("job1".into(), "{\"again\":1}".into()), ("job2".into(), "{}".into())]);
     }
+
+    /// How long a rebuild of a large history takes, at startup and during a takeover (with the old server writing
+    /// `aux.db` meanwhile: how long its writes wait). `JOBS` jobs (default 1M) of about 300 bytes, one in 200 with a
+    /// 20 KB result.
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn bench_job_history_rebuild() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let jobs: usize = std::env::var("JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aux.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            conn.execute_batch(EARLIER_DDL).unwrap();
+            conn.execute_batch("CREATE TABLE exec_log (at REAL, line TEXT); BEGIN").unwrap();
+            let large = format!("{{\"result\":\"{}\"}}", "r".repeat(20_000));
+            let mut insert = conn.prepare("INSERT INTO _job_history VALUES (?1, ?2, ?3, ?4, ?5)").unwrap();
+            for i in 0..jobs {
+                let doc = if i % 200 == 0 {
+                    large.clone()
+                } else {
+                    format!("{{\"n\":{i},\"args\":\"{}\"}}", "a".repeat(260))
+                };
+                let state = ["success", "success", "failed", "canceled"][i % 4];
+                // In random id order, as job ids are.
+                let id = format!("{:016x}", (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                insert.execute(params![id, (i / 3) as f64, state, format!("app:work{}", i % 20), doc]).unwrap();
+            }
+            drop(insert);
+            conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        println!("{jobs} jobs, aux.db {} MB", size >> 20);
+
+        let started = Instant::now();
+        ensure_schema(&Connection::open(&copy).unwrap()).unwrap();
+        println!("startup rebuild: {:?}", started.elapsed());
+
+        // A takeover: the old server writes the execution log and the history meanwhile.
+        let stop = AtomicBool::new(false);
+        let (rebuild, (writes, worst)) = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let conn = Connection::open(&path).unwrap();
+                conn.pragma_update(None, "busy_timeout", 5000).unwrap();
+                let (mut writes, mut worst) = (0u64, Duration::ZERO);
+                while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    conn.execute("INSERT INTO exec_log VALUES (1, 'x')", []).unwrap();
+                    conn.execute(
+                        "INSERT OR REPLACE INTO _job_history VALUES (?1, 1e12, 'success', 'app:late', '{}')",
+                        [format!("late{writes}")],
+                    )
+                    .unwrap();
+                    worst = worst.max(t.elapsed());
+                    writes += 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                (writes, worst)
+            });
+            let t = Instant::now();
+            ensure_schema_at(&path).unwrap();
+            let rebuild = t.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            (rebuild, writer.join().unwrap())
+        });
+        println!("takeover rebuild: {rebuild:?}; {writes} writes meanwhile, the slowest took {worst:?}");
+        let conn = Connection::open(&path).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM _job_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(n as u64, jobs as u64 + writes);
+    }
 }

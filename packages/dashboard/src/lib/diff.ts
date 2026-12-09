@@ -1,6 +1,6 @@
 /**
- * A field-level diff of an audit entry's `before` / `after` (unit-tested in test/diff.test.ts). Inserts have only
- * `after`, deletes only `before`, updates the changed fields on both sides.
+ * A field-level diff of an audit entry's `before` / `after` (unit-tested in test/lib.test.ts). Updates have the changed
+ * fields on both sides; inserts and deletes have neither (earlier entries have the whole document on one side). Values too large to keep are `omitted` markers.
  */
 import type { Json } from "./api.js";
 
@@ -21,12 +21,28 @@ function equal(a: Json | undefined, b: Json | undefined): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/** A value the audit log didn't keep (over 16 KiB): `{ $omitted: { type, bytes, sha256 } }`. */
+export interface Omitted {
+  type: string;
+  bytes: number;
+  sha256: string;
+}
+
+/** The marker's contents if `v` is a value the audit log didn't keep, else null. */
+export function omitted(v: Json | null | undefined): Omitted | null {
+  if (!isObject(v) || Object.keys(v).length !== 1) return null;
+  const m = v.$omitted;
+  if (!isObject(m) || typeof m.bytes !== "number" || typeof m.sha256 !== "string") return null;
+  return { type: typeof m.type === "string" ? m.type : "value", bytes: m.bytes, sha256: m.sha256 };
+}
+
 /**
  * One row per top-level field of either side (`_id` first, system fields last, the rest sorted). Non-object sides
  * are compared as a whole under the field name `(value)`.
  */
 export function diffFields(before: Json | null | undefined, after: Json | null | undefined): FieldChange[] {
-  if ((before != null && !isObject(before)) || (after != null && !isObject(after))) {
+  const whole = (v: Json | null | undefined) => v != null && (!isObject(v) || omitted(v) !== null);
+  if (whole(before) || whole(after)) {
     if (equal(before ?? undefined, after ?? undefined)) return [];
     return [{ field: "(value)", kind: kindOf(before ?? undefined, after ?? undefined), before: before ?? undefined, after: after ?? undefined }];
   }

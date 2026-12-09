@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fuzzyScore, rankCommands, type Command } from "../src/lib/commands.js";
-import { diffFields, summarize } from "../src/lib/diff.js";
+import { diffFields, omitted, summarize } from "../src/lib/diff.js";
 import { documentMatches, formatSeconds, hasThumbnail, thumbUrl, withParams } from "../src/lib/format.js";
 import { parseRoute } from "../src/lib/router.svelte.js";
 
@@ -70,6 +70,17 @@ describe("diffFields", () => {
     expect(diffFields(1, 2)).toEqual([{ field: "(value)", kind: "changed", before: 1, after: 2 }]);
     expect(diffFields(null, null)).toEqual([]);
     expect(summarize([])).toBe("no field changes");
+  });
+
+  it("recognizes values the audit log didn't keep", () => {
+    const marker = { $omitted: { type: "string", bytes: 1_250_013, sha256: "15c086aa38173f1c" } };
+    expect(omitted(marker)).toEqual({ type: "string", bytes: 1_250_013, sha256: "15c086aa38173f1c" });
+    expect(omitted({ $omitted: marker.$omitted, other: 1 })).toBeNull();
+    expect(omitted({ $omitted: "x" })).toBeNull();
+    expect(omitted("x")).toBeNull();
+    // A field replaced by a marker is an ordinary changed field; a whole side replaced is one row, not a `$omitted` field.
+    expect(diffFields({ text: "a" }, { text: marker }).map((c) => [c.field, c.kind])).toEqual([["text", "changed"]]);
+    expect(diffFields(marker, { a: 1 })).toEqual([{ field: "(value)", kind: "changed", before: marker, after: { a: 1 } }]);
   });
 });
 

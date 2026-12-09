@@ -89,6 +89,11 @@ impl Keys {
         super::secretbox::SecretBox::new(self.settings)
     }
 
+    /// Encrypts and decrypts the OAuth flow cookie (`super::oauth`).
+    pub(crate) fn oauth_box(&self) -> super::secretbox::SecretBox {
+        super::secretbox::SecretBox::new(blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &self.hash))
+    }
+
     /// The keyed hash under which a token or code is stored (hex).
     pub fn hash_token(&self, token: &str) -> String {
         blake3::keyed_hash(&self.hash, token.as_bytes()).to_hex().to_string()

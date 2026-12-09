@@ -292,6 +292,7 @@ impl AuthService {
         // Settings are loaded once the database is open (`start`); until then the configuration alone applies.
         let effective = Effective::build(&config, dev, config_mailer.clone(), &StoredSettings::default(), 0)?;
         let jwt = JwtVerifier::new(&config.jwt)?;
+        let oauth = OAuthFlows::new(keys.oauth_box());
         Ok(AuthService {
             config,
             keys,
@@ -302,7 +303,7 @@ impl AuthService {
             request_limiter: RateLimiter::default(),
             path_limits_on: AtomicBool::new(false),
             function_limits_on: AtomicBool::new(false),
-            oauth: OAuthFlows::new(),
+            oauth,
             jwt,
             setup_token_hash: Mutex::new(None),
             revocations: Arc::default(),

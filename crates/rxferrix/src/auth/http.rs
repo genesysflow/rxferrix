@@ -560,13 +560,13 @@ async fn oauth_start(
             .resolve_redirect(q.redirect_to.as_deref())?
             .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
         let callback = callback_url(&app, &headers, &provider_id);
-        let (url, state) = auth.oauth.start(&provider, redirect, &callback).await?;
+        let (url, sealed) = auth.oauth.start(&provider, redirect, &callback).await?;
         let https = callback.starts_with("https://");
         // A provider that posts the callback cross-site needs `SameSite=None` (https only); see `super::oauth`.
         let same_site = if provider.kind.form_post() && https { "None" } else { "Lax" };
         let secure = if https { "; Secure" } else { "" };
         let cookie = format!(
-            "{STATE_COOKIE}={state}; Path=/api/auth/oauth; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
+            "{STATE_COOKIE}={sealed}; Path=/api/auth/oauth; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
             STATE_TTL.as_secs()
         );
         Ok((url, cookie))
@@ -661,23 +661,26 @@ async fn oauth_complete(
         }
         r
     };
-    // Without a valid pending flow there is no trusted app URL to go back to: answer with a plain error.
     let state = q.state.as_deref().unwrap_or_default();
-    let Some(redirect_to) = auth.oauth.redirect_of(state) else {
+    // The flow comes from the sealed cookie; the app URL to report a failure to, from it or from the server's memory
+    // of recent states. Without either there is no trusted app URL to go back to: answer with a plain error.
+    let flow = cookie_value(&headers, STATE_COOKIE).and_then(|c| auth.oauth.open(c));
+    let Some(redirect_to) = flow.as_ref().map(|f| f.redirect_to.clone()).or_else(|| auth.oauth.redirect_of(state))
+    else {
         let body = "Sign-in failed: this sign-in link is invalid or has expired. Please start again.";
         return (StatusCode::BAD_REQUEST, no_store(), body).into_response();
     };
     let fail = |code: &str, message: &str| {
         redirect(&with_fragment(&redirect_to, &[("rxferrix_error", code), ("rxferrix_error_description", message)]))
     };
-    // The cookie must name this flow, checked before the flow is consumed: a callback replayed into another browser
-    // (no cookie, or another flow's) doesn't burn the pending sign-in of the browser that started it.
-    if !cookie_value(&headers, STATE_COOKIE).is_some_and(|c| ct_eq(c, state)) {
+    // The cookie must hold this flow, checked before the state is spent: a callback replayed into another browser
+    // (no cookie, or another flow's) doesn't spend the sign-in of the browser that started it.
+    let Some(pending) = flow.filter(|f| ct_eq(&f.state, state)) else {
         return fail("state_mismatch", "The sign-in was started in another browser or has expired");
-    }
-    let Some(pending) = auth.oauth.take(state).filter(|p| p.provider == provider_id) else {
-        return fail("oauth_failed", "This sign-in link is invalid or has expired");
     };
+    if pending.provider != provider_id || !auth.oauth.spend(state) {
+        return fail("oauth_failed", "This sign-in link is invalid or has expired");
+    }
     if let Some(error) = q.error.as_deref() {
         let code = if matches!(error, "access_denied" | "user_cancelled_authorize") {
             "access_denied"

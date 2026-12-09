@@ -2,11 +2,15 @@
 //! OIDC providers.
 //!
 //! 1. `GET /api/auth/oauth/<provider>?redirect_to=<app url>`: the app URL is checked against the allowlist; a random
-//!    `state` and PKCE verifier (and, for Apple, a `nonce`) are kept in memory (10 minutes, one use), `state` is also
-//!    set as an HttpOnly cookie, and the browser is redirected to the provider.
+//!    `state` and PKCE verifier (and, for Apple, a `nonce`) are sealed (XChaCha20-Poly1305, a key derived from
+//!    `auth_secret.key`) with the provider, the app URL and an expiry (10 minutes) into an HttpOnly cookie, and the
+//!    browser is redirected to the provider. The flow lives in the browser, not in the server's memory, so no
+//!    number of started sign-ins can crowd out another browser's. The server only remembers recent states, in a
+//!    bounded table whose oldest entries make room for new ones, to spend each state once and to send a callback
+//!    that arrives without the cookie back to its app with an error.
 //! 2. `GET /api/auth/oauth/<provider>/callback?code&state` (or, for Apple, a `POST` of the same fields as a form:
-//!    `response_mode=form_post`): `state` must match a pending flow for this provider AND the cookie (so a callback
-//!    URL from someone else's flow can't sign the victim into the attacker's account). The code is exchanged with the
+//!    `response_mode=form_post`): the cookie must open, be unexpired, be for this provider, and hold this `state`
+//!    (so a callback URL from someone else's flow can't sign the victim into the attacker's account). The code is exchanged with the
 //!    verifier, the profile is fetched (OIDC `userinfo`, GitHub's user and emails APIs, Discord's `/users/@me`, or
 //!    Apple's ID token), the user is found or created, and the browser is redirected to the app URL with the tokens in
 //!    the fragment: `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…`. Fragments are never sent to
@@ -38,19 +42,35 @@ use super::service::{AuthFailure, AuthResult};
 use super::store::ExternalProfile;
 use super::tokens::{pkce_challenge, random_token};
 
-/// Name of the cookie binding a flow to the browser that started it.
+/// Name of the cookie holding a flow, sealed, in the browser that started it.
 pub const STATE_COOKIE: &str = "rxferrix_oauth_state";
 /// How long a started flow stays valid.
 pub const STATE_TTL: Duration = Duration::from_secs(600);
-const MAX_PENDING: usize = 10_000;
+/// Recent states remembered (`OAuthFlows::recent`); past it the oldest make room.
+const MAX_RECENT: usize = 10_000;
+/// Associated data of the sealed cookie.
+const COOKIE_AAD: &str = "oauth_flow";
+/// Longest sealed cookie: browsers keep cookies of about 4 KiB.
+const MAX_COOKIE: usize = 3800;
 
+/// A started flow, as sealed into the cookie.
+#[derive(serde::Serialize, Deserialize)]
 pub(crate) struct Pending {
+    pub state: String,
     pub provider: String,
     pub verifier: String,
     pub redirect_to: String,
     /// Sent with the authorization request and required in the ID token (Apple).
     pub nonce: Option<String>,
+    /// Unix seconds.
+    expires_at: u64,
+}
+
+/// What the server remembers of a recent state.
+struct Recent {
+    redirect_to: String,
     created: Instant,
+    used: bool,
 }
 
 /// What the callback received besides `code` and `state`.
@@ -63,7 +83,9 @@ pub(crate) struct CallbackExtras {
 /// Pending flows and the HTTP client. The providers themselves come from the configuration in effect
 /// (`AuthService::oauth_provider`), which administrators can change at runtime.
 pub(crate) struct OAuthFlows {
-    pending: Mutex<HashMap<String, Pending>>,
+    cookies: super::secretbox::SecretBox,
+    /// Recent states, and their order of arrival (oldest first).
+    recent: Mutex<(HashMap<String, Recent>, std::collections::VecDeque<String>)>,
     /// Discovered endpoints by discovery URL.
     discovered: tokio::sync::Mutex<HashMap<String, OidcEndpoints>>,
     http: reqwest::Client,
@@ -102,14 +124,14 @@ fn now_s() -> u64 {
 }
 
 impl OAuthFlows {
-    pub fn new() -> Self {
+    pub fn new(cookies: super::secretbox::SecretBox) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building the HTTP client");
-        OAuthFlows { pending: Mutex::new(HashMap::new()), discovered: Default::default(), http }
+        OAuthFlows { cookies, recent: Mutex::default(), discovered: Default::default(), http }
     }
 
     async fn endpoints(&self, provider: &OAuthProvider) -> AuthResult<Endpoints> {
@@ -139,7 +161,7 @@ impl OAuthFlows {
         }
     }
 
-    /// Start a flow; returns the provider's authorization URL and the `state`.
+    /// Start a flow; returns the provider's authorization URL and the cookie's value.
     pub async fn start(
         &self,
         provider: &OAuthProvider,
@@ -166,30 +188,55 @@ impl OAuthFlows {
                 q.append_pair("response_mode", "form_post").append_pair("nonce", nonce);
             }
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.len() >= MAX_PENDING {
-            pending.retain(|_, p| p.created.elapsed() < STATE_TTL);
-            if pending.len() >= MAX_PENDING {
-                return Err(AuthFailure::new(503, "busy", "Too many sign-ins in progress; try again later"));
-            }
+        let flow = Pending {
+            state: state.clone(),
+            provider: provider.id.clone(),
+            verifier,
+            redirect_to: redirect_to.clone(),
+            nonce,
+            expires_at: now_s() + STATE_TTL.as_secs(),
+        };
+        let cookie = self.cookies.seal(COOKIE_AAD, &serde_json::to_vec(&flow).expect("serializable"));
+        if cookie.len() > MAX_COOKIE {
+            return Err(AuthFailure::new(400, "invalid_redirect", "The redirect URL is too long"));
         }
-        pending.insert(
-            state.clone(),
-            Pending { provider: provider.id.clone(), verifier, redirect_to, nonce, created: Instant::now() },
-        );
-        Ok((url.to_string(), state))
+        let mut guard = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let (recent, order) = &mut *guard;
+        while recent.len() >= MAX_RECENT
+            && let Some(oldest) = order.pop_front()
+        {
+            recent.remove(&oldest);
+        }
+        recent.insert(state.clone(), Recent { redirect_to, created: Instant::now(), used: false });
+        order.push_back(state);
+        Ok((url.to_string(), cookie))
     }
 
-    /// The app URL of the pending flow `state`, without consuming it (the callback checks the state cookie first).
+    /// The flow sealed in `cookie`, if it opens and hasn't expired.
+    pub fn open(&self, cookie: &str) -> Option<Pending> {
+        let raw = self.cookies.open(COOKIE_AAD, cookie).ok()?;
+        let flow: Pending = serde_json::from_slice(&raw).ok()?;
+        (flow.expires_at > now_s()).then_some(flow)
+    }
+
+    /// The app URL of the recent flow `state`, if the server still remembers it (to report a failed callback).
     pub fn redirect_of(&self, state: &str) -> Option<String> {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.get(state).filter(|p| p.created.elapsed() < STATE_TTL).map(|p| p.redirect_to.clone())
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.0.get(state).filter(|r| r.created.elapsed() < STATE_TTL).map(|r| r.redirect_to.clone())
     }
 
-    /// Remove and return the pending flow for `state` (each state is usable once).
-    pub fn take(&self, state: &str) -> Option<Pending> {
-        let p = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(state)?;
-        (p.created.elapsed() < STATE_TTL).then_some(p)
+    /// Spend `state`: `false` if it was spent already (each state is usable once). A state the server no longer
+    /// remembers (made room for newer ones) is accepted: its cookie was checked, and the provider takes a code once.
+    pub fn spend(&self, state: &str) -> bool {
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        match recent.0.get_mut(state) {
+            Some(r) if r.used => false,
+            Some(r) => {
+                r.used = true;
+                true
+            }
+            None => true,
+        }
     }
 
     /// Exchange the code and fetch the user's profile.
@@ -384,4 +431,47 @@ pub(crate) fn with_fragment(url: &str, pairs: &[(&str, &str)]) -> String {
         s.append_pair(k, v);
     }
     format!("{url}#{}", s.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn github() -> OAuthProvider {
+        OAuthProvider {
+            id: "github".into(),
+            kind: ProviderKind::GitHub,
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            scopes: vec!["read:user".into()],
+        }
+    }
+
+    fn state_of(url: &str) -> String {
+        let url = url::Url::parse(url).unwrap();
+        url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned()
+    }
+
+    /// The flow lives in its cookie: any number of other started sign-ins leaves it usable, once.
+    #[tokio::test]
+    async fn started_flows_never_crowd_out_another() {
+        let flows = OAuthFlows::new(super::super::secretbox::SecretBox::new([7; 32]));
+        let callback = "https://api.test/api/auth/oauth/github/callback";
+        let (url, cookie) = flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+        let state = state_of(&url);
+        for _ in 0..MAX_RECENT + 10 {
+            flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+        }
+        let flow = flows.open(&cookie).expect("the cookie still opens");
+        assert_eq!((flow.state.as_str(), flow.provider.as_str()), (state.as_str(), "github"));
+        assert!(flows.spend(&state));
+        // A fresh state is spent once.
+        let (url, _) = flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+        let fresh = state_of(&url);
+        assert!(flows.spend(&fresh) && !flows.spend(&fresh));
+        // Tampered or foreign cookies don't open.
+        assert!(flows.open(&cookie.replace("v1.", "v1.A")).is_none());
+        let other = OAuthFlows::new(super::super::secretbox::SecretBox::new([8; 32]));
+        assert!(other.open(&cookie).is_none());
+    }
 }

@@ -76,6 +76,10 @@ impl Manager {
         if run.ts > self.ts || self.idle_budget == 0 {
             return;
         }
+        // Shared queries answer client subscriptions: only those of queries a client may run.
+        if !self.app.upgrade().is_some_and(|app| app.client_may_query(&path)) {
+            return;
+        }
         let key = QueryKey { path, args: canonical_args(&args).into(), scope: Scope::of(run.auth_deps, &identity) };
         if self.by_key.contains_key(&key) {
             return;

@@ -38,6 +38,19 @@ pub mod fns {
         ctx.run_query::<qc_count>((None,)).await
     }
 
+    /// The todos' texts, for server code only.
+    #[internal_query]
+    pub async fn qc_texts_internal(ctx: &QueryCtx, prefix: String) -> Result<Vec<String>> {
+        let all = ctx.db.query::<todos::Todo>().collect().await?;
+        Ok(all.into_iter().map(|t| format!("{prefix}{}", t.value.text)).collect())
+    }
+
+    /// How many texts `qc_texts_internal` returns, through `ctx.run_query`.
+    #[action]
+    pub async fn qc_count_internal(ctx: &ActionCtx, prefix: String) -> Result<usize> {
+        Ok(ctx.run_query::<qc_texts_internal>((prefix,)).await?.len())
+    }
+
     /// How many todos `todos:list` returns, through `ctx.run_query`.
     #[action]
     pub async fn qc_count_via_action(ctx: &ActionCtx) -> Result<usize> {
@@ -327,4 +340,22 @@ async fn typed_calls_and_clients_share_entries_when_options_are_none() {
     let http = Http::new(&t).await;
     assert_eq!(http.call("action", &fns::qc_count_all::path(), json!({}), None).await, json!(1));
     assert_eq!(total_executions(&app, &count).await, 1, "ctx.run_query((None,)) found the client's entry");
+}
+
+#[tokio::test]
+async fn subscriptions_only_reach_public_queries() {
+    let t = TestApp::with_options(AppOptions { dev: false, ..Default::default() }).await.unwrap();
+    let app = t.app().clone();
+    t.mutation::<todos::add>(("a".to_string(),)).await.unwrap();
+    let internal = fns::qc_texts_internal::path();
+    let args = json!({ "prefix": "p:" });
+    // Server code runs the internal query, more than once.
+    let (action, anonymous) = (fns::qc_count_internal::path(), rxferrix::Identity::anonymous());
+    for _ in 0..3 {
+        assert_eq!(app.execute_action(&action, args.clone(), &anonymous).await.result.unwrap(), json!(1));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut client = Client::new(&app).await;
+    let err = client.subscribe(1, &internal, args.clone()).await.unwrap_err();
+    assert!(err.contains("Could not find public function"), "{err}");
 }

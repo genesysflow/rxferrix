@@ -530,6 +530,47 @@ impl BackupTarget {
         }
     }
 
+    /// Open an archive like [`Self::open`], with its metadata, for [`Self::open_unchanged`] to read the same version
+    /// again.
+    pub(crate) async fn open_with_meta(
+        &self,
+        name: &str,
+    ) -> crate::Result<
+        Option<(
+            object_store::ObjectMeta,
+            futures::stream::BoxStream<'static, object_store::Result<axum::body::Bytes>>,
+        )>,
+    > {
+        validate_name(name)?;
+        match self.store.get(&self.path(name)).await {
+            Ok(r) => Ok(Some((r.meta.clone(), r.into_stream()))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e).context("reading a backup"),
+        }
+    }
+
+    /// Open the version of an archive that `meta` describes: `None` if it changed since (or is gone).
+    pub(crate) async fn open_unchanged(
+        &self,
+        name: &str,
+        meta: &object_store::ObjectMeta,
+    ) -> crate::Result<Option<futures::stream::BoxStream<'static, object_store::Result<axum::body::Bytes>>>> {
+        validate_name(name)?;
+        let options = object_store::GetOptions {
+            if_match: meta.e_tag.clone(),
+            if_unmodified_since: Some(meta.last_modified),
+            ..Default::default()
+        };
+        match self.store.get_opts(&self.path(name), options).await {
+            Ok(r) if r.meta.size == meta.size && r.meta.e_tag == meta.e_tag => Ok(Some(r.into_stream())),
+            Ok(_)
+            | Err(object_store::Error::NotFound { .. })
+            | Err(object_store::Error::Precondition { .. })
+            | Err(object_store::Error::NotModified { .. }) => Ok(None),
+            Err(e) => Err(e).context("reading a backup"),
+        }
+    }
+
     /// Download an archive to a local file.
     pub async fn download(&self, name: &str, dest: &Path) -> crate::Result<()> {
         let (_, mut stream) =
@@ -715,6 +756,18 @@ fn entry_kind(name: &str) -> Option<&'static str> {
             DocId::decode(blob).ok().map(|_| "blob")
         }
     }
+}
+
+/// Whether the archive read from `archive` holds `auth_secret.key` (blocking; reads it through, extracting nothing).
+pub(crate) fn holds_secret(archive: impl Read) -> crate::Result<bool> {
+    let decoder = zstd::Decoder::new(archive).context("not a zstd archive")?;
+    let mut tar = tar::Archive::new(decoder);
+    for entry in tar.entries().context("reading the archive")? {
+        if entry.context("reading the archive")?.path()?.as_os_str() == SECRET_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Extract and check an archive into `staging` (blocking). Returns the manifest.
@@ -1170,6 +1223,41 @@ pub(crate) fn sync_dir(dir: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// [`create_dir_all_synced`] for a directory that holds data (the data directory, local file storage, backups): when
+/// it is created here, only its owner may enter it (0700), whatever the umask. An existing directory is left as it is.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.is_dir();
+    create_dir_all_synced(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create `path` empty, readable by its owner only (0600), unless it exists: SQLite then opens it as a new database,
+/// and gives its `-wal` and `-shm` files the same mode.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(_file) => {
+            // The mode above is masked by the umask: set it as such.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                _file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// `create_dir_all`, then persist the entry of every directory it created in its parent: without that, a power loss
 /// can take a new directory away with every file in it, however durably those were written. Directories that already
 /// existed are left alone.
@@ -1200,6 +1288,48 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_second_read_gets_the_version_of_the_first_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let name = "rxferrix-1.tar.zst";
+        for store in [local, memory] {
+            let target = BackupTarget::object_store(store.clone(), "b");
+            store.put(&target.path(name), b"first".to_vec().into()).await.unwrap();
+            let (meta, _) = target.open_with_meta(name).await.unwrap().unwrap();
+            let stream = target.open_unchanged(name, &meta).await.unwrap().expect("unchanged");
+            let bytes: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap().concat();
+            assert_eq!(bytes, b"first");
+            // Replaced by an archive of the same length: nothing is read.
+            store.put(&target.path(name), b"other".to_vec().into()).await.unwrap();
+            assert!(target.open_unchanged(name, &meta).await.unwrap().is_none(), "{store}");
+            store.delete(&target.path(name)).await.unwrap();
+            assert!(target.open_unchanged(name, &meta).await.unwrap().is_none(), "{store}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn data_dirs_and_files_are_private_when_created_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = root.path().join("a/data");
+        create_private_dir_all(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let db = dir.join("data.db");
+        create_private_file(&db).unwrap();
+        assert_eq!((mode(&db), std::fs::metadata(&db).unwrap().len()), (0o600, 0));
+        // Existing ones are left alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&db, b"x").unwrap();
+        create_private_dir_all(&dir).unwrap();
+        create_private_file(&db).unwrap();
+        assert_eq!((mode(&dir), std::fs::read(&db).unwrap()), (0o750, b"x".to_vec()));
+    }
 
     #[test]
     fn create_dir_all_synced_creates_missing_levels_only() {

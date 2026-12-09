@@ -309,8 +309,9 @@ JSON bodies with camelCase keys. Success: the JSON object below. Failure: `{ "st
 "errorData": { "code", "data": null } }` with an HTTP status; a 429 has `{ "retryAfterSecs": n }` as `data` (whole
 seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Control: no-store`. Endpoints
 that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
-email sending is also limited per address, and password sign-ins (users and administrators) per account, so a guess
-rate spread over many addresses still meets the same budget. Sign-out shares the refresh budget. `serve --dev` turns
+email sending is also limited per address, and password sign-ins per account (users and administrators separately;
+three times the per-address burst and twice its rate), so a guess rate spread over many addresses still meets a budget,
+while one address can't keep an account locked. Sign-out shares the refresh budget. `serve --dev` turns
 these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
 
 | Endpoint | Body | Response / notes |
@@ -327,7 +328,7 @@ these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` 
 | `POST /api/auth/password/change` | `{ currentPassword, newPassword }`, with the user's `Authorization: Bearer` access token | `{}`. Ends the user's other sessions; this one stays. `invalid_current_password` (400), `weak_password` (400), `unauthenticated` / `invalid_token` (401), `forbidden` (403, admin tokens). A user without a password sets one through a reset. |
 | `POST /api/auth/magic/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account. Sends a link and a 6-digit code (15 minutes). 503 `email_not_configured` when no email is configured, 400 `invalid_email`, `invalid_redirect`; 404 `not_enabled` without magic-link sign-in. |
 | `POST /api/auth/magic/verify` | `{ token }` or `{ email, code }` | `Tokens` or `MfaRequired`. Creates the user (email verified) on first sign-in when sign-ups are allowed. |
-| `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
+| `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
 | `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
 | `POST /api/auth/oauth/{provider}/callback` | form `code, state, user?` (from Apple) | Apple only (`response_mode=form_post`; 405 for other providers): as the `GET`, answered with 303. `user` (the name) comes on the first sign-in only. |
 | `POST /api/auth/admin/signin` | `{ email, password }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
@@ -368,7 +369,8 @@ address through the verification link removes stale provider links the same way.
 
 Codes are 6 digits (5 wrong attempts burn a code); link tokens are 256-bit. Both are stored as keyed hashes and work
 once. Asking for a new code doesn't reset the guess budget: after 10 wrong codes for one email and purpose within an
-hour, codes for it are refused until the hour is over, and only the link works. Verification codes last 24 hours,
+hour, codes for it are refused until the hour is over, and only the link works; after 30 within a week, however spread
+out, they are refused until the week is over (the link still works). Verification codes last 24 hours,
 reset codes 30 minutes, sign-in codes 15 minutes.
 
 **Redirects.** `redirectTo` / `redirect_to` must match the allowlist (`--auth-redirect-url`): same scheme, host and
@@ -427,7 +429,8 @@ implements the client side of the upload.
 
 The URL comes from `ctx.storage.generate_upload_url()` (a mutation or action returns it to the client). The body is
 the raw file content (not multipart form data); `Content-Type` is stored as the file's type (optional; must be a valid
-`type/subtype[; params]` of at most 255 printable ASCII bytes). `filename` is optional; only its last path segment is
+`type/subtype[; params]` of at most 255 printable ASCII bytes; the media type is kept lowercased, with its `charset`
+parameter only). `filename` is optional; only its last path segment is
 kept (control characters removed, at most 255 characters). No `Authorization` is needed: the token is the
 credential, and `createdBy` is whoever generated the URL.
 
@@ -457,7 +460,7 @@ signature is refused, so signed URLs are the only way to read files.
 - **403** `signature_required` (private storage, no `exp`/`sig`; also for unknown ids), `invalid_signature`
   (malformed, tampered with, or for another file; also when only one of `exp`/`sig` is given), `url_expired`.
   Checked before anything else.
-- **200** the content, streamed, with `Content-Type` (as uploaded, else `application/octet-stream`),
+- **200** the content, streamed, with `Content-Type` (as stored, else `application/octet-stream`),
   `Content-Length`, `ETag: "<sha256>"`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=2592000, immutable`
   (a file's content never changes), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
   `Content-Disposition`.

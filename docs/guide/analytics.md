@@ -80,7 +80,7 @@ Selected system tables such as `_users`, `_storage`, and `_scheduled_jobs` are i
 
 The general query result includes `as_of_ts`, the commit timestamp represented by the copy. After an action runs a mutation, use `ctx.olap.latest()` for a query that waits to include that work. Do not assume the ordinary copy already includes the immediately preceding write.
 
-Each call accepts one read-only SELECT. File access, network access, extensions, and changing settings are disabled. App queries return at most 100,000 rows and default to a 30-second timeout, which covers waiting for `latest()` and for a free query slot as well as running. Errors include `olap_query_failed`, `olap_timeout`, and `olap_unavailable`. A query that runs out of memory or spill space fails with `olap_query_failed`; the server's `--olap-memory` and `--olap-temp-limit` set those, not SQL.
+Each call accepts one read-only SELECT. File access, network access, extensions, and changing settings are disabled. App queries return at most 100,000 rows and default to a 30-second timeout, which covers waiting for `latest()` and for a free query slot as well as running. Errors include `olap_query_failed`, `olap_timeout`, and `olap_unavailable`. They are user errors, so an action that returns one with `?` passes it to its caller, DuckDB's message (which can name your tables, columns and SQL) included, even outside `--dev`: map it to your own error first if callers shouldn't see it. A query that runs out of memory or spill space fails with `olap_query_failed`; the server's `--olap-memory` and `--olap-temp-limit` set those, not SQL.
 
 ## Export results for your users
 

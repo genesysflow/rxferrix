@@ -188,11 +188,41 @@ async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) 
 async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     admin!(app, headers);
     let target = try_or!(BackupTarget::for_app(&app));
-    let Some((size, stream)) = try_or!(target.open(&name).await) else {
+    let Some((checked, mut stream)) = try_or!(target.open_with_meta(&name).await) else {
         return not_found(format!("Backup {name} does not exist"));
     };
-    let body = Body::from_stream(stream.map(|r| r.map_err(std::io::Error::other)));
-    let mut response = Response::new(body);
+    // The archive is read through once before it is served: one written with `backup --include-secret` holds
+    // auth_secret.key, which never leaves the server over HTTP. Nothing is staged on disk for it.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let scan = tokio::task::spawn_blocking(move || backup::holds_secret(ChannelReader { rx, chunk: Bytes::new() }));
+    while let Some(chunk) = stream.next().await {
+        let chunk = try_or!(chunk.map_err(crate::Error::from));
+        // The scan stops reading once it has its answer.
+        if tx.send(chunk).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    match scan.await {
+        Ok(Ok(false)) => {}
+        Ok(Ok(true)) => {
+            return AuthFailure::new(
+                403,
+                "secret_in_backup",
+                format!("{name} holds auth_secret.key: it can only be copied from the server's disk"),
+            )
+            .into_response();
+        }
+        Ok(Err(e)) => return failure(e),
+        Err(e) => return failure(anyhow::anyhow!("checking the archive: {e}")),
+    }
+    // The same version is served: if the archive changed meanwhile, nothing is.
+    let Some(stream) = try_or!(target.open_unchanged(&name, &checked).await) else {
+        return failure(anyhow::anyhow!("backup {name} changed while it was being checked; try again"));
+    };
+    let size = checked.size;
+    let body = stream.map(|r| r.map_err(std::io::Error::other));
+    let mut response = Response::new(Body::from_stream(body));
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zstd"));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
@@ -201,6 +231,26 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     response
+}
+
+/// A blocking reader over chunks sent from async code.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    chunk: Bytes,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.chunk.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => self.chunk = chunk,
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len());
+        buf[..n].copy_from_slice(&self.chunk.split_to(n));
+        Ok(n)
+    }
 }
 
 async fn delete_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {

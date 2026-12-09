@@ -23,9 +23,13 @@ FROM rust:${RUST_VERSION}-bookworm AS build
 ARG PACKAGE=todo-server
 ARG WEB=examples/todo/web
 ARG ZIG_VERSION=0.15.2
+# The tarball's SHA-256 from https://ziglang.org/download/index.json; change it with ZIG_VERSION.
+ARG ZIG_SHA256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
 ARG ZIGBUILD_VERSION=0.23.4
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils file ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ -C /opt \
+RUN curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+    && echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/zig.tar.xz -C /opt && rm /tmp/zig.tar.xz \
     && ln -s "/opt/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 RUN cargo install --locked cargo-zigbuild --version "${ZIGBUILD_VERSION}"
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
@@ -36,8 +40,8 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     PACKAGE="${PACKAGE}" WEB="${WEB}" OUT=/out scripts/release.sh
-# The data directory, owned by the unprivileged user the server runs as.
-RUN mkdir -p /data && chown 65532:65532 /data
+# The data directory, owned by the unprivileged user the server runs as, and closed to anyone else.
+RUN mkdir -p /data && chown 65532:65532 /data && chmod 700 /data
 
 FROM scratch
 ARG PACKAGE=todo-server

@@ -39,7 +39,7 @@ See the [todo example](https://github.com/genesysflow/rxferrix/blob/master/examp
 
 ## Check an upload before attaching it
 
-`ctx.storage.get_metadata(file)` returns the file's `_storage` document: `sha256`, `size` in bytes, `content_type`, `filename`, and `created_by`. `created_by` records who called `generate_upload_url`, or the action that called `ctx.storage.store`, as `"user:<id>"` (or `"admin:<id>"`); it is `None` for an anonymous caller, so the check below refuses those files. The content type is the upload's `Content-Type` header as sent, and can carry parameters such as `text/plain; charset=utf-8`, so compare only the part before `;`, ignoring case:
+`ctx.storage.get_metadata(file)` returns the file's `_storage` document: `sha256`, `size` in bytes, `content_type`, `filename`, and `created_by`. `created_by` records who called `generate_upload_url`, or the action that called `ctx.storage.store`, as `"user:<id>"` (or `"admin:<id>"`); it is `None` for an anonymous caller, so the check below refuses those files. The content type is the upload's `Content-Type` media type, lowercased, plus its charset if it has one (`text/plain; charset=utf-8`); other parameters are dropped. Compare only the part before `;`:
 
 ```rust
 use rxferrix::prelude::*;

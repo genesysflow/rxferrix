@@ -164,7 +164,8 @@ pub struct OAuthProviderInput {
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase", optional_fields = nullable)]
 pub struct SmtpInput {
-    /// `smtp://user@host:587` (STARTTLS) or `smtps://user@host:465`. A password in the URL is moved to `password`.
+    /// `smtp://user@host:587` (STARTTLS, required off the local host unless `?tls=none`) or `smtps://user@host:465`. A
+    /// password in the URL is moved to `password`.
     pub url: String,
     /// e.g. `My App <noreply@example.com>`.
     pub from: String,

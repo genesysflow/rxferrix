@@ -123,6 +123,8 @@ async fn backup_settings_are_validated_and_admin_only() {
         s3(json!({ "kind": "s3", "bucket": "fine-bucket", "prefix": "a/../b" })),
         s3(json!({ "kind": "s3", "bucket": "fine-bucket", "endpoint": "ftp://example.com" })),
         s3(json!({ "kind": "s3", "bucket": "fine-bucket", "accessKeyId": "AKID" })),
+        // The server's own credentials don't go to an endpoint chosen here.
+        s3(json!({ "kind": "s3", "bucket": "fine-bucket", "endpoint": "http://127.0.0.1:9" })),
     ] {
         let (s, b) = update(&http, &admin, args.clone()).await;
         assert_eq!((s, code_of(&b)), (400, "invalid_settings"), "{args}: {b}");

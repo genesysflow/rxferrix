@@ -859,6 +859,32 @@ async fn oauth_with_mock_oidc_provider() {
     let replayed = oauth_flow(&http, &mock, json!({ "sub": "u-2" }), "http://app.test/", false).await;
     assert_eq!(fragment(&replayed)["rxferrix_error"], "state_mismatch");
     assert!(!fragment(&replayed).contains_key("rxferrix_access_token"));
+    // An older callback arriving with the cookie of a newer sign-in goes back to where the older flow started, and
+    // leaves that cookie to its own flow; a state nobody started gets a plain refusal.
+    let start = |to: &'static str| {
+        http.client.get(format!("{}/api/auth/oauth/mock", http.base)).query(&[("redirect_to", to)]).send()
+    };
+    let older = start("http://app.test/older").await.unwrap();
+    let older = url::Url::parse(older.headers()["location"].to_str().unwrap()).unwrap();
+    let older_state = older.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let newer = start("http://app.test/newer").await.unwrap();
+    let cookie = newer.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let callback = |state: String| {
+        http.client
+            .get(format!("{}/api/auth/oauth/mock/callback", http.base))
+            .query(&[("code", "x"), ("state", state.as_str())])
+            .header("cookie", &cookie)
+            .send()
+    };
+    let res = callback(older_state).await.unwrap();
+    assert_eq!(res.status(), 302);
+    let location = res.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with("http://app.test/older#"), "{location}");
+    assert!(location.contains("rxferrix_error=state_mismatch"), "{location}");
+    assert!(!res.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
+    let res = callback("unknown".into()).await.unwrap();
+    assert_eq!(res.status(), 400);
+    assert!(!res.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
 
     // Redirects outside the allowlist are refused before leaving for the provider.
     let res = http
@@ -1157,9 +1183,17 @@ async fn password_guesses_are_limited_per_account_as_well_as_per_address() {
             .await
             .unwrap()
     };
+    // One address runs out before the account does: it can't keep the owner out.
+    for _ in 0..3 {
+        assert_eq!(attempt("/api/auth/signin", "203.0.113.1", "ana@example.com").await.status(), 401);
+    }
+    assert_eq!(attempt("/api/auth/signin", "203.0.113.1", "ana@example.com").await.status(), 429);
+    assert_eq!(attempt("/api/auth/signin", "203.0.113.2", "ana@example.com").await.status(), 401);
     // Guesses at one account from different addresses: each address has budget left, the account doesn't.
-    for ip in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
-        assert_eq!(attempt("/api/auth/signin", ip, "Ana@example.com").await.status(), 401);
+    for ip in ["203.0.113.2", "203.0.113.3"] {
+        for _ in 0..(if ip == "203.0.113.2" { 2 } else { 3 }) {
+            assert_eq!(attempt("/api/auth/signin", ip, "Ana@example.com").await.status(), 401);
+        }
     }
     let res = attempt("/api/auth/signin", "203.0.113.4", "ana@example.com").await;
     assert_eq!(res.status(), 429);
@@ -1168,11 +1202,18 @@ async fn password_guesses_are_limited_per_account_as_well_as_per_address() {
     // The limit is on the account: the same address can still try another one.
     assert_eq!(attempt("/api/auth/signin", "203.0.113.4", "bo@example.com").await.status(), 401);
 
-    // Administrators too.
+    // Administrators too, with a budget of their own: guesses at a user with the admin's email don't count.
     for ip in ["203.0.113.5", "203.0.113.6", "203.0.113.7"] {
-        assert_eq!(attempt("/api/auth/admin/signin", ip, "root@example.com").await.status(), 401);
+        for _ in 0..3 {
+            assert_eq!(attempt("/api/auth/signin", ip, "root@example.com").await.status(), 401);
+        }
     }
-    assert_eq!(attempt("/api/auth/admin/signin", "203.0.113.8", "root@example.com").await.status(), 429);
+    for ip in ["203.0.113.8", "203.0.113.9", "203.0.113.10"] {
+        for _ in 0..3 {
+            assert_eq!(attempt("/api/auth/admin/signin", ip, "root@example.com").await.status(), 401);
+        }
+    }
+    assert_eq!(attempt("/api/auth/admin/signin", "203.0.113.11", "root@example.com").await.status(), 429);
 }
 
 #[tokio::test]

@@ -23,6 +23,12 @@ pub const MAX_CODE_ATTEMPTS: u32 = 5;
 pub const MAX_CODE_FAILURES: u32 = 10;
 /// The window [`MAX_CODE_FAILURES`] counts over.
 pub const CODE_FAILURE_WINDOW_MS: f64 = 3600.0 * 1000.0;
+/// Failed attempts allowed at the numeric codes of one email and purpose per [`CODE_FAILURE_LONG_WINDOW_MS`], across
+/// re-issued codes, so waiting out the hourly window doesn't renew the budget. Past it, codes for that email can only
+/// be used through their link until the window ends.
+pub const MAX_CODE_FAILURES_LONG: u32 = 30;
+/// The window [`MAX_CODE_FAILURES_LONG`] counts over: a week.
+pub const CODE_FAILURE_LONG_WINDOW_MS: f64 = 7.0 * 24.0 * 3600.0 * 1000.0;
 /// Digits of numeric codes.
 pub const CODE_DIGITS: u32 = 6;
 
@@ -729,9 +735,17 @@ pub(crate) async fn create_code(
         attempts: 0,
         recent_failures: None,
         failures_since: None,
+        long_failures: None,
+        long_failures_since: None,
     };
     write(app, |db| async move {
         for old in codes_for(&db, &email, purpose).await? {
+            if let Some(since) = old.long_failures_since.filter(|since| now - since < CODE_FAILURE_LONG_WINDOW_MS) {
+                let failures = old.long_failures.unwrap_or(0);
+                if failures >= row.long_failures.unwrap_or(0) {
+                    (row.long_failures, row.long_failures_since) = (Some(failures), Some(since));
+                }
+            }
             if let Some(since) = old.failures_since.filter(|since| now - since < CODE_FAILURE_WINDOW_MS) {
                 let failures = old.recent_failures.unwrap_or(0);
                 if failures >= row.recent_failures.unwrap_or(0) {
@@ -781,7 +795,8 @@ pub(crate) async fn consume_token(
 }
 
 /// Check a numeric code for `(email, purpose)`. A wrong code counts an attempt; after [`MAX_CODE_ATTEMPTS`] the code
-/// is burned, and after [`MAX_CODE_FAILURES`] in the window no code for the email is checked until the window ends.
+/// is burned, and after [`MAX_CODE_FAILURES`] in the hour, or [`MAX_CODE_FAILURES_LONG`] in the week, no code for the
+/// email is checked until that window ends.
 /// Returns the row when the code matched (and deletes it). Burned and expired rows stay until a new code replaces
 /// them, so their failure window isn't lost.
 pub(crate) async fn consume_code(
@@ -797,7 +812,13 @@ pub(crate) async fn consume_code(
         let Some(row) = codes_for(&db, &email, purpose).await?.into_iter().next() else { return Ok(None) };
         let window_open = row.failures_since.is_some_and(|since| now - since < CODE_FAILURE_WINDOW_MS);
         let recent = if window_open { row.recent_failures.unwrap_or(0) } else { 0 };
-        if row.expires_at <= now || row.attempts >= MAX_CODE_ATTEMPTS || recent >= MAX_CODE_FAILURES {
+        let long_open = row.long_failures_since.is_some_and(|since| now - since < CODE_FAILURE_LONG_WINDOW_MS);
+        let long = if long_open { row.long_failures.unwrap_or(0) } else { 0 };
+        if row.expires_at <= now
+            || row.attempts >= MAX_CODE_ATTEMPTS
+            || recent >= MAX_CODE_FAILURES
+            || long >= MAX_CODE_FAILURES_LONG
+        {
             return Ok(None);
         }
         if ct_eq(&row.code_hash, &hash) {
@@ -807,6 +828,10 @@ pub(crate) async fn consume_code(
         let mut updated = row.value;
         updated.attempts += 1;
         updated.recent_failures = Some(recent + 1);
+        updated.long_failures = Some(long + 1);
+        if !long_open {
+            updated.long_failures_since = Some(now);
+        }
         if !window_open {
             updated.failures_since = Some(now);
         }
@@ -885,6 +910,37 @@ mod tests {
         let principal = Principal::User(user);
         let hash = password_hash.map(String::from);
         create_session(t.app(), keys, principal, ClientInfo::default(), 0.0, 1000.0, hash).await.unwrap().map(|s| s.0)
+    }
+
+    /// Waiting out the hourly window doesn't renew the guess budget: past the weekly one, only links work until the
+    /// week is over.
+    #[tokio::test]
+    async fn code_guesses_are_capped_across_windows() {
+        let t = TestApp::new().await.unwrap();
+        let (app, keys) = (t.app(), &t.app().auth().keys);
+        let email = "kim@example.com".to_string();
+        let far = 1e15;
+        let mut now = crate::auth::service::now_ms();
+        let mut failures = 0;
+        while failures < MAX_CODE_FAILURES_LONG {
+            let (code, _) = create_code(app, keys, email.clone(), "reset_password", None, None, far).await.unwrap();
+            let wrong = if code == "000000" { "000001" } else { "000000" };
+            for _ in 0..MAX_CODE_ATTEMPTS.min(MAX_CODE_FAILURES_LONG - failures) {
+                let r = consume_code(app, keys, "reset_password", email.clone(), wrong, now).await.unwrap();
+                assert!(r.is_none());
+                failures += 1;
+            }
+            now += CODE_FAILURE_WINDOW_MS;
+        }
+        let (code, token) = create_code(app, keys, email.clone(), "reset_password", None, None, far).await.unwrap();
+        let r = consume_code(app, keys, "reset_password", email.clone(), &code, now).await.unwrap();
+        assert!(r.is_none(), "the right code is refused within the week");
+        let r = consume_token(app, keys, "reset_password", &token, now).await.unwrap();
+        assert!(r.is_some(), "the link still works");
+        // Once the week is over, codes work again.
+        let (code, _) = create_code(app, keys, email.clone(), "reset_password", None, None, far).await.unwrap();
+        let later = now + CODE_FAILURE_LONG_WINDOW_MS;
+        assert!(consume_code(app, keys, "reset_password", email, &code, later).await.unwrap().is_some());
     }
 
     /// A sign-in checks the password in one snapshot and starts the session in a later transaction, with a slow

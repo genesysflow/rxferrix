@@ -104,6 +104,11 @@ pub struct VerificationCode {
     pub recent_failures: Option<u32>,
     /// When the window counted by `recent_failures` started.
     pub failures_since: Option<f64>,
+    /// Failed attempts at any numeric code for this email and purpose since `long_failures_since` (a week's window),
+    /// carried over like `recent_failures`.
+    pub long_failures: Option<u32>,
+    /// When the window counted by `long_failures` started.
+    pub long_failures_since: Option<f64>,
     /// The app URL a sign-in code's link goes to, for `AuthConfig::before_sign_up` (`"sign_in"` codes only).
     pub redirect_to: Option<String>,
 }

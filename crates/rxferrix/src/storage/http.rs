@@ -57,7 +57,9 @@ struct UploadParams {
     filename: Option<String>,
 }
 
-/// A `Content-Type` worth storing: printable ASCII, `type/subtype[; params]`, at most 255 bytes.
+/// The `Content-Type` stored for an upload: printable ASCII, at most 255 bytes, whose part before the first `;` is one
+/// `type/subtype`. What is stored is that media type, lowercased, plus its `charset` parameter if it has a
+/// well-formed one; other parameters are dropped, so a stored type never holds a comma.
 pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     let ct = ct.trim();
     let bad = || format!("`{ct}` is not a valid content type");
@@ -65,11 +67,78 @@ pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
         return Err(bad());
     }
     let essence = ct.split(';').next().unwrap_or_default().trim();
-    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
-    match essence.split_once('/') {
-        Some((t, s)) if token(t) && token(s) => Ok(ct.to_string()),
-        _ => Err(bad()),
+    let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    if !essence.split_once('/').is_some_and(|(t, s)| name(t) && name(s)) {
+        return Err(bad());
     }
+    let mut stored = essence.to_ascii_lowercase();
+    let rest = &ct[ct.find(';').unwrap_or(ct.len())..];
+    let charset = parameters(rest).into_iter().find(|(n, _)| n.eq_ignore_ascii_case("charset"));
+    if let Some((_, v)) = charset
+        && !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && stored.len() + "; charset=".len() + v.len() <= 255
+    {
+        stored.push_str("; charset=");
+        stored.push_str(&v);
+    }
+    Ok(stored)
+}
+
+/// The `name=value` parameters of `; a=b; c="d;e"`: semicolons inside a quoted value don't separate parameters, and
+/// a quoted value is unescaped. Malformed parts are skipped.
+fn parameters(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    loop {
+        // Up to the name's `=` (or the next `;`).
+        let mut name = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ';' {
+                break;
+            }
+            name.push(c);
+            chars.next();
+        }
+        let has_value = chars.peek() == Some(&'=');
+        if has_value {
+            chars.next();
+        }
+        let mut value = String::new();
+        while chars.peek() == Some(&' ') {
+            chars.next();
+        }
+        if has_value && chars.peek() == Some(&'"') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => value.extend(chars.next()),
+                    '"' => break,
+                    c => value.push(c),
+                }
+            }
+        }
+        while let Some(&c) = chars.peek() {
+            if c == ';' {
+                break;
+            }
+            value.push(c);
+            chars.next();
+        }
+        let name = name.trim().trim_start_matches(';').trim();
+        if has_value && !name.is_empty() {
+            out.push((name.to_string(), value.trim().to_string()));
+        }
+        if chars.next().is_none() {
+            return out;
+        }
+    }
+}
+
+/// The `Content-Type` a stored file is served with: the stored type as [`validate_content_type`] keeps it (rows stored
+/// before it dropped parameters are normalised the same way), else `application/octet-stream`.
+pub(crate) fn served_content_type(stored: Option<&str>) -> String {
+    stored.and_then(|ct| validate_content_type(ct).ok()).unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
 /// The last path segment of a client-supplied file name, without control characters, at most 255 characters.
@@ -346,9 +415,9 @@ async fn serve_file(
         Ok(None) => return not_found(),
         Err(e) => return internal(e),
     };
-    let content_type = file.content_type.as_deref();
+    let content_type = served_content_type(file.content_type.as_deref());
     let download = params.download.as_deref().is_some_and(|v| v != "0" && v != "false");
-    let inline = !download && (thumb.is_some() || inline_safe(content_type));
+    let inline = !download && (thumb.is_some() || inline_safe(Some(&content_type)));
 
     let mut h = HeaderMap::new();
     // A signed URL's response is cached at most until the URL expires.
@@ -370,12 +439,12 @@ async fn serve_file(
     if none_match(&headers, &etag) {
         return respond(StatusCode::NOT_MODIFIED, h, Body::empty());
     }
-    let pdf = content_type.is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/pdf"));
+    let pdf = content_type == "application/pdf" || content_type.starts_with("application/pdf;");
     if !(inline && pdf) {
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_CSP));
     }
     set(&mut h, header::CONTENT_DISPOSITION, &content_disposition(inline, file.filename.as_deref()));
-    let content_type = content_type.unwrap_or("application/octet-stream");
+    let content_type = content_type.as_str();
 
     // A Range applies unless If-Range names another version (with immutable content, only another ETag can).
     let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v.trim() == etag);
@@ -594,6 +663,22 @@ mod tests {
         assert!(validate_content_type("png").is_err());
         assert!(validate_content_type("text/\u{e9}").is_err());
         assert!(validate_content_type("a b/c").is_err());
+        assert_eq!(validate_content_type("Text/Plain; Charset=\"UTF-8\"; x=y").unwrap(), "text/plain; charset=UTF-8");
+        assert_eq!(validate_content_type("video/webm;codecs=vp9,opus").unwrap(), "video/webm");
+        assert_eq!(validate_content_type("application/pdf;,text/html").unwrap(), "application/pdf");
+        assert_eq!(validate_content_type("text/plain; charset=a,b").unwrap(), "text/plain");
+        let quoted = r#"text/plain; name="a;charset=iso-8859-1;b"; charset=utf-8"#;
+        assert_eq!(validate_content_type(quoted).unwrap(), "text/plain; charset=utf-8");
+        assert_eq!(validate_content_type(r#"text/plain;charset="utf-8""#).unwrap(), "text/plain; charset=utf-8");
+        // What is stored validates again, at the length limit too.
+        let long = format!("text/plain;charset={}", "x".repeat(255 - "text/plain;charset=".len()));
+        let stored = validate_content_type(&long).unwrap();
+        assert_eq!(validate_content_type(&stored).unwrap(), stored);
+        assert!(validate_content_type("text/html, text/plain").is_err());
+        // Rows stored before parameters were dropped are served normalised.
+        assert_eq!(served_content_type(Some("text/plain;a=b,text/html")), "text/plain");
+        assert_eq!(served_content_type(Some("text/html, text/plain")), "application/octet-stream");
+        assert_eq!(served_content_type(None), "application/octet-stream");
         assert!(
             inline_safe(Some("IMAGE/PNG"))
                 && inline_safe(Some("video/mp4"))

@@ -44,6 +44,46 @@ pub trait Mailer: Send + Sync + 'static {
     fn send(&self, email: Email) -> BoxFuture<'_, crate::Result<()>>;
 }
 
+/// The URL handed to lettre for an SMTP URL as configured. An `smtp://` URL without a `tls` parameter requires
+/// STARTTLS (lettre's `?tls=required`), except to a loopback host (a local catcher such as Mailpit); `?tls=none` is
+/// the explicit way to send in clear. Without a port, `smtp://` keeps port 25.
+pub(crate) fn transport_url(configured: &str) -> crate::Result<String> {
+    let mut url = url::Url::parse(configured.trim()).map_err(|e| anyhow::anyhow!("invalid SMTP URL: {e}"))?;
+    if url.scheme() != "smtp" {
+        return Ok(url.to_string());
+    }
+    let pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let tls = pairs.iter().find(|(k, _)| k == "tls").map(|(_, v)| v.as_str());
+    // `smtp:` isn't a special scheme: an IPv4 host stays a domain to the url crate.
+    let loopback = match url.host() {
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost") || d.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let rest = pairs.iter().filter(|(k, _)| k != "tls");
+    match tls {
+        Some("none") => {
+            let rest: Vec<_> = rest.collect();
+            if rest.is_empty() {
+                url.set_query(None);
+            } else {
+                url.query_pairs_mut().clear().extend_pairs(rest);
+            }
+        }
+        None if !loopback => {
+            if url.port().is_none() {
+                let _ = url.set_port(Some(25));
+            }
+            url.query_pairs_mut().append_pair("tls", "required");
+        }
+        _ => {}
+    }
+    Ok(url.to_string())
+}
+
 /// SMTP through lettre (async, pooled, rustls).
 pub struct SmtpMailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -52,7 +92,7 @@ pub struct SmtpMailer {
 
 impl SmtpMailer {
     pub fn new(config: &SmtpConfig) -> crate::Result<Self> {
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&config.url)
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&transport_url(&config.url)?)
             .map_err(|e| anyhow::anyhow!("invalid SMTP URL: {e}"))?
             .build();
         let from = config.from.parse().map_err(|e| anyhow::anyhow!("invalid SMTP from address: {e}"))?;
@@ -478,6 +518,23 @@ pub(crate) fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smtp_urls_require_tls_off_the_local_host() {
+        let t = |u: &str| transport_url(u).unwrap();
+        assert_eq!(t("smtp://user@mail.example.com:587"), "smtp://user@mail.example.com:587?tls=required");
+        assert_eq!(t("smtp://mail.example.com"), "smtp://mail.example.com:25?tls=required");
+        assert_eq!(t("smtp://mail.example.com:25?tls=opportunistic"), "smtp://mail.example.com:25?tls=opportunistic");
+        assert_eq!(t("smtp://mail.example.com:25?tls=none"), "smtp://mail.example.com:25");
+        assert_eq!(t("smtps://mail.example.com:465"), "smtps://mail.example.com:465");
+        for local in ["smtp://localhost:1025", "smtp://127.0.0.1:1025", "smtp://[::1]:1025"] {
+            assert_eq!(t(local), local);
+        }
+        // lettre accepts every result.
+        for u in ["smtp://a@mail.example.com:587", "smtp://mail.example.com?tls=none", "smtp://localhost:1025"] {
+            assert!(AsyncSmtpTransport::<Tokio1Executor>::from_url(&t(u)).is_ok(), "{u}");
+        }
+    }
 
     #[test]
     fn templates_fill_placeholders_once_and_escape_them_in_html() {

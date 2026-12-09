@@ -278,7 +278,7 @@ impl StorageConfig {
                 let dir = dir.clone().unwrap_or_else(|| data_dir.join("storage"));
                 // A new storage root's entry in its parent reaches the disk too, or a power loss could take every
                 // blob in it away.
-                crate::ops::backup::create_dir_all_synced(&dir)
+                crate::ops::backup::create_private_dir_all(&dir)
                     .with_context(|| format!("creating storage dir {}", dir.display()))?;
                 let store = object_store::local::LocalFileSystem::new_with_prefix(&dir)
                     .with_context(|| format!("opening storage dir {}", dir.display()))?

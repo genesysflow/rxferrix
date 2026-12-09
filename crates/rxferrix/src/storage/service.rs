@@ -288,7 +288,7 @@ impl StorageService {
         attachment: bool,
     ) -> crate::Result<Option<String>> {
         let Some(signer) = &self.signer else { return Ok(None) };
-        let content_type = file.content_type.clone().unwrap_or_else(|| "application/octet-stream".to_string());
+        let content_type = super::http::served_content_type(file.content_type.as_deref());
         let inline = !attachment && super::http::inline_safe(Some(&content_type));
         let disposition = super::http::content_disposition(inline, file.filename.as_deref());
         let cache = format!("private, max-age={}", expires_in.as_secs());

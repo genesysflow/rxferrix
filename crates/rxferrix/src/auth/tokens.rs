@@ -46,7 +46,8 @@ pub struct Keys {
 impl Keys {
     /// Load `<dir>/auth_secret.key`, creating it (0600) if missing.
     pub fn load_or_create(dir: &Path) -> crate::Result<Keys> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating data dir {}", dir.display()))?;
+        crate::ops::backup::create_private_dir_all(dir)
+            .with_context(|| format!("creating data dir {}", dir.display()))?;
         let path = dir.join(SECRET_FILE);
         let secret = match std::fs::read(&path) {
             Ok(bytes) => {
@@ -87,6 +88,11 @@ impl Keys {
     /// Encrypts and decrypts secrets stored in `_settings`.
     pub(crate) fn secret_box(&self) -> super::secretbox::SecretBox {
         super::secretbox::SecretBox::new(self.settings)
+    }
+
+    /// Encrypts and decrypts the OAuth flow cookie (`super::oauth`).
+    pub(crate) fn oauth_box(&self) -> super::secretbox::SecretBox {
+        super::secretbox::SecretBox::new(blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &self.hash))
     }
 
     /// The keyed hash under which a token or code is stored (hex).

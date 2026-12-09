@@ -353,7 +353,8 @@ async fn apple_flow(http: &Http, mock: &Mock, profile: Value, user: Option<&str>
     }
     let back = req.send().await.unwrap();
     let status = back.status().as_u16();
-    if status == 303 {
+    // A callback for the cookie's flow clears it; one without the cookie leaves cookies alone.
+    if status == 303 && send_cookie {
         let clear = back.headers()["set-cookie"].to_str().unwrap();
         assert!(clear.contains("Max-Age=0") && clear.contains("SameSite=None"), "{clear}");
     }

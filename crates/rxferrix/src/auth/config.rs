@@ -413,8 +413,9 @@ impl AuthConfig {
 /// SMTP settings.
 #[derive(Clone)]
 pub struct SmtpConfig {
-    /// `smtp://user:pass@host:587` (STARTTLS), `smtps://user:pass@host:465` (TLS), or `smtp://localhost:1025` for a
-    /// local catcher such as Mailpit. See lettre's `SmtpTransport::from_url`.
+    /// `smtp://user:pass@host:587` (STARTTLS, required), `smtps://user:pass@host:465` (TLS), or
+    /// `smtp://localhost:1025` for a local catcher such as Mailpit (no TLS to a loopback host). `smtp://` to any other
+    /// host requires STARTTLS unless the URL ends in `?tls=none` (or `?tls=opportunistic`: STARTTLS when offered).
     pub url: String,
     /// The `From` address, e.g. `My App <noreply@example.com>`.
     pub from: String,

@@ -22,7 +22,7 @@ Hardening across file serving, the live-query cache, sign-in and operations. Upg
 - **SMTP:** an `smtp://` URL to any host but a loopback one requires STARTTLS. A relay without it needs `?tls=none` (in clear) or `?tls=opportunistic`.
 - **S3 backups set in the dashboard:** a custom `endpoint` needs an access key id, unless it is the server's own `AWS_ENDPOINT` / `AWS_ENDPOINT_URL`.
 - **Uploads:** the stored `content_type` is the lowercased media type plus its charset; other parameters are dropped.
-- **Backup downloads** from the dashboard are copied into the data directory and checked before the first byte is sent, so they need that much free space there and start later for large archives.
+- **Backup downloads** from the dashboard read the archive through once to check it before the first byte is sent, so large archives start later, and S3 targets are read twice.
 - **Internal queries** run by server code (`ctx.run_query`) are no longer answered from the query cache.
 
 ## 0.21.0 - 2026-12-07

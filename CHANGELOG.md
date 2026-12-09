@@ -4,9 +4,11 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.22.0 - 2026-12-09
+
 ### Security
 
-Hardening across file serving, the live-query cache, sign-in and operations. Upgrading is recommended.
+Hardening across file serving, the live-query cache, sign-in and operations. Upgrading is recommended. (#147)
 
 - Stored files are served with their media type and charset only; an upload's other content-type parameters are dropped when it is stored.
 - Live-query subscriptions only ever share results of public queries.

@@ -13,16 +13,16 @@ Hardening across file serving, the live-query cache, sign-in and operations. Upg
 - Archives that hold `auth_secret.key` are not served over HTTP (`403 secret_in_backup`).
 - Wrong email codes also count over a week (30), not only per hour.
 - Per-account sign-in budgets are larger than one address's, and administrators have their own.
-- A started OAuth sign-in lives in a sealed cookie rather than a server-side table.
+- A started OAuth sign-in lives in a sealed cookie rather than a server-side table, and each callback state works once. A callback for another sign-in leaves that sign-in's cookie in place.
 - Data, storage and backup directories the server creates are 0700, new database files 0600; the Docker image's `/data` is 0700.
 - CI actions are pinned to commits, and the Docker build checks zig's checksum.
 
 ### Changed: check these when upgrading
 
 - **SMTP:** an `smtp://` URL to any host but a loopback one requires STARTTLS. A relay without it needs `?tls=none` (in clear) or `?tls=opportunistic`.
-- **S3 backups set in the dashboard:** a custom `endpoint` needs an access key id, unless it is the server's own `AWS_ENDPOINT` / `AWS_ENDPOINT_URL`.
+- **S3 backups set in the dashboard:** a custom `endpoint` needs an access key id, unless it is the server's own `AWS_ENDPOINT` / `AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_S3`.
 - **Uploads:** the stored `content_type` is the lowercased media type plus its charset; other parameters are dropped.
-- **Backup downloads** from the dashboard read the archive through once to check it before the first byte is sent, so large archives start later, and S3 targets are read twice.
+- **Backup downloads** from the dashboard read the archive through once to check it before the first byte is sent, then serve the version they checked: large archives start later, every archive is read twice, and one replaced in between is refused (download it again).
 - **Internal queries** run by server code (`ctx.run_query`) are no longer answered from the query cache.
 
 ## 0.21.0 - 2026-12-07

@@ -859,19 +859,32 @@ async fn oauth_with_mock_oidc_provider() {
     let replayed = oauth_flow(&http, &mock, json!({ "sub": "u-2" }), "http://app.test/", false).await;
     assert_eq!(fragment(&replayed)["rxferrix_error"], "state_mismatch");
     assert!(!fragment(&replayed).contains_key("rxferrix_access_token"));
-    // An old callback arriving with the cookie of a newer sign-in leaves that cookie to its own flow.
-    let start = http.client.get(format!("{}/api/auth/oauth/mock?redirect_to=http://app.test/", http.base)).send().await;
-    let cookie = start.unwrap().headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
-    let old = http
-        .client
-        .get(format!("{}/api/auth/oauth/mock/callback?code=x&state=old", http.base))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(old.status(), 302);
-    assert!(old.headers()["location"].to_str().unwrap().contains("rxferrix_error=state_mismatch"));
-    assert!(!old.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
+    // An older callback arriving with the cookie of a newer sign-in goes back to where the older flow started, and
+    // leaves that cookie to its own flow; a state nobody started gets a plain refusal.
+    let start = |to: &'static str| {
+        http.client.get(format!("{}/api/auth/oauth/mock", http.base)).query(&[("redirect_to", to)]).send()
+    };
+    let older = start("http://app.test/older").await.unwrap();
+    let older = url::Url::parse(older.headers()["location"].to_str().unwrap()).unwrap();
+    let older_state = older.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let newer = start("http://app.test/newer").await.unwrap();
+    let cookie = newer.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let callback = |state: String| {
+        http.client
+            .get(format!("{}/api/auth/oauth/mock/callback", http.base))
+            .query(&[("code", "x"), ("state", state.as_str())])
+            .header("cookie", &cookie)
+            .send()
+    };
+    let res = callback(older_state).await.unwrap();
+    assert_eq!(res.status(), 302);
+    let location = res.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with("http://app.test/older#"), "{location}");
+    assert!(location.contains("rxferrix_error=state_mismatch"), "{location}");
+    assert!(!res.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
+    let res = callback("unknown".into()).await.unwrap();
+    assert_eq!(res.status(), 400);
+    assert!(!res.headers().contains_key("set-cookie"), "the newer flow's cookie stays");
 
     // Redirects outside the allowlist are refused before leaving for the provider.
     let res = http

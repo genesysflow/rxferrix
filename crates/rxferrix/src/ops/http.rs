@@ -188,7 +188,7 @@ async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) 
 async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     admin!(app, headers);
     let target = try_or!(BackupTarget::for_app(&app));
-    let Some((checked_size, mut stream)) = try_or!(target.open(&name).await) else {
+    let Some((checked, mut stream)) = try_or!(target.open_with_meta(&name).await) else {
         return not_found(format!("Backup {name} does not exist"));
     };
     // The archive is read through once before it is served: one written with `backup --include-secret` holds
@@ -216,12 +216,11 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
         Ok(Err(e)) => return failure(e),
         Err(e) => return failure(anyhow::anyhow!("checking the archive: {e}")),
     }
-    let Some((size, stream)) = try_or!(target.open(&name).await) else {
-        return not_found(format!("Backup {name} does not exist"));
-    };
-    if size != checked_size {
+    // The same version is served: if the archive changed meanwhile, nothing is.
+    let Some(stream) = try_or!(target.open_unchanged(&name, &checked).await) else {
         return failure(anyhow::anyhow!("backup {name} changed while it was being checked; try again"));
-    }
+    };
+    let size = checked.size;
     let body = stream.map(|r| r.map_err(std::io::Error::other));
     let mut response = Response::new(Body::from_stream(body));
     let h = response.headers_mut();

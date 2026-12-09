@@ -530,6 +530,47 @@ impl BackupTarget {
         }
     }
 
+    /// Open an archive like [`Self::open`], with its metadata, for [`Self::open_unchanged`] to read the same version
+    /// again.
+    pub(crate) async fn open_with_meta(
+        &self,
+        name: &str,
+    ) -> crate::Result<
+        Option<(
+            object_store::ObjectMeta,
+            futures::stream::BoxStream<'static, object_store::Result<axum::body::Bytes>>,
+        )>,
+    > {
+        validate_name(name)?;
+        match self.store.get(&self.path(name)).await {
+            Ok(r) => Ok(Some((r.meta.clone(), r.into_stream()))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e).context("reading a backup"),
+        }
+    }
+
+    /// Open the version of an archive that `meta` describes: `None` if it changed since (or is gone).
+    pub(crate) async fn open_unchanged(
+        &self,
+        name: &str,
+        meta: &object_store::ObjectMeta,
+    ) -> crate::Result<Option<futures::stream::BoxStream<'static, object_store::Result<axum::body::Bytes>>>> {
+        validate_name(name)?;
+        let options = object_store::GetOptions {
+            if_match: meta.e_tag.clone(),
+            if_unmodified_since: Some(meta.last_modified),
+            ..Default::default()
+        };
+        match self.store.get_opts(&self.path(name), options).await {
+            Ok(r) if r.meta.size == meta.size && r.meta.e_tag == meta.e_tag => Ok(Some(r.into_stream())),
+            Ok(_)
+            | Err(object_store::Error::NotFound { .. })
+            | Err(object_store::Error::Precondition { .. })
+            | Err(object_store::Error::NotModified { .. }) => Ok(None),
+            Err(e) => Err(e).context("reading a backup"),
+        }
+    }
+
     /// Download an archive to a local file.
     pub async fn download(&self, name: &str, dest: &Path) -> crate::Result<()> {
         let (_, mut stream) =
@@ -1247,6 +1288,28 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_second_read_gets_the_version_of_the_first_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let name = "rxferrix-1.tar.zst";
+        for store in [local, memory] {
+            let target = BackupTarget::object_store(store.clone(), "b");
+            store.put(&target.path(name), b"first".to_vec().into()).await.unwrap();
+            let (meta, _) = target.open_with_meta(name).await.unwrap().unwrap();
+            let stream = target.open_unchanged(name, &meta).await.unwrap().expect("unchanged");
+            let bytes: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap().concat();
+            assert_eq!(bytes, b"first");
+            // Replaced by an archive of the same length: nothing is read.
+            store.put(&target.path(name), b"other".to_vec().into()).await.unwrap();
+            assert!(target.open_unchanged(name, &meta).await.unwrap().is_none(), "{store}");
+            store.delete(&target.path(name)).await.unwrap();
+            assert!(target.open_unchanged(name, &meta).await.unwrap().is_none(), "{store}");
+        }
+    }
 
     #[test]
     #[cfg(unix)]

@@ -666,7 +666,9 @@ async fn oauth_complete(
     let state = q.state.as_deref().unwrap_or_default();
     // The flow comes from the sealed cookie; the app URL to report a failure to, from it or from the server's memory
     // of recent states. Without either there is no trusted app URL to go back to: answer with a plain error.
-    let flow = cookie_value(&headers, STATE_COOKIE).and_then(|c| auth.oauth.open(c));
+    let flow = cookie_value(&headers, STATE_COOKIE)
+        .and_then(|c| auth.oauth.open(c))
+        .filter(|f| ct_eq(&f.state, state) && f.provider == provider_id);
     let Some(redirect_to) = flow.as_ref().map(|f| f.redirect_to.clone()).or_else(|| auth.oauth.redirect_of(state))
     else {
         let body = "Sign-in failed: this sign-in link is invalid or has expired. Please start again.";
@@ -677,14 +679,14 @@ async fn oauth_complete(
     };
     // The cookie must hold this flow, checked before the state is spent: a callback replayed into another browser
     // (no cookie, or another flow's) doesn't spend the sign-in of the browser that started it.
-    let Some(pending) = flow.filter(|f| ct_eq(&f.state, state)) else {
+    let Some(pending) = flow else {
         let pairs = [
             ("rxferrix_error", "state_mismatch"),
             ("rxferrix_error_description", "The sign-in was started in another browser or has expired"),
         ];
         return redirect_with(&with_fragment(&redirect_to, &pairs), false);
     };
-    if pending.provider != provider_id || !auth.oauth.spend(state) {
+    if !auth.oauth.spend(state) {
         return fail("oauth_failed", "This sign-in link is invalid or has expired");
     }
     if let Some(error) = q.error.as_deref() {

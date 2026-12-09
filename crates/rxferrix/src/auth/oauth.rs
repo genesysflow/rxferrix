@@ -30,7 +30,7 @@
 //! so it can at most spend the victim's flow (they start again), never complete a sign-in with its own code. The
 //! cookie is limited to `Path=/api/auth/oauth`, lives 10 minutes and is cleared by the callback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,14 +79,17 @@ pub(crate) struct CallbackExtras {
     pub apple_user: Option<String>,
 }
 
+/// Spent states, and when each was spent (oldest first).
+type Spent = (HashSet<String>, VecDeque<(Instant, String)>);
+
 /// Pending flows and the HTTP client. The providers themselves come from the configuration in effect
 /// (`AuthService::oauth_provider`), which administrators can change at runtime.
 pub(crate) struct OAuthFlows {
     cookies: super::secretbox::SecretBox,
     /// Recent states, and their order of arrival (oldest first).
-    recent: Mutex<(HashMap<String, Recent>, std::collections::VecDeque<String>)>,
+    recent: Mutex<(HashMap<String, Recent>, VecDeque<String>)>,
     /// States spent by a callback, until their cookies expire: each is usable once, however many flows started since.
-    spent: Mutex<HashMap<String, Instant>>,
+    spent: Mutex<Spent>,
     /// Discovered endpoints by discovery URL.
     discovered: tokio::sync::Mutex<HashMap<String, OidcEndpoints>>,
     http: reqwest::Client,
@@ -230,11 +233,20 @@ impl OAuthFlows {
     /// a cookie lives; only callbacks with a valid cookie add one, so there are at most as many as sign-ins started
     /// in that time.
     pub fn spend(&self, state: &str) -> bool {
-        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.len() >= MAX_RECENT {
-            spent.retain(|_, at| at.elapsed() < STATE_TTL);
+        let mut guard = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        let (spent, order) = &mut *guard;
+        // In order of spending, so only what expired is looked at.
+        while let Some((at, _)) = order.front()
+            && at.elapsed() >= STATE_TTL
+        {
+            let (_, old) = order.pop_front().expect("checked");
+            spent.remove(&old);
         }
-        spent.insert(state.to_string(), Instant::now()).is_none()
+        if !spent.insert(state.to_string()) {
+            return false;
+        }
+        order.push_back((Instant::now(), state.to_string()));
+        true
     }
 
     /// Exchange the code and fetch the user's profile.

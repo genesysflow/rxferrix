@@ -717,10 +717,9 @@ fn entry_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether an archive holds `auth_secret.key` (blocking; reads the whole archive, extracting nothing).
-pub(crate) fn holds_secret(archive: &Path) -> crate::Result<bool> {
-    let file = std::fs::File::open(archive).with_context(|| format!("opening {}", archive.display()))?;
-    let decoder = zstd::Decoder::new(file).context("not a zstd archive")?;
+/// Whether the archive read from `archive` holds `auth_secret.key` (blocking; reads it through, extracting nothing).
+pub(crate) fn holds_secret(archive: impl Read) -> crate::Result<bool> {
+    let decoder = zstd::Decoder::new(archive).context("not a zstd archive")?;
     let mut tar = tar::Archive::new(decoder);
     for entry in tar.entries().context("reading the archive")? {
         if entry.context("reading the archive")?.path()?.as_os_str() == SECRET_FILE {
@@ -1204,7 +1203,15 @@ pub(crate) fn create_private_file(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     match options.open(path) {
-        Ok(_) => Ok(()),
+        Ok(_file) => {
+            // The mode above is masked by the umask: set it as such.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                _file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }

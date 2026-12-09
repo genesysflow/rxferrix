@@ -77,6 +77,7 @@ pub(crate) fn validate_content_type(ct: &str) -> Result<String, String> {
     if let Some((_, v)) = charset
         && !v.is_empty()
         && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && stored.len() + "; charset=".len() + v.len() <= 255
     {
         stored.push_str("; charset=");
         stored.push_str(&v);
@@ -669,6 +670,10 @@ mod tests {
         let quoted = r#"text/plain; name="a;charset=iso-8859-1;b"; charset=utf-8"#;
         assert_eq!(validate_content_type(quoted).unwrap(), "text/plain; charset=utf-8");
         assert_eq!(validate_content_type(r#"text/plain;charset="utf-8""#).unwrap(), "text/plain; charset=utf-8");
+        // What is stored validates again, at the length limit too.
+        let long = format!("text/plain;charset={}", "x".repeat(255 - "text/plain;charset=".len()));
+        let stored = validate_content_type(&long).unwrap();
+        assert_eq!(validate_content_type(&stored).unwrap(), stored);
         assert!(validate_content_type("text/html, text/plain").is_err());
         // Rows stored before parameters were dropped are served normalised.
         assert_eq!(served_content_type(Some("text/plain;a=b,text/html")), "text/plain");

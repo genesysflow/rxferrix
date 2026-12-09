@@ -188,22 +188,22 @@ async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) 
 async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     admin!(app, headers);
     let target = try_or!(BackupTarget::for_app(&app));
-    let Some((_, mut stream)) = try_or!(target.open(&name).await) else {
+    let Some((checked_size, mut stream)) = try_or!(target.open(&name).await) else {
         return not_found(format!("Backup {name} does not exist"));
     };
-    // A copy is checked before it is served: an archive written with `backup --include-secret` holds
-    // auth_secret.key, which never leaves the server over HTTP.
-    let copy = try_or!(tempfile::Builder::new().prefix(".rxferrix-download-").tempfile_in(app.dir()));
-    {
-        let mut out = try_or!(tokio::fs::File::create(copy.path()).await.map_err(crate::Error::from));
-        while let Some(chunk) = stream.next().await {
-            let chunk = try_or!(chunk.map_err(crate::Error::from));
-            try_or!(tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await.map_err(crate::Error::from));
+    // The archive is read through once before it is served: one written with `backup --include-secret` holds
+    // auth_secret.key, which never leaves the server over HTTP. Nothing is staged on disk for it.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let scan = tokio::task::spawn_blocking(move || backup::holds_secret(ChannelReader { rx, chunk: Bytes::new() }));
+    while let Some(chunk) = stream.next().await {
+        let chunk = try_or!(chunk.map_err(crate::Error::from));
+        // The scan stops reading once it has its answer.
+        if tx.send(chunk).await.is_err() {
+            break;
         }
-        try_or!(tokio::io::AsyncWriteExt::flush(&mut out).await.map_err(crate::Error::from));
     }
-    let path = copy.path().to_path_buf();
-    match tokio::task::spawn_blocking(move || backup::holds_secret(&path)).await {
+    drop(tx);
+    match scan.await {
         Ok(Ok(false)) => {}
         Ok(Ok(true)) => {
             return AuthFailure::new(
@@ -216,24 +216,13 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
         Ok(Err(e)) => return failure(e),
         Err(e) => return failure(anyhow::anyhow!("checking the archive: {e}")),
     }
-    let mut file = try_or!(tokio::fs::File::open(copy.path()).await.map_err(crate::Error::from));
-    let size = try_or!(file.metadata().await.map_err(crate::Error::from)).len();
-    // The open file outlives its name.
-    drop(copy);
-    let body = futures::stream::poll_fn(move |cx| {
-        let mut buf = vec![0u8; 64 << 10];
-        let mut read = tokio::io::ReadBuf::new(&mut buf);
-        match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut file), cx, &mut read) {
-            std::task::Poll::Ready(Ok(())) if read.filled().is_empty() => std::task::Poll::Ready(None),
-            std::task::Poll::Ready(Ok(())) => {
-                let n = read.filled().len();
-                buf.truncate(n);
-                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(buf))))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    });
+    let Some((size, stream)) = try_or!(target.open(&name).await) else {
+        return not_found(format!("Backup {name} does not exist"));
+    };
+    if size != checked_size {
+        return failure(anyhow::anyhow!("backup {name} changed while it was being checked; try again"));
+    }
+    let body = stream.map(|r| r.map_err(std::io::Error::other));
     let mut response = Response::new(Body::from_stream(body));
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zstd"));
@@ -243,6 +232,26 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     response
+}
+
+/// A blocking reader over chunks sent from async code.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    chunk: Bytes,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.chunk.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => self.chunk = chunk,
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len());
+        buf[..n].copy_from_slice(&self.chunk.split_to(n));
+        Ok(n)
+    }
 }
 
 async fn delete_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {

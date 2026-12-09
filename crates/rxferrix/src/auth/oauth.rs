@@ -70,7 +70,6 @@ pub(crate) struct Pending {
 struct Recent {
     redirect_to: String,
     created: Instant,
-    used: bool,
 }
 
 /// What the callback received besides `code` and `state`.
@@ -86,6 +85,8 @@ pub(crate) struct OAuthFlows {
     cookies: super::secretbox::SecretBox,
     /// Recent states, and their order of arrival (oldest first).
     recent: Mutex<(HashMap<String, Recent>, std::collections::VecDeque<String>)>,
+    /// States spent by a callback, until their cookies expire: each is usable once, however many flows started since.
+    spent: Mutex<HashMap<String, Instant>>,
     /// Discovered endpoints by discovery URL.
     discovered: tokio::sync::Mutex<HashMap<String, OidcEndpoints>>,
     http: reqwest::Client,
@@ -131,7 +132,7 @@ impl OAuthFlows {
             .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building the HTTP client");
-        OAuthFlows { cookies, recent: Mutex::default(), discovered: Default::default(), http }
+        OAuthFlows { cookies, recent: Mutex::default(), spent: Mutex::default(), discovered: Default::default(), http }
     }
 
     async fn endpoints(&self, provider: &OAuthProvider) -> AuthResult<Endpoints> {
@@ -207,7 +208,7 @@ impl OAuthFlows {
         {
             recent.remove(&oldest);
         }
-        recent.insert(state.clone(), Recent { redirect_to, created: Instant::now(), used: false });
+        recent.insert(state.clone(), Recent { redirect_to, created: Instant::now() });
         order.push_back(state);
         Ok((url.to_string(), cookie))
     }
@@ -225,18 +226,15 @@ impl OAuthFlows {
         recent.0.get(state).filter(|r| r.created.elapsed() < STATE_TTL).map(|r| r.redirect_to.clone())
     }
 
-    /// Spend `state`: `false` if it was spent already (each state is usable once). A state the server no longer
-    /// remembers (made room for newer ones) is accepted: its cookie was checked, and the provider takes a code once.
+    /// Spend `state` (whose cookie was checked): `false` if it was spent already. Spent states are kept as long as
+    /// a cookie lives; only callbacks with a valid cookie add one, so there are at most as many as sign-ins started
+    /// in that time.
     pub fn spend(&self, state: &str) -> bool {
-        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        match recent.0.get_mut(state) {
-            Some(r) if r.used => false,
-            Some(r) => {
-                r.used = true;
-                true
-            }
-            None => true,
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.len() >= MAX_RECENT {
+            spent.retain(|_, at| at.elapsed() < STATE_TTL);
         }
+        spent.insert(state.to_string(), Instant::now()).is_none()
     }
 
     /// Exchange the code and fetch the user's profile.
@@ -464,7 +462,7 @@ mod tests {
         }
         let flow = flows.open(&cookie).expect("the cookie still opens");
         assert_eq!((flow.state.as_str(), flow.provider.as_str()), (state.as_str(), "github"));
-        assert!(flows.spend(&state));
+        assert!(flows.spend(&state) && !flows.spend(&state), "once, though the server no longer lists it");
         // A fresh state is spent once.
         let (url, _) = flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
         let fresh = state_of(&url);

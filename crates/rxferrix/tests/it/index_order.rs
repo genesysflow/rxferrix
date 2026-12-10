@@ -239,7 +239,7 @@ async fn indexes_written_with_the_v2_layout_are_rebuilt_on_open() {
             let id16: [u8; 16] = id.as_slice().try_into().unwrap();
             let key = rxferrix::keys::index_key(doc.as_object().unwrap(), fields, &[], &id16);
             conn.execute(
-                "INSERT INTO index_entries (index_id, key, doc_id) VALUES (?1, ?2, ?3)",
+                "INSERT INTO index_entries (index_id, key, rid) VALUES (?1, ?2, (SELECT rid FROM documents WHERE id = ?3))",
                 rusqlite::params![index_id, key, id],
             )
             .unwrap();

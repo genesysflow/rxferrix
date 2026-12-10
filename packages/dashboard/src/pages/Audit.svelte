@@ -2,8 +2,8 @@
   import { usePaginatedQuery, useQuery } from "@rxferrix/svelte";
   import { AUDIT_ACTIONS, audit, dashboard, type AuditEntry, type Json } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
-  import { diffFields, summarize } from "../lib/diff.js";
-  import { formatRelative, formatTime, pretty } from "../lib/format.js";
+  import { diffFields, omitted, summarize } from "../lib/diff.js";
+  import { formatBytes, formatRelative, formatTime, pretty } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
@@ -104,6 +104,11 @@
     run_function: "run function",
   };
 
+  /** Inserts and deletes record the table and id only (earlier entries have the whole document). */
+  function notCopied(e: AuditEntry): boolean {
+    return (e.action === "insert" || e.action === "delete") && e.before === null && e.after === null;
+  }
+
   function details(e: AuditEntry): string {
     const d = e.details as Record<string, Json> | null;
     if (!d || typeof d !== "object" || Array.isArray(d)) return "";
@@ -192,7 +197,14 @@
                 {#if e.targetTable}<span class="muted">{e.targetTable}</span>{/if}
                 {#if e.targetId}<span onclick={(ev) => ev.stopPropagation()} role="presentation"><IdLink id={e.targetId} /></span>{/if}
               </td>
-              <td class="muted">{details(e) || (e.before !== null || e.after !== null ? summarize(changes) : "")}</td>
+              <td class="muted">
+                {details(e) ||
+                  (e.before !== null || e.after !== null
+                    ? summarize(changes)
+                    : notCopied(e)
+                      ? e.action === "insert" ? "document added" : "document removed"
+                      : "")}
+              </td>
             </tr>
             {#if open.has(e._id)}
               <tr class="detail">
@@ -204,12 +216,15 @@
                         {#each changes as c (c.field)}
                           <tr class={c.kind}>
                             <td class="mono">{c.field}</td>
-                            <td class="before">{#if c.before !== undefined}<JsonValue value={c.before} field={c.field} max={200} />{/if}</td>
-                            <td class="after">{#if c.after !== undefined}<JsonValue value={c.after} field={c.field} max={200} />{/if}</td>
+                            <td class="before">{#if c.before !== undefined}{@render value(c.before, c.field)}{/if}</td>
+                            <td class="after">{#if c.after !== undefined}{@render value(c.after, c.field)}{/if}</td>
                           </tr>
                         {/each}
                       </tbody>
                     </table>
+                  {/if}
+                  {#if notCopied(e)}
+                    <p class="muted note">The audit log keeps the table and id of an inserted or deleted document, not its contents.</p>
                   {/if}
                   {#if e.details !== null}
                     <h3>Details</h3>
@@ -237,7 +252,28 @@
   </div>
 </div>
 
+{#snippet value(v: Json, field: string)}
+  {@const o = omitted(v)}
+  {#if o}
+    <span class="omitted" data-testid="omitted" title={`Not kept in the audit log: a ${o.type} of ${o.bytes} bytes, SHA-256 ${o.sha256}`}
+      >{formatBytes(o.bytes)} {o.type}, not kept · <span class="mono faint">sha256 {o.sha256.slice(0, 12)}…</span></span
+    >
+  {:else}
+    <JsonValue value={v} {field} max={200} />
+  {/if}
+{/snippet}
+
 <style>
+  .omitted {
+    color: var(--muted);
+    font-style: italic;
+  }
+  .omitted .mono {
+    font-style: normal;
+  }
+  .note {
+    margin: 0 0 8px;
+  }
   .small {
     font-size: 12.5px;
   }

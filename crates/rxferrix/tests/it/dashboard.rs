@@ -169,7 +169,13 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
         http.ok("query", &path(name), json!({}), &admin).await;
     }
 
-    for endpoint in ["/api/admin/logs", "/api/admin/stats", "/api/admin/logs/stream", "/api/admin/reruns?ts=1"] {
+    for endpoint in [
+        "/api/admin/logs",
+        "/api/admin/stats",
+        "/api/admin/stats/large-documents",
+        "/api/admin/logs/stream",
+        "/api/admin/reruns?ts=1",
+    ] {
         let (s, b) = http.get(endpoint, None).await;
         assert_eq!((s, code_of(&b)), (401, "unauthenticated"), "{endpoint}");
         let (s, b) = http.get(endpoint, Some(&user)).await;
@@ -184,6 +190,52 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
     assert_eq!(o["files"][0]["name"], "data.db");
     assert!(o["files"][0]["bytes"].as_u64().unwrap() > 0);
     assert!(b["functions"].as_array().unwrap().iter().any(|f| f["path"] == path("tables")));
+}
+
+/// The sizes of each table's documents, and the largest documents, for finding what makes a database large.
+#[tokio::test]
+async fn large_documents_are_listed() {
+    let (_t, http, admin, _, _) = setup().await;
+    let insert = path("insert_document");
+    let mut ids = Vec::new();
+    for (title, len) in [("small", 10), ("big", 100_000), ("medium", 5_000), ("bigger", 200_000)] {
+        let doc = json!({ "title": title, "category": "x".repeat(len), "rank": 1 });
+        ids.push(http.ok("mutation", &insert, json!({ "table": "dash_items", "document": doc }), &admin).await);
+    }
+    let large = |limit: u32| {
+        let http = &http;
+        let admin = admin.clone();
+        async move {
+            let (s, b) = http.get(&format!("/api/admin/stats/large-documents?limit={limit}"), Some(&admin)).await;
+            assert_eq!(s, 200, "{b}");
+            b
+        }
+    };
+    // Over 64 KiB only, largest first; `count` is all of them.
+    let b = large(1).await;
+    assert_eq!((&b["warnBytes"], &b["count"]), (&json!(65536), &json!(2)), "{b}");
+    let largest = b["largest"].as_array().unwrap();
+    assert_eq!(largest.len(), 1, "{b}");
+    assert_eq!((&largest[0]["table"], &largest[0]["id"]), (&json!("dash_items"), &ids[3]), "{b}");
+    assert!(largest[0]["bytes"].as_u64().unwrap() > 200_000);
+    let b = large(20).await;
+    let listed: Vec<_> = b["largest"].as_array().unwrap().iter().map(|d| d["id"].clone()).collect();
+    assert_eq!(listed, [ids[3].clone(), ids[1].clone()], "{b}");
+
+    // The audit log keeps no copy of an inserted document, and only the size and digest of a large changed field: none
+    // of its entries is large.
+    let patch = json!({ "id": ids[1], "patch": { "category": "y".repeat(100_000) } });
+    http.ok("mutation", &path("patch_document"), patch, &admin).await;
+    assert_eq!(large(20).await["count"], 2);
+    let args = json!({ "target": ids[1], "paginationOpts": { "numItems": 10, "cursor": null } });
+    let entries = http.ok("query", "_system/audit:list", args, &admin).await;
+    let [patched, inserted] = &entries["page"].as_array().unwrap()[..] else { panic!("{entries}") };
+    assert_eq!((&inserted["before"], &inserted["after"]), (&Value::Null, &Value::Null), "{inserted}");
+    let (old, new) = (&patched["before"]["category"]["$omitted"], &patched["after"]["category"]["$omitted"]);
+    assert_eq!((&old["bytes"], &new["bytes"]), (&json!(100_000), &json!(100_000)), "{patched}");
+    assert_ne!(old["sha256"], new["sha256"]);
+    let (s, b) = http.get("/api/admin/stats/large-documents?limit=x", Some(&admin)).await;
+    assert_eq!((s, code_of(&b)), (400, "invalid_request"), "{b}");
 }
 
 #[tokio::test]

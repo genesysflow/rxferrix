@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import type { FunctionStats, Stats, Timeseries } from "../lib/api.js";
-  import { fetchStats, fetchTimeseries } from "../lib/admin.js";
+  import type { FunctionStats, LargeDocuments, Stats, Timeseries } from "../lib/api.js";
+  import { fetchLargeDocuments, fetchStats, fetchTimeseries } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
   import { fillBuckets, RANGES, rangeWindow, totals } from "../lib/chart.js";
   import { dashboardContext } from "../lib/context.js";
@@ -9,6 +9,7 @@
   import { href, link } from "../lib/router.svelte.js";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
   import Empty from "../components/Empty.svelte";
+  import IdLink from "../components/IdLink.svelte";
   import LineChart from "../components/LineChart.svelte";
   import Panel from "../components/Panel.svelte";
 
@@ -89,12 +90,24 @@
       }
       if (!stopped) seriesTimer = setTimeout(pollSeries, 30_000);
     }
+    async function pollLarge() {
+      try {
+        const l = await fetchLargeDocuments(ctx.auth);
+        // An older server (or a stub) without the endpoint's shape: leave the panel loading.
+        if (!stopped && typeof l?.count === "number" && Array.isArray(l.largest)) large = l;
+      } catch {
+        // As for the charts.
+      }
+      if (!stopped) largeTimer = setTimeout(pollLarge, 30_000);
+    }
     let timer = setTimeout(poll, 0);
     let seriesTimer = setTimeout(pollSeries, 0);
+    let largeTimer = setTimeout(pollLarge, 0);
     return () => {
       stopped = true;
       clearTimeout(timer);
       clearTimeout(seriesTimer);
+      clearTimeout(largeTimer);
     };
   });
 
@@ -114,6 +127,9 @@
       .sort((a, b) => b.p95Us - a.p95Us || b.maxUs - a.maxUs)
       .slice(0, 8),
   );
+  /** The documents over 64 KiB (read from an index, so polled with the charts). */
+  let large = $state<LargeDocuments | null>(null);
+
   const appTables = $derived((ctx.tables ?? []).filter((t) => !t.system));
   const totalBytes = $derived((stats?.overview.files ?? []).reduce((n, f) => n + f.bytes, 0));
 
@@ -484,6 +500,34 @@
                 {/each}
               </tbody>
             </table>
+          </Panel>
+        </div>
+        <div class="tables" data-testid="large-documents">
+          <Panel
+            title={`Documents over ${formatBytes(large?.warnBytes ?? 65536)}`}
+            help="Documents this large, in every table, system tables included, by the size of their JSON. Every read of a document reads all of it, and SQLite reads the part that doesn't fit in a page from disk each time: images and other large data belong in file storage, with the file's id in the document."
+          >
+            {#if !large}
+              <p class="muted small">Loading…</p>
+            {:else if large.count === 0}
+              <p class="muted small">None.</p>
+            {:else}
+              <table class="grid">
+                <thead><tr><th>Table</th><th>Document</th><th>Size</th></tr></thead>
+                <tbody>
+                  {#each large.largest as d (d.id)}
+                    <tr>
+                      <td>{d.table}</td>
+                      <td><IdLink id={d.id} /></td>
+                      <td class="warn-text">{formatBytes(d.bytes)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+              {#if large.count > large.largest.length}
+                <p class="muted small">The largest {large.largest.length} of {large.count}.</p>
+              {/if}
+            {/if}
           </Panel>
         </div>
       {/snippet}

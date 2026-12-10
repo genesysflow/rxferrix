@@ -618,7 +618,7 @@ impl Logs {
         conn.pragma_update(None, "journal_size_limit", 16i64 << 20)?;
         conn.execute_batch(DDL)?;
         add_trace_columns(&conn)?;
-        conn.execute_batch(crate::scheduler::history::DDL)?;
+        crate::scheduler::history::ensure_schema(&conn)?;
         trim(&conn, &retention)?;
 
         let (live, _) = broadcast::channel(BROADCAST_CAPACITY);

@@ -416,7 +416,7 @@ fn rewrite_as_text_keys(conn: &rusqlite::Connection, version: i64) {
             }
             key.extend_from_slice(id);
             conn.execute(
-                "INSERT INTO index_entries (index_id, key, doc_id) VALUES (?1, ?2, ?3)",
+                "INSERT INTO index_entries (index_id, key, rid) VALUES (?1, ?2, (SELECT rid FROM documents WHERE id = ?3))",
                 rusqlite::params![index_id, key, id],
             )
             .unwrap();

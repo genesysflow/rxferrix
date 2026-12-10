@@ -707,7 +707,10 @@ export interface AuditEntry {
   action: string;
   targetTable: string | null;
   targetId: string | null;
-  /** The changed fields before and after (whole documents for inserts and deletes), secrets masked. */
+  /**
+   * The changed fields before and after (null for inserts and deletes), secrets masked. Values too large to keep (over
+   * 16 KiB per side) are `{ $omitted: { type, bytes, sha256 } }`.
+   */
   before: Json | null;
   after: Json | null;
   details: Json | null;
@@ -924,6 +927,18 @@ export interface Stats {
     /** `--metrics`: Prometheus `/metrics` is served. */
     metricsEnabled?: boolean;
   };
+}
+
+/** `GET /api/admin/stats/large-documents`: the documents over 64 KiB as JSON (`warnBytes`), from an index. */
+export interface LargeDocuments {
+  /** The snapshot they were read at. */
+  ts: number;
+  /** Writing a document larger than this logs a warning; the documents listed are larger. */
+  warnBytes: number;
+  /** How many documents are larger. */
+  count: number;
+  /** The largest, largest first. */
+  largest: { table: string; id: string; bytes: number }[];
 }
 
 /** `GET /api/admin/client-ip`: the caller's IP as the server resolves it. */

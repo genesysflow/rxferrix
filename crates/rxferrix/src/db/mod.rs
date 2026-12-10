@@ -117,6 +117,9 @@ pub const WARN_WRITE: Duration = Duration::from_millis(100);
 /// a row a 4 KiB B-tree page holds (1002 bytes, SQLite's `maxLocal`), past which the rest goes to an overflow page of
 /// its own. In `bench_index_key_length` (integration tests), that made scans of 100 entries 10x slower and lookups 2x.
 pub const WARN_KEY_BYTES: usize = 960;
+/// A document larger than this as JSON is logged as a warning when written (at most once an hour per table): see
+/// `LARGE_DOC_ADVICE` in `catalog`.
+pub const WARN_DOC_BYTES: usize = 64 << 10;
 
 /// Fields drop in order: the HNSW thread is stopped (and its connection closed) first, the writer closes last, so
 /// the read-write connection is the last one and checkpoints the WAL when the database is dropped.
@@ -466,17 +469,20 @@ impl Database {
             for table in catalog.tables() {
                 for index in table.stored_indexes() {
                     // One pass over the documents per index: the expected keys are held, the documents aren't.
-                    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    let mut expected: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
                     storage::for_each_document(conn, table.number, |id, json| {
                         let doc: Value = serde_json::from_str(json)?;
                         let obj = doc.as_object().context("document is not an object")?;
-                        expected.push((index.key(obj, &id), id.to_vec()));
+                        expected.push((index.key(obj, &id), Some(id.to_vec())));
                         Ok(())
                     })?;
                     expected.sort();
-                    let mut stmt =
-                        conn.prepare("SELECT key, doc_id FROM index_entries WHERE index_id = ?1 ORDER BY key")?;
-                    let actual: Vec<(Vec<u8>, Vec<u8>)> =
+                    // The id of the document each entry's rid names (none if it names none).
+                    let mut stmt = conn.prepare(
+                        "SELECT e.key, d.id FROM index_entries e LEFT JOIN documents d ON d.rid = e.rid
+                         WHERE e.index_id = ?1 ORDER BY e.key",
+                    )?;
+                    let actual: Vec<(Vec<u8>, Option<Vec<u8>>)> =
                         stmt.query_map([index.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
                     if actual != expected {
                         problems.push(format!(
@@ -1340,6 +1346,21 @@ impl WriteState {
         // Validated before anything is written (e.g. a vector of the wrong dimension).
         let special = search::SpecialWrites::prepare(table, old, new)?;
         let aggregates = aggregate::Writes::prepare(table, old, new);
+        // The document first: its new index entries hold its rid, which an insert assigns.
+        let json = new.map(serde_json::to_string).transpose()?;
+        let rid = match &json {
+            Some(json) => {
+                self.catalog.check_doc_len(table, json.len());
+                Some(match old {
+                    Some(_) => storage::update_document(&self.conn, &id.0, json, ts)?,
+                    None => storage::insert_document(&self.conn, &id.0, table.number, json, ts)?,
+                })
+            }
+            None => {
+                storage::delete_document(&self.conn, &id.0)?;
+                None
+            }
+        };
         for index in table.stored_indexes() {
             let old_key = old.map(|d| index.key(d, &id.0));
             let new_key = new.map(|d| index.key(d, &id.0));
@@ -1347,9 +1368,9 @@ impl WriteState {
                 if let Some(k) = &old_key {
                     storage::delete_index_entry(&self.conn, index.id, k)?;
                 }
-                if let Some(k) = &new_key {
+                if let (Some(k), Some(rid)) = (&new_key, rid) {
                     self.catalog.check_key_len(&table.name, index, k);
-                    storage::insert_index_entry(&self.conn, index.id, k, &id.0)?;
+                    storage::insert_index_entry(&self.conn, index.id, k, rid)?;
                 }
             }
             // Record the key even when it didn't change: the document's content did, and a query that read this key
@@ -1372,21 +1393,6 @@ impl WriteState {
                     .execute(rusqlite::params![&id.0[..], self.now])?;
             }
         }
-        let json = match new {
-            Some(doc) => {
-                let json = serde_json::to_string(doc)?;
-                if old.is_some() {
-                    storage::put_document(&self.conn, &id.0, table.number, &json, ts)?;
-                } else {
-                    storage::insert_document(&self.conn, &id.0, table.number, &json, ts)?;
-                }
-                Some(json)
-            }
-            None => {
-                storage::delete_document(&self.conn, &id.0)?;
-                None
-            }
-        };
         if let Some(changes) = &mut self.journal {
             changes.record(&table.name, &id.0, old.is_some(), json);
         }
@@ -1604,6 +1610,78 @@ fn reject_system_fields(fields: &Map<String, Value>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// A database whose `documents` table an earlier version created `WITHOUT ROWID` opens with its documents and
+    /// indexes intact, and takes writes.
+    #[tokio::test]
+    async fn a_database_from_before_the_rowid_documents_table_opens() {
+        use crate::db::query::{MutationDb, QueryDb, Source};
+        use crate::schema::IndexDef;
+        let def = TableDef {
+            name: "notes",
+            indexes: vec![IndexDef { name: "by_n", fields: vec!["n"] }],
+            search_indexes: vec![],
+            vector_indexes: vec![],
+            ts: || "{ }".into(),
+            validate: |_| Ok(()),
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), std::slice::from_ref(&def), 1).unwrap();
+        let txn = db.begin_write().await.unwrap();
+        for n in 0..40 {
+            let body = if n % 10 == 0 { "z".repeat(100_000) } else { format!("note {n}") };
+            MutationDb::new(txn.clone())
+                .insert_raw("notes", serde_json::json!({ "n": 40 - n, "body": body }))
+                .await
+                .unwrap();
+        }
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        drop(db);
+
+        // The tables as earlier versions created them, with the same rows.
+        let conn = Connection::open(dir.path().join("data.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE copy AS SELECT id, table_number, json, ts FROM documents;
+             CREATE TEMP TABLE entries AS
+                 SELECT e.index_id, e.key, d.id FROM index_entries e JOIN documents d ON d.rid = e.rid;
+             DROP TABLE documents;
+             DROP TABLE index_entries;
+             CREATE TABLE documents (id BLOB PRIMARY KEY, table_number INTEGER NOT NULL, json TEXT NOT NULL, ts INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE INDEX documents_by_table ON documents (table_number);
+             CREATE TABLE index_entries (index_id INTEGER NOT NULL, key BLOB NOT NULL, doc_id BLOB NOT NULL, PRIMARY KEY (index_id, key)) WITHOUT ROWID;
+             INSERT INTO documents SELECT * FROM copy;
+             INSERT INTO index_entries SELECT * FROM entries;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Database::open(dir.path(), std::slice::from_ref(&def), 1).unwrap();
+        assert!(db.verify_indexes().await.unwrap().is_empty());
+        let query = QueryDb::new(Source::Snapshot(db.snapshot().await.unwrap()), db.catalog().clone());
+        let ns: Vec<i64> = query
+            .query_table("notes")
+            .with_index("by_n", |r| r.gte("n", 31.into()))
+            .collect()
+            .await
+            .unwrap()
+            .iter()
+            .map(|d| d["n"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ns, (31..=40).collect::<Vec<_>>());
+        let first = query.query_table("notes").first().await.unwrap().unwrap();
+        assert_eq!(first["body"].as_str().unwrap().len(), 100_000);
+        drop(query);
+        let txn = db.begin_write().await.unwrap();
+        let id = first["_id"].as_str().unwrap();
+        MutationDb::new(txn.clone()).patch_raw(id, serde_json::json!({ "n": 100, "body": "small now" })).await.unwrap();
+        MutationDb::new(txn.clone()).insert_raw("notes", serde_json::json!({ "n": 0, "body": "new" })).await.unwrap();
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert!(db.verify_indexes().await.unwrap().is_empty());
+        let query = QueryDb::new(Source::Snapshot(db.snapshot().await.unwrap()), db.catalog().clone());
+        assert_eq!(query.count("notes").await.unwrap(), 41);
+    }
+
     #[test]
     fn slow_mutations_are_reported_once_a_minute_unless_slower() {
         #[derive(Clone, Default)]
@@ -1633,6 +1711,41 @@ mod tests {
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert_eq!(out.matches("held the database writer").count(), 2, "{out}");
         assert!(out.contains("app:slow") && out.contains("150 ms") && out.contains("300 ms"), "{out}");
+
+        // Large documents: once an hour per table.
+        let def = |name| TableDef {
+            name,
+            indexes: vec![],
+            search_indexes: vec![],
+            vector_indexes: vec![],
+            ts: || "{ }".into(),
+            validate: |_| Ok(()),
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let defs = [def("a"), def("b"), def("_scheduled_jobs")];
+        let db = Database::open_with(dir.path(), &defs, &OpenOptions::default()).unwrap();
+        let (a, b) = (db.catalog().table("a").unwrap(), db.catalog().table("b").unwrap());
+        let jobs = db.catalog().table("_scheduled_jobs").unwrap();
+        let buf = Buf::default();
+        let make = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || make.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            db.catalog().check_doc_len(a, WARN_DOC_BYTES);
+            db.catalog().check_doc_len(a, WARN_DOC_BYTES + 1);
+            db.catalog().check_doc_len(a, 10 * WARN_DOC_BYTES);
+            db.catalog().check_doc_len(b, 2 * WARN_DOC_BYTES);
+            db.catalog().check_doc_len(jobs, 2 * WARN_DOC_BYTES);
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains(&format!("a {}-byte document", WARN_DOC_BYTES + 1)), "{out}");
+        assert!(lines[1].contains("`b`") && lines[1].contains("Id<StoredFile>"), "{out}");
+        // A system table filled from the app's calls gets advice about those calls.
+        assert!(lines[2].contains("`_scheduled_jobs`") && lines[2].contains("arguments and results"), "{out}");
+        assert!(!lines[2].contains("Id<StoredFile>"), "{out}");
     }
 
     #[tokio::test]

@@ -81,13 +81,14 @@ async fn dashboard_writes_are_audited_in_their_transaction() {
     let actions: Vec<&str> = entries.iter().map(|e| e["action"].as_str().unwrap()).collect();
     assert_eq!(actions, ["delete", "replace", "patch", "insert"], "newest first");
     let by = |a: &str| entries.iter().find(|e| e["action"] == a).unwrap().clone();
-    assert_eq!((&by("insert")["before"], &by("insert")["after"]["title"]), (&Value::Null, &json!("a")));
+    // Inserts and deletes record the table and id, not the document.
+    assert_eq!((&by("insert")["before"], &by("insert")["after"]), (&Value::Null, &Value::Null));
     assert_eq!((&by("patch")["before"], &by("patch")["after"]), (&json!({ "rank": 1 }), &json!({ "rank": 2 })));
     assert_eq!(
         (&by("replace")["before"], &by("replace")["after"]),
         (&json!({ "title": "a" }), &json!({ "title": "b" }))
     );
-    assert_eq!((&by("delete")["before"]["title"], &by("delete")["after"]), (&json!("b"), &Value::Null));
+    assert_eq!((&by("delete")["before"], &by("delete")["after"]), (&Value::Null, &Value::Null));
     for e in &entries {
         assert_eq!(
             (&e["admin"], &e["adminEmail"], &e["targetTable"]),

@@ -24,6 +24,10 @@
 //! - `GET /api/admin/stats/writer?since=<ms>&until=<ms>&limit=<n>`: the functions whose mutations held the writer
 //!   longest in the window (default the last hour), longest first, at most `limit` (5, at most 50): `{ holders:
 //!   [WriterHolder] }`.
+//! - `GET /api/admin/stats/large-documents?limit=<n>`: the documents over 64 KiB as JSON (the size the write warning
+//!   uses), at one snapshot: `{ ts, warnBytes, count, largest: [{ table, id, bytes }] }` (`count` of them all; `largest`
+//!   largest first, at most `limit`, default 20, at most 200). Read from the `documents_large` index, so it is cheap
+//!   whatever the database's size.
 //! - `GET /api/admin/reruns?ts=<commit ts>`: the subscription queries the mutation that committed at `ts` made run
 //!   again, as far as the subscription manager could tell, kept in memory for the last 5000 reruns
 //!   (`crate::sync::subscriptions::Reruns`): `{ ts, total, partial, reruns: [Rerun] }`.
@@ -83,6 +87,7 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/stats/timeseries", get(timeseries))
         .route("/api/admin/stats/phases", get(phases))
         .route("/api/admin/stats/writer", get(writer_holders))
+        .route("/api/admin/stats/large-documents", get(large_documents))
         .route("/api/admin/reruns", get(reruns))
         .route("/api/admin/job-history", get(job_history))
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
@@ -436,6 +441,58 @@ async fn stats(
         Ok(body) => (no_store(), axum::Json(body)).into_response(),
         Err(e) => {
             tracing::error!("admin stats failed: {e:#}");
+            AuthFailure::new(500, "server_error", "Server Error").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LargeDocumentsQuery {
+    limit: Option<usize>,
+}
+
+/// Default and maximum `limit` of `GET /api/admin/stats/large-documents`.
+const LARGEST_DOCUMENTS: usize = 20;
+const MAX_LARGEST_DOCUMENTS: usize = 200;
+
+async fn large_documents(
+    State(app): State<App>,
+    headers: HeaderMap,
+    q: Result<Query<LargeDocumentsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Err(failure) = require_admin(&app, &headers).await {
+        return failure.into_response();
+    }
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(e) => return bad_query(e),
+    };
+    let limit = q.limit.unwrap_or(LARGEST_DOCUMENTS).min(MAX_LARGEST_DOCUMENTS);
+    let result: crate::Result<serde_json::Value> = async {
+        let snapshot = app.db().snapshot().await?;
+        let ts = snapshot.ts;
+        let (count, largest) = tokio::task::spawn_blocking(move || {
+            snapshot.with_conn(|conn| crate::db::storage::large_documents(conn, limit))
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let catalog = app.db().catalog();
+        let name =
+            |number: u32| catalog.table_by_number(number).map_or_else(|| format!("#{number}"), |t| t.name.clone());
+        let largest: Vec<_> = largest
+            .into_iter()
+            .map(|(table, id, bytes)| {
+                json!({ "table": name(table), "id": crate::id::DocId(id).to_string(), "bytes": bytes })
+            })
+            .collect();
+        Ok(json!({ "ts": ts, "warnBytes": crate::db::WARN_DOC_BYTES, "count": count, "largest": largest }))
+    }
+    .await;
+    match result {
+        Ok(body) => (no_store(), axum::Json(body)).into_response(),
+        Err(e) => {
+            tracing::error!("admin large documents failed: {e:#}");
             AuthFailure::new(500, "server_error", "Server Error").into_response()
         }
     }

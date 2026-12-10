@@ -15,16 +15,21 @@ React and Svelte bindings use a shared TypeScript client. The generated API desc
 Documents from all app and system tables share a generic SQLite layout:
 
 ```sql
-CREATE TABLE documents (id BLOB PRIMARY KEY, table_number INTEGER NOT NULL, json TEXT NOT NULL, ts INTEGER NOT NULL);
-CREATE TABLE index_entries (index_id INTEGER NOT NULL, key BLOB NOT NULL, doc_id BLOB NOT NULL,
+CREATE TABLE documents (rid INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE, table_number INTEGER NOT NULL,
+                        json TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE index_entries (index_id INTEGER NOT NULL, key BLOB NOT NULL, rid INTEGER NOT NULL,
                             PRIMARY KEY (index_id, key)) WITHOUT ROWID;
 ```
+
+`documents` is a rowid table. The B-tree searched by ID (the `UNIQUE` index) holds only IDs and rowids, so finding a document never reads another one's JSON, however large. In a `WITHOUT ROWID` table, as earlier versions used, a large document slowed lookups of the small documents stored near it, because SQLite reads a row's overflow pages to compare a key against it. A table leaf also keeps up to about 4 KB of a row on its page, so documents of a few KB don't spill into overflow pages. A partial index on the size of the documents over 64 KiB (`documents_large`, `octet_length(json)`) lets the dashboard list them without reading the others; it holds only those, so writes don't pay for it measurably.
+
+The rowid (`rid`) is the table number shifted left by 40 bits plus the table's own sequence, assigned on insert from the largest rid in the table's range. So a table's documents stay next to each other in insertion order, as their IDs kept them before, even when several tables are written at once. An index entry holds the rid, so reading a document through an index is one search of the table's B-tree. Databases from earlier versions are rebuilt once when they are opened.
 
 An index lookup is a byte-range scan over `index_entries`. Recording those ranges also records what a query depends on. Adding an index needs a backfill rather than a new SQLite table for each app schema.
 
 Index keys use an order-preserving byte encoding. Values sort by type: missing, null, integers, floats, booleans, strings, bytes, arrays, and objects. Because integers and floats are different types there, a field whose shape is a float (`f32`, `f64`, optional or in a list or nested object) stores a float: a whole number written into it as a JSON integer (`5`) is stored as `5.0`, and an untyped bound on such a field (a dashboard filter) is compared as the field would store it. Existing documents are not rewritten when the rule starts to apply to them. Date and time fields (chrono's `DateTime`, whose shape is a timestamp) are keyed by the instant they name rather than by their RFC 3339 text, which doesn't sort by time (`.500Z` sorts before `Z`, and offsets differ); the document keeps its text. Ordinary indexes append `_creationTime` and `_id`, giving stable creation ordering within equal declared fields.
 
-IDs contain a four-byte table number, the document's creation time in milliseconds (six bytes) and six random bytes, encoded as 26 base32 characters. Documents and their index entries are stored in ID order, so IDs that grow with time put each insert next to the previous ones instead of at a random page of a large table. The table number lets the runtime reject a typed ID for the wrong table. An ID does not authorize access, and it reveals when its document was created (as `_creationTime` does). Stored files are the exception: their IDs keep twelve random bytes, because a file URL is an unguessable capability.
+IDs contain a four-byte table number, the document's creation time in milliseconds (six bytes) and six random bytes, encoded as 26 base32 characters. The ID index and index entries are kept in ID order, so IDs that grow with time put each insert next to the previous ones instead of at a random page of a large table (documents themselves are in rid order, which only grows). The table number lets the runtime reject a typed ID for the wrong table. An ID does not authorize access, and it reveals when its document was created (as `_creationTime` does). Stored files are the exception: their IDs keep twelve random bytes, because a file URL is an unguessable capability.
 
 SQLite WAL snapshots isolate readers; stored documents need only one current row. `aux.db` separately holds execution logs and finished-job history. File bytes live on disk or in object storage. Optional analytics uses a derived DuckDB copy.
 

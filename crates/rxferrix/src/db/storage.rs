@@ -67,6 +67,12 @@ const DDL: &str = concat!(
 -- don't touch it (they change neither column). Counting through the id index instead was 20-30% slower and read twice
 -- the pages (1M documents, 2026-12-09); leaving it out made no difference to inserts that the benchmarks could show.
 CREATE INDEX IF NOT EXISTS documents_by_table ON documents (table_number);
+-- The documents over 64 KiB as JSON (`db::WARN_DOC_BYTES`), by size: the dashboard lists them from it without reading
+-- the others. Partial, so it holds only those, and SQLite takes the length from a row's header (an update or delete of
+-- a large document doesn't read its overflow pages for it). In `bench_large_document_index` (1M documents, 1 in 2000 of
+-- 1.25 MB, 2026-12-10) writes took the same time with and without it, listing the largest 20 took 0.1 ms instead of a
+-- 225 ms scan, and building it on open took 160 ms.
+CREATE INDEX IF NOT EXISTS documents_large ON documents (octet_length(json)) WHERE octet_length(json) > 65536;
 CREATE TABLE IF NOT EXISTS index_entries ",
     index_entries_columns!(),
     ";
@@ -426,44 +432,25 @@ pub fn count_all_documents(conn: &Connection) -> anyhow::Result<u64> {
 const COUNT_TABLE_DOCUMENTS: &str = "SELECT COUNT(*) FROM documents WHERE table_number = ?1";
 const COUNT_ALL_DOCUMENTS: &str = "SELECT COUNT(*) FROM documents";
 
-/// How large one table's documents are, in bytes of JSON ([`document_sizes`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableSize {
-    pub table_number: u32,
-    pub documents: u64,
-    pub bytes: u64,
-    pub largest: u64,
-}
-
-/// One of the largest documents ([`document_sizes`]): its table number, id and size in bytes of JSON.
+/// A document over 64 KiB ([`large_documents`]): its table number, id and size in bytes of JSON.
 pub type LargeDocument = (u32, [u8; 16], u64);
 
-/// The size of every table's documents, by table number, and the `limit` largest documents, largest first. One pass over `documents` that reads each document's length, not its JSON: SQLite takes a
-/// value's length from its row's header, so overflow pages aren't read.
-pub fn document_sizes(conn: &Connection, limit: usize) -> anyhow::Result<(Vec<TableSize>, Vec<LargeDocument>)> {
-    use std::cmp::Reverse;
-    let mut tables: std::collections::BTreeMap<u32, TableSize> = std::collections::BTreeMap::new();
-    let mut largest: std::collections::BinaryHeap<Reverse<(u64, [u8; 16], u32)>> = Default::default();
-    let mut stmt = conn.prepare("SELECT table_number, id, octet_length(json) FROM documents")?;
-    let mut rows = stmt.query([])?;
+/// How many documents are over 64 KiB as JSON, and the `limit` largest of them, largest first. Reads the
+/// `documents_large` index and one row per document listed, not the other documents.
+pub fn large_documents(conn: &Connection, limit: usize) -> anyhow::Result<(u64, Vec<LargeDocument>)> {
+    let count: i64 = conn.prepare_cached(COUNT_LARGE_DOCUMENTS)?.query_row([], |r| r.get(0))?;
+    let mut stmt = conn.prepare_cached(LARGE_DOCUMENTS)?;
+    let mut rows = stmt.query([limit as i64])?;
+    let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let (table_number, bytes): (u32, i64) = (row.get(0)?, row.get(2)?);
-        let bytes = bytes as u64;
-        let t = tables.entry(table_number).or_insert(TableSize { table_number, documents: 0, bytes: 0, largest: 0 });
-        t.documents += 1;
-        t.bytes += bytes;
-        t.largest = t.largest.max(bytes);
-        if limit > 0 && (largest.len() < limit || largest.peek().is_some_and(|Reverse(min)| bytes > min.0)) {
-            largest.push(Reverse((bytes, row_id(row, 1)?, table_number)));
-            if largest.len() > limit {
-                largest.pop();
-            }
-        }
+        out.push((row.get(0)?, row_id(row, 1)?, row.get::<_, i64>(2)? as u64));
     }
-    let mut largest: Vec<_> = largest.into_iter().map(|Reverse((bytes, id, table))| (table, id, bytes)).collect();
-    largest.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
-    Ok((tables.into_values().collect(), largest))
+    Ok((count as u64, out))
 }
+
+const COUNT_LARGE_DOCUMENTS: &str = "SELECT COUNT(*) FROM documents WHERE octet_length(json) > 65536";
+const LARGE_DOCUMENTS: &str = "SELECT table_number, id, octet_length(json) FROM documents
+     WHERE octet_length(json) > 65536 ORDER BY octet_length(json) DESC LIMIT ?1";
 
 /// The number of entries of one index in `range` (a range count over the `index_entries` primary key; documents
 /// are not read).
@@ -737,8 +724,116 @@ mod tests {
         assert_eq!(all_documents(&conn), before);
     }
 
+    /// Measurement: what the partial index on the size of large documents (`documents_large`) costs writes, and what
+    /// it saves listing them (against a scan of every document's length). Runs with and without it alternate; `DOCS` documents (default
+    /// 200k) of about 300 bytes, one in 2000 of 1.25 MB, written 100 per transaction.
     #[test]
-    fn document_sizes_add_up_per_table_and_list_the_largest() {
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn bench_large_document_index() {
+        use std::time::{Duration, Instant};
+        const INDEX: &str =
+            "CREATE INDEX documents_large ON documents (octet_length(json)) WHERE octet_length(json) > 65536";
+        assert!(DDL.contains(&INDEX.replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS")));
+        const QUERY: &str = "SELECT table_number, id, octet_length(json) FROM documents
+             WHERE octet_length(json) > 65536 ORDER BY octet_length(json) DESC LIMIT 20";
+        const QUERY_COUNT: &str =
+            "SELECT COUNT(*) FROM documents INDEXED BY documents_large WHERE octet_length(json) > 65536";
+        let n: u64 = std::env::var("DOCS").ok().and_then(|n| n.parse().ok()).unwrap_or(200_000);
+        let small = |v: u64| format!("{{\"text\":\"{}\",\"v\":{v}}}", "s".repeat(300));
+        let large: Vec<String> = ['a', 'b', 'c']
+            .iter()
+            .map(|c| format!("{{\"picture\":\"{}\"}}", c.to_string().repeat(1_250_000)))
+            .collect();
+        // Ids in random order, as document ids are.
+        let id = |i: u64| {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+            id[8..].copy_from_slice(&i.to_be_bytes());
+            id
+        };
+        let is_large = |i: u64| i.is_multiple_of(2000);
+        let batched = |conn: &Connection, ops: &mut dyn Iterator<Item = u64>, f: &dyn Fn(&Connection, u64)| {
+            let started = Instant::now();
+            let mut count = 0u32;
+            conn.execute_batch("BEGIN").unwrap();
+            for i in ops {
+                f(conn, i);
+                count += 1;
+                if count.is_multiple_of(100) {
+                    conn.execute_batch("COMMIT; BEGIN").unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            started.elapsed() / count.max(1)
+        };
+        let per = |d: Duration| format!("{:>7.2} µs", d.as_secs_f64() * 1e6);
+        for round in 0..3 {
+            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            for with in order {
+                let dir = tempfile::tempdir().unwrap();
+                let conn = open_writer(&dir.path().join("data.db")).unwrap();
+                if !with {
+                    conn.execute_batch("DROP INDEX documents_large").unwrap();
+                }
+                let insert = batched(&conn, &mut (0..n), &|c, i| {
+                    let json = if is_large(i) { large[0].clone() } else { small(0) };
+                    insert_document(c, &id(i), 1, &json, i).unwrap();
+                });
+                let smalls = (1..n).filter(|i| !is_large(*i)).step_by(10);
+                let update_small = batched(&conn, &mut smalls.clone(), &|c, i| {
+                    update_document(c, &id(i), &small(1), i).unwrap();
+                });
+                let larges = (0..n).filter(|i| is_large(*i));
+                let update_large = batched(&conn, &mut larges.clone(), &|c, i| {
+                    update_document(c, &id(i), &large[1], i).unwrap();
+                });
+                let (query, build) = if with {
+                    let t = Instant::now();
+                    let rows = conn.prepare(QUERY).unwrap().query_map([], |r| r.get::<_, i64>(2)).unwrap().count();
+                    let elapsed = t.elapsed();
+                    let entries: i64 = conn.query_row(QUERY_COUNT, [], |r| r.get(0)).unwrap();
+                    assert_eq!(entries as u64, n.div_ceil(2000));
+                    (format!("index query {} ({rows} rows of {entries})", per(elapsed)), String::new())
+                } else {
+                    let t = Instant::now();
+                    let rows = conn.prepare(QUERY).unwrap().query_map([], |r| r.get::<_, i64>(2)).unwrap().count();
+                    assert_eq!(rows, 20);
+                    let scan = t.elapsed();
+                    let t = Instant::now();
+                    conn.execute_batch(INDEX).unwrap();
+                    let build = t.elapsed();
+                    conn.execute_batch("DROP INDEX documents_large").unwrap();
+                    (format!("scan {scan:>9.1?}"), format!(", building the index {build:.1?}"))
+                };
+                let to_small = batched(&conn, &mut larges.clone().step_by(2), &|c, i| {
+                    update_document(c, &id(i), &small(2), i).unwrap();
+                });
+                let delete_small =
+                    batched(&conn, &mut smalls.clone().step_by(2), &|c, i| delete_document(c, &id(i)).unwrap());
+                let delete_large =
+                    batched(&conn, &mut larges.clone().skip(1).step_by(2), &|c, i| delete_document(c, &id(i)).unwrap());
+                if with {
+                    // Shrunk and deleted documents left the index.
+                    let left: i64 = conn.query_row(QUERY_COUNT, [], |r| r.get(0)).unwrap();
+                    assert_eq!(left, 0);
+                }
+                println!(
+                    "{:<8} insert {}, update small {}, update large {}, large to small {}, delete small {}, delete \
+                     large {}; {query}{build}",
+                    if with { "index" } else { "no index" },
+                    per(insert),
+                    per(update_small),
+                    per(update_large),
+                    per(to_small),
+                    per(delete_small),
+                    per(delete_large),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_documents_are_listed_from_their_index() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_writer(&dir.path().join("data.db")).unwrap();
         let id = |table: u32, n: u8| {
@@ -747,27 +842,24 @@ mod tests {
             id[15] = n;
             id
         };
-        for (n, (table, len)) in [(1u32, 10usize), (2, 500_000), (1, 30), (2, 7), (1, 20_000)].into_iter().enumerate() {
+        let sizes = [(1u32, 10usize), (2, 500_000), (1, 65_536), (2, 7), (1, 70_000), (3, 200_000)];
+        for (n, (table, len)) in sizes.into_iter().enumerate() {
             insert_document(&conn, &id(table, n as u8), table, &"x".repeat(len), 1).unwrap();
         }
-        let (tables, largest) = document_sizes(&conn, 2).unwrap();
+        // Over 64 KiB only (as the warning), largest first.
+        assert_eq!(crate::db::WARN_DOC_BYTES, 65_536);
+        let (count, largest) = large_documents(&conn, 2).unwrap();
+        assert_eq!((count, largest), (3, vec![(2, id(2, 1), 500_000), (3, id(3, 5), 200_000)]));
+        // The index follows updates and deletes.
+        update_document(&conn, &id(2, 1), "{}", 2).unwrap();
+        delete_document(&conn, &id(3, 5)).unwrap();
+        update_document(&conn, &id(1, 0), &"y".repeat(100_000), 2).unwrap();
+        assert_eq!(large_documents(&conn, 10).unwrap(), (2, vec![(1, id(1, 0), 100_000), (1, id(1, 4), 70_000)]));
+        // Only the partial index is read.
         assert_eq!(
-            tables,
-            vec![
-                TableSize { table_number: 1, documents: 3, bytes: 20_040, largest: 20_000 },
-                TableSize { table_number: 2, documents: 2, bytes: 500_007, largest: 500_000 },
-            ]
+            plan(&conn, COUNT_LARGE_DOCUMENTS),
+            "SEARCH documents USING COVERING INDEX documents_large (<expr>>?)"
         );
-        assert_eq!(largest, vec![(2, id(2, 1), 500_000), (1, id(1, 4), 20_000)]);
-        assert_eq!(document_sizes(&conn, 0).unwrap().1, vec![]);
-        // The length is read from the row's header, not by loading the value.
-        assert!(
-            conn.prepare("EXPLAIN SELECT table_number, id, octet_length(json) FROM documents")
-                .unwrap()
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(6)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .any(|(op, p5)| op == "Column" && p5 & 0xc0 == 0xc0) // OPFLAG_BYTELENARG
-        );
+        assert_eq!(plan(&conn, LARGE_DOCUMENTS), "SEARCH documents USING INDEX documents_large (<expr>>?)");
     }
 }

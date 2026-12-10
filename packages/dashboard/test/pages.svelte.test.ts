@@ -678,27 +678,24 @@ describe("Overview page", () => {
     expect(card).toContain("3.0 MB");
   });
 
-  it("lists the largest documents on request", async () => {
+  it("lists the documents over 64 KiB", async () => {
     const overview = {
       now: Date.now(), startedAt: Date.now() - 1000, version: "0.1.0", dev: false, ts: 42, commitTime: Date.now(),
       tables: 3, documents: 10, registeredFunctions: 5, sockets: 0, subscriptions: 0, droppedLogEntries: 0,
       files: [], commitsPerSecond: 0, queueDepth: 0, runningJobs: 0, metricsEnabled: false,
     };
-    const sizes = {
+    let large = {
       ts: 41,
       warnBytes: 65536,
-      tables: [
-        { table: "pictures", documents: 2, bytes: 1_300_000, largest: 1_250_000 },
-        { table: "notes", documents: 8, bytes: 900, largest: 200 },
-      ],
+      count: 3,
       largest: [
         { table: "pictures", id: "000001aaaaaaaaaaaaaaaaaaaa", bytes: 1_250_000 },
-        { table: "notes", id: "000002aaaaaaaaaaaaaaaaaaaa", bytes: 200 },
+        { table: "notes", id: "000002aaaaaaaaaaaaaaaaaaaa", bytes: 70_000 },
       ],
     };
     const fetch = vi.fn(async (url: string) =>
-      url.startsWith("/api/admin/stats/documents")
-        ? new Response(JSON.stringify(sizes))
+      url.startsWith("/api/admin/stats/large-documents")
+        ? new Response(JSON.stringify(large))
         : url.startsWith("/api/admin/stats?") || url === "/api/admin/stats"
           ? new Response(JSON.stringify({ since: 0, functions: [], overview }))
           : new Response(JSON.stringify({ points: [] })),
@@ -707,22 +704,19 @@ describe("Overview page", () => {
     const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
-    const panel = () => target.querySelector("[data-testid=document-sizes]")!;
-    // Not read until asked: it scans every document.
-    expect(fetch.mock.calls.some(([url]) => String(url).startsWith("/api/admin/stats/documents"))).toBe(false);
-    const scan = [...panel().querySelectorAll("button")].find((b) => b.textContent === "Scan")!;
-    scan.click();
-    await settle();
+    // Read with the page, no button: it comes from an index.
+    const panel = () => target.querySelector("[data-testid=large-documents]")!;
+    expect(panel().textContent).toContain("Documents over 64 KB");
     const rows = [...panel().querySelectorAll("tbody tr")].map((r) => r.textContent?.replace(/\s+/g, " ").trim());
-    expect(rows).toEqual([
-      "pictures000001aaaaaaaaaaaaaaaaaaaa1.2 MB",
-      "notes000002aaaaaaaaaaaaaaaaaaaa200 B",
-      "pictures21.2 MB1.2 MB",
-      "notes8900 B200 B",
-    ]);
-    expect(panel().querySelector(".warn-text")?.textContent).toBe("1.2 MB");
-    expect(panel().textContent).toContain("At commit ts 41.");
-    expect([...panel().querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Scan again"]);
+    expect(rows).toEqual(["pictures000001aaaaaaaaaaaaaaaaaaaa1.2 MB", "notes000002aaaaaaaaaaaaaaaaaaaa68 KB"]);
+    expect(panel().textContent).toContain("The largest 2 of 3.");
+    expect(panel().querySelectorAll("button")).toHaveLength(0);
+    unmount(mounted);
+    // None.
+    large = { ts: 42, warnBytes: 65536, count: 0, largest: [] };
+    mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    expect(panel().textContent).toContain("None.");
   });
 
   it("counts the cached queries apart from the shared ones serving subscriptions", async () => {

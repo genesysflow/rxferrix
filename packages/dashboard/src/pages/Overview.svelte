@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import type { DocumentSizes, FunctionStats, Stats, Timeseries } from "../lib/api.js";
-  import { fetchDocumentSizes, fetchStats, fetchTimeseries } from "../lib/admin.js";
+  import type { FunctionStats, LargeDocuments, Stats, Timeseries } from "../lib/api.js";
+  import { fetchLargeDocuments, fetchStats, fetchTimeseries } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
   import { fillBuckets, RANGES, rangeWindow, totals } from "../lib/chart.js";
   import { dashboardContext } from "../lib/context.js";
@@ -90,12 +90,23 @@
       }
       if (!stopped) seriesTimer = setTimeout(pollSeries, 30_000);
     }
+    async function pollLarge() {
+      try {
+        const l = await fetchLargeDocuments(ctx.auth);
+        if (!stopped) large = l;
+      } catch {
+        // As for the charts.
+      }
+      if (!stopped) largeTimer = setTimeout(pollLarge, 30_000);
+    }
     let timer = setTimeout(poll, 0);
     let seriesTimer = setTimeout(pollSeries, 0);
+    let largeTimer = setTimeout(pollLarge, 0);
     return () => {
       stopped = true;
       clearTimeout(timer);
       clearTimeout(seriesTimer);
+      clearTimeout(largeTimer);
     };
   });
 
@@ -115,21 +126,8 @@
       .sort((a, b) => b.p95Us - a.p95Us || b.maxUs - a.maxUs)
       .slice(0, 8),
   );
-  /** Document sizes: read on request only, as the server reads the length of every document. */
-  let sizes = $state<DocumentSizes | null>(null);
-  let scanning = $state(false);
-  let sizesError = $state<string | null>(null);
-  async function scanSizes() {
-    scanning = true;
-    sizesError = null;
-    try {
-      sizes = await fetchDocumentSizes(ctx.auth);
-    } catch (e) {
-      sizesError = e instanceof Error ? e.message : String(e);
-    } finally {
-      scanning = false;
-    }
-  }
+  /** The documents over 64 KiB (read from an index, so polled with the charts). */
+  let large = $state<LargeDocuments | null>(null);
 
   const appTables = $derived((ctx.tables ?? []).filter((t) => !t.system));
   const totalBytes = $derived((stats?.overview.files ?? []).reduce((n, f) => n + f.bytes, 0));
@@ -503,52 +501,31 @@
             </table>
           </Panel>
         </div>
-        <div class="tables sizes" data-testid="document-sizes">
+        <div class="tables" data-testid="large-documents">
           <Panel
-            title="Largest documents"
-            help="The largest documents in every table, system tables included, by the size of their JSON. Every read of a document reads all of it: images and other large data belong in file storage, with the file's id in the document."
+            title={`Documents over ${formatBytes(large?.warnBytes ?? 65536)}`}
+            help="Documents this large, in every table, system tables included, by the size of their JSON. Every read of a document reads all of it, and SQLite reads the part that doesn't fit in a page from disk each time: images and other large data belong in file storage, with the file's id in the document."
           >
-            {#snippet actions()}
-              <button class="small" onclick={scanSizes} disabled={scanning}>{scanning ? "Scanning…" : sizes ? "Scan again" : "Scan"}</button>
-            {/snippet}
-            {#if sizesError}<p class="error-text small" role="alert">{sizesError}</p>{/if}
-            {#if !sizes}
-              <p class="muted small">Reads the size of every document (not its contents), which takes a moment on a large database.</p>
-            {:else if sizes.largest.length === 0}
-              <p class="muted small">No documents.</p>
+            {#if !large}
+              <p class="muted small">Loading…</p>
+            {:else if large.count === 0}
+              <p class="muted small">None.</p>
             {:else}
               <table class="grid">
                 <thead><tr><th>Table</th><th>Document</th><th>Size</th></tr></thead>
                 <tbody>
-                  {#each sizes.largest as d (d.id)}
+                  {#each large.largest as d (d.id)}
                     <tr>
                       <td>{d.table}</td>
                       <td><IdLink id={d.id} /></td>
-                      <td class:warn-text={d.bytes > sizes.warnBytes} title={d.bytes > sizes.warnBytes ? `Over ${formatBytes(sizes.warnBytes)}` : undefined}>{formatBytes(d.bytes)}</td>
+                      <td class="warn-text">{formatBytes(d.bytes)}</td>
                     </tr>
                   {/each}
                 </tbody>
               </table>
-            {/if}
-          </Panel>
-          <Panel title="Document size by table" help="The documents of each table and the size of their JSON (in the database, before compression in backups), largest first.">
-            {#if !sizes}
-              <p class="muted small">Scan to see how large each table's documents are.</p>
-            {:else}
-              <table class="grid">
-                <thead><tr><th>Table</th><th>Documents</th><th>Total</th><th>Largest</th></tr></thead>
-                <tbody>
-                  {#each sizes.tables as t (t.table)}
-                    <tr>
-                      <td>{t.table}</td>
-                      <td>{t.documents}</td>
-                      <td>{formatBytes(t.bytes)}</td>
-                      <td class:warn-text={t.largest > sizes.warnBytes}>{formatBytes(t.largest)}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-              <p class="muted small">At commit ts {sizes.ts}.</p>
+              {#if large.count > large.largest.length}
+                <p class="muted small">The largest {large.largest.length} of {large.count}.</p>
+              {/if}
             {/if}
           </Panel>
         </div>

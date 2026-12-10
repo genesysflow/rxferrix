@@ -929,15 +929,15 @@ export interface Stats {
   };
 }
 
-/** `GET /api/admin/stats/documents`: how large each table's documents are (bytes of JSON), and the largest ones. */
-export interface DocumentSizes {
-  /** The snapshot the sizes were read at. */
+/** `GET /api/admin/stats/large-documents`: the documents over 64 KiB as JSON (`warnBytes`), from an index. */
+export interface LargeDocuments {
+  /** The snapshot they were read at. */
   ts: number;
-  /** Writing a document larger than this logs a warning. */
+  /** Writing a document larger than this logs a warning; the documents listed are larger. */
   warnBytes: number;
-  /** Largest total first. */
-  tables: { table: string; documents: number; bytes: number; largest: number }[];
-  /** Largest first. */
+  /** How many documents are larger. */
+  count: number;
+  /** The largest, largest first. */
   largest: { table: string; id: string; bytes: number }[];
 }
 

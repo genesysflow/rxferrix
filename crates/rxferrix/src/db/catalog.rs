@@ -303,7 +303,12 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
             Some(t) => (t.number, t.indexes.clone()),
             None => {
                 let n = next_table;
-                anyhow::ensure!(n <= storage::MAX_TABLE_NUMBER, "too many tables (the largest number is {n})");
+                anyhow::ensure!(
+                    n <= storage::MAX_TABLE_NUMBER,
+                    "too many tables: table `{}` would get number {n}, past the largest, {}",
+                    def.name,
+                    storage::MAX_TABLE_NUMBER
+                );
                 next_table += 1;
                 tx.execute("INSERT INTO _tables (table_number, name) VALUES (?1, ?2)", params![n, def.name])?;
                 tracing::info!(table = def.name, number = n, "created table");

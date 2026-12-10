@@ -93,7 +93,8 @@
     async function pollLarge() {
       try {
         const l = await fetchLargeDocuments(ctx.auth);
-        if (!stopped) large = l;
+        // An older server (or a stub) without the endpoint's shape: leave the panel loading.
+        if (!stopped && typeof l?.count === "number" && Array.isArray(l.largest)) large = l;
       } catch {
         // As for the charts.
       }

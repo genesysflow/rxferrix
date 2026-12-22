@@ -40,7 +40,7 @@ if (result.mfaRequired) {
 }
 ```
 
-`client` is the app's existing `RxFerrixClient`. Call `auth.handleRedirectCallback()` on the page receiving OAuth or email redirects, and handle a possible MFA challenge there too.
+`client` is the app's existing `RxFerrixClient`. In React and Svelte, attach the built-in auth when the app starts so a stored session is sent before the first query: `<RxFerrixProvider client={client} auth>` or `setupRxFerrix(url, { auth: true })` (see [Clients](/guide/clients)). Call `auth.handleRedirectCallback()` on the page receiving OAuth or email redirects, and handle a possible MFA challenge there too.
 
 `handleRedirectCallback()` acts only on what belongs to this browser, because anyone can make a link with tokens in it (to sign you into their account and collect what you save there):
 

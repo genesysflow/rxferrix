@@ -1995,7 +1995,9 @@ pub struct MigrationReport {   // camelCase JSON
   ```ts
   const optimisticId = `optimistic:${crypto.randomUUID()}` as Id<"messages">;   // once
   const now = Date.now();                                                      // once
-  send.withOptimisticUpdate((store, args) => insertAtTop({ …, item: { _id: optimisticId, _creationTime: now, … } }));
+  const send = useMutation(api.messages.send, {
+    optimisticUpdate: (store, args) => insertAtTop({ …, item: { _id: optimisticId, _creationTime: now, … } }),
+  });
   ```
 - **Scheduled functions run without an identity.** A job from `ctx.scheduler.run_after/run_at` (and a cron) runs as
   the anonymous identity (the execution log shows `scheduler`), whoever scheduled it: `ctx.auth.require_user()`

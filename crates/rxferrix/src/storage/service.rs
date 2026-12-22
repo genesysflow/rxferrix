@@ -360,11 +360,47 @@ impl StorageService {
         }
     }
 
-    /// Cache a generated thumbnail (a failure is only logged: it is generated again next time).
+    /// Cache a generated thumbnail (a failure is only logged: it is generated again next time). With
+    /// `thumbnail_max_variants`, the file's oldest cached variants are deleted first to stay under it. This runs only
+    /// for variants just generated (rate limited, at most a few at once), so the listing it takes is not per request.
+    /// Two misses of one file at the same moment may each keep one more variant than the cap; the next miss trims.
     pub(crate) async fn cache_thumbnail(&self, id: &str, variant: &str, bytes: Bytes) {
+        if let Some(max) = self.config.thumbnail_max_variants
+            && let Err(e) = self.evict_thumbnails(id, variant, max).await
+        {
+            // Not cached rather than over the cap: it is served all the same.
+            tracing::warn!("storage: making room for thumbnail {variant} of {id} failed: {e:#}");
+            return;
+        }
         if let Err(e) = self.store.put(&self.thumbnail_path(id, variant), PutPayload::from(bytes)).await {
             tracing::warn!("storage: caching thumbnail {variant} of {id} failed: {e}");
         }
+    }
+
+    /// Delete the oldest cached variants of a file (by last write) until `variant` fits within `max`.
+    async fn evict_thumbnails(&self, id: &str, variant: &str, max: usize) -> crate::Result<()> {
+        let keep = self.thumbnail_path(id, variant);
+        let mut cached: Vec<(i64, ObjectPath)> = Vec::new();
+        let mut listing = self.store.list(Some(&self.thumbs_dir(id)));
+        while let Some(meta) = listing.next().await {
+            let meta = meta.with_context(|| format!("listing the thumbnails of {id}"))?;
+            if meta.location != keep {
+                cached.push((meta.last_modified.timestamp_millis(), meta.location));
+            }
+        }
+        drop(listing);
+        let excess = (cached.len() + 1).saturating_sub(max.max(1));
+        if excess == 0 {
+            return Ok(());
+        }
+        cached.sort();
+        for (_, path) in cached.into_iter().take(excess) {
+            match self.store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e).with_context(|| format!("deleting a thumbnail of {id}")),
+            }
+        }
+        Ok(())
     }
 
     /// Delete every cached thumbnail of a file.

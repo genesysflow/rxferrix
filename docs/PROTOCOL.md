@@ -484,7 +484,7 @@ scales up; `cover` fills exactly `W×H` (scaled, center cropped). `W` and `H` go
 allows only a list of sizes (`StorageConfig::thumbnail_sizes`). The response is a PNG when the image has
 transparency, otherwise a JPEG, with `Content-Type` accordingly, `ETag: "<sha256>.t1.<W>x<H>.<fit>"` (one per
 variant; `If-None-Match` → 304), `Content-Disposition: inline`, `Accept-Ranges: none` (ranges are ignored), and the
-same caching and security headers. Generated once, then cached on the server; deleting the file deletes them.
+same caching and security headers. Generated once, then cached on the server (at most 16 variants per file by default, `StorageConfig::thumbnail_max_variants`: the oldest make room, and are generated again when asked for); deleting the file deletes them.
 - **400** `invalid_thumbnail`: a malformed `thumb` or `fit`, or a size that isn't allowed (the message lists them).
 - **415** `unsupported_image`: not one of the four types (by content type, then by the bytes).
 - **422** `image_too_large`: more than 40 megapixels (refused from the image header, before decoding: decompression

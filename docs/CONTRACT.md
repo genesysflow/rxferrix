@@ -1158,7 +1158,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   dimensions passed `thumbnail_max_source_pixels` (decompression-bomb guard; the decoder also runs with matching
   `image::Limits`); EXIF orientation applied; `contain` never upscales, `cover` fills exactly; PNG output when the
   image has alpha, else JPEG (quality 85). Each variant is cached at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>` and has
-  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. At most min(cores, 4) thumbnails are generated at once, on blocking
+  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. A file keeps at most `thumbnail_max_variants` (16) cached variants: caching
+  another deletes the oldest (by last write) first, so asking for every size of a public image can't fill the store;
+  an evicted size is generated again when asked for. At most min(cores, 4) thumbnails are generated at once, on blocking
   threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail requests get 501
   `thumbnails_unavailable`.
 - **Configuration.**
@@ -1181,6 +1183,7 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
       pub thumbnail_max_source_pixels: u64,     // 40_000_000
       pub thumbnail_max_source_bytes: u64,      // 32 MiB
       pub thumbnail_rate_limit: Option<(u32, u32)>, // (burst, per minute) per client IP, for variants not yet cached; Some((100, 120))
+      pub thumbnail_max_variants: Option<usize>, // Some(16): cached variants per file, the oldest deleted to make room; None: no cap
   }
   // StorageConfig::local(dir), ::s3(bucket, prefix), ::object_store(store, prefix), ::parse(location), plus builder
   // setters (`.private(true)`, `.thumbnail_sizes(&[(64, 64), (256, 256)])`, ...).

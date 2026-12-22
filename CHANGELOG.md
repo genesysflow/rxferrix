@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.24.0 - 2026-12-22
+
 ### Security
 
 - **Email verification no longer verifies an account for whoever created it.** Confirming a verification code or link takes the account's session or its password, so someone who signed up with your address can't have it verified when you click the link, and keep their password and sessions.
@@ -15,6 +17,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Cached thumbnail variants are capped per file** (`thumbnail_max_variants`, default 16, the oldest making room): with any size allowed, one image could fill the disk with variants.
 - **Limits on what a WebSocket client sends:** `Connect.sessionId` is capped at 128 bytes (it went into every mutation's idempotency record) and function paths at 256 bytes, longer ones are a `FatalError`; messages read from a socket but not yet used are bounded by a 4 MiB budget taken before parsing (they could hold gigabytes of parsed JSON per socket); the execution log's queue is bounded by 64 MiB as well as by entries.
 - **An imported `_creationTime` of `f64::MAX` made every later insert fail, permanently.** Imports refuse a non-finite one or one more than a day past the clock.
+- **lettre 0.11.26**, for RUSTSEC-2026-0665 to -0669. RUSTSEC-2026-0666 applied: a plain-text email body with very many lines, such as text a user typed into a contact form, kept a CPU core busy for seconds. (#150)
 
 ### Added
 

@@ -1,6 +1,12 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vitepress";
 
 const repo = "https://github.com/genesysflow/rxferrix";
+// The latest release, for the banner above every page (theme/index.ts): the workspace version, which
+// `scripts/version.ts` sets when a release is made. docs.yml rebuilds the site when Cargo.toml changes.
+const latestRelease = readFileSync(new URL("../../Cargo.toml", import.meta.url), "utf8").match(
+  /^\[workspace\.package\][^[]*?^version = "([^"]+)"/ms,
+)?.[1];
 
 export default defineConfig({
   title: "RxFerrix",
@@ -79,5 +85,8 @@ export default defineConfig({
     search: { provider: "local" },
     socialLinks: [{ icon: "github", link: repo }],
     editLink: { pattern: `${repo}/edit/master/docs/:path`, text: "Edit this page on GitHub" },
+    // Read by the release banner (theme/index.ts).
+    latestRelease,
+    repo,
   },
 });

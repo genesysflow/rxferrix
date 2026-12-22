@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1
 #
-# A RxFerrix app as a `FROM scratch` image: one static binary (built by scripts/release.sh for x86_64 musl, with the
-# web app embedded), CA certificates for outgoing TLS (S3, OAuth, SMTP, Let's Encrypt), and a data volume.
+# A RxFerrix app as a `FROM scratch` image: one static binary (built by scripts/release.sh for musl, with the web app
+# embedded), CA certificates for outgoing TLS (S3, OAuth, SMTP, Let's Encrypt), and a data volume. For amd64 and arm64:
+# the build stage runs on the builder's platform and cross-compiles for the image's (zig, through cargo-zigbuild), so
+# neither needs emulation.
 #
 #   docker build -t todo-server .
+#   docker buildx build --platform linux/amd64,linux/arm64 -t todo-server .
 #   docker run -p 8090:8090 -v todo-data:/data todo-server
 #   docker run --rm -it -v todo-data:/data todo-server admin reset-password you@example.com --dir /data   # any CLI command
 #
@@ -19,18 +22,23 @@ ARG BUN_VERSION=1.4.4
 
 FROM oven/bun:${BUN_VERSION} AS bun
 
-FROM rust:${RUST_VERSION}-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS build
+ARG TARGETARCH
 ARG PACKAGE=todo-server
 ARG WEB=examples/todo/web
 ARG ZIG_VERSION=0.15.2
-# The tarball's SHA-256 from https://ziglang.org/download/index.json; change it with ZIG_VERSION.
-ARG ZIG_SHA256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+# The tarballs' SHA-256 from https://ziglang.org/download/index.json; change them with ZIG_VERSION (zig runs on the
+# builder's platform, whichever the image's is).
+ARG ZIG_SHA256_X86_64=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+ARG ZIG_SHA256_AARCH64=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f
 ARG ZIGBUILD_VERSION=0.23.4
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils file ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-    && echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - \
+RUN arch="$(uname -m)" \
+    && case "$arch" in x86_64) sha="$ZIG_SHA256_X86_64" ;; aarch64) sha="$ZIG_SHA256_AARCH64" ;; *) echo "no zig for $arch"; exit 1 ;; esac \
+    && curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-${arch}-linux-${ZIG_VERSION}.tar.xz" \
+    && echo "${sha}  /tmp/zig.tar.xz" | sha256sum -c - \
     && tar -xJf /tmp/zig.tar.xz -C /opt && rm /tmp/zig.tar.xz \
-    && ln -s "/opt/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
+    && ln -s "/opt/zig-${arch}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 RUN cargo install --locked cargo-zigbuild --version "${ZIGBUILD_VERSION}"
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /src
@@ -39,7 +47,8 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    PACKAGE="${PACKAGE}" WEB="${WEB}" OUT=/out scripts/release.sh
+    case "$TARGETARCH" in amd64) target=x86_64-unknown-linux-musl ;; arm64) target=aarch64-unknown-linux-musl ;; *) echo "unsupported architecture $TARGETARCH"; exit 1 ;; esac \
+    && PACKAGE="${PACKAGE}" WEB="${WEB}" TARGET="$target" OUT=/out scripts/release.sh
 # The data directory, owned by the unprivileged user the server runs as, and closed to anyone else.
 RUN mkdir -p /data && chown 65532:65532 /data && chmod 700 /data
 

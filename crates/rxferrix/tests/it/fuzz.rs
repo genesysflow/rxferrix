@@ -104,11 +104,48 @@ fn args(rng: &mut StdRng) -> Value {
     }
 }
 
-/// Paths of every registered function (public, internal, admin-only), plus made-up ones.
+/// Fixtures of other tests that block their thread (`std::thread::sleep`) for as long as their arguments say, or
+/// change state other tests count on. A fuzzed `{"ms": 18446744073709551615}` to `insert_then_block` held the writer
+/// for good: the worker's session ended on time, its detached mutation didn't, and `healthy` then waited forever for
+/// the writer (a CI run hit its 90-minute job timeout this way).
+const NOT_FUZZED: &[&str] = &[
+    "hardening/fns:insert_then_block",
+    "bench/fns:bench_slow",
+    "dashboard/app:slow_items",
+    "group_commit/fns:gc_quick",
+];
+
+/// Paths of every registered function (public, internal, admin-only), but [`NOT_FUZZED`], plus made-up ones. Sorted,
+/// so that a seed picks the same functions whatever order they were registered in.
 fn paths(t: &TestApp) -> Vec<String> {
     let mut paths: Vec<String> = t.app().registry().list().iter().map(|f| f.path.clone()).collect();
+    for path in NOT_FUZZED {
+        // A renamed fixture must be renamed here too, not silently fuzzed again.
+        assert!(paths.iter().any(|p| p == path), "{path} is not registered: update NOT_FUZZED");
+    }
+    paths.retain(|p| !NOT_FUZZED.contains(&p.as_str()));
+    paths.sort();
     paths.extend(["nope:nope", "", ":", "todos", "todos:", "_system/", "../x:y"].map(String::from));
     paths
+}
+
+/// Aborts the process, naming `what` and the seed, unless dropped within `limit`. A tokio timeout can't stand in for
+/// it: a function blocking a runtime thread keeps the runtime (and the test) from ever finishing, timeout or not.
+struct Watchdog {
+    _dropped: std::sync::mpsc::Sender<()>,
+}
+
+impl Watchdog {
+    fn new(what: String, limit: Duration) -> Watchdog {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+                eprintln!("{what}: still running after {limit:?}; aborting");
+                std::process::abort();
+            }
+        });
+        Watchdog { _dropped: tx }
+    }
 }
 
 /// What a session believes the server's state is (so it can follow the protocol, or break it on purpose).
@@ -202,6 +239,7 @@ async fn healthy(t: &TestApp) {
 async fn random_protocol_sessions_never_crash_a_worker() {
     let t = TestApp::new().await.unwrap();
     let (seed, mut rng) = rng();
+    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     let (mut fatal, mut results) = (0, 0);
     for session in 0..40 * scale() {
@@ -229,13 +267,19 @@ async fn random_protocol_sessions_never_crash_a_worker() {
             client_version: None,
             features: if rng.random_bool(0.5) { vec!["diffs".into()] } else { vec![] },
         };
+        // Drawn before any is sent: how many get sent depends on when the worker ends the session, and the seed must
+        // replay the same messages however that goes.
+        let messages: Vec<Inbound> = (0..rng.random_range(1..80))
+            .map(|_| {
+                if rng.random_bool(hostility / 5.0) {
+                    Inbound::Malformed("fuzz".into())
+                } else {
+                    Inbound::Message(client_message(&mut rng, &paths, &mut state, hostility))
+                }
+            })
+            .collect();
         let _ = in_tx.send(Inbound::Message(connect)).await;
-        for _ in 0..rng.random_range(1..80) {
-            let msg = if rng.random_bool(hostility / 5.0) {
-                Inbound::Malformed("fuzz".into())
-            } else {
-                Inbound::Message(client_message(&mut rng, &paths, &mut state, hostility))
-            };
+        for msg in messages {
             if in_tx.send(msg).await.is_err() {
                 break; // the worker closed the connection
             }
@@ -267,6 +311,7 @@ async fn random_websocket_frames_never_crash_the_server() {
     let t = TestApp::new().await.unwrap();
     let addr = t.serve().await.unwrap();
     let (seed, mut rng) = rng();
+    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     for socket in 0..30 * scale() {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
@@ -316,6 +361,7 @@ async fn random_http_requests_always_get_an_answer() {
     let t = TestApp::new().await.unwrap();
     let addr = t.serve().await.unwrap();
     let (seed, mut rng) = rng();
+    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     let id = t.mutation::<todos::add>(("x".to_string(),)).await.unwrap();
     let routes = [

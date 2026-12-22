@@ -60,6 +60,7 @@ pub struct SignIn {
 
 /// How a user signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignInMethod {
     Password,
     /// A sign-up that signed the new user in.
@@ -120,6 +121,7 @@ pub struct SignUpAttempt {
 
 /// How a user signs up.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignUpMethod {
     Password,
     /// A magic link or a one-time code to an address without an account.
@@ -143,6 +145,7 @@ impl std::fmt::Display for SignUpMethod {
 /// token to present together with a code (`POST /api/auth/mfa/verify`), which then starts the session.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum SignInOutcome {
     Tokens(AuthTokens),
     #[serde(rename_all = "camelCase")]
@@ -223,6 +226,7 @@ pub type AuthResult<T> = Result<T, AuthFailure>;
 
 /// Endpoint groups for rate limiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     /// Credential checks, per client IP.
     Credentials,
@@ -1430,6 +1434,7 @@ impl AuthService {
 
 /// Result of a sign-up.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SignUpResult {
     SignedIn(AuthTokens),
     /// `require_email_verification` is on (or a sign-up allowlist is set): a verification email was sent; sign in after

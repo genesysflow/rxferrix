@@ -38,6 +38,7 @@ pub(crate) type SignUpHook = Arc<
 /// The default (`AuthConfig::default()`) enables no user sign-in method: access tokens are still validated and admin
 /// sign-in works, but `/api/auth/signup` and friends answer 404 until a method is enabled.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct AuthConfig {
     pub(crate) password: bool,
     pub(crate) magic_link: bool,
@@ -418,6 +419,7 @@ impl AuthConfig {
 
 /// SMTP settings.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct SmtpConfig {
     /// `smtp://user:pass@host:587` (STARTTLS, required), `smtps://user:pass@host:465` (TLS), or
     /// `smtp://localhost:1025` for a local catcher such as Mailpit (no TLS to a loopback host). `smtp://` to any other

@@ -6,6 +6,7 @@ expression: "pretty(expand_function(FnKind::Action, false, quote!(dev_only), quo
 pub async fn last_code(ctx: &ActionCtx, email: String) -> Result<Option<String>> {
     todo!()
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

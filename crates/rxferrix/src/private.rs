@@ -331,6 +331,7 @@ pub fn migration_output<O: crate::migrations::MigrationOutput>(out: O) -> crate:
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FunctionKind {
     Query,
     Mutation,

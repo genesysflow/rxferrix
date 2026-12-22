@@ -25,10 +25,16 @@
 //!
 //! The functions below are the dashboard's admin-only Files page backend (`_system/storage:*`).
 
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod config;
+#[doc(hidden)]
 pub mod ctx;
+#[doc(hidden)]
 pub mod http;
+#[doc(hidden)]
 pub mod service;
+#[doc(hidden)]
 pub mod thumbs;
 
 pub use axum::body::Bytes;

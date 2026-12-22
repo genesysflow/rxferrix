@@ -5,6 +5,7 @@ expression: "func(FnKind::Mutation, true, quote!\n{ async fn im(ctx: &MutationCt
 async fn im(ctx: &MutationCtx, x: i32) -> Result<i32> {
     Ok(x)
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 /// The JSON form of a value.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Shape {
     Bool,
     /// A JSON number without a fraction that fits an `i64`.

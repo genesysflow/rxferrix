@@ -171,7 +171,7 @@ A diff is a JSON object, applied to the previous result:
 
 A diff that doesn't fit (an op past the end, a missing key, an array diff for a non-array) means the client's copy
 isn't what the server diffed against: the client drops the whole Transition (nothing applied) and reconnects, which
-starts over from full values. The reference implementations are `rxferrix::sync::diff::apply` and
+starts over from full values. The reference implementations are `sync::diff::apply` (in the `rxferrix` crate, internal) and
 `packages/client/src/diff.ts`; `crates/rxferrix/tests/it/diff_fixtures.rs` checks they agree.
 
 ## Versioning and reconnect details

@@ -1,10 +1,11 @@
 ---
 source: crates/rxferrix-macros/src/tests.rs
-expression: "func(FnKind::Query, false, quote!\n{ async fn count(_ctx: &rxferrix::QueryCtx) -> rxferrix::Result<u64> { Ok(0) } })"
+expression: "func(FnKind::Query, false, quote!\n{\n    async fn count(_ctx: &rxferrix::QueryCtx) -> rxferrix::Result<u64>\n    { Ok(0) }\n})"
 ---
 async fn count(_ctx: &rxferrix::QueryCtx) -> rxferrix::Result<u64> {
     Ok(0)
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

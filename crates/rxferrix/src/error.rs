@@ -197,6 +197,7 @@ impl std::error::Error for QueryTimeout {}
 
 /// How an error is classified at the client boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     User,
     InvalidArgs,

@@ -35,8 +35,12 @@
 //! - System functions `_system/workflow:*`: `advance`, `step_done`, `wake` (the engine's jobs), `start`, `cancel`,
 //!   `send_event` (behind `ctx.workflows` in actions), and the dashboard's `list`, `steps`, `cancel_workflow`.
 
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod ctx;
+#[doc(hidden)]
 pub mod engine;
+#[doc(hidden)]
 pub mod tables;
 
 use std::collections::BTreeMap;
@@ -422,10 +426,11 @@ pub async fn steps(ctx: &QueryCtx, id: String) -> Result<Vec<Doc<WorkflowStep>>>
         .await
 }
 
-/// What [`cancel_workflow`] did.
+/// What [`cancel_workflow`](fn@cancel_workflow) did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum CancelWorkflowOutcome {
     Canceled,
     AlreadyFinished,

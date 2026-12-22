@@ -10,6 +10,7 @@ pub async fn list(
 ) -> Result<Vec<Doc<Todo>>> {
     BODY
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

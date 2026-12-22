@@ -109,7 +109,7 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
 /// ```ignore
 /// #[internal_mutation]
 /// pub async fn email_sent(ctx: &MutationCtx, work_id: Id<ScheduledJob>, context: Id<User>, result: WorkResult<String>)
-///     -> Result<()> { … }
+///     -> Result<()> { /* … */ }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -175,10 +175,11 @@ pub(crate) async fn schedule_on_complete(
     Ok(())
 }
 
-/// What [`cancel`] did.
+/// What `cancel` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum CancelOutcome {
     /// It was pending, or an action in progress: now it is canceled (a running action is signaled once the cancel
     /// commits, and aborted after `SchedulerOptions::cancel_grace` if it doesn't stop by itself).

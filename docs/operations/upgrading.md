@@ -72,5 +72,6 @@ Until 1.0:
 - **Security fixes are also released as a patch of the latest minor version**, so getting one doesn't require taking a release's breaking changes. A security fix may itself have to break something; the changelog then says so under **Security**.
 - **Breaking changes are batched**: fewer minor versions, each with more in it, rather than a breaking release for every change.
 - **A data format change that an earlier version can't read** is called out in the changelog, and added to [One-way versions](#one-way-versions) above.
+- **What counts as the API**: for the `rxferrix` crate, what its documentation (`cargo doc`) shows. Items marked `#[doc(hidden)]` (the macros' support code and the internal modules) can change in any release, and `#[non_exhaustive]` enums and structs can gain variants and fields in a patch. CI compares every release with the previous one using `cargo-semver-checks`. The [Rust contract](/CONTRACT) ("Stability") has the details.
 
 The three crates (`rxferrix`, `rxferrix-macros`, `rxferrix-cli`) and the three npm packages (`@rxferrix/client`, `@rxferrix/react`, `@rxferrix/svelte`) share one version number. Depend on `rxferrix = "0.23"` (Cargo's caret: patches of 0.23, not 0.24) and `"@rxferrix/client": "~0.23.0"` or `^0.23.0` (npm's caret behaves the same way for 0.x).

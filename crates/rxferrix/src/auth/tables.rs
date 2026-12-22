@@ -2,7 +2,7 @@
 //! so codegen leaves them out of the app's `DataModel` (except `_users`, which app tables may reference).
 //!
 //! Secrets never live in `_users`: password hashes are in `_credentials` / `_admins`, and every token or code is
-//! stored only as a keyed hash (see [`super::tokens::TokenHasher`]). `Doc<User>` is therefore safe to return to
+//! stored only as a keyed hash (see `Keys::hash_token` in `auth::tokens`). `Doc<User>` is therefore safe to return to
 //! clients.
 
 use crate::prelude::*;

@@ -60,6 +60,7 @@ pub const DEFAULT_BATCH_SIZE: usize = 500;
 /// The file format of exported tables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ExportFormat {
     #[default]
     Jsonl,
@@ -85,6 +86,7 @@ impl ExportFormat {
 /// How [`import_path`] treats documents that exist already.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ImportMode {
     /// Fail if a document with the same id exists.
     #[default]
@@ -613,6 +615,7 @@ pub struct TableImport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ImportReport {
     pub tables: Vec<TableImport>,
     /// Blobs written to file storage (from an export's `files/`).
@@ -625,7 +628,8 @@ pub struct ImportReport {
     pub remapped_ids: bool,
 }
 
-/// Rewrites ids whose table number differs between the export and the target database.
+/// Rewrites ids whose table number differs between the export and the target database. Internal.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct IdRemap {
     numbers: HashMap<u32, u32>,
@@ -881,7 +885,9 @@ async fn delete_all(app: &App, table: &Arc<TableInfo>, batch_size: usize) -> cra
 }
 
 /// Import one JSONL or CSV file (the format: [`ImportOptions::format`], else from the extension) into `table`.
-/// `files` is the directory of blobs (an export's `files/`), for `_storage`.
+/// `files` is the directory of blobs (an export's `files/`), for `_storage`. Internal (`IdRemap` is): use
+/// [`import_path`].
+#[doc(hidden)]
 pub async fn import_file(
     app: &App,
     table: &str,

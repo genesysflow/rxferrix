@@ -5,7 +5,7 @@
 //! - [`I64String`] / [`U64String`]: an integer sent as a JSON string (`"9007199254740993"`), `string` in the generated
 //!   TypeScript, for values that may grow past 2^53.
 //! - In `--dev`, a function that returns an integer past 2^53 − 1 to a client logs a warning, at most once a minute
-//!   per function ([`UnsafeIntWarnings`], one per app).
+//!   per function (`UnsafeIntWarnings`, one per app).
 
 use std::collections::HashMap;
 use std::fmt;

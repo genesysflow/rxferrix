@@ -27,6 +27,12 @@
 #                one browser suite each (`e2e` runs `examples` and the three)
 #   lib-tests    the library's unit tests only
 #   new-plain    a backend-only app from `rxferrix new` builds and passes its tests (no bun needed)
+#   semver       cargo-semver-checks: the `rxferrix` crate's public API (default features, chrono and uuid) against
+#                the newest version on crates.io. Fails on a break the version in Cargo.toml doesn't allow: between
+#                releases the version is the published one, so any break fails (CI warns on pull requests instead of
+#                failing them); a minor bump (0.x.0) allows breaks, a patch (0.x.y) doesn't. `#[doc(hidden)]` items
+#                aren't checked.
+#                Needs cargo-semver-checks (`cargo install cargo-semver-checks --locked`) and the network.
 #
 # Environment: NEXTEST_PROFILE (default `ci` in CI, else `default`); CHROMIUM for the browser suites, SCREENSHOTS for
 # the chat suite's screenshots. Run from anywhere: the script works from the repository root.
@@ -132,6 +138,13 @@ step_ci_olap() {
 }
 
 step_lib_tests() { run_tests -p rxferrix --lib; }
+
+step_semver() {
+  cargo semver-checks --version > /dev/null 2>&1 \
+    || { echo "error: cargo-semver-checks isn't installed (cargo install cargo-semver-checks --locked)" >&2; exit 1; }
+  # The default features plus chrono and uuid, not olap: it would build DuckDB twice (for both versions).
+  cargo semver-checks -p rxferrix --default-features --features chrono,uuid
+}
 
 step_new_plain() {
   local tmp root="$PWD"

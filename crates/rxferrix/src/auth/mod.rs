@@ -16,27 +16,37 @@
 //! The functions in this module are the client-facing system functions `_system/auth:me` and
 //! `_system/auth:update_profile` (hand-written references in `@rxferrix/client`, since codegen skips system functions).
 
-pub(crate) mod apple;
-pub mod config;
-pub(crate) mod effective;
 pub mod email;
-pub(crate) mod external_cache;
-pub mod http;
-pub mod identity;
 pub mod jwt;
 pub mod mfa;
-pub mod oauth;
-pub(crate) mod password;
-pub mod rate_limit;
 pub mod revocation;
-pub(crate) mod secretbox;
 pub mod service;
-pub(crate) mod session_cache;
-pub(crate) mod store;
 pub mod tables;
-pub mod tokens;
 pub mod totp;
 pub mod users;
+
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
+pub mod config;
+#[doc(hidden)]
+pub mod http;
+#[doc(hidden)]
+pub mod identity;
+#[doc(hidden)]
+pub mod oauth;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
+pub mod rate_limit;
+#[doc(hidden)]
+pub mod tokens;
+
+pub(crate) mod apple;
+pub(crate) mod effective;
+pub(crate) mod external_cache;
+pub(crate) mod password;
+pub(crate) mod secretbox;
+pub(crate) mod session_cache;
+pub(crate) mod store;
 
 pub use config::{Apple, AuthConfig, Discord, GitHub, Google, OAuthProvider, Oidc, RateLimits, SmtpConfig};
 pub use email::{DevLogMailer, Email, Mailer, MemoryMailer};
@@ -51,6 +61,7 @@ pub use service::{
 };
 pub use store::{ClientInfo, normalize_email};
 pub use tables::{Account, Admin, MfaFactor, Session, User, VerificationCode};
+pub use tokens::TokenError;
 pub use users::{DeletedUser, Users};
 
 use crate::prelude::*;

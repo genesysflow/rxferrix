@@ -151,6 +151,7 @@ impl Default for LogRetention {
 /// How an execution ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum LogOutcome {
     Success,
     /// A [`UserError`](crate::UserError), invalid args, or an unknown function: the caller's fault.
@@ -200,6 +201,7 @@ fn parse_kind(s: &str) -> FunctionKind {
 /// What a [`TraceStep`] is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum StepKind {
     /// A nested `ctx.run_query`.
     Query,
@@ -469,6 +471,7 @@ mod opt_kind_serde {
 /// Per-function aggregates over a time window ([`Logs::stats`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct FunctionStats {
     pub path: String,
     #[serde(with = "kind_serde")]

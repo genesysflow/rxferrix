@@ -1053,7 +1053,7 @@ async fn bench_journal_overhead() {
 /// `--replicate-keep` when replicating): a restore to before a deletion finds the file's contents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn point_in_time_restores_find_deleted_files() {
-    use rxferrix::storage::{StorageBackend, StorageConfig};
+    use rxferrix::storage::StorageConfig;
 
     use crate::storage::app::{delete_file, read_text, store_text};
 
@@ -1078,7 +1078,7 @@ async fn point_in_time_restores_find_deleted_files() {
     // is back, contents and all.
     let (dir, _) = restore_to(&target, PointInTime { to_ts: Some(before_delete), ..Default::default() }).await;
     assert_eq!(meta_ts(dir.path()), before_delete);
-    let storage = StorageConfig { backend: StorageBackend::Local(Some(storage_dir)), ..Default::default() };
+    let storage = StorageConfig::local(storage_dir);
     let restored = App::open(dir.path(), AppOptions { dev: true, storage, ..Default::default() }).await.unwrap();
     assert_eq!(restored.action::<read_text>((file,)).await.unwrap().as_deref(), Some("hello"));
 }

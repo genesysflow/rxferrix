@@ -17,6 +17,7 @@ fn empty_object() -> Value {
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
+#[non_exhaustive]
 pub enum ClientMessage {
     Connect {
         session_id: String,
@@ -56,6 +57,7 @@ pub enum ClientMessage {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
+#[non_exhaustive]
 pub enum QuerySetModification {
     Add {
         query_id: QueryId,
@@ -174,6 +176,7 @@ impl std::fmt::Debug for QueryValue {
 
 /// `log_lines` are the function's captured log lines; the server fills them only in `--dev`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum StateModification {
     /// `base`: the result the client has for this query, when it accepts diffs (set by the sync worker). The text form
     /// then carries a diff from it instead of the value where that is smaller; [`StateModification::to_json`] always
@@ -243,6 +246,7 @@ impl StateModification {
 
 /// Server → client.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ServerMessage {
     Transition {
         start_version: StateVersion,

@@ -58,6 +58,7 @@ pub const KEYS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum OAuthKind {
     Github,
     Google,
@@ -160,6 +161,7 @@ pub struct RateLimitRule {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum RateLimitAudience {
     #[default]
     All,

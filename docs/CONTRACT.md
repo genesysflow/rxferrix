@@ -4,6 +4,8 @@ Use this page to look up exact Rust signatures, macro output, system functions, 
 
 The public API describes what an app can call. The internal sections define the interface between `crates/rxferrix` and `crates/rxferrix-macros`; macro expansions may refer only to the listed public or `::rxferrix::__private` paths. Signature blocks describe the interface and sometimes omit implementation details; they are not complete app files.
 
+**Stability.** The [version policy](/operations/upgrading#version-policy) (breaking changes only in minor versions) covers the Rust API that `cargo doc` shows: the macros, the crate root's re-exports, the `prelude`, and the public items of the modules `auth`, `bytes`, `env`, `error`, `guard`, `id`, `log`, `migrations`, `olap`, `ops`, `precision`, `scheduler`, `schema`, `settings`, `shape`, `storage`, `testing`, `time` and `workflow`. CI checks it with `cargo-semver-checks` against the latest release (every feature but `olap`, whose API it doesn't see). Items marked `#[doc(hidden)]` are not covered and can change in any release, a patch included: `__private` (§2), the internal modules (`db`, `keys`, `writelog`, `runtime`, `exec_log`, `sync`, `server`, `codegen`, `audit`) and the internal submodules of the modules above (import their types from the parent module or the crate root instead). They are public only for the macros' output, the framework's own tests and the CLI. Methods that return their types (`App::db()`, `App::subscriptions()`) are escape hatches with the same status. Enums and structs marked `#[non_exhaustive]` can gain variants and fields in any release: match them with a `_` arm, and build those structs with their constructors and builder methods.
+
 ## Find a topic
 
 | You need | Section |
@@ -241,7 +243,7 @@ impl Bytes {
     pub fn from_json(v: &serde_json::Value) -> Option<Bytes>; // only an object whose single key is "$bytes"
 }
 ```
-**Bytes in indexes.** The key encoding ([Design](DESIGN.md#storage), `rxferrix::keys`) recognizes the tagged form and gives it its own
+**Bytes in indexes.** The key encoding ([Design](DESIGN.md#storage), the internal `keys` module) recognizes the tagged form and gives it its own
 type tag between strings and arrays, `Undefined < Null < Int64 < Float64 < Bool < String < Bytes < Array < Object`
 (`< Timestamp`, only in the date and time fields of §1.2),
 with an order-preserving body (bytes compare byte-wise; a prefix sorts first), so `Bytes` fields work in `#[index]`,
@@ -482,7 +484,7 @@ impl<T> PaginationResult<T> {
                                                                                  // results in page order
 }
 // e.g. `page.try_map(|m| view(ctx, &names, m)).await` turns a PaginationResult<Doc<Message>> into PaginationResult<MessageView>.
-pub const rxferrix::db::pagination::MAX_PAGE_SCAN: usize = 10_000;
+const MAX_PAGE_SCAN: usize = 10_000;   // the most index entries one page scans (internal: `db::pagination`)
 
 #[query]
 pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOpts)
@@ -502,7 +504,7 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
   A cursor that is not valid base64 or not in this format fails with
   `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args),
   order, or before the index's fields changed fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
-  Both are `UserError`s with the code `invalid_cursor` (`rxferrix::db::pagination::INVALID_CURSOR`), so the client
+  Both are `UserError`s with the code `invalid_cursor`, so the client
   gets the code outside `--dev` too. Their usual cause is a deploy that changed a paginated query's index, range or
   order (or upgraded the key encoding) while clients still hold cursors from before it: clients treat
   `invalid_cursor` as "reset this paginated query" and load it again from the first page.
@@ -651,7 +653,7 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   `HashMap` iteration order): subscribers get updates for nothing and cached results are wrong. Runs that read the
   time (`ctx.now()`, signed URLs) and timeouts are not compared. The rerun is not an execution (no log entry, no
   metrics, its log lines dropped; stdout still prints them) and isn't counted in the run's duration.
-- **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`rxferrix::db::WARN_WRITE`) is
+- **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`WARN_WRITE` in the internal `db` module) is
   logged as a warning, at most once a minute per path (sooner for one that held it at least twice as long as the
   last one reported): every other write waited for it.
 - **Mutation timeout.** A mutation still running after `mutation_timeout` is dropped and rolled back, and fails with
@@ -705,9 +707,10 @@ impl App {
     pub fn dir(&self) -> &Path;               // the data directory
     pub fn metrics(&self) -> &Metrics;        // .sockets(), .subscriptions(), .shared_queries(): open WebSockets, live
                                               // (socket, queryId) subscriptions, distinct shared queries
-    pub fn subscription_stats(&self) -> SubscriptionStats; // rxferrix::sync::subscriptions: { connections, shared_queries,
+    pub fn subscription_stats(&self) -> SubscriptionStats; // rxferrix::SubscriptionStats: { connections, shared_queries,
                                               // subscriptions, index_ranges, rounds, reruns, last_round_reruns }
-    pub fn subscriptions(&self) -> &SubscriptionManager;   // the shared subscription manager (started on first use)
+    pub fn subscriptions(&self) -> &SubscriptionManager;   // the shared subscription manager (started on first use;
+                                              // internal, outside the semver contract)
     pub fn started_at(&self) -> f64;          // ms since the epoch
 }
 
@@ -830,7 +833,7 @@ pub struct WriterHolder {                  // one function's mutations in the wi
 
 #### Reruns
 
-`app.subscriptions().reruns()` (`rxferrix::sync::subscriptions::Reruns`) keeps, in memory, the last 5000 subscription
+`app.subscriptions().reruns()` (`Reruns`, in the internal `sync` module: the dashboard reads it) keeps, in memory, the last 5000 subscription
 query reruns and the commit that caused each: when a commit writes into a current query's read set, the query is
 credited to that commit (the first one, if several land in one generation), and recorded once a run brings it up to
 date (`runs` counts the runs that took: commits that invalidate it again while it runs are not credited). A query
@@ -2042,7 +2045,7 @@ pub struct MigrationReport {   // camelCase JSON
   commit is still committed (its idempotency record too, so a retry replays its response), and a duplicate request
   waits for the original's commit before replaying. A mutation that recently took over 0.5 ms (tracked per path)
   commits the open group before it starts, so fast mutations are not held back by a slow one queued behind them;
-  the slow one still blocks every write while it runs (`rxferrix::db` module docs, `MAX_BATCH`, `BATCH_AGE`,
+  the slow one still blocks every write while it runs (the internal `db` module's docs, `MAX_BATCH`, `BATCH_AGE`,
   `BATCH_AGE_COMMITS`, `MAX_BATCH_AGE`, `SLOW_WRITE`).
 - **Query cache.** A query's result is reused, not recomputed, while nothing it read has changed: by every subscriber
   of the same query (always), by the next subscriber after the last one left, and by HTTP queries and
@@ -2583,6 +2586,7 @@ Output:
 /// Lists todos.                                                  (the user's fn is emitted unchanged)
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
 
+#[doc(hidden)]                                                    // `<list as FunctionRef>::Args` names it
 #[allow(non_camel_case_types)]
 #[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize, ::rxferrix::__private::ts_rs::TS)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
@@ -3108,7 +3112,7 @@ UTF-8 text for a string and of its compact JSON otherwise. The operations entrie
 
 Each entry is written in the same transaction as the write it describes. The table is a system table, so the
 dashboard's generic writes refuse it, and no function edits or deletes entries; the only deletion is retention:
-entries older than `AuthConfig::audit_retention` (90 days) are swept at startup and hourly (`rxferrix::audit::sweep`).
+entries older than `AuthConfig::audit_retention` (90 days) are swept at startup and hourly (`audit::sweep`).
 
 | Path | Kind | Args → result |
 |---|---|---|
@@ -3413,10 +3417,11 @@ enclosing one, with their fields). `RUST_LOG` filters every format; function log
 (`rxferrix::log::layer`, §1.4).
 
 ```rust
-// crate::ops (selected)
+// crate::ops (selected). The `rxferrix::ops` API is OpsOptions and the types it holds, and the `backup` and `export`
+// modules; `restore`, `replicate`, `takeover` and the rest are internal (#[doc(hidden)], outside the semver contract).
 pub struct OpsOptions { pub metrics: MetricsOptions /* enabled, token */, pub backup_target: Option<String>,
-                        pub restart: restore::RestartHandle /* --restart-exit-code */,
-                        pub replication: Option<replicate::ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
+                        pub restart: RestartHandle /* --restart-exit-code */,
+                        pub replication: Option<ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
 backup::create(&app, &BackupSpec { include_aux, include_files, include_secret }, &BackupTarget, scheduled) -> Result<BackupInfo>;
 backup::restore(archive: &Path, dir: &Path, &RestoreOptions { storage_dir, skip_verify }) -> Result<RestoreReport>;
 backup::prepare(archive, staging, skip_verify) -> Result<Manifest>;   // extract + check, no data dir touched
@@ -3424,12 +3429,12 @@ backup::apply_staged(staging, dir, manifest, storage_dir, previous) -> Result<Re
 restore::{stage(dir, archive, label, staged_by) -> Result<PendingRestore>, pending(dir), cancel(dir) -> Result<bool>,
           stage_point_in_time(dir, &BackupTarget, &PointInTime, staged_by) -> Result<PendingRestore>,
           apply_pending(dir, storage_dir) -> Result<Option<RestoreReport>>};   // serve calls apply_pending at startup
-replicate::ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
-                                segment_max_entries, segment_max_bytes,
-                                background /* default true; false = only sync_now/snapshot_now drive it */ };
-                                // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
-                                // startup commits, so the first snapshot includes them.
-app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured
+ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
+                     segment_max_entries, segment_max_bytes,
+                     background /* default true; false = only sync_now/snapshot_now drive it */ };
+                     // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
+                     // startup commits, so the first snapshot includes them.
+app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured (internal)
 Replicator::{sync_now(&app), flush(&app), snapshot_now(&app) -> Result<SnapshotInfo>, status(&app) -> ReplicationStatus, target()};
 replicate::{list_generations(&target) -> Result<Vec<Generation>>, read_segment(&target, generation, from, to),
             plan_restore(&gens, &PointInTime { to_ts, to_time, generation }) -> Result<RestorePlan>,

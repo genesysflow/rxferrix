@@ -222,6 +222,21 @@ describe("useMutation / useAction", () => {
     await expect(result).resolves.toMatchObject({ code: "X", message: "no" });
   });
 
+  it("takes the optimistic update as an option", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    const stop = watch.onUpdate(() => {});
+    await settle();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    const add = useMutation(api.todos.add, {
+      client,
+      optimisticUpdate: (store, args) => store.setQuery(api.todos.list, {}, [{ _id: "tmp", text: args.text }] as never),
+    });
+    void add({ text: "x" });
+    expect(watch.localQueryResult()).toEqual([{ _id: "tmp", text: "x" }]);
+    expect(() => add.withOptimisticUpdate(() => {})).toThrow(/already has an optimistic update/);
+    stop();
+  });
+
   it("runs actions with an explicit client", async () => {
     const run = useAction(api.ai.run, { client });
     const add = useMutation(api.todos.add, { client });

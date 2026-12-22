@@ -5,7 +5,7 @@ export {
   type UsePaginatedQueryResult,
   type UsePaginatedQueryOptions,
 } from "./use_paginated_query.svelte.js";
-export { useMutation, useAction, type Mutation, type Action } from "./use_mutation.js";
+export { useMutation, useAction, type Mutation, type Action, type UseMutationOptions } from "./use_mutation.js";
 export { useConnectionState } from "./connection.js";
 export { useAuth, useCurrentUser, type UseAuthResult } from "./auth.js";
 export {

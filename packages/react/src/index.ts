@@ -19,6 +19,7 @@ export {
   useConnectionState,
   type ReactMutation,
   type ReactAction,
+  type UseMutationOptions,
 } from "./use_mutation.js";
 export { useRxFerrixAuth, useAuthActions, useCurrentUser, type AuthActions } from "./use_auth.js";
 export {

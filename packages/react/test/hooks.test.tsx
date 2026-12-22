@@ -242,6 +242,34 @@ describe("useMutation", () => {
     await expect(resultPromise).resolves.toBe("2");
   });
 
+  it("takes the optimistic update as an option: one stable function that runs the latest update", async () => {
+    const mutationFns = new Set<unknown>();
+    let add: ((args: { text: string }) => Promise<Id<"todos">>) | null = null;
+    function App({ suffix }: { suffix: string }) {
+      // An inline update closing over a prop: the returned function stays the same, the update is the latest.
+      const m = useMutation(api.todos.add, {
+        optimisticUpdate: (store, args) => {
+          const cur = store.getQuery(api.todos.list, { done: null });
+          if (cur) store.setQuery(api.todos.list, { done: null }, [...cur, { _id: "tmp" as Id<"todos">, text: args.text + suffix }]);
+        },
+      });
+      mutationFns.add(m);
+      add = m;
+      return <TodoList />;
+    }
+    const { rerender } = renderWithClient(<App suffix="-1" />);
+    await settle();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [{ _id: "1", text: "old" }] }]));
+    rerender(
+      <RxFerrixProvider client={client}>
+        <App suffix="-2" />
+      </RxFerrixProvider>,
+    );
+    expect(mutationFns.size).toBe(1);
+    act(() => void add!({ text: "new" }));
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["old", "new-2"]);
+  });
+
   it("rolls back the optimistic update on failure", async () => {
     let p: Promise<unknown> | null = null;
     function App() {

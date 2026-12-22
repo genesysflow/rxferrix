@@ -97,19 +97,23 @@ Subscriptions update automatically after a mutation. You do not call a refetch m
 Show a change before the server confirms it by updating matching local query results. For example, inside a React component:
 
 ```tsx
-const setDone = useMutation(api.tasks.set_done).withOptimisticUpdate((store, args) => {
-  const current = store.getQuery(api.tasks.list, {});
-  if (current !== undefined) {
-    store.setQuery(api.tasks.list, {}, current.map((task) =>
-      task._id === args.id ? { ...task, done: args.done } : task
-    ));
-  }
+const setDone = useMutation(api.tasks.set_done, {
+  optimisticUpdate: (store, args) => {
+    const current = store.getQuery(api.tasks.list, {});
+    if (current !== undefined) {
+      store.setQuery(api.tasks.list, {}, current.map((task) =>
+        task._id === args.id ? { ...task, done: args.done } : task
+      ));
+    }
+  },
 });
 ```
 
+The returned function is stable across renders, and each call uses the update from the latest render, so an inline update may read props and state. Svelte's `useMutation` takes the same option. `useMutation(ref).withOptimisticUpdate(update)` still works, but in React it returns a new function on every render: avoid it where the function is an effect or memo dependency.
+
 This updates the unfiltered `list` subscription with `{}` arguments. If you show filtered lists too, update those matching cached queries with the appropriate membership rules.
 
-The client replays optimistic updates over every server result until the mutation is visible or fails. Build new arrays and objects. For optimistic inserts, generate temporary IDs and timestamps once per invocation, outside the replayed closure.
+The client replays optimistic updates over every server result until the mutation is visible or fails. The update receives the client's frozen copy of the arguments as they were sent (changing your object after the call changes nothing). Build new arrays and objects. For optimistic inserts, generate temporary IDs and timestamps once per invocation, outside the replayed closure.
 
 ## Paginate a list
 
@@ -137,11 +141,13 @@ Each loaded page is a separate query in the optimistic store. `getAllPages(store
 ```tsx
 import { getAllPages, useMutation } from "@rxferrix/react";
 
-const setDone = useMutation(api.tasks.set_done).withOptimisticUpdate((store, args) => {
-  for (const { args: pageArgs, value } of getAllPages(store, api.tasks.page)) {
-    const page = value.page.map((task) => (task._id === args.id ? { ...task, done: args.done } : task));
-    store.setQuery(api.tasks.page, pageArgs, { ...value, page });
-  }
+const setDone = useMutation(api.tasks.set_done, {
+  optimisticUpdate: (store, args) => {
+    for (const { args: pageArgs, value } of getAllPages(store, api.tasks.page)) {
+      const page = value.page.map((task) => (task._id === args.id ? { ...task, done: args.done } : task));
+      store.setQuery(api.tasks.page, pageArgs, { ...value, page });
+    }
+  },
 });
 ```
 

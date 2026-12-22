@@ -279,9 +279,11 @@ export function getAllPages<Q extends PaginatedQueryReference>(
  * whose args match `argsToMatch`). Typical for "newest first" lists:
  *
  * ```ts
- * const send = useMutation(api.messages.send).withOptimisticUpdate((store, args) => {
- *   insertAtTop({ paginatedQuery: api.messages.list, argsToMatch: { channel: args.channel }, localQueryStore: store,
- *     item: { _id: "optimistic" as Id<"messages">, _creationTime: Date.now(), ...args } });
+ * const send = useMutation(api.messages.send, {
+ *   optimisticUpdate: (store, args) => {
+ *     insertAtTop({ paginatedQuery: api.messages.list, argsToMatch: { channel: args.channel }, localQueryStore: store,
+ *       item: { _id: "optimistic" as Id<"messages">, _creationTime: Date.now(), ...args } });
+ *   },
  * });
  * ```
  */

@@ -266,7 +266,7 @@ describe("useMutation", () => {
       </RxFerrixProvider>,
     );
     expect(mutationFns.size).toBe(1);
-    act(() => void add!({ text: "new" }));
+    act(() => void add!({ text: "new" }).catch(() => {}));
     expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["old", "new-2"]);
   });
 

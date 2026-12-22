@@ -231,7 +231,7 @@ describe("useMutation / useAction", () => {
       client,
       optimisticUpdate: (store, args) => store.setQuery(api.todos.list, {}, [{ _id: "tmp", text: args.text }] as never),
     });
-    void add({ text: "x" });
+    void add({ text: "x" }).catch(() => {});
     expect(watch.localQueryResult()).toEqual([{ _id: "tmp", text: "x" }]);
     expect(() => add.withOptimisticUpdate(() => {})).toThrow(/already has an optimistic update/);
     stop();

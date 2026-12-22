@@ -592,13 +592,15 @@ describe("arguments", () => {
 
     const form = { text: "hello" };
     const seen: string[] = [];
-    void client.mutation(api.todos.add, form, {
-      optimisticUpdate: (store, args) => {
-        seen.push(args.text);
-        expect(Object.isFrozen(args)).toBe(true);
-        store.setQuery(api.todos.list, {}, [{ _id: "tmp" as Id<"todos">, text: args.text }]);
-      },
-    });
+    void client
+      .mutation(api.todos.add, form, {
+        optimisticUpdate: (store, args) => {
+          seen.push(args.text);
+          expect(Object.isFrozen(args)).toBe(true);
+          store.setQuery(api.todos.list, {}, [{ _id: "tmp" as Id<"todos">, text: args.text }]);
+        },
+      })
+      .catch(() => {});
     const action = { text: "summarize me" };
     void client.action(api.ai.summarize, action).catch(() => {});
     form.text = "";

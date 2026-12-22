@@ -5,6 +5,7 @@ expression: "func(FnKind::Query, true, quote!\n{ async fn iq(ctx: &QueryCtx) -> 
 async fn iq(ctx: &QueryCtx) -> Result<()> {
     Ok(())
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

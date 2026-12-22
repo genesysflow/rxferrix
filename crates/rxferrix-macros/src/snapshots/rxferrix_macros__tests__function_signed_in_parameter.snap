@@ -11,6 +11,7 @@ pub async fn mine(
 ) -> Result<Vec<u32>> {
     BODY
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

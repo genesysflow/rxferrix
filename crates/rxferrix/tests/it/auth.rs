@@ -1394,3 +1394,82 @@ async fn password_confirmations_are_limited_per_account() {
     assert!(statuses.contains(&429), "{statuses:?}");
     assert_eq!(statuses.iter().filter(|s| **s == 400).count(), 0, "the shared budget was already spent: {statuses:?}");
 }
+
+/// Guesses from enough addresses empty an account's sign-in budget, which would keep its owner out too. A browser
+/// that signed in to the account before shows the device token it got then, and is counted on a budget of its own.
+#[tokio::test]
+async fn a_known_device_signs_in_while_the_account_budget_is_spent() {
+    let limits = RateLimits { credential_burst: 3, credential_per_minute: 1, ..Default::default() };
+    let mailer = MemoryMailer::new();
+    let t = TestApp::with_auth(config(&mailer).rate_limits(Some(limits)).trust_proxy(true)).await.unwrap();
+    let app = t.app().clone();
+    t.create_user("ana@example.com", Some("correct horse")).await.unwrap();
+    t.create_user("bo@example.com", Some("correct horse")).await.unwrap();
+    app.auth().create_admin(&app, "root@example.com", "admin password".into()).await.unwrap();
+    let http = Http::new(t.serve().await.unwrap());
+    let http = &http;
+    let sign_in = |path: &'static str,
+                   ip: String,
+                   email: &'static str,
+                   password: &'static str,
+                   device: Option<String>| async move {
+        let mut body = json!({ "email": email, "password": password });
+        if let Some(d) = device {
+            body["deviceToken"] = json!(d);
+        }
+        let res = http
+            .client
+            .post(format!("{}{path}", http.base))
+            .header("x-forwarded-for", ip)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (res.status().as_u16(), res.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    // The owner signs in once: the answer carries a device token (users and administrators alike).
+    let (s, ana) = sign_in("/api/auth/signin", "198.51.100.1".into(), "ana@example.com", "correct horse", None).await;
+    assert_eq!(s, 200, "{ana}");
+    let device = token(&ana, "deviceToken");
+    let (_, bo) = sign_in("/api/auth/signin", "198.51.100.2".into(), "bo@example.com", "correct horse", None).await;
+    let bo_device = token(&bo, "deviceToken");
+    let (s, root) =
+        sign_in("/api/auth/admin/signin", "198.51.100.3".into(), "root@example.com", "admin password", None).await;
+    assert_eq!(s, 200, "{root}");
+    let root_device = token(&root, "deviceToken");
+    // Guesses from four addresses spend both accounts' budgets.
+    for ip in 1..=4 {
+        for _ in 0..3 {
+            sign_in("/api/auth/signin", format!("203.0.113.{ip}"), "ana@example.com", "a guess", None).await;
+            sign_in("/api/auth/admin/signin", format!("203.0.113.1{ip}"), "root@example.com", "a guess", None).await;
+        }
+    }
+    let fresh = |n: u8| format!("192.0.2.{n}");
+    let (s, _) = sign_in("/api/auth/signin", fresh(1), "ana@example.com", "correct horse", None).await;
+    assert_eq!(s, 429, "a browser that never signed in waits");
+    let (s, _) =
+        sign_in("/api/auth/signin", fresh(2), "ana@example.com", "correct horse", Some("garbage".into())).await;
+    assert_eq!(s, 429, "a made-up token is no token");
+    let (s, _) = sign_in("/api/auth/signin", fresh(3), "ana@example.com", "correct horse", Some(bo_device)).await;
+    assert_eq!(s, 429, "another account's token is no token");
+    let (s, again) =
+        sign_in("/api/auth/signin", fresh(4), "ana@example.com", "correct horse", Some(device.clone())).await;
+    assert_eq!(s, 200, "the owner's browser gets in: {again}");
+    assert!(again["deviceToken"].is_string(), "renewed on every sign-in");
+    let (s, _) = sign_in("/api/auth/admin/signin", fresh(5), "root@example.com", "admin password", None).await;
+    assert_eq!(s, 429);
+    let (s, _) =
+        sign_in("/api/auth/admin/signin", fresh(6), "root@example.com", "admin password", Some(device.clone())).await;
+    assert_eq!(s, 429, "a user's token doesn't stand for an administrator with the same address");
+    let (s, b) =
+        sign_in("/api/auth/admin/signin", fresh(7), "root@example.com", "admin password", Some(root_device)).await;
+    assert_eq!(s, 200, "{b}");
+    // A known device's budget is its own, and limited too: a stolen token is no unlimited way in.
+    let mut statuses = Vec::new();
+    for n in 10..20 {
+        statuses
+            .push(sign_in("/api/auth/signin", fresh(n), "ana@example.com", "a guess", Some(device.clone())).await.0);
+    }
+    assert_eq!(statuses[..2], [401; 2], "{statuses:?}");
+    assert!(statuses[2..].iter().all(|s| *s == 429), "{statuses:?}");
+}

@@ -573,7 +573,36 @@ export class RxFerrixAuth {
     }
     const json = (await res.json().catch(() => null)) as unknown;
     if (!res.ok) throw errorFrom(res.status, json);
+    const device = (json as { deviceToken?: unknown } | null)?.deviceToken;
+    if (typeof device === "string") await this.rememberDevice(device);
     return json as T;
+  }
+
+  /**
+   * Where the device token of the last sign-in is kept. Not cleared by `signOut`: it stands for "this browser signed
+   * in to the account before", which is what lets its next password sign-in through while someone else's guesses
+   * have used up the account's budget on the server. It grants nothing else.
+   */
+  private get deviceKey(): string {
+    return `${this.storageKey}:device`;
+  }
+
+  private async rememberDevice(token: string): Promise<void> {
+    try {
+      await this.storage.setItem(this.deviceKey, token);
+    } catch {
+      // Without it, sign-ins count on the account's budget, as from a new browser.
+    }
+  }
+
+  /** The stored device token, sent with password sign-ins (the server ignores one of another account). */
+  private async deviceToken(): Promise<{ deviceToken?: string }> {
+    try {
+      const token = await this.storage.getItem(this.deviceKey);
+      return token ? { deviceToken: token } : {};
+    } catch {
+      return {};
+    }
   }
 
   /** The sign-in methods enabled on the server. */
@@ -620,7 +649,7 @@ export class RxFerrixAuth {
    * with {@link verifyMfa}.
    */
   async signIn(args: { email: string; password: string }): Promise<SignInResult> {
-    return this.signedInOrMfa(await this.post("signin", args));
+    return this.signedInOrMfa(await this.post("signin", { ...args, ...(await this.deviceToken()) }));
   }
 
   /**
@@ -628,7 +657,7 @@ export class RxFerrixAuth {
    * {@link signIn} when the administrator has two-factor authentication.
    */
   async signInAsAdmin(args: { email: string; password: string }): Promise<SignInResult> {
-    return this.signedInOrMfa(await this.post("admin/signin", args));
+    return this.signedInOrMfa(await this.post("admin/signin", { ...args, ...(await this.deviceToken()) }));
   }
 
   /**

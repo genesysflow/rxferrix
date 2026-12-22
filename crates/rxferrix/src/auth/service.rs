@@ -40,6 +40,11 @@ pub struct AuthTokens {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_id: Option<String>,
+    /// A device token ([`super::tokens::DeviceClaims`]), on sessions a sign-in started: sent back with the next
+    /// password sign-in to the same account, it is counted on a budget of its own rather than the account's, so
+    /// guesses from elsewhere can't keep this client out ([`AuthService::sign_in_from`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
 }
 
 /// A successful user sign-in, as [`super::AuthConfig::on_sign_in`] sees it.
@@ -230,6 +235,11 @@ pub enum Limit {
     /// The same, per administrator account: a budget of its own, so guesses at a user account with the same email
     /// don't lock the administrator out.
     AdminAccount,
+    /// Password sign-ins from a client that shows a device token of the account (a sign-in to it succeeded there
+    /// before), keyed by account and device, with the `Credentials` budget, instead of the account's: guesses from
+    /// any number of addresses spend the account's budget, not this one, so they can't keep the owner's own devices
+    /// out. A device that never signed in still meets the account's budget.
+    Device,
     /// Confirmations of the current password by a signed-in account (changing the password, starting a second-factor
     /// setup), keyed by the account's id, with the `Account` budget. Without it, a stolen access token used from many
     /// addresses would guess the password with no limit but each address's. A budget apart from sign-in's, so that
@@ -262,6 +272,9 @@ pub struct AuthService {
     /// External JWTs recently verified, and their users.
     external: super::external_cache::ExternalCache,
 }
+
+/// How long a device token ([`AuthTokens::device_token`]) is good for; every sign-in gives a fresh one.
+pub const DEVICE_TOKEN_TTL: Duration = Duration::from_secs(180 * 24 * 3600);
 
 /// The longest an impersonation session may last.
 pub const MAX_IMPERSONATION_TTL: Duration = Duration::from_secs(3600);
@@ -448,6 +461,9 @@ impl AuthService {
             }
             Limit::Email => ("email", Rule { burst: limits.email_burst, per_minute: limits.email_per_minute }),
             Limit::Refresh => ("refresh", Rule { burst: limits.refresh_burst, per_minute: limits.refresh_per_minute }),
+            Limit::Device => {
+                ("device", Rule { burst: limits.credential_burst, per_minute: limits.credential_per_minute })
+            }
             Limit::Account | Limit::AdminAccount | Limit::PasswordConfirm => {
                 let name = match group {
                     Limit::Account => "account",
@@ -602,7 +618,7 @@ impl AuthService {
             Principal::Admin(a) => (a.to_string(), true, None, Some(a.to_string())),
         };
         let access_token = self.keys.sign(&AccessClaims::new(sub, session.to_string(), adm, now_s(), ttl));
-        AuthTokens { access_token, refresh_token: refresh, expires_in: ttl, user_id, admin_id }
+        AuthTokens { access_token, refresh_token: refresh, expires_in: ttl, user_id, admin_id, device_token: None }
     }
 
     /// Start a session. A user sign-in (`method`) then runs the `on_sign_in` hook. `password_hash`: the hash a
@@ -621,11 +637,56 @@ impl AuthService {
             store::create_session(app, &self.keys, principal, client.clone(), now, ttl, password_hash).await?;
         // Deleted, or the password was reset, while this sign-in was being checked: as if the check had failed.
         let Some((session, refresh)) = created else { return Err(AuthFailure::invalid_credentials()) };
-        let tokens = self.issue(session, principal, refresh, now + ttl);
+        let mut tokens = self.issue(session, principal, refresh, now + ttl);
+        // A sign-in (not `sign_in_as`, which has no method) proves this client: it gets a device token.
+        if method.is_some() || matches!(principal, Principal::Admin(_)) {
+            tokens.device_token = self.device_token_of(app, principal).await;
+        }
         if let (Some(method), Principal::User(user), Some(hook)) = (method, principal, &self.config.on_sign_in) {
             hook(app.clone(), SignIn { user, session, method, client }).await;
         }
         Ok(tokens)
+    }
+
+    /// What a device token of `email`'s account carries in `acc` (a keyed hash: the token doesn't hold the address).
+    /// Users and administrators with the same address are different accounts.
+    fn device_account(&self, admin: bool, email: &str) -> String {
+        let kind = if admin { "admin" } else { "user" };
+        self.keys.hash_token(&format!("device-account:{kind}:{email}"))
+    }
+
+    /// A fresh device token for `principal`'s account, if it has an email (password sign-ins are by email).
+    async fn device_token_of(&self, app: &App, principal: Principal) -> Option<String> {
+        let found = store::read(app, |db| async move {
+            Ok(match principal {
+                Principal::User(u) => db.get(u).await?.and_then(|d| d.value.email),
+                Principal::Admin(a) => db.get(a).await?.map(|d| d.value.email),
+            })
+        })
+        .await;
+        let email = match found {
+            Ok(email) => email?,
+            Err(e) => {
+                tracing::warn!("auth: no device token for a sign-in: {e:#}");
+                return None;
+            }
+        };
+        let acc = self.device_account(matches!(principal, Principal::Admin(_)), &email);
+        let claims = super::tokens::DeviceClaims::new(acc, random_token(), now_s(), DEVICE_TOKEN_TTL.as_secs());
+        Some(self.keys.sign_device(&claims))
+    }
+
+    /// Take the budget a password sign-in to `email` is counted on: the device's own, when `device_token` is a valid
+    /// token of that account, else the account's (`account`: `Limit::Account` or `Limit::AdminAccount`).
+    fn limit_sign_in(&self, account: Limit, email: &str, device_token: Option<&str>) -> AuthResult<()> {
+        let acc = self.device_account(account == Limit::AdminAccount, email);
+        let device = device_token
+            .and_then(|t| self.keys.verify_device(t, now_s()).ok())
+            .filter(|claims| ct_eq(&claims.acc, &acc));
+        match device {
+            Some(claims) => self.limit(Limit::Device, &format!("{acc}:{}", claims.did)),
+            None => self.limit(account, email),
+        }
     }
 
     /// The second step of a sign-in: a session right away, unless the account has a confirmed second factor, in
@@ -791,10 +852,23 @@ impl AuthService {
         password: String,
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
+        self.sign_in_from(app, email, password, None, client).await
+    }
+
+    /// [`Self::sign_in`] from a client that may show a device token of the account ([`AuthTokens::device_token`]):
+    /// with one, the attempt is counted on that device's budget instead of the account's.
+    pub async fn sign_in_from(
+        &self,
+        app: &App,
+        email: &str,
+        password: String,
+        device_token: Option<&str>,
+        client: ClientInfo,
+    ) -> AuthResult<SignInOutcome> {
         self.require_password()?;
         // An invalid email gets the same answer as a wrong password (no enumeration through validation either).
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit(Limit::Account, &email)?;
+        self.limit_sign_in(Limit::Account, &email, device_token)?;
         let found = store::password_login(app, email).await?;
         let (user, stored) = match found {
             Some((u, h)) => (Some(u), Some(h)),
@@ -1192,8 +1266,20 @@ impl AuthService {
         password: String,
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
+        self.admin_sign_in_from(app, email, password, None, client).await
+    }
+
+    /// [`Self::admin_sign_in`] with a device token, as [`Self::sign_in_from`].
+    pub async fn admin_sign_in_from(
+        &self,
+        app: &App,
+        email: &str,
+        password: String,
+        device_token: Option<&str>,
+        client: ClientInfo,
+    ) -> AuthResult<SignInOutcome> {
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit(Limit::AdminAccount, &email)?;
+        self.limit_sign_in(Limit::AdminAccount, &email, device_token)?;
         let admin = store::admin_by_email(app, email).await?;
         let stored = admin.as_ref().map(|a| a.password_hash.clone());
         if !password::verify(password, stored).await {

@@ -243,6 +243,8 @@ struct EmailBody {
 struct Credentials {
     email: String,
     password: String,
+    /// A device token of an earlier sign-in to the account (`AuthTokens::device_token`).
+    device_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -286,7 +288,7 @@ async fn sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> Respons
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
         let b: Credentials = parse(&body)?;
-        app.auth().sign_in(&app, &b.email, b.password, caller.client()).await
+        app.auth().sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
     }
     .await;
     reply(result)
@@ -417,7 +419,7 @@ async fn admin_sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> R
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
         let b: Credentials = parse(&body)?;
-        app.auth().admin_sign_in(&app, &b.email, b.password, caller.client()).await
+        app.auth().admin_sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
     }
     .await;
     reply(result)

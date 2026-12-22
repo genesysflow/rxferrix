@@ -15,8 +15,8 @@
 //! **Access tokens** are compact JWTs with header `{"alg":"HS256","typ":"JWT"}` and claims
 //! `{ iss: "rxferrix", typ: "access", sub, sid, adm?, iat, exp }`. Verification accepts exactly that header (no
 //! algorithm negotiation, so no `alg: none` / key-confusion attacks) and compares the MAC in constant time.
-//! **Second-factor tokens** ([`MfaClaims`], `typ: "mfa"`) are signed the same way with the same key; the `typ`
-//! check keeps the two apart.
+//! **Second-factor tokens** ([`MfaClaims`], `typ: "mfa"`) and **device tokens** ([`DeviceClaims`], `typ: "device"`)
+//! are signed the same way with the same key; the `typ` check keeps them apart.
 
 use std::path::Path;
 
@@ -33,6 +33,7 @@ pub const SECRET_FILE: &str = "auth_secret.key";
 const ISSUER: &str = "rxferrix";
 const ACCESS_TYPE: &str = "access";
 const MFA_TYPE: &str = "mfa";
+const DEVICE_TYPE: &str = "device";
 const JWT_HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
 
 /// Keys derived from the server secret.
@@ -146,6 +147,23 @@ impl Keys {
         Ok(claims)
     }
 
+    /// Sign the claims of a device token (`typ: "device"`, see [`DeviceClaims`]).
+    pub fn sign_device(&self, claims: &DeviceClaims) -> String {
+        self.sign_claims(claims)
+    }
+
+    /// Verify a device token (same checks as [`Keys::verify`], for `typ: "device"`).
+    pub fn verify_device(&self, token: &str, now_s: u64) -> Result<DeviceClaims, TokenError> {
+        let claims: DeviceClaims = self.verify_claims(token)?;
+        if claims.iss != ISSUER || claims.typ != DEVICE_TYPE {
+            return Err(TokenError::Malformed);
+        }
+        if claims.exp <= now_s {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+
     fn sign_claims<T: Serialize>(&self, claims: &T) -> String {
         let header = BASE64URL_NOPAD.encode(JWT_HEADER.as_bytes());
         let payload = BASE64URL_NOPAD.encode(&serde_json::to_vec(claims).expect("claims serialize"));
@@ -239,6 +257,28 @@ pub struct MfaClaims {
 impl MfaClaims {
     pub fn new(sub: String, adm: bool, mth: Option<String>, now_s: u64, ttl_s: u64) -> Self {
         MfaClaims { iss: ISSUER.into(), typ: MFA_TYPE.into(), sub, adm, mth, pwd: None, iat: now_s, exp: now_s + ttl_s }
+    }
+}
+
+/// Claims of a device token: proof that this client signed in to an account before, which password sign-ins
+/// present so that they are counted on a budget of their own rather than the account's
+/// (`super::AuthService::sign_in`). It grants nothing else. `{ iss: "rxferrix", typ: "device", acc, did, iat, exp }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceClaims {
+    pub iss: String,
+    pub typ: String,
+    /// The account it stands for: a keyed hash of its kind and email ([`Keys::hash_token`]), so the token doesn't
+    /// carry the address.
+    pub acc: String,
+    /// The device's random id: its budget's key.
+    pub did: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+impl DeviceClaims {
+    pub fn new(acc: String, did: String, now_s: u64, ttl_s: u64) -> Self {
+        DeviceClaims { iss: ISSUER.into(), typ: DEVICE_TYPE.into(), acc, did, iat: now_s, exp: now_s + ttl_s }
     }
 }
 

@@ -311,15 +311,20 @@ seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Co
 that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
 email sending is also limited per address, and password sign-ins per account (users and administrators separately;
 three times the per-address burst and twice its rate), so a guess rate spread over many addresses still meets a budget,
-while one address can't keep an account locked. Confirming the current password while signed in
+while one address can't keep an account locked. A few addresses can empty an account's budget, so a client that
+signed in to the account before sends the `deviceToken` its sign-in returned: a valid one of that account is counted on
+a budget of its own (the per-address size, per device) instead of the account's, so guesses from elsewhere don't keep
+the owner's devices out; a missing, invalid or other account's token is the account's budget. Confirming the current password while signed in
 (`password/change`, `mfa/totp/setup`) spends a budget of the same size per account, apart from sign-in's. Sign-out shares the refresh budget. `serve --dev` turns
-these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
+these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId?, deviceToken? }`; `deviceToken` (on sessions a
+sign-in started, for accounts with an email; valid 180 days, a new one with every sign-in) is opaque, grants nothing
+by itself, and is kept by the client across sign-outs to send with its next password sign-in.
 
 | Endpoint | Body | Response / notes |
 |---|---|---|
 | `GET /api/auth/providers` | | `{ password, magicLink, signups, oauth: ["github", …] }` |
 | `POST /api/auth/signup` | `{ email, password, name? }` | `Tokens`, or `{ verificationRequired: true }`. 400 `email_in_use`, `weak_password` (< 8 chars), `invalid_password` (> 256 chars), `invalid_email`; 403 `signups_disabled`. Sends a verification email when email is configured. |
-| `POST /api/auth/signin` | `{ email, password }` | `Tokens`, or `MfaRequired` (below) when the user has two-factor authentication. 401 `invalid_credentials` for both unknown emails and wrong passwords (same timing); 403 `email_not_verified` when verification is required. |
+| `POST /api/auth/signin` | `{ email, password, deviceToken? }` | `Tokens`, or `MfaRequired` (below) when the user has two-factor authentication. 401 `invalid_credentials` for both unknown emails and wrong passwords (same timing); 403 `email_not_verified` when verification is required. |
 | `POST /api/auth/refresh` | `{ refreshToken }` | `Tokens` (new refresh token; the same one again for a token rotated within the grace window). 401 `invalid_refresh_token`, `stale_refresh_token`, `refresh_token_reused` (session revoked), `session_expired`. |
 | `POST /api/auth/signout` | `{ refreshToken? }` and/or `Authorization: Bearer` | `{}` always. Deletes the session (an unknown token is looked up without a write). Rate limited with refreshes. |
 | `POST /api/auth/verify-email/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account (no enumeration). Emails unverified users. 503 `email_not_configured` when no email is configured (outside `--dev`, which logs emails), 400 `invalid_redirect`, 404 `not_enabled` without password sign-in. |
@@ -332,7 +337,7 @@ these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` 
 | `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
 | `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
 | `POST /api/auth/oauth/{provider}/callback` | form `code, state, user?` (from Apple) | Apple only (`response_mode=form_post`; 405 for other providers): as the `GET`, answered with 303. `user` (the name) comes on the first sign-in only. |
-| `POST /api/auth/admin/signin` | `{ email, password }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
+| `POST /api/auth/admin/signin` | `{ email, password, deviceToken? }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
 | `GET /api/auth/admin/setup` | | `{ needsSetup }` |
 | `POST /api/auth/admin/setup` | `{ token, email, password }` | `Tokens`. Creates the first admin with the one-time setup token that `serve` prints as `/_/setup#token=…` when no admin exists (401 `invalid_setup_token`, 400 `setup_done`). The link opens the dashboard's setup page. |
 | `POST /api/auth/mfa/verify` | `{ mfaToken, code }` | `Tokens`: the second step of a sign-in. `code` is a TOTP code from the authenticator app, or a recovery code (case, spaces and dashes are ignored). 400 `invalid_mfa_code` (wrong, or a TOTP code already used), 429 `mfa_locked` with `Retry-After` (5 wrong codes in a row lock the factor for 5 minutes, 30 in a week until that week is over; a lock refuses TOTP codes only, a recovery code is still accepted), 401 `invalid_mfa_token` (expired after 5 minutes, malformed, or the factor was removed meanwhile: sign in again). |

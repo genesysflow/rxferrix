@@ -873,7 +873,9 @@ log lines; `Email { to, subject, body, html: Option<String> }`, built with `Emai
 an HTML version is sent as `multipart/alternative`; apps send their own email through the same mailer with
 `ActionCtx::send_email`), `rate_limits(Option<RateLimits>)` (`credential_*` per client IP and, for password
 sign-ins and for confirmations of the current password by a signed-in account (changing it, starting a second-factor
-setup), per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
+setup), per account, except that a password sign-in with a valid `deviceToken` of the account (returned by an
+earlier sign-in, `AuthTokens::device_token`; `AuthService::sign_in_from` / `admin_sign_in_from`) is counted per
+device instead; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in

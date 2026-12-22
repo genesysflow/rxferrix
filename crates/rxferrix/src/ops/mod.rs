@@ -31,6 +31,8 @@ pub mod http;
 pub mod lock;
 #[doc(hidden)]
 pub mod metrics;
+#[cfg(unix)] // Windows has no such limit on sockets.
+pub(crate) mod open_files;
 #[doc(hidden)]
 pub mod replicate;
 #[doc(hidden)]

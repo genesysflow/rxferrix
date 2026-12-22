@@ -1019,6 +1019,8 @@ fn serve(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rxferrix=info".into());
     let format = args.log_format.unwrap_or_else(crate::log::LogFormat::default_for_stdout);
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
+    #[cfg(unix)]
+    crate::ops::open_files::raise_for(args.max_sockets, !args.dev);
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
         match out.filter(|o| !o.as_os_str().is_empty()) {

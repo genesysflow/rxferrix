@@ -128,6 +128,10 @@ pub async fn serve_with_shutdown(
 /// How long one WebSocket frame may take to send before the connection is given up.
 pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What one read takes from a WebSocket. Every open socket keeps a buffer of this size (it grows for a larger message),
+/// and the library's default, 128 KiB, was most of an idle connection's memory. Clients' messages are mostly small.
+const READ_BUFFER_SIZE: usize = 8 * 1024;
+
 /// Open WebSockets, in all and per client IP ([`crate::AppOptions::max_sockets`], `max_sockets_per_ip`). Counted from
 /// before the upgrade, so that concurrent upgrades can't all pass a check of the count and overshoot it together.
 #[derive(Default)]
@@ -284,7 +288,8 @@ async fn sync_handler(
     };
     // The transport's own limit is a backstop at twice the protocol's, so that a message over `MAX_MESSAGE_BYTES` (but
     // under the backstop) is read and refused with a reason (`handle_socket`); past the backstop the socket just closes.
-    ws.max_message_size(2 * worker::MAX_MESSAGE_BYTES)
+    ws.read_buffer_size(READ_BUFFER_SIZE)
+        .max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_socket(app, socket, ip, slot))
 }

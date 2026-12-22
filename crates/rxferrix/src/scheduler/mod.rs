@@ -265,7 +265,7 @@ pub async fn cancel_pool(ctx: &MutationCtx, pool: String, reason: String) -> Res
 #[internal_mutation]
 pub async fn cancel(ctx: &MutationCtx, id: Id<ScheduledJob>, reason: Option<String>) -> Result<CancelOutcome> {
     let reason = reason.unwrap_or_else(|| "Canceled by an action".to_string());
-    store::cancel(&ctx.db, id, ctx.now(), &reason).await
+    store::cancel_requested(&ctx.db, id, ctx.now(), &reason).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -301,7 +301,8 @@ pub async fn jobs(
 pub async fn cancel_job(ctx: &MutationCtx, id: String) -> Result<CancelOutcome> {
     ctx.auth.require_admin()?;
     let who = ctx.auth.identity().log_summary().unwrap_or_else(|| "an admin".to_string());
-    store::cancel(&ctx.db, parse_job_id(&id)?, ctx.now(), &format!("Canceled from the dashboard by {who}")).await
+    let reason = format!("Canceled from the dashboard by {who}");
+    store::cancel_requested(&ctx.db, parse_job_id(&id)?, ctx.now(), &reason).await
 }
 
 /// Run a job now. A pending job becomes due immediately (same id). A finished job (success, failed, canceled) is

@@ -273,6 +273,18 @@ mod app {
         ctx.db.delete(id).await
     }
 
+    /// Cancels a scheduled job, as an app would by an id it saved.
+    #[mutation]
+    pub async fn cancel_job(ctx: &MutationCtx, id: Id<ScheduledJob>) -> Result<()> {
+        ctx.scheduler.cancel(id).await
+    }
+
+    /// The same from an action (through `_system/scheduler:cancel`).
+    #[action]
+    pub async fn cancel_job_from_action(ctx: &ActionCtx, id: Id<ScheduledJob>) -> Result<()> {
+        ctx.scheduler.cancel(id).await
+    }
+
     /// Starts `approval` and sends both events, from an action.
     #[internal_action]
     pub async fn from_action(ctx: &ActionCtx) -> Result<Id<Workflow>> {
@@ -546,5 +558,51 @@ async fn the_dashboard_lists_and_cancels_workflows_and_old_ones_are_cleaned_up()
         .run_mutation("_system/workflow:cancel_workflow", json!({ "id": id.to_string() }), &admin)
         .await
         .unwrap();
+    assert_eq!(outcome, json!("alreadyFinished"));
+}
+
+/// The engine's own jobs (`advance`, `step_done`, `wake`) have no `on_complete`, and only a failure of one ends its
+/// workflow: canceling one directly would leave the workflow `running` forever with its `on_complete` never run. So
+/// that is refused with `workflow_job` (naming the workflow, to cancel instead), from the dashboard and from apps; the
+/// job stays pending and the workflow carries on.
+#[tokio::test]
+async fn the_engines_jobs_cannot_be_canceled_directly() {
+    let _serial = SERIAL.lock().await;
+    let t = TestApp::with_options(options()).await.unwrap();
+    let admin = t.app().auth().create_admin(t.app(), "wf-admin@example.com", "admin password".into()).await.unwrap();
+    let admin = Identity::admin(admin, None);
+    let code = |e: &rxferrix::Error| rxferrix::UserError::of(e).map(|u| (u.code.clone(), u.data.clone()));
+
+    // A pending `advance` (the workflow hasn't run yet), then a pending `wake` (it sleeps).
+    let id = t.mutation::<start_napper>(()).await.unwrap();
+    let pending = json!({ "paginationOpts": { "numItems": 10, "cursor": null }, "state": "pending" });
+    let jobs = t.app().run_query("_system/scheduler:jobs", pending, &admin).await.result.unwrap();
+    let advance = jobs["page"].as_array().unwrap().iter().find(|j| j["path"] == "_system/workflow:advance").unwrap();
+    let advance: Id<rxferrix::scheduler::ScheduledJob> = advance["_id"].as_str().unwrap().parse().unwrap();
+    let err = t.mutation::<cancel_job>((advance,)).await.unwrap_err();
+    let expected = Some(("workflow_job".to_string(), json!({ "workflowId": id })));
+    assert_eq!(code(&err), expected, "{err:#}");
+    assert!(format!("{err:#}").contains(&id.to_string()), "{err:#}");
+    t.run_due_jobs().await.unwrap();
+    assert_eq!(log(&t).await, vec!["before nap"]);
+
+    let wake = t.query::<app::steps>((id,)).await.unwrap()[1].job.unwrap();
+    assert_eq!(t.query::<app::job>((wake,)).await.unwrap().unwrap().path, "_system/workflow:wake");
+    let err = t
+        .app()
+        .run_mutation("_system/scheduler:cancel_job", json!({ "id": wake.to_string() }), &admin)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), expected, "{err:#}");
+    let err = t.action::<cancel_job_from_action>((wake,)).await.unwrap_err();
+    assert_eq!(code(&err), expected, "{err:#}");
+    assert_eq!(t.query::<app::job>((wake,)).await.unwrap().unwrap().state, JobState::Pending);
+
+    // The workflow carries on, then ends; a finished engine job "cancels" like any finished job (nothing happens).
+    t.advance_time(Duration::from_secs(3601)).await.unwrap();
+    assert_eq!(log(&t).await, vec!["before nap", "after nap", "done napper: success null"]);
+    assert_eq!(workflow(&t, id).await.state, WorkflowState::Success);
+    let (outcome, _) =
+        t.app().run_mutation("_system/scheduler:cancel_job", json!({ "id": wake.to_string() }), &admin).await.unwrap();
     assert_eq!(outcome, json!("alreadyFinished"));
 }

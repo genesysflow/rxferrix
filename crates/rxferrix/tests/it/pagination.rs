@@ -211,6 +211,14 @@ async fn bad_cursors_are_rejected() {
     assert!(err(page(&t, 1, true, None, PaginationOpts::after(&c, 2)).await).contains(foreign));
     let r: rxferrix::Result<Page> = t.query::<pages::newest>((PaginationOpts::after(&c, 2),)).await;
     assert!(err(r).contains(foreign));
+    // Each of these is a user error coded `invalid_cursor`, so the client sees the code outside `--dev` too and
+    // resets the paginated query (e.g. after a deploy changed its index, range or order).
+    let code = |r: rxferrix::Result<Page>| rxferrix::UserError::of(&r.unwrap_err()).map(|e| e.code.clone());
+    let invalid = Some(rxferrix::db::pagination::INVALID_CURSOR.to_string());
+    assert_eq!(invalid.as_deref(), Some("invalid_cursor"));
+    assert_eq!(code(page(&t, 1, false, None, PaginationOpts::after("garbage!", 2)).await), invalid);
+    assert_eq!(code(page(&t, 2, false, None, PaginationOpts::after(&c, 2)).await), invalid);
+    assert_eq!(code(page(&t, 1, false, None, PaginationOpts::first(2).with_end_cursor("nope")).await), invalid);
     // The filter is not part of the range: a cursor stays valid when only the filter changes.
     page(&t, 1, false, Some(3), PaginationOpts::after(&c, 2)).await.unwrap();
 

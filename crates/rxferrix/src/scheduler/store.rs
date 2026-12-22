@@ -218,6 +218,23 @@ pub(crate) async fn cancel(
     Ok(CancelOutcome::Canceled)
 }
 
+/// [`cancel`] for a job named by an app or an admin (`ctx.scheduler.cancel`, `_system/scheduler:cancel`, the
+/// dashboard's `cancel_job`): the same, except that the workflow engine's jobs of a running workflow are refused with
+/// `workflow_job` (see `workflow::refuse_engine_job_cancel`). The engine cancels its own jobs with [`cancel`].
+pub(crate) async fn cancel_requested(
+    db: &MutationDb,
+    id: Id<ScheduledJob>,
+    now: f64,
+    reason: &str,
+) -> crate::Result<CancelOutcome> {
+    if let Some(job) = db.get(id).await?
+        && matches!(job.state, JobState::Pending | JobState::InProgress)
+    {
+        crate::workflow::refuse_engine_job_cancel(db, &job).await?;
+    }
+    cancel(db, id, now, reason).await
+}
+
 /// Cancel every pending job and running action of workpool `pool`, in the caller's transaction. Returns how many.
 pub(crate) async fn cancel_pool(db: &MutationDb, pool: &str, now: f64, reason: &str) -> crate::Result<u64> {
     let mut canceled = 0;

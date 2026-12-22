@@ -307,7 +307,7 @@ pub struct SearchFilterValue {
 /// relevant first, optionally restricted to documents whose filter fields equal `filters`. Same matching, cursors and
 /// read sets as `SearchQuery::paginate` (docs/CONTRACT.md §1.8), so a subscribed page updates live and
 /// `usePaginatedQuery` works. Errors: `unknown_table`, `invalid_query` (unknown or vector index, a field that is not a
-/// filter field, a bad cursor), `index_not_allowed` (an index over a secret field).
+/// filter field), `invalid_cursor` (a bad cursor), `index_not_allowed` (an index over a secret field).
 #[query]
 pub async fn search_documents(
     ctx: &QueryCtx,

@@ -55,4 +55,6 @@ Keep in-flight workflows in mind when changing their step order or meaning. Exis
 
 `ctx.workflows.on_complete::<callback>(context).start::<onboard>(args)` schedules a completion mutation. `ctx.workflows.cancel(id)` stops the workflow; for one that finished, even one deleted after the retention, it does nothing. `_workflows` stores status, and `_workflow_steps` stores step progress, so you can expose a live progress query. The dashboard's **Workflows** page displays both.
 
+The workflow engine runs as scheduled jobs of its own (`_system/workflow:advance`, `step_done` and `wake`), which appear in the scheduler's job list. Canceling one of them directly, from the dashboard or with `ctx.scheduler.cancel`, fails with the error code `workflow_job` while its workflow is running, because the workflow could never finish. Cancel the workflow instead.
+
 Steps can run concurrently with `try_join!` by passing each step's `.into_future()`. See the [workflow reference](/CONTRACT#_1-7-1-workflows) for callback signatures, event behavior, and replay details.

@@ -34,7 +34,7 @@ carry the *JSON* name (`created_by` → `"createdBy"`).
 ```rust
 use rxferrix::prelude::*;
 // prelude = Id, Doc, Field, Index, Order, QueryCtx, MutationCtx, ActionCtx, Result, Error, UserError, OrUserError,
-//           bail_user!, ensure_user!, Bytes, patch!, Patch,
+//           bail_user!, ensure_user!, Bytes, I64String, U64String, patch!, Patch,
 //           PaginationOpts, PaginationResult, SearchIndex, VectorIndex, VectorFilter, VectorSearchOpts, Aggregate, DocChange,
 //           table, object, query, mutation, action, internal_query, internal_mutation, internal_action, migration,
 //           workflow, WorkflowCtx, json!, RxFerrix
@@ -249,7 +249,26 @@ with an order-preserving body (bytes compare byte-wise; a prefix sorts first), s
 `$bytes` is not canonical base64, stays an Object. Adding the tag renumbered Array and Object, so the key encoding
 has a version in `_meta` (`key_encoding`, now 4, see §1.2; absent = 1): opening a database written with v1
 rebuilds every index (ordinary, search and vector) before anything else. Pagination cursors from before such an
-upgrade then fail with `paginate: cursor does not belong to this query` (the version is part of their fingerprint).
+upgrade then fail with `paginate: cursor does not belong to this query`, code `invalid_cursor` (the version is part
+of their fingerprint).
+
+**64-bit integers as strings** (`rxferrix::precision`; `I64String` and `U64String` are in the prelude). A JSON number
+is a double in a TypeScript client, exact as an integer only up to 2^53 − 1 (`Number.MAX_SAFE_INTEGER`): `i64` /
+`u64` values past it arrive rounded.
+
+```rust
+/// JSON: the integer as a string (`"-9007199254740993"`); TS: `string`; shape `Text`. Deserializes only from such a
+/// string (`str::parse`; a JSON number is an error). In an index it sorts as text ("10" before "9"); changing a
+/// stored `i64` field to it changes the stored form (a migration).
+pub struct I64String(pub i64);   // Copy, Eq, Ord, Hash, Default; Debug/Display as the integer; FromStr; From/Into i64
+pub struct U64String(pub u64);   // the same for u64
+pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+```
+In `--dev`, a function called by a client (not `ctx.run_*`, jobs or `_system/` functions) whose result holds an
+integer past `MAX_SAFE_INTEGER` in magnitude logs a warning (`tracing`, and a `[WARN]` log line, so the client's
+console and the dashboard's logs show it): `` `<path>` returned the integer <n> at `<json path>`, beyond 2^53 - 1
+(Number.MAX_SAFE_INTEGER): a JavaScript client reads it rounded. … ``, at most once a minute per function (per
+app).
 
 **Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
 milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:
@@ -483,6 +502,10 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
   A cursor that is not valid base64 or not in this format fails with
   `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args),
   order, or before the index's fields changed fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
+  Both are `UserError`s with the code `invalid_cursor` (`rxferrix::db::pagination::INVALID_CURSOR`), so the client
+  gets the code outside `--dev` too. Their usual cause is a deploy that changed a paginated query's index, range or
+  order (or upgraded the key encoding) while clients still hold cursors from before it: clients treat
+  `invalid_cursor` as "reset this paginated query" and load it again from the first page.
 - **Without `end_cursor`**: the page holds the first `num_items` matching documents after `cursor`.
   `continue_cursor` points just past the last *scanned* document (a document rejected by `filter` can be the last
   one scanned). When the range is exhausted, `continue_cursor` is the end-of-range cursor and `is_done = true`; a
@@ -1251,7 +1274,8 @@ impl ActionCtx {
   running)"` is appended for a running action); a finished job is left alone (no error either way), also once it has
   left `_scheduled_jobs` (the history, then the retention): ids aren't reused, so a job id that no longer exists
   belongs to a job that finished, and an app that saved the id can still cancel by it (`alreadyFinished` from
-  `cancel_job`).
+  `cancel_job`). The workflow engine's own jobs (`_system/workflow:advance`, `step_done`, `wake`) of a running
+  workflow are refused with `workflow_job` (§1.7.1).
 - Scheduled functions run with **no identity** (`ctx.auth` is anonymous). The execution log names their caller
   `scheduler` (filter `identity=scheduler`), including the functions they call.
 
@@ -1305,7 +1329,8 @@ the same methods on `SchedulerOptions`; `CronSpec::cron` / `CronSpec::cron_tz` /
 in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is first declared (or changed), then
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
-with `_` (reserved for system crons), a zero interval, or args that don't serialize.
+with `_` (reserved for system crons), a zero interval, or args that don't serialize or are over the 1 MiB of JSON a
+job takes (``cron `<name>`: args are too large to schedule``).
 - **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
   compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
   `next_run` is recomputed, and a run that fell due while the app was down is not made up.
@@ -1353,6 +1378,11 @@ with `_` (reserved for system crons), a zero interval, or args that don't serial
   time.
 - **No pile-up:** while the job of the cron's previous run is still `pending` or `inProgress`, a due run is skipped
   (logged as a warning); its next run still advances.
+- **A run that can't be enqueued** doesn't hold back the other crons or the jobs: it is logged, recorded as the cron's
+  `lastJob` (a `failed` job without args whose `error` says why), and skipped to the cron's next run.
+- **Jobs whose function changed kind** (after a deploy): a job stored as a mutation whose function is now an action
+  is filed as an action job and waits for a slot of its pool like any other (the dispatcher never waits for a slot);
+  one stored as an action that is now a mutation runs as a mutation.
 - **Run now:** `_system/scheduler:run_cron_now { name, force? }` (admin, §4.1.2) enqueues a job due immediately and
   makes it the cron's `lastRun` / `lastJob` (`nextRun` unchanged); the no-pile-up rule applies unless `force`.
 
@@ -1507,7 +1537,10 @@ impl Workflows {
   body that returns `Err`, panics, or waits on anything that isn't a step fails the workflow. At most 10 000 steps.
   The engine itself runs as mutation jobs (`_system/workflow:advance`, `step_done`, `wake`); if one fails (e.g. query
   steps that together outlast the mutation timeout), the workflow fails with "the workflow engine's `<path>` job
-  failed: `<error>`" rather than staying `running`.
+  failed: `<error>`" rather than staying `running`. Those jobs can't be canceled directly while their workflow runs
+  (`ctx.scheduler.cancel`, `_system/scheduler:cancel`, the dashboard's `cancel_job`): that would leave it `running`
+  forever with its `on_complete` never run, so it is refused with the `UserError` `workflow_job`, data
+  `{ workflowId }`; cancel the workflow instead. Once the workflow has finished they cancel like any job.
 - **Events.** `send_event(id, name, value)` completes the oldest step waiting for `name`, or is kept on the workflow
   (`events`) for the next `wait_for_event(name)`; each event is taken once. `not_found` for an unknown workflow,
   `finished` for a finished one.
@@ -1687,7 +1720,8 @@ client behaviour as §1.2.1, so `usePaginatedQuery` works unchanged).
   `[2][fingerprint: 8 bytes][0][score: f64 bits BE][rowid: i64 BE]` or `[2][fingerprint][1]`, the fingerprint being a
   blake3 hash of the index id, the FTS5 match expression (the normalized terms: whitespace and punctuation don't
   matter) and the `eq` filters. A cursor of another search (text, filters, index) or of index pagination fails with
-  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`.
+  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`. Both are coded
+  `invalid_cursor`, as in §1.2.1.
 - **Without `end_cursor`**: the first `numItems` matches after `cursor` (clamped to 1024) passing `.filter(..)`,
   examining at most 1024 matches; `continueCursor` is just past the last examined match. `isDone` is exact (one more
   match is looked up), so a page ending at the last match is done (`continueCursor` = the end) and no trailing empty
@@ -2699,7 +2733,13 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
   document's fields (`_id`, `_creationTime` and the table's) at the top level of the object: `Doc<T>` implements
   ts-rs' `inline_flattened`, so the TS type is `{ authorName: string, … } & Doc<"messages">`. Field names must not
   clash with the table's (rename the view's field, e.g. `file` next to the document's `attachment`).
-- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen").
+- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen"). Some names are refused there,
+  with "rename the Rust type with `#[ts(rename = "...")]`": the names the generated files declare or import
+  (`DataModel`, `SystemDataModel`, `TableNames`, `Id`, `Doc`, `GenericId`, `api`, `devApi`, `makeFunctionReference`),
+  TypeScript's `Array` and `Record` (the generated code writes vectors as `Array<T>` and the args of a function without
+  parameters as `Record<string, never>`, and a user type of that name would hide the built-in), and TypeScript's
+  predefined types (`string`, `number`, `any`, …). Other built-in names (`Promise`, `Map`, `Set`, `Date`, `Error`, …)
+  are fine: the generated code doesn't use them.
 
 ### 3.5 `#[rxferrix::app]` / `#[rxferrix::test]`
 
@@ -2772,8 +2812,8 @@ are called over the normal sync protocol (or the HTTP function API), so every da
 | Path `_system/dashboard:…` | Kind | Args → result |
 |---|---|---|
 | `tables` | query | `{}` → `TableSummary[]`: `{ name, number, system, defined, documents, indexes: [{ name, fields, builtin, usable }], searchIndexes: [{ name, kind: "search" \| "vector", field, filterFields, dimensions, tokenizer: "unicode61" \| "porter" \| "trigram" \| "snowball" \| null, language, removeDiacritics, method: "exact" \| "hnsw" \| null, hnsw: { m, efConstruction, efSearch } \| null }], ts, secretFields, access: "readWrite" \| "limited" \| "readOnly", analytics, columns: [{ name, sqlType }], aggregates: [{ name, groupFields, sumFields }] }`, app tables first. Reruns on any write (it counts every table). |
-| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `index_not_allowed`. |
-| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field, a bad cursor), `index_not_allowed` (an index over a secret field). |
+| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `invalid_cursor` (a bad cursor), `index_not_allowed`. |
+| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field), `invalid_cursor` (a bad cursor), `index_not_allowed` (an index over a secret field). |
 | `document` | query | `{ id }` → `{ table, document } \| null` (any table; the table number is in the id). `invalid_id`. |
 | `insert_document` | mutation | `{ table, document }` → new id. System fields in `document` are ignored. |
 | `patch_document` | mutation | `{ id, patch }` → `null`. Shallow merge, validated. |
@@ -2848,7 +2888,7 @@ args, lastRun, nextRun, lastJob }`, indexes `by_name` and `by_next_run`. Names s
 | `cancel_pool` | internal mutation | `{ pool, reason }` → how many were canceled. `ctx.scheduler.cancel_pool` in actions. |
 | `cancel` | internal mutation | `{ id, reason? }` → `"canceled" \| "alreadyFinished"`. `ctx.scheduler.cancel` in actions. |
 | `jobs` | query (admin) | `{ state?, paginationOpts }` → `PaginationResult<Doc<"_scheduled_jobs">>`. With `state`: that state through `by_state_run_at`, pending/in-progress soonest first, finished ones most recent first; without: newest first. Live. Finished jobs are listed until they move to the job history (§1.7; `GET /api/admin/job-history`, §4.2). |
-| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). |
+| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). `workflow_job` (data `{ workflowId }`) for a job of the workflow engine whose workflow is still running: cancel the workflow (§1.7.1). |
 | `run_job_now` | mutation (admin) | `{ id }` → the id of the job that will run: a pending job becomes due now (same id); a finished one is run again as a new job (same path and args, origin `dashboard`). `running` for an action in progress. |
 | `crons` | query (admin) | `{}` → `[{ _id, name, schedule, timezone, system, path, args, lastRun, nextRun, lastJob, lastJobState }]`: the app's crons by name, then the system crons (`system: true`, e.g. `_storage_sweep`). Live. |
 | `run_cron_now` | mutation (admin) | `{ name, force? }` → the id of the job enqueued now (origin `cron:<name>`), which becomes the cron's `lastRun` / `lastJob` (`nextRun` unchanged). `running` while the cron's previous job is pending or in progress, unless `force: true`; `not_found` for an unknown name. Works for system crons. |

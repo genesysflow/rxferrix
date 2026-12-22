@@ -240,6 +240,8 @@ pub fn render(
             fill(include_str!("../templates/server/Cargo.toml.template")).replace("{{rxferrix_dep}}", &rxferrix_dep),
         ),
         ("src/tasks.rs", include_str!("../templates/server/src/tasks.rs").to_string()),
+        ("Dockerfile", fill(include_str!("../templates/Dockerfile"))),
+        (".dockerignore", include_str!("../templates/dockerignore").to_string()),
         ("src/tests.rs", include_str!("../templates/server/src/tests.rs").to_string()),
     ];
     let mut readme = fill(include_str!("../templates/README.md"));
@@ -247,11 +249,17 @@ pub fn render(
         files.push((".cargo/config.toml", CARGO_CONFIG.to_string()));
         files.push(("src/main.rs", fill(include_str!("../templates/server/src/main.rs"))));
         files.push(("src/app.rs", include_str!("../templates/server/src/app.rs").to_string()));
-        readme = readme.replace("{{web_blurb}}", "").replace("{{web_steps}}", "").replace("{{build_steps}}", "");
+        readme = readme
+            .replace("{{web_blurb}}", "")
+            .replace("{{web_steps}}", "")
+            .replace("{{build_steps}}", "")
+            .replace("{{docker_blurb}}", "");
     } else {
         files.push((".cargo/config.toml", format!("{CARGO_CONFIG}{CARGO_CONFIG_WEB}")));
         files.push(("src/main.rs", fill(include_str!("../templates/server/src/main_web.rs"))));
         files.push(("src/app.rs", include_str!("../templates/server/src/app_web.rs").to_string()));
+        // Rebuilds the binary when `web/dist` changes (src/app.rs embeds it).
+        files.push(("build.rs", include_str!("../templates/server/build.rs").to_string()));
         let mut steps = include_str!("../templates/README_web.md").to_string();
         if let (Source::Checkout(root), Some(_)) = (source, packed) {
             let _ = write!(
@@ -266,7 +274,8 @@ pub fn render(
         readme = readme
             .replace("{{web_blurb}}", " and the web app in `web/`")
             .replace("{{web_steps}}", &steps)
-            .replace("{{build_steps}}", "(cd web && bun install && bun run build)   # embedded into the binary\n");
+            .replace("{{build_steps}}", "(cd web && bun install && bun run build)   # embedded into the binary\n")
+            .replace("{{docker_blurb}}", " with the web app embedded");
     }
     files.push(("README.md", readme));
 
@@ -469,6 +478,47 @@ mod tests {
                     assert_eq!(Some(v.as_str().unwrap()), known.get(k).map(String::as_str), "{web:?} {k}");
                 }
             }
+        }
+    }
+
+    /// The `ARG NAME=value` lines of a Dockerfile.
+    fn docker_args(dockerfile: &str) -> std::collections::BTreeMap<&str, &str> {
+        dockerfile.lines().filter_map(|l| l.strip_prefix("ARG ")?.split_once('=')).collect()
+    }
+
+    #[test]
+    fn the_app_dockerfile_builds_with_the_toolchain_this_repository_uses() {
+        let ours = std::fs::read_to_string(repo_root().join("Dockerfile")).unwrap();
+        let ours = docker_args(&ours);
+        let files = render("app", Web::React, &Source::Published, None).unwrap();
+        let theirs = docker_args(file(&files, "Dockerfile"));
+        for arg in [
+            "RUST_VERSION",
+            "BUN_VERSION",
+            "ZIG_VERSION",
+            "ZIG_SHA256_X86_64",
+            "ZIG_SHA256_AARCH64",
+            "ZIGBUILD_VERSION",
+        ] {
+            assert_eq!(theirs.get(arg), ours.get(arg), "{arg}");
+            assert!(theirs.contains_key(arg), "{arg}");
+        }
+        assert!(file(&files, "Dockerfile").contains("target/$target/release/app"), "the binary is named after the app");
+    }
+
+    #[test]
+    fn apps_declare_their_allocator_with_the_version_rxferrix_measured() {
+        let rxferrix = std::fs::read_to_string(repo_root().join("crates/rxferrix/Cargo.toml")).unwrap();
+        let line = |toml: &str| {
+            toml.lines().find(|l| l.starts_with("mimalloc = ")).map(|l| l.split('"').nth(1).unwrap().to_string())
+        };
+        for web in [Web::React, Web::Svelte, Web::None] {
+            let files = render("app", web, &Source::Published, None).unwrap();
+            assert_eq!(line(file(&files, "Cargo.toml")), line(&rxferrix), "{web:?}");
+            assert!(file(&files, "src/main.rs").contains("#[global_allocator]"), "{web:?}");
+            // Only a web app embeds files that cargo must watch.
+            assert_eq!(files.iter().any(|(p, _)| p == Path::new("build.rs")), web != Web::None, "{web:?}");
+            assert!(file(&files, ".dockerignore").contains("target"));
         }
     }
 

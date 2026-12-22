@@ -1,0 +1,9 @@
+# What `docker build` leaves out of the build context: build output, local data and dependencies, which the image
+# builds itself. `.cargo/` must stay in: it gives the bundled SQLite its build flags.
+.git
+target
+fx_data
+fx_test
+*.tar.zst
+web/node_modules
+web/dist

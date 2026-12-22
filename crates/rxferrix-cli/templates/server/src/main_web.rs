@@ -7,14 +7,18 @@
 //! cargo test                   # the tests in src/tests.rs
 //! ```
 //!
-//! When `web/dist` exists at build time (`cd web && bun run build`), the web app is embedded in the binary and served
-//! at `/`, so one file is the whole app. Cargo only notices a `dist/` created after the last build once a file of this
-//! crate changes: run `touch src/main.rs` after building the web app for the first time.
+//! When `web/dist` holds a build of the web app (`cd web && bun run build`), it is embedded in the binary and served at
+//! `/`, so one file is the whole app. `build.rs` tells Cargo to rebuild the binary when `web/dist` changes.
 
 mod app;
 mod tasks;
 #[cfg(test)]
 mod tests;
+
+/// The global allocator. The release binaries are built for musl, whose own malloc serializes the allocations of every
+/// thread behind one lock: measured with RxFerrix's `bench_network`, HTTP calls ran 2.5-4.7x slower on it.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> rxferrix::Result<()> {
     app::configure().run()

@@ -4,7 +4,7 @@ This walkthrough creates a task app, runs its backend and frontend, and shows th
 
 ## 1. Install the tools
 
-You need a current stable [Rust toolchain](https://rustup.rs/) with support for edition 2024 and [Bun](https://bun.sh/). Rust builds the backend; Bun installs and runs the web app.
+You need [Rust](https://rustup.rs/) 1.95 or newer and [Bun](https://bun.sh/). Rust builds the backend; Bun installs and runs the web app. Development works on Linux and macOS; see [supported platforms](/operations/deploying#supported-platforms).
 
 ```sh
 cargo install rxferrix-cli
@@ -88,12 +88,13 @@ For a generated app with a frontend, run these from `my-app` after generating th
 cd web
 bun run build
 cd ..
-touch src/main.rs
 cargo build --release
 ./target/release/my-app serve --dir ./production-data
 ```
 
-The generated backend embeds `web/dist` when it exists at compile time. Touching `main.rs` makes Cargo rebuild the app with the new assets. For `--web none`, skip the frontend build and `touch`.
+The generated backend embeds `web/dist` at compile time, and its `build.rs` makes Cargo rebuild the app when `web/dist` changes. For `--web none`, skip the frontend build.
+
+The generated `Dockerfile` builds the same app into a container image (a static binary in a `FROM scratch` image): `docker build -t my-app .`.
 
 See [Deploying](/operations/deploying) for persistent storage, public URLs, TLS, and updates.
 

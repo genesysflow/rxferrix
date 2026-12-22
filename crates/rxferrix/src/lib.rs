@@ -49,6 +49,7 @@ pub mod log;
 pub mod migrations;
 pub mod olap;
 pub mod ops;
+pub mod precision;
 mod read_lanes;
 pub mod runtime;
 pub mod scheduler;
@@ -86,6 +87,7 @@ pub use exec_log::{
 };
 pub use guard::{Guard, GuardCtx, GuardedFunction};
 pub use id::Id;
+pub use precision::{I64String, U64String};
 pub use private::FunctionKind;
 pub use runtime::{
     ActionCtx, App, AppOptions, Auth, FunctionInfo, Identity, Metrics, MutationCtx, QueryCacheOptions, QueryCtx,
@@ -144,6 +146,7 @@ pub mod prelude {
     pub use crate::auth::SignedIn;
     pub use crate::migrations::DocChange;
     pub use crate::olap::{OlapExportFormat, OlapValue};
+    pub use crate::precision::{I64String, U64String};
     pub use crate::time::{TimeSpan, TimeUnits};
     pub use crate::workflow::WorkflowCtx;
     pub use crate::{

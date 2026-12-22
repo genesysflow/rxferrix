@@ -1033,6 +1033,7 @@ impl App {
                 log_lines.push(format!("[WARN] {warning}"));
             }
         }
+        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish_timed(self, &result, &log_lines, trace, elapsed);
         QueryRun { result, read_set, ts, log_lines, auth_deps: auth_access.deps() }
     }
@@ -1206,7 +1207,7 @@ impl App {
             };
             (result, None)
         };
-        let ((result, committing), crate::log::Captured { lines: log_lines, trace }) =
+        let ((result, committing), crate::log::Captured { lines: mut log_lines, trace }) =
             crate::log::capture(exec.started, exec.system(), run).await;
         exec.committing = committing.map(|(at, _)| at);
         // The ts its writes committed at: the subscription reruns it caused are recorded under it.
@@ -1214,6 +1215,8 @@ impl App {
             (Ok((_, ts)), Some((_, true))) => Some(*ts),
             _ => None,
         };
+        let value = result.as_ref().ok().map(|(value, _)| value);
+        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, value, &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         MutationRun { result, log_lines }
     }
@@ -1254,8 +1257,9 @@ impl App {
         };
         // Inside a scheduled job that gets canceled, the handler is dropped after the grace period.
         let run = crate::scheduler::cancellation::abortable(catch_panics(handled));
-        let (result, crate::log::Captured { lines: log_lines, trace }) =
+        let (result, crate::log::Captured { lines: mut log_lines, trace }) =
             crate::log::capture(exec.started, exec.system(), run).await;
+        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         ActionRun { result, log_lines }
     }

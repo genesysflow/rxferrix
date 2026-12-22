@@ -21,6 +21,7 @@ as JSON; this is how each Rust type looks on the client.
 |---|---|---|
 | `bool` | `true` | `boolean` |
 | `i8`…`i64`, `u8`…`u64`, `f32`, `f64` | `42`, `1.5` | `number` |
+| `I64String`, `U64String` | `"9007199254740993"` | `string` |
 | `String`, `&str`, `char` | `"text"` | `string` |
 | `Option<T>` | the value or `null` | `T \| null` |
 | `Option<T>` as a function parameter | may be left out | `field?: T \| null` |
@@ -39,9 +40,12 @@ as JSON; this is how each Rust type looks on the client.
 
 ## Naming and precision
 
-- **64-bit integers are `number`.** JavaScript numbers are exact only up to 2^53 (9 007 199 254 740 991): a larger
-  `i64` or `u64` (a snowflake id, an external API's id, nanoseconds) arrives rounded, and nothing warns. Send such
-  values as `String`.
+- **64-bit integers are `number`.** JavaScript numbers are exact only up to 2^53 − 1 (9 007 199 254 740 991): a
+  larger `i64` or `u64` (a snowflake id, an external API's id, nanoseconds) arrives rounded. In `--dev`, a function
+  that returns one to a client logs a warning (in the browser console and the dashboard's logs, at most once a minute
+  per function). Send such values as `I64String` / `U64String` (in the prelude): the integer as a JSON string,
+  `string` in TypeScript (`I64String(id)`, `.0` or `.get()` to read it back). As a table field it is stored as that
+  string, so an index orders it as text ("10" before "9"), and switching an existing field to it needs a migration.
 - **Field names are camelCase** in `#[table]` and `#[object]` types and in function arguments (`created_at` is
   `createdAt`), also when you write them by hand, as in `ctx.db.patch(id, json!({ "createdAt": now }))`
   (`patch!(Note { created_at: now })` names them as in Rust). The fields of

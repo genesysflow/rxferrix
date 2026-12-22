@@ -632,3 +632,47 @@ async fn a_query_whose_filter_panicked_reruns_once_the_document_is_fixed() {
     let names: Vec<&str> = mods[0]["value"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["a", "fixed"]);
 }
+
+pub mod big_ints {
+    use rxferrix::prelude::*;
+
+    /// A snowflake-sized id as a number (rounded by a JavaScript client) and as a string.
+    #[query]
+    pub async fn ids(_ctx: &QueryCtx) -> Result<(u64, I64String)> {
+        Ok((9_007_199_254_740_993, I64String(-9_007_199_254_740_993)))
+    }
+
+    #[mutation]
+    pub async fn make_id(_ctx: &MutationCtx) -> Result<i64> {
+        Ok(-9_007_199_254_740_993)
+    }
+}
+
+/// In `--dev`, a function that returns an integer past 2^53 - 1 gets a warning in its log lines (so in the browser's
+/// console): a JavaScript client reads it rounded. `I64String` / `U64String` travel as strings and don't warn.
+#[tokio::test]
+async fn integers_past_2_pow_53_are_warned_about_in_dev() {
+    let t = TestApp::new().await.unwrap();
+    let mut a = Ws::connect(t.serve().await.unwrap()).await;
+    let first = a.subscribe(0, 0, &big_ints::ids::path(), json!({})).await;
+    let update = &first["modifications"][0];
+    assert_eq!(update["value"], json!([9_007_199_254_740_993u64, "-9007199254740993"]));
+    let lines: Vec<String> = serde_json::from_value(update["logLines"].clone()).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "[WARN] `{}` returned the integer 9007199254740993 at `[0]`, beyond 2^53 - 1",
+            big_ints::ids::path()
+        )),
+        "{lines:?}"
+    );
+    let (resp, _) = a.mutate(0, &big_ints::make_id::path(), json!({}), &mut Vec::new()).await;
+    let lines: Vec<String> = serde_json::from_value(resp["logLines"].clone()).unwrap();
+    assert!(lines.len() == 1 && lines[0].contains("returned the integer -9007199254740993,"), "{lines:?}");
+
+    // In TypeScript, the string form is a `string`.
+    let files =
+        rxferrix::codegen::generate(rxferrix::registry().unwrap(), &rxferrix::runtime::registered_tables()).unwrap();
+    let ids = "ids: makeFunctionReference<\"query\", Record<string, never>, [number, string]>(";
+    assert!(files.api_ts.contains(ids), "{}", files.api_ts);
+}

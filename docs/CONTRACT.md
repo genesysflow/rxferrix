@@ -34,7 +34,7 @@ carry the *JSON* name (`created_by` → `"createdBy"`).
 ```rust
 use rxferrix::prelude::*;
 // prelude = Id, Doc, Field, Index, Order, QueryCtx, MutationCtx, ActionCtx, Result, Error, UserError, OrUserError,
-//           bail_user!, ensure_user!, Bytes, patch!, Patch,
+//           bail_user!, ensure_user!, Bytes, I64String, U64String, patch!, Patch,
 //           PaginationOpts, PaginationResult, SearchIndex, VectorIndex, VectorFilter, VectorSearchOpts, Aggregate, DocChange,
 //           table, object, query, mutation, action, internal_query, internal_mutation, internal_action, migration,
 //           workflow, WorkflowCtx, json!, RxFerrix
@@ -251,6 +251,24 @@ has a version in `_meta` (`key_encoding`, now 4, see §1.2; absent = 1): opening
 rebuilds every index (ordinary, search and vector) before anything else. Pagination cursors from before such an
 upgrade then fail with `paginate: cursor does not belong to this query`, code `invalid_cursor` (the version is part
 of their fingerprint).
+
+**64-bit integers as strings** (`rxferrix::precision`; `I64String` and `U64String` are in the prelude). A JSON number
+is a double in a TypeScript client, exact as an integer only up to 2^53 − 1 (`Number.MAX_SAFE_INTEGER`): `i64` /
+`u64` values past it arrive rounded.
+
+```rust
+/// JSON: the integer as a string (`"-9007199254740993"`); TS: `string`; shape `Text`. Deserializes only from such a
+/// string (`str::parse`; a JSON number is an error). In an index it sorts as text ("10" before "9"); changing a
+/// stored `i64` field to it changes the stored form (a migration).
+pub struct I64String(pub i64);   // Copy, Eq, Ord, Hash, Default; Debug/Display as the integer; FromStr; From/Into i64
+pub struct U64String(pub u64);   // the same for u64
+pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+```
+In `--dev`, a function called by a client (not `ctx.run_*`, jobs or `_system/` functions) whose result holds an
+integer past `MAX_SAFE_INTEGER` in magnitude logs a warning (`tracing`, and a `[WARN]` log line, so the client's
+console and the dashboard's logs show it): `` `<path>` returned the integer <n> at `<json path>`, beyond 2^53 - 1
+(Number.MAX_SAFE_INTEGER): a JavaScript client reads it rounded. … ``, at most once a minute per function (per
+process).
 
 **Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
 milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:

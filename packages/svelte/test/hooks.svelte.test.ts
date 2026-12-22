@@ -309,6 +309,26 @@ describe("usePreloadedQuery", () => {
     await settle();
     expect(text()).toBe("todo: preloaded b");
   });
+
+  it("follows preloaded data of another query with the same args", async () => {
+    const props = $state({ data: { path: "todos:get", args: { id: "a" }, value: { _id: "a", text: "preloaded" } } });
+    mounted = mount(Root, { target, props: { client, child: PreloadedView, props } });
+    await settle();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]);
+    flushSync();
+    expect(text()).toBe("todo: live");
+
+    // The same args, another function: its preloaded value, and a subscription to that function (not the first).
+    props.data = { path: "todos:getArchived", args: { id: "a" }, value: { _id: "a", text: "archived" } };
+    await settle();
+    expect(text()).toBe("todo: archived");
+    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual(
+      expect.arrayContaining([
+        { type: "Add", queryId: 1, udfPath: "todos:getArchived", args: { id: "a" } },
+        { type: "Remove", queryId: 0 },
+      ]),
+    );
+  });
 });
 
 describe("lazy connection", () => {

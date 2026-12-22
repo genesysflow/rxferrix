@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 rxferrix = { path = "../../../crates/rxferrix" }
+# The global allocator (`main.rs`): musl's own malloc, which a static release binary would use, serializes allocations
+# across threads.
+mimalloc = { version = "0.1.52", default-features = false }
 
 [features]
 olap = ["rxferrix/olap"]

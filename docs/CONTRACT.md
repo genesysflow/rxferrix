@@ -3305,10 +3305,12 @@ is answered by the redirect listener itself (200, not redirected), for health ch
 certificates (`--https`) need the crate's `acme` feature (default); without it, `--https` fails at startup and
 certificate files still work.
 
-**Cargo features** of `rxferrix`: `dashboard`, `s3`, `acme`, `thumbnails` and `mimalloc` are on by default; `olap`,
-`chrono` and `uuid` are off. `mimalloc` makes mimalloc the global allocator of the binary (musl's own, which the
-release binaries would otherwise use, serializes allocations across threads); an app with its own
-`#[global_allocator]` turns it off.
+**Cargo features** of `rxferrix`: `dashboard`, `s3`, `acme` and `thumbnails` are on by default; `olap`, `chrono`,
+`uuid` and `mimalloc` are off. The app chooses the global allocator: apps created by `rxferrix new` declare mimalloc
+in `main.rs` (`#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;`, with a `mimalloc`
+dependency), because musl's own malloc, which the release binaries would otherwise use, serializes allocations across
+threads. The `mimalloc` feature declares the same allocator from inside rxferrix, for an app that doesn't; leave it
+off in an app with its own `#[global_allocator]`.
 `default-features = false` (then `features = [...]` for the ones wanted) leaves out the dependencies of those that
 aren't needed, e.g. about 60 crates for a server behind a TLS-terminating proxy that makes no thumbnails.
 

@@ -13,7 +13,8 @@
 #             cargo-zigbuild like scripts/release.sh (from PATH, or through mise), so the C code (SQLite and the rest)
 #             is built and linked as in the release binaries. Uses the release profile, not dist: LTO doesn't change
 #             what is measured here enough to be worth its build time.
-#   FEATURES  cargo features of rxferrix to enable (default: none beyond its defaults)
+#   FEATURES  cargo features of rxferrix to enable (default: mimalloc, the global allocator apps declare: without it the
+#             benchmarks would measure the system allocator, musl's for a musl TARGET, not what an app runs)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,7 +24,8 @@ filters=("$@")
 if [[ ${#filters[@]} -eq 0 ]]; then filters=(bench_); fi
 
 cmd=(test --release --locked -p rxferrix --test it)
-if [[ -n "${FEATURES:-}" ]]; then cmd+=(--features "$FEATURES"); fi
+FEATURES="${FEATURES-mimalloc}"
+if [[ -n "$FEATURES" ]]; then cmd+=(--features "$FEATURES"); fi
 
 if [[ -z "${TARGET:-}" ]]; then
   run=(cargo "${cmd[@]}")

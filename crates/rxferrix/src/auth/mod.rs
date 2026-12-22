@@ -16,32 +16,37 @@
 //! The functions in this module are the client-facing system functions `_system/auth:me` and
 //! `_system/auth:update_profile` (hand-written references in `@rxferrix/client`, since codegen skips system functions).
 
-pub(crate) mod apple;
-pub mod config;
-pub(crate) mod effective;
 pub mod email;
-pub(crate) mod external_cache;
-// Internal (`#[doc(hidden)]`, outside the semver contract).
-#[doc(hidden)]
-pub mod http;
-pub mod identity;
 pub mod jwt;
 pub mod mfa;
+pub mod revocation;
+pub mod service;
+pub mod tables;
+pub mod totp;
+pub mod users;
+
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
+pub mod config;
+#[doc(hidden)]
+pub mod http;
+#[doc(hidden)]
+pub mod identity;
+#[doc(hidden)]
 pub mod oauth;
-pub(crate) mod password;
 #[doc(hidden)]
 #[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
 pub mod rate_limit;
-pub mod revocation;
-pub(crate) mod secretbox;
-pub mod service;
-pub(crate) mod session_cache;
-pub(crate) mod store;
-pub mod tables;
 #[doc(hidden)]
 pub mod tokens;
-pub mod totp;
-pub mod users;
+
+pub(crate) mod apple;
+pub(crate) mod effective;
+pub(crate) mod external_cache;
+pub(crate) mod password;
+pub(crate) mod secretbox;
+pub(crate) mod session_cache;
+pub(crate) mod store;
 
 pub use config::{Apple, AuthConfig, Discord, GitHub, Google, OAuthProvider, Oidc, RateLimits, SmtpConfig};
 pub use email::{DevLogMailer, Email, Mailer, MemoryMailer};

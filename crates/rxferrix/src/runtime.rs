@@ -672,6 +672,7 @@ impl App {
     }
 
     /// The replicator, when the app runs with `AppOptions::ops.replication` (`--replicate-to`).
+    #[doc(hidden)] // internal (the replicator lives in a hidden module)
     pub fn replication(&self) -> Option<&Arc<crate::ops::replicate::Replicator>> {
         self.inner.replication.get()
     }

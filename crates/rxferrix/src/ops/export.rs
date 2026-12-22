@@ -628,7 +628,8 @@ pub struct ImportReport {
     pub remapped_ids: bool,
 }
 
-/// Rewrites ids whose table number differs between the export and the target database.
+/// Rewrites ids whose table number differs between the export and the target database. Internal.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct IdRemap {
     numbers: HashMap<u32, u32>,
@@ -884,7 +885,9 @@ async fn delete_all(app: &App, table: &Arc<TableInfo>, batch_size: usize) -> cra
 }
 
 /// Import one JSONL or CSV file (the format: [`ImportOptions::format`], else from the extension) into `table`.
-/// `files` is the directory of blobs (an export's `files/`), for `_storage`.
+/// `files` is the directory of blobs (an export's `files/`), for `_storage`. Internal (`IdRemap` is): use
+/// [`import_path`].
+#[doc(hidden)]
 pub async fn import_file(
     app: &App,
     table: &str,

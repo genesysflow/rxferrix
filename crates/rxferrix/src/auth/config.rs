@@ -215,8 +215,10 @@ impl AuthConfig {
         self
     }
 
-    /// Whether administrators may mint short-lived impersonation tokens to open the app as a user
-    /// (`POST /api/admin/impersonate`). Default: true. The dashboard's "run as user" works either way.
+    /// Whether administrators may act as a user: mint short-lived impersonation tokens to open the app as them
+    /// (`POST /api/admin/impersonate`), and run functions as them from the dashboard (`run_function`'s `asUser`).
+    /// Default: true. Off, both are refused (`impersonation_disabled`); administrators still run functions as
+    /// themselves and edit data directly.
     pub fn impersonation(mut self, allowed: bool) -> Self {
         self.impersonation = allowed;
         self

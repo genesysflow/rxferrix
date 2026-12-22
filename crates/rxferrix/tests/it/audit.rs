@@ -257,4 +257,11 @@ async fn impersonation_tokens_are_short_lived_real_sessions() {
     let u2 = http2.sign_up("u2@example.com", "user password").await;
     let (s, b) = http2.post("/api/admin/impersonate", Some(&admin2), json!({ "user": u2["userId"] })).await;
     assert_eq!((s, code_of(&b)), (403, "impersonation_disabled"));
+    // So is the dashboard's "run as user", which acts as the user through the same kind of session; running a
+    // function as the administrator still works.
+    let run = |args: Value| http2.call("action", "_system/dashboard:run_function", args, Some(&admin2));
+    let (s, b) = run(json!({ "path": "_system/auth:me", "asUser": u2["userId"] })).await;
+    assert_eq!((s, code_of(&b)), (400, "impersonation_disabled"), "{b}");
+    let (s, b) = run(json!({ "path": "_system/auth:me" })).await;
+    assert_eq!(s, 200, "{b}");
 }

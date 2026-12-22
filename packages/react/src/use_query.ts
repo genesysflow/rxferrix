@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import {
   canonicalJSON,
 
@@ -108,9 +108,12 @@ export function useQueryKeepingPrevious<Q extends FunctionReference<"query">>(
   ...args: OptionalArgsOrSkip<Q>
 ): UseQueryKeepingPreviousResult<OutputOf<Q>> {
   const result = useQueryWithStatus(ref, ...args);
-  const last = useRef<{ data: OutputOf<Q> } | null>(null);
-  if (!result.isLoading) last.current = result.error === undefined && result.data !== undefined ? { data: result.data } : null;
-  const previous = result.isLoading ? last.current : null;
+  // The last settled result, kept in state and updated during render (React's "store information from previous
+  // renders" pattern): a render that is never committed (a suspended transition) has its update discarded with it,
+  // where a ref written during render would keep that render's value and show it as "previous" later.
+  const [last, setLast] = useState<UseQueryResult<OutputOf<Q>> | null>(null);
+  if (!result.isLoading && last !== result) setLast(result);
+  const previous = result.isLoading && last !== null && last.error === undefined && last.data !== undefined ? last : null;
   return useMemo(
     (): UseQueryKeepingPreviousResult<OutputOf<Q>> =>
       previous ? { data: previous.data, error: undefined, isLoading: false, isStale: true } : { ...result, isStale: false },

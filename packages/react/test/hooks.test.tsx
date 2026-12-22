@@ -1,4 +1,4 @@
-import { Component, StrictMode, useState, type ReactNode } from "react";
+import { Component, StrictMode, Suspense, startTransition, useState, type ReactNode } from "react";
 import { act, cleanup, render, screen, fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RxFerrixClient, makeFunctionReference, type Id } from "@rxferrix/client";
@@ -346,5 +346,49 @@ describe("useQueryKeepingPrevious", () => {
     );
     expect(screen.getByText("B")).toBeTruthy();
   });
-});
 
+  it("never shows the value of a render that wasn't committed as the previous one", async () => {
+    const never = new Promise<never>(() => {});
+    function Suspender({ on }: { on: boolean }) {
+      if (on) throw never;
+      return null;
+    }
+    let setId!: (id: string) => void;
+    let setSuspended!: (on: boolean) => void;
+    function App() {
+      const [id, setIdState] = useState("a");
+      const [suspended, setSuspendedState] = useState(false);
+      setId = setIdState;
+      setSuspended = setSuspendedState;
+      return (
+        <>
+          <Item id={id} />
+          <Suspense fallback={<p>fallback</p>}>
+            <Suspender on={suspended} />
+          </Suspense>
+        </>
+      );
+    }
+    renderWithClient(<App />);
+    await settle();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]));
+    expect(screen.getByText("A")).toBeTruthy();
+    // "b" is loaded already (another component watches it).
+    const stop = client.watchQuery(api.todos.get, { id: "b" }).onUpdate(() => {});
+    await settle();
+    act(() => server.transition({ querySet: 2, ts: 2 }, [{ type: "QueryUpdated", queryId: 1, value: { _id: "b", text: "B" } }]));
+
+    // A transition renders Item with "b" (loaded), but a sibling suspends: that render is never committed.
+    act(() =>
+      startTransition(() => {
+        setId("b");
+        setSuspended(true);
+      }),
+    );
+    expect(screen.getByText("A")).toBeTruthy();
+    // An urgent switch to "c" (not loaded): the previous value is the committed "A", not the discarded "B".
+    act(() => setId("c"));
+    expect(screen.getByText("A (stale)")).toBeTruthy();
+    stop();
+  });
+});

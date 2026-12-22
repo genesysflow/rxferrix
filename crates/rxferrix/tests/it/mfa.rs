@@ -276,11 +276,12 @@ async fn wrong_codes_lock_the_factor() {
     let b: Value = res.json().await.unwrap();
     assert_eq!(code_of(&b), "mfa_locked");
     assert!(b["errorData"]["data"]["retryAfterSecs"].as_u64().is_some_and(|s| s >= 1), "{b}");
-    let (s, b) = http.post("/api/auth/mfa/verify", None, json!({ "mfaToken": mfa_token, "code": recovery[0] })).await;
-    assert_eq!((s, code_of(&b)), (429, "mfa_locked"), "{b}");
     // Managing the factor is locked the same way (same code check).
-    let (s, b) = http.post("/api/auth/mfa/disable", Some(&token), json!({ "code": recovery[0] })).await;
+    let (s, b) = http.post("/api/auth/mfa/disable", Some(&token), json!({ "code": code_now(&secret, 1) })).await;
     assert_eq!((s, code_of(&b)), (429, "mfa_locked"), "{b}");
+    // A recovery code still works: whoever spent the guesses (they have the password) can't keep the owner out.
+    let (s, b) = http.post("/api/auth/mfa/verify", None, json!({ "mfaToken": mfa_token, "code": recovery[0] })).await;
+    assert_eq!(s, 200, "{b}");
 }
 
 #[tokio::test]

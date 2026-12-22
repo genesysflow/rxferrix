@@ -934,7 +934,8 @@ administrators enroll an authenticator app (TOTP, RFC 6238) through `/api/auth/m
 (`mfa_setup` → `mfa_confirm` with the first code, which returns 8 recovery codes; `mfa_status`, `mfa_disable`,
 `mfa_regenerate_recovery_codes`; accounts with a password confirm it to start a setup). Once a factor is confirmed,
 every sign-in method answers `MfaRequired` until a TOTP or recovery code is presented. Codes are checked in constant
-time, a TOTP code works once, 5 wrong codes lock the factor for 5 minutes (`mfa_locked`, 429). The secret is sealed
+time, a TOTP code works once, 5 wrong codes in a row lock the factor for 5 minutes and 30 in a week lock it until the
+week is over (`mfa_locked`, 429); a lock refuses TOTP codes only, recovery codes still work. The secret is sealed
 with the settings key (`secretbox`) and the owner's id as associated data; recovery codes are keyed hashes. An
 impersonation session can't change a factor. The dashboard's Account page manages the administrator's own factor
 (audited `mfa_enable` / `mfa_disable`), its Users page shows `mfaEnabled` and resets a user's factor
@@ -1014,7 +1015,7 @@ refresh token, sliding `expires_at`, user agent, ip, `last_used_at`, and `impers
 impersonation sessions, whose expiry is fixed), `_used_refresh_tokens` (rotated refresh token hashes, for reuse
 detection; deleted with their session), `_verification_codes` (keyed hashes of a 6-digit code and a link token, purpose,
 expiry, attempts (per code, and per email and purpose over the last hour and the last week), and for sign-in codes the `redirectTo` app URL, for the sign-up check), `_admins` (email, argon2id hash), `_mfa_factors` (`MfaFactor`: `user` or `admin`, `kind: "totp"`,
-`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`; at most one
+`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`, `longFailures`, `longFailuresSince`; at most one
 per owner, deleted with the user). The auth code reads and writes them directly through `QueryDb` /
 `MutationDb` (not through registered functions), so hashes never appear in function args or the execution log.
 

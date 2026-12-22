@@ -200,7 +200,7 @@ const { recoveryCodes } = await auth.confirmTotp(firstCode);
 // Show the recovery codes once and ask the user to save them.
 ```
 
-Every enabled sign-in method then returns an MFA challenge until a TOTP code or recovery code is verified. `getMfaStatus()`, `disableMfa(code)`, and `regenerateRecoveryCodes(code)` manage enrollment. Five wrong codes lock the factor for five minutes; a code cannot be reused.
+Every enabled sign-in method then returns an MFA challenge until a TOTP code or recovery code is verified. `getMfaStatus()`, `disableMfa(code)`, and `regenerateRecoveryCodes(code)` manage enrollment. Five wrong codes in a row lock the factor for five minutes, and 30 wrong codes in a week lock it until that week is over, so waiting out the short lock does not renew the guesses. A lock refuses authenticator codes only: a recovery code still signs the owner in. A code cannot be reused.
 
 Administrators can reset a user's lost factor on **Users**. For an administrator who lost both the authenticator and recovery codes, stop the server and use the app's `admin disable-2fa EMAIL` command. Administrators manage their own enrollment on **Account**.
 

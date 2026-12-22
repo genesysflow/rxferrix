@@ -413,7 +413,8 @@ jobs:
             x86_64-*) dist/todo-server --help > /dev/null ;;
             aarch64-*) grep -q 'ARM aarch64' <<< "$info" ;; # not run: the runner is x86-64
           esac
-          mv dist/todo-server "dist/${{ matrix.asset }}"
+          # x86_64 keeps the name todo-server: `mv` of a file onto itself fails.
+          if [[ "${{ matrix.asset }}" != todo-server ]]; then mv dist/todo-server "dist/${{ matrix.asset }}"; fi
           ls -l dist/
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

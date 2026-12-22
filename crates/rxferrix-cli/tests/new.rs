@@ -19,12 +19,13 @@ fn repo_root() -> PathBuf {
 }
 
 /// A command with none of the environment that this repository's `.cargo/config.toml` gives the test process: an app
-/// must get it from its own config.
+/// must get it from its own config. Cargo's output is plain text (CI asks for color), so the checks can read it.
 fn command(program: &str, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir)
         .env_remove("LIBSQLITE3_FLAGS")
         .env_remove("RXFERRIX_CODEGEN_OUT")
+        .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", repo_root().join("target/tests/rxferrix-new"));
     cmd
 }
@@ -91,24 +92,15 @@ fn rebuilt_for_the_web_app(app: &Path, name: &str) {
     let (compiling, fresh) = (format!("Compiling {name}"), format!("Fresh {name}"));
     let log = build();
     assert!(log.contains(&compiling), "a new web/dist didn't rebuild {name}:\n{log}");
-    // Then the builds settle. One more rebuild is allowed: cargo compares `web/dist`'s modification times with when
-    // the build script last ran, and on CI the files vite just wrote were once seen as newer than the build that
-    // followed (a filesystem's timestamps, not the app's doing). What must not happen is a rebuild every time.
-    let mut log = build();
-    if !log.contains(&fresh) {
-        log = build();
-    }
-    assert!(log.contains(&fresh), "{name} keeps being rebuilt with nothing changed:\n{log}");
+    let log = build();
+    assert!(log.contains(&fresh), "{name} was rebuilt with nothing changed:\n{log}");
     // A later change to the web app's build is picked up again, and only that one.
     std::thread::sleep(Duration::from_millis(1100)); // past the filesystem's timestamp resolution
     std::fs::write(app.join("web/dist/changed.txt"), "a new build").unwrap();
     let log = build();
     assert!(log.contains(&compiling), "a change in web/dist didn't rebuild {name}:\n{log}");
-    let mut log = build();
-    if !log.contains(&fresh) {
-        log = build();
-    }
-    assert!(log.contains(&fresh), "{name} keeps being rebuilt with nothing changed:\n{log}");
+    let log = build();
+    assert!(log.contains(&fresh), "{name} was rebuilt with nothing changed:\n{log}");
 }
 
 fn bun(web: &Path, args: &[&str]) {

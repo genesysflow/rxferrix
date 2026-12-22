@@ -15,7 +15,7 @@ categories = ["web-programming"]
 proc-macro = true
 
 [dependencies]
-syn = { version = "2.0.119", features = ["full", "visit", "extra-traits"] }
+syn = { version = "3.0.6", features = ["full", "visit", "extra-traits"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 heck = "0.5.0"

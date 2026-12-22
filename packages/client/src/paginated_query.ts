@@ -160,7 +160,11 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
     const entry = () => callback();
     this.listeners.add(entry);
     if (this.listeners.size === 1) {
-      for (const page of this.pages) for (const sub of subsOf(page)) this.activate(sub);
+      for (const page of this.pages) {
+        this.activate(page.current);
+        if (page.pending) this.activate(page.pending);
+        this.activateSplit(page);
+      }
     }
     let active = true;
     return () => {
@@ -354,7 +358,7 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
         state.value.page.length > Math.max(SPLIT_FACTOR * page.size, page.splitAfter)
       ) {
         page.split = { probe: this.makeSub({ numItems: page.size, cursor: page.current.opts.cursor }), halves: null };
-        if (this.listeners.size > 0) this.activate(page.split.probe);
+        if (this.listeners.size > 0) this.activateSplit(page);
       }
       return false;
     }
@@ -372,7 +376,7 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
         this.makeSub({ numItems: page.size, cursor, endCursor: cut }),
         this.makeSub({ numItems: page.size, cursor: cut, endCursor }),
       ];
-      if (this.listeners.size > 0) for (const half of split.halves) this.activate(half);
+      if (this.listeners.size > 0 && !this.activateSplit(page)) return false;
     }
     const [first, second] = split.halves;
     const a = first.watch.localQueryState();
@@ -387,6 +391,24 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
     this.deactivate(split.probe);
     this.pages.splice(index, 1, this.newPage(first, page.size), this.newPage(second, page.size));
     return true;
+  }
+
+  /**
+   * Watches the subscriptions of a page's split. A split only keeps pages small: when one of them can't be watched
+   * (the client's limits on live queries or their arguments), the split is dropped, not the page update that started
+   * it, whose listeners must still hear of it. Returns false when it was dropped.
+   */
+  private activateSplit(page: Page<Item>): boolean {
+    const split = page.split;
+    if (!split) return true;
+    try {
+      for (const sub of [split.probe, ...(split.halves ?? [])]) this.activate(sub);
+      return true;
+    } catch {
+      // Tried again once the page has doubled again (`splitAfter`).
+      this.abandonSplit(page);
+      return false;
+    }
   }
 
   private abandonSplit(page: Page<Item>): void {

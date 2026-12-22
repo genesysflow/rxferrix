@@ -425,6 +425,33 @@ describe("paginatedQuery page splits", () => {
   });
 });
 
+describe("paginatedQuery page splits at the client's limits", () => {
+  it("shows the page's update and drops the split when its probe can't be watched", async () => {
+    const { q } = await loadedFirstPage();
+    q.getCurrent().loadMore(2);
+    await sentModifications();
+    server.transition({ querySet: 2, ts: 2 }, [update(1, page(["m1", "m2"], "c1")), update(2, page(["m3"], "c2"))]);
+    await sentModifications();
+    // The list's two pages and 1022 other queries: the client's whole budget of live queries.
+    const others = Array.from({ length: 1022 }, (_, i) => client.watchQuery(api.messages.count, { i } as never).onUpdate(() => {}));
+    await sentModifications();
+    let notified = 0;
+    q.subscribe(() => notified++);
+
+    // Page 0 grows past twice its size; the probe that would split it is one query too many.
+    server.transition({ ts: 3 }, [update(1, page(["n0", "n1", "n2", "n3", "m1"], "c1"))]);
+    expect(ids(q)).toEqual(["n0", "n1", "n2", "n3", "m1", "m3"]);
+    expect(notified).toBeGreaterThan(0);
+    expect(await sentModifications()).toEqual([]);
+    // Later updates still come through, and no split is retried until the page doubles again.
+    server.transition({ ts: 4 }, [update(1, page(["n", "n0", "n1", "n2", "n3", "m1"], "c1"))]);
+    expect(ids(q)).toEqual(["n", "n0", "n1", "n2", "n3", "m1", "m3"]);
+    expect(notified).toBeGreaterThan(1);
+    expect(await sentModifications()).toEqual([]);
+    for (const unsubscribe of others) unsubscribe();
+  });
+});
+
 describe("optimistic updates on paginated queries", () => {
   it("getAllQueries / getAllPages list every page; insertAtTop prepends to the first page", async () => {
     const { q } = await loadedFirstPage();

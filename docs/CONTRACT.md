@@ -4,6 +4,8 @@ Use this page to look up exact Rust signatures, macro output, system functions, 
 
 The public API describes what an app can call. The internal sections define the interface between `crates/rxferrix` and `crates/rxferrix-macros`; macro expansions may refer only to the listed public or `::rxferrix::__private` paths. Signature blocks describe the interface and sometimes omit implementation details; they are not complete app files.
 
+**Stability.** The [version policy](/operations/upgrading#version-policy) (breaking changes only in minor versions) covers the Rust API that `cargo doc` shows: the macros, the crate root's re-exports, the `prelude`, and the public items of the modules `auth`, `bytes`, `env`, `error`, `guard`, `id`, `log`, `migrations`, `olap`, `ops`, `precision`, `scheduler`, `schema`, `settings`, `shape`, `storage`, `testing`, `time` and `workflow`. CI checks it with `cargo-semver-checks` against the latest release. Items marked `#[doc(hidden)]` are not covered and can change in any release, a patch included: `__private` (§2), the internal modules (`db`, `keys`, `writelog`, `runtime`, `exec_log`, `sync`, `server`, `codegen`, `audit`) and the internal submodules of the modules above (import their types from the parent module or the crate root instead). They are public only for the macros' output, the framework's own tests and the CLI. Methods that return their types (`App::db()`, `App::subscriptions()`) are escape hatches with the same status. Enums and structs marked `#[non_exhaustive]` can gain variants and fields in any release: match them with a `_` arm, and build those structs with their constructors and builder methods.
+
 ## Find a topic
 
 | You need | Section |

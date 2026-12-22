@@ -87,6 +87,48 @@ async fn queued_modifications_count_towards_the_argument_cap() {
     assert!(error.contains("too many query-set changes"), "{error}");
 }
 
+/// Read-your-writes: each mutation a connection commits asks the manager to cover its ts. While the connection waits
+/// for a slow query (a `ModifyQuerySet` not answered yet), its later commands wait too; Covers queued there one per
+/// mutation, and past `MAILBOX_LIMIT` of them the connection was dropped, as too slow: a bulk import while a query
+/// loads did it. A Cover changes no version, so it needn't wait its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn covers_while_waiting_for_a_query_never_pile_up() {
+    use rxferrix::sync::subscriptions::MAILBOX_LIMIT;
+
+    let t = TestApp::new().await.unwrap();
+    let app = t.app().clone();
+    let (conn, mailbox, mut doorbell) = app.subscriptions().connect().await.unwrap();
+    let slow =
+        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 1500 }) };
+    conn.modify(1, vec![slow], 0).await.unwrap();
+    let (identity, add) = (Identity::default(), crate::common::todos::add::path());
+    let mut last = 0;
+    for i in 0..MAILBOX_LIMIT + 10 {
+        // A few real commits; the rest cover the last one again, as a client's many quick mutations would.
+        if i % 256 == 0 {
+            let args = json!({ "text": format!("todo {i}") });
+            last = app.execute_mutation(&add, args, &identity, None).await.result.unwrap().1;
+        }
+        conn.cover(last).await.unwrap();
+    }
+    // The first update answers the ModifyQuerySet; one follows (or it is the one) that covers the mutations.
+    let updates = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut updates = Vec::new();
+        while updates.last().is_none_or(|u: &rxferrix::sync::subscriptions::Update| u.ts < last) {
+            let (update, _, overflowed) = mailbox.take_one();
+            assert!(!overflowed, "dropped: {:?}", mailbox.dropped_because());
+            match update {
+                Some(update) => updates.push(update),
+                None => drop(doorbell.recv().await),
+            }
+        }
+        updates
+    })
+    .await
+    .expect("answered and covered");
+    assert_eq!(updates[0].query_set, 1);
+}
+
 #[tokio::test]
 async fn queries_time_out() {
     let options = AppOptions { query_timeout: Duration::from_millis(100), ..Default::default() };

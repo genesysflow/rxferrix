@@ -77,7 +77,9 @@
 //! once at `self.ts` without running anything. Otherwise the connection waits until its queries are all valid at one
 //! ts (its later commands are queued behind) and is answered then; the queued commands are then applied in order. So
 //! each `ModifyQuerySet` / `Authenticate` gets its own update, in order, and commit-driven updates are pushed into the
-//! same mailbox: nothing can be reordered.
+//! same mailbox: nothing can be reordered. A `Cover` is applied at once, even while the connection waits: it changes
+//! no version, only asks that an update at or past its ts follow, so there is nothing to keep in order (queued, there
+//! was one per mutation the client committed meanwhile).
 //!
 //! ## Query cache
 //!

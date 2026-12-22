@@ -1,24 +1,28 @@
 //! RxFerrix: a single-binary reactive backend. See docs/DESIGN.md, docs/CONTRACT.md and docs/PROTOCOL.md.
 //!
-//! Module map:
-//! - [`id`], [`schema`], [`error`]: user-facing types (`Id`, `Doc`, `Table`, `Field`, `Index`, `UserError`, ...).
-//! - [`keys`]: memcomparable index key encoding.
-//! - [`db`]: SQLite storage, catalog, snapshots, the write transaction, the query engine and read sets.
-//! - [`writelog`]: recent commits, used to invalidate subscriptions.
-//! - [`runtime`]: function registry, contexts and [`App`]. [`guard`]: the app's check before every client call.
-//! - [`log`]: `log::info!` & co. for functions, and capture of their log lines. [`exec_log`]: the execution log in
-//!   `aux.db` ([`App::logs`]).
-//! - [`sync`]: WebSocket protocol messages, the per-connection sync worker, and the shared subscription manager.
+//! Module map. The modules listed first, the root re-exports and the [`prelude`] are the supported API, covered by
+//! the version policy (docs/operations/upgrading.md, "Version policy"); the rest are `#[doc(hidden)]` internals.
+//! - [`id`], [`schema`], [`error`], [`bytes`], [`precision`], [`time`], [`shape`]: user-facing types (`Id`, `Doc`,
+//!   `Table`, `Field`, `Index`, `UserError`, ...).
+//! - [`guard`]: the app's check before every client call. [`log`]: `log::info!` & co. for functions, and capture of
+//!   their log lines.
 //! - [`scheduler`]: `ctx.scheduler` (`run_after`, `run_at`, `cancel`, workpools), the job runner, crons and
-//!   `_scheduled_jobs`. [`workflow`]: durable `#[workflow]`s (`ctx.workflows`, `_workflows`, `_workflow_steps`).
+//!   `_scheduled_jobs`. [`workflow`](mod@workflow): durable `#[workflow]`s (`ctx.workflows`, `_workflows`, `_workflow_steps`).
 //! - [`migrations`]: `#[migration]` data migrations in batches, `_migrations`, and the schema check's lenient mode.
 //! - [`auth`]: users, sessions, access tokens, email codes, OAuth, external JWTs, admins, and `ctx.auth`; live
-//!   revocation. [`settings`]: runtime settings (`_settings`). [`audit`]: the admin audit log (`_audit_log`).
-//! - [`storage`]: file storage (`_storage`, `ctx.storage`, upload and serving endpoints).
-//! - [`dashboard`]: the admin dashboard's system functions, `/api/admin/*` endpoints and embedded SPA (`/_/`).
-//! - [`server`], [`cli`]: axum server and command line. [`testing`]: `TestApp`.
+//!   revocation. [`settings`]: runtime settings (`_settings`). [`env`](mod@env): runtime environment variables (`_env`).
+//! - [`storage`]: file storage (`_storage`, `ctx.storage`, upload and serving endpoints). [`olap`]: analytics.
 //! - [`ops`]: backups and restore, export and import, `/metrics`, the app's static frontend, TLS.
-//! - [`codegen`]: TypeScript bindings (`api.ts`, `dataModel.ts`) for the client packages.
+//! - [`testing`]: `TestApp`, `#[rxferrix::test]`.
+//!
+//! Internal, outside the semver contract (`#[doc(hidden)]`, public only for the macros, the integration tests and
+//! the CLI): `keys` (memcomparable index key encoding), `db` (SQLite storage, catalog, snapshots, the write
+//! transaction, the query engine and read sets), `writelog` (recent commits, used to invalidate subscriptions),
+//! `runtime` (function registry and contexts; [`App`] & co. are re-exported here), `exec_log` (the execution log in
+//! `aux.db`, [`App::logs`]; its types are re-exported here), `sync` (WebSocket protocol messages, the per-connection
+//! sync worker, the shared subscription manager), `server` ([`router`], [`serve`]), `codegen` (TypeScript bindings),
+//! `audit` (the admin audit log), and `__private` (macro output only). `cli` ([`RxFerrix`]) and `dashboard` (the
+//! admin dashboard's system functions, `/api/admin/*` endpoints and embedded SPA) are private to the crate.
 
 /// The global allocator of a binary that links rxferrix with the `mimalloc` feature (off by default: apps declare
 /// their allocator in `main.rs`, as `rxferrix new` generates). The release binaries are built for musl, whose malloc
@@ -32,40 +36,57 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // The macros emit `::rxferrix::...` paths; this lets rxferrix define its own system tables and functions with them.
 extern crate self as rxferrix;
 
-pub mod audit;
+// The supported modules: everything in them that is `pub` and not `#[doc(hidden)]` is covered by the version policy.
 pub mod auth;
 pub mod bytes;
-pub mod cli;
-pub mod codegen;
-pub mod dashboard;
-pub mod db;
-mod determinism;
 pub mod env;
 pub mod error;
-pub mod exec_log;
 pub mod guard;
 pub mod id;
-pub mod keys;
 pub mod log;
 pub mod migrations;
 pub mod olap;
 pub mod ops;
 pub mod precision;
-mod read_lanes;
-pub mod runtime;
 pub mod scheduler;
 pub mod schema;
-pub mod server;
 pub mod settings;
 pub mod shape;
 pub mod storage;
-pub mod sync;
 pub mod testing;
 pub mod time;
 pub mod workflow;
+
+// Internals, outside the semver contract: `pub` only because the macros' output, the integration tests
+// (crates/rxferrix/tests), the CLI or the examples use them, and `#[doc(hidden)]`, so they may change in any release.
+// Their types that are part of the API are re-exported below.
+#[doc(hidden)]
+pub mod audit;
+#[doc(hidden)]
+pub mod codegen;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
+pub mod db;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
+pub mod exec_log;
+#[doc(hidden)]
+pub mod keys;
+#[doc(hidden)]
+pub mod runtime;
+#[doc(hidden)]
+pub mod server;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
+pub mod sync;
+#[doc(hidden)]
 pub mod writelog;
 
+mod cli;
+mod dashboard;
+mod determinism;
 mod private;
+mod read_lanes;
 
 /// Items used by `rxferrix-macros` output only (docs/CONTRACT.md §2).
 #[doc(hidden)]
@@ -107,6 +128,7 @@ pub use schema::{
 };
 pub use serde_json::json;
 pub use server::{router, serve, serve_with_shutdown};
+pub use sync::subscriptions::SubscriptionStats;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -142,7 +164,7 @@ pub trait SchedulableFunction: FunctionRef {}
 /// `use rxferrix::prelude::*;`
 ///
 /// Logging is not glob-exported (a glob-imported `log` module or `info!` macro would be ambiguous with the `log`
-/// crate): add `use rxferrix::log;` and write `log::info!(...)`. See [`log`](crate::log).
+/// crate): add `use rxferrix::log;` and write `log::info!(...)`. See [`log`](mod@crate::log).
 pub mod prelude {
     pub use crate::auth::SignedIn;
     pub use crate::migrations::DocChange;

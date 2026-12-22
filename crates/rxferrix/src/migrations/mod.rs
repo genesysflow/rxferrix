@@ -48,6 +48,8 @@
 //! the dependencies' changes, if those haven't run).
 
 mod runner;
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod tables;
 
 use std::collections::{BTreeMap, BTreeSet};

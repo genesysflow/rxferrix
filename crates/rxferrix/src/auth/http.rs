@@ -1,6 +1,6 @@
 //! HTTP endpoints under `/api/auth/*` (see docs/PROTOCOL.md, "Auth endpoints") and bearer token parsing for the HTTP
 //! function API. The admin setup page (`/_/setup#token=…`) is part of the dashboard SPA; builds without the
-//! `dashboard` feature get a minimal stand-alone page ([`setup_page_routes`]).
+//! `dashboard` feature get a minimal stand-alone page (`setup_page_routes`).
 //!
 //! Bodies are JSON with camelCase keys. Success responses are the JSON object itself; errors use the same shape as
 //! the function API: `{ "status": "error", "errorMessage", "errorData": { "code", "data" } }`. Every response
@@ -114,7 +114,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> AuthResult<T> {
 }
 
 /// The caller's IP address and user agent, as RxFerrix records them on sessions: taken from the first trusted proxy
-/// header present ([`client_ip`]: the `trustedProxy` setting, or the last `X-Forwarded-For` entry with
+/// header present (`client_ip`: the `trustedProxy` setting, or the last `X-Forwarded-For` entry with
 /// `AuthConfig::trust_proxy` / `--trust-proxy`), else the peer address. An axum extractor for the app's own routes
 /// (`RxFerrix::app_routes`), so an allowlist or a rate limit sees the same address RxFerrix does:
 ///

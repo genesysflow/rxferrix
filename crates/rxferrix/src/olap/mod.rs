@@ -22,6 +22,8 @@ use serde_json::{Map, Value};
 use crate::runtime::App;
 use crate::{Result, UserError};
 
+// Internal (`#[doc(hidden)]`, outside the semver contract).
+#[doc(hidden)]
 pub mod columns;
 #[cfg(feature = "olap")]
 mod engine;

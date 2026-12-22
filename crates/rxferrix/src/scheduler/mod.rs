@@ -17,13 +17,23 @@
 //! `ctx.scheduler` uses from actions (`schedule`, `cancel`), and the admin-only functions behind the dashboard's
 //! Scheduler page (`jobs`, `cancel_job`, `run_job_now`, `crons`, `run_cron_now`).
 
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod cancellation;
+#[doc(hidden)]
 pub mod context;
+#[doc(hidden)]
 pub mod cron;
+#[doc(hidden)]
 pub mod history;
+#[doc(hidden)]
 pub mod recurring;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
 pub mod runner;
+#[doc(hidden)]
 pub mod store;
+#[doc(hidden)]
 pub mod tables;
 
 use std::time::Duration;

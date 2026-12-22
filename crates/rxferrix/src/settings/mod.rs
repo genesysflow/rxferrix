@@ -1,5 +1,5 @@
 //! Runtime settings, editable from the dashboard without a restart: OAuth providers, SMTP, the redirect allowlist,
-//! sign-ups, token lifetimes, CORS origins, the trusted proxy headers, request rate limits ([`rate_limits`]) and the auth email templates. Stored in the `_settings` system table ([`model`]); secrets (OAuth
+//! sign-ups, token lifetimes, CORS origins, the trusted proxy headers, request rate limits (`rate_limits`) and the auth email templates. Stored in the `_settings` system table ([`model`]); secrets (OAuth
 //! client secrets, the SMTP password) are encrypted at rest (`crate::auth::secretbox`) and never returned in clear.
 //!
 //! **Precedence.** What the code, the command line or the environment configures (`AuthConfig`) wins over
@@ -130,7 +130,7 @@ pub struct SettingsView {
     #[ts(type = "any")]
     pub backups: Option<backups::BackupsView>,
     pub trusted_proxy: Option<TrustedProxy>,
-    /// Request rate limits per client IP ([`rate_limits`]).
+    /// Request rate limits per client IP (`rate_limits`).
     pub rate_limits: Option<RateLimitSettings>,
     pub email_templates: Option<EmailTemplates>,
     /// The built-in emails as templates (every one set, `appName` null): where a custom template starts from.

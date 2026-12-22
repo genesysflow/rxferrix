@@ -288,7 +288,7 @@ impl<'a> ScheduleWith<'a> {
     /// ```ignore
     /// #[internal_mutation]
     /// pub async fn sent(ctx: &MutationCtx, work_id: Id<ScheduledJob>, context: Id<User>, result: WorkResult<String>)
-    ///     -> Result<()> { … }
+    ///     -> Result<()> { /* … */ }
     /// ```
     pub fn on_complete<F: MutationFunction>(mut self, context: impl serde::Serialize) -> Self {
         let context = serde_json::to_value(context).map_err(|e| e.to_string());

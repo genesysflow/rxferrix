@@ -21,12 +21,16 @@ pub mod config;
 pub(crate) mod effective;
 pub mod email;
 pub(crate) mod external_cache;
+// Internal (`#[doc(hidden)]`, outside the semver contract).
+#[doc(hidden)]
 pub mod http;
 pub mod identity;
 pub mod jwt;
 pub mod mfa;
 pub mod oauth;
 pub(crate) mod password;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
 pub mod rate_limit;
 pub mod revocation;
 pub(crate) mod secretbox;
@@ -34,6 +38,7 @@ pub mod service;
 pub(crate) mod session_cache;
 pub(crate) mod store;
 pub mod tables;
+#[doc(hidden)]
 pub mod tokens;
 pub mod totp;
 pub mod users;
@@ -51,6 +56,7 @@ pub use service::{
 };
 pub use store::{ClientInfo, normalize_email};
 pub use tables::{Account, Admin, MfaFactor, Session, User, VerificationCode};
+pub use tokens::TokenError;
 pub use users::{DeletedUser, Users};
 
 use crate::prelude::*;

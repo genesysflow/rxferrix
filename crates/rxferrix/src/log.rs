@@ -17,7 +17,7 @@
 //! `log` or the macros: a glob-imported `log` (or `info!`, `warn!`, ...) is ambiguous (E0659) with the `log` crate and
 //! with `#[macro_use] extern crate log`, so `use rxferrix::log;` is the one explicit import to add.
 //!
-//! How capture works: the runtime runs every function inside a task-local capture buffer ([`capture`]); the
+//! How capture works: the runtime runs every function inside a task-local capture buffer (`capture`); the
 //! [`layer`] (installed globally) appends each event it sees while a buffer is active, formatted as
 //! `"[LEVEL] message key=value ..."`. Nested `ctx.run_*` calls get their own buffer, whose lines are also appended to
 //! the caller's. Lines are always stored in the execution log; they are sent to clients (`logLines`) only in `--dev`.

@@ -269,7 +269,7 @@ impl StorageService {
         self.clock.now_ms()
     }
 
-    /// Whether [`StorageService::direct_url`] can presign URLs to the backend (S3, or a store with a
+    /// Whether `StorageService::direct_url` can presign URLs to the backend (S3, or a store with a
     /// `StorageConfig::signer`). Without, `get_download_url` falls back to a signed URL of this server.
     pub fn presigns_downloads(&self) -> bool {
         self.signer.is_some()

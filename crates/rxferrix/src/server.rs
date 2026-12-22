@@ -128,6 +128,62 @@ pub async fn serve_with_shutdown(
 /// How long one WebSocket frame may take to send before the connection is given up.
 pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Open WebSockets, in all and per client IP ([`crate::AppOptions::max_sockets`], `max_sockets_per_ip`). Counted from
+/// before the upgrade, so that concurrent upgrades can't all pass a check of the count and overshoot it together.
+#[derive(Default)]
+pub(crate) struct SocketCount {
+    open: std::sync::atomic::AtomicUsize,
+    /// Only kept with `max_sockets_per_ip`.
+    per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+/// One WebSocket's place in [`SocketCount`], given back when dropped (the socket closed, or its upgrade failed).
+struct SocketSlot {
+    app: App,
+    /// Counted per IP too.
+    ip: Option<std::net::IpAddr>,
+}
+
+impl SocketSlot {
+    /// A place for one more socket from `ip`, or `None` if it would be past a limit.
+    fn take(app: &App, ip: Option<std::net::IpAddr>) -> Option<SocketSlot> {
+        use std::sync::atomic::Ordering;
+        let (count, options) = (app.socket_count(), app.options());
+        let open = count.open.fetch_add(1, Ordering::Relaxed);
+        // Made now, so that a refusal below gives the place back.
+        let mut slot = SocketSlot { app: app.clone(), ip: None };
+        if options.max_sockets > 0 && open >= options.max_sockets {
+            return None;
+        }
+        if let (true, Some(ip)) = (options.max_sockets_per_ip > 0, ip) {
+            let mut per_ip = count.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let n = per_ip.entry(ip).or_default();
+            if *n >= options.max_sockets_per_ip {
+                return None;
+            }
+            *n += 1;
+            slot.ip = Some(ip);
+        }
+        Some(slot)
+    }
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        let count = self.app.socket_count();
+        count.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ip) = self.ip {
+            let mut per_ip = count.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = per_ip.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    per_ip.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
 async fn sync_handler(
     ws: WebSocketUpgrade,
     State(app): State<App>,
@@ -136,16 +192,22 @@ async fn sync_handler(
 ) -> Response {
     // The client IP the connection's mutations and actions are rate limited by.
     let ip = rate_limits::request_ip(&app, &extensions, &headers);
+    let Some(slot) = SocketSlot::take(&app, ip) else {
+        tracing::debug!(?ip, "refusing a WebSocket: too many open");
+        // The client reconnects with backoff, like after any failed connection.
+        let headers = [(axum::http::header::RETRY_AFTER, "5")];
+        return (StatusCode::SERVICE_UNAVAILABLE, headers, "too many open connections").into_response();
+    };
     // The transport's own limit is a backstop at twice the protocol's, so that a message over `MAX_MESSAGE_BYTES` (but
     // under the backstop) is read and refused with a reason (`handle_socket`); past the backstop the socket just closes.
     ws.max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(app, socket, ip))
+        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot))
 }
 
 /// Wire a socket to a sync worker: a reader loop parses frames into the worker's input; a writer task serializes the
 /// worker's output. When the worker stops (fatal error), the writer flushes, closes the socket, and we stop reading.
-async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>) {
+async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>, _slot: SocketSlot) {
     struct Open(App);
     impl Drop for Open {
         fn drop(&mut self) {
@@ -157,6 +219,8 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
     let (in_tx, mut out_rx) = worker::spawn_from(app, ip);
+    // What the reader may have read that the worker hasn't used yet (`worker::INBOUND_BYTES`).
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 
     let mut writer = tokio::spawn(async move {
         loop {
@@ -192,10 +256,16 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
                 Ok(Message::Text(text)) if text.len() > worker::MAX_MESSAGE_BYTES => {
                     Inbound::Malformed(format!("messages may be at most {} MiB", worker::MAX_MESSAGE_BYTES >> 20))
                 }
-                Ok(Message::Text(text)) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
-                    Ok(m) => Inbound::Message(m),
-                    Err(e) => Inbound::Malformed(e.to_string()),
-                },
+                Ok(Message::Text(text)) => {
+                    // Taken before parsing (a parsed message may be many times its text), and given back when the
+                    // worker is done with the message: while it holds calls, this waits, and so does the client.
+                    let share = u32::try_from(text.len().max(1)).expect("at most MAX_MESSAGE_BYTES");
+                    let Ok(bytes) = budget.clone().acquire_many_owned(share).await else { break };
+                    match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                        Ok(m) => Inbound::Counted(m, worker::InboundBytes::new(bytes)),
+                        Err(e) => Inbound::Malformed(e.to_string()),
+                    }
+                }
                 Ok(Message::Binary(_)) => Inbound::Malformed("binary frames are not supported".into()),
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 Ok(Message::Close(_)) | Err(_) => break,

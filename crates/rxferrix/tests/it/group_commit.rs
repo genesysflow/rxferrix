@@ -227,6 +227,33 @@ async fn duplicates_are_recognized_after_a_restart() {
     assert_eq!(count(&t, "r3").await, 2);
 }
 
+/// After a takeover to a version that renamed (or removed) a mutation, a client resends one the old version ran, under
+/// its old path: it gets the recorded response (guarantee 7), not `function_not_found`. A new request under that path,
+/// or the same one from another identity, still finds no function.
+#[tokio::test]
+async fn a_resent_mutation_whose_function_is_gone_gets_its_recorded_response() {
+    let t = TestApp::new().await.unwrap();
+    let call = |path: String, request_id: u64, identity: Identity| {
+        let app = t.app().clone();
+        async move {
+            let key = IdempotencyKey { session_id: "renamed".into(), request_id };
+            let args = json!({ "marker": "renamed", "fail": false });
+            app.execute_mutation(&path, args, &identity, Some(&key)).await.result
+        }
+    };
+    let (_, first) = call(fns::gc_pair::path(), 1, Identity::default()).await.unwrap();
+    let gone = "group_commit/old_fns:gc_pair".to_string();
+    let (_, again) = call(gone.clone(), 1, Identity::default()).await.unwrap();
+    assert_eq!(again, first, "the recorded commit ts");
+    assert_eq!(count(&t, "renamed").await, 2, "not run again");
+    for (request_id, identity) in
+        [(2, Identity::default()), (1, Identity { user_id: Some("someone-else".into()), ..Default::default() })]
+    {
+        let err = call(gone.clone(), request_id, identity).await.unwrap_err();
+        assert!(format!("{err:#}").contains("Could not find public function"), "{err:#}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_mutation_commits_the_batch_before_it_runs() {
     let t = TestApp::new().await.unwrap();

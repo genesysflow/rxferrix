@@ -908,6 +908,31 @@ async fn import_leaves_out_fields_the_table_does_not_define() {
     assert_eq!(stored.lines().count(), 2);
 }
 
+/// Every insert gets a creation time strictly after the latest one, and an import raises the latest: one of
+/// `f64::MAX` left no greater number, and every insert in every table failed from then on, for good (the latest is
+/// stored). Imported creation times may be at most a day past the clock.
+#[tokio::test]
+async fn import_refuses_creation_times_far_in_the_future() {
+    let t = TestApp::new().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ops_docs.jsonl");
+    let doc = |ct: f64| json!({ "_creationTime": ct, "title": "t", "rank": 1, "tags": [] }).to_string() + "\n";
+    for far in [f64::MAX, 1e300, rxferrix::db::wall_clock_ms() + 2.0 * 86_400_000.0] {
+        std::fs::write(&file, doc(far)).unwrap();
+        let ts = t.app().db().write_log().latest();
+        let err = export::import_path(t.app(), &file, None, &ImportOptions::default()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("_creationTime"), "{far}: {err:#}");
+        assert_eq!(t.app().db().write_log().latest(), ts, "{far}: nothing written");
+    }
+    // Inserts still work, in this table and others.
+    t.mutation::<crate::common::todos::add>(("after".to_string(),)).await.unwrap();
+    // A creation time in the past is kept as is, and later inserts come after it.
+    std::fs::write(&file, doc(1_600_000_000_000.0)).unwrap();
+    export::import_path(t.app(), &file, None, &ImportOptions::default()).await.unwrap();
+    assert_eq!(t.query::<docs>(()).await.unwrap()[0].creation_time, 1_600_000_000_000.0);
+    t.mutation::<crate::common::todos::add>(("later".to_string(),)).await.unwrap();
+}
+
 #[tokio::test]
 async fn tls_with_a_self_signed_certificate_and_the_redirect_listener() {
     let t = TestApp::new().await.unwrap();

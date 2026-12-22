@@ -1044,6 +1044,20 @@ pub fn wall_clock_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
+/// How far past the clock an imported `_creationTime` may be.
+const IMPORTED_CREATION_TIME_AHEAD_MS: f64 = 86_400_000.0;
+
+/// Refuse an imported `_creationTime` that isn't a finite number at most a day past the clock (`ops::export`). Every
+/// insert gets a creation time strictly after the latest one, which an import raises and the database stores: one of
+/// `f64::MAX` left no greater number, so every later insert in every table failed, for good; one far in the future
+/// would put every later document there. A day leaves room for a source whose clock was ahead.
+pub(crate) fn check_imported_creation_time(t: f64) -> anyhow::Result<()> {
+    anyhow::ensure!(t.is_finite(), "`_creationTime` must be a finite number");
+    let latest = wall_clock_ms() + IMPORTED_CREATION_TIME_AHEAD_MS;
+    anyhow::ensure!(t <= latest, "`_creationTime` {t} is in the future (more than a day past the server's clock)");
+    Ok(())
+}
+
 struct ReaderPool {
     path: PathBuf,
     conns: Mutex<Vec<Connection>>,
@@ -1558,7 +1572,7 @@ impl WriteState {
         };
         let ct = match (creation_time, &old) {
             (Some(t), _) => {
-                anyhow::ensure!(t.is_finite(), "`_creationTime` must be a finite number");
+                check_imported_creation_time(t)?;
                 // Later inserts must still get strictly greater creation times.
                 self.last_creation_time = self.last_creation_time.max(t);
                 t

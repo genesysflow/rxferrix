@@ -134,6 +134,8 @@ SQLite uses WAL with `synchronous = FULL` by default: a write is acknowledged on
 
 Writes use one connection; `--writer-cache-size` defaults to 32 MB. Read concurrency defaults to about 1.5 connections per available core and can be changed with `--readers`. Queries averaging at least 5 ms share a limited slow lane so they cannot consume all read slots. Measure your workload before changing these settings.
 
+At most 10,000 WebSockets can be open at once (`--max-sockets`, `RXFERRIX_MAX_SOCKETS`; `0` for no limit); past that, new ones are refused with 503 and clients retry with backoff. `--max-sockets-per-ip` caps one client IP's as well. It is off by default: behind a reverse proxy, set `--trust-proxy` first, or every client counts as the proxy's IP. The process needs a file descriptor per socket, so raise `LimitNOFILE` (or `ulimit -n`) above the cap.
+
 Enable [logs and metrics](/operations/monitoring), then use [takeover](/operations/zero-downtime) for compatible updates and [migrations](/guide/migrations) for stored data changes.
 
 ## Add HTTP routes or startup services

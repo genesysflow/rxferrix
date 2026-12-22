@@ -17,7 +17,8 @@
 //! `super::csv`). Documents go
 //! through the normal write path in batches of [`ImportOptions::batch_size`] per transaction, so they are validated
 //! against the table's Rust type, every index and search index is maintained, and subscriptions see each batch
-//! commit. Ids and creation times are kept (a line without `_id` gets a new one). Before writing anything, every line
+//! commit. Ids and creation times are kept (a line without `_id` gets a new one; a creation time more than a day past
+//! the clock is refused: `crate::db::check_imported_creation_time`). Before writing anything, every line
 //! is parsed and validated (and, in `insert` mode, checked not to exist yet), so a bad file fails without partial
 //! writes; a crash halfway leaves the batches committed so far. Modes:
 //!
@@ -717,7 +718,12 @@ fn parse_line(
     };
     let creation_time = match fields.remove(CREATION_TIME_FIELD) {
         None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_f64().context("bad `_creationTime`")?),
+        // Checked here too, with every other line, so that nothing is written (`crate::db::WriteState::put_imported`).
+        Some(Value::Number(n)) => {
+            let t = n.as_f64().context("bad `_creationTime`")?;
+            crate::db::check_imported_creation_time(t)?;
+            Some(t)
+        }
         Some(other) => bail!("`_creationTime` must be a number, not {other}"),
     };
     let mut fields = Value::Object(fields);

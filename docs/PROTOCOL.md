@@ -129,7 +129,8 @@ process rather than being refused.
    result and commit ts, or the error) in the same transaction as the mutation's writes, keyed by the socket's
    `Connect.sessionId` and the message's `requestId`, for about 10 minutes. A `Mutation` with a key already recorded
    (on any socket) is not run again: the server answers with the recorded response, so `result`, `ts` and the error
-   are identical to the first answer (`logLines` are empty). Concurrent duplicates wait for the first and then get
+   are identical to the first answer (`logLines` are empty), even from a server version that no longer has the
+   function (a takeover to one that renamed or removed it). Concurrent duplicates wait for the first and then get
    its response. A replayed `ts` may be older than the socket's current version; guarantee 4 still holds. Without a
    `Connect`, mutations are not deduplicated. The key also includes the caller's identity (user, admin or
    anonymous): a response is never replayed to a different identity, which runs its own mutation instead.
@@ -211,7 +212,9 @@ Nothing here changes the messages or the guarantees above; it describes how the 
 
 ## Limits
 
-The server bounds per-socket resource use with these limits:
+The server accepts at most 10,000 WebSockets at once (`--max-sockets`), and with `--max-sockets-per-ip` at most that
+many from one client IP: past either, the upgrade is answered with `503` (`Retry-After: 5`) and the client retries as
+after any failed connection. It bounds per-socket resource use with these limits:
 
 - At most 1024 live queries per socket (`MAX_QUERIES`): a `ModifyQuerySet` past it is a `FatalError`. The client
   refuses the 1025th distinct query up front (`too_many_queries`) rather than having every reconnect repeat the error.
@@ -225,10 +228,18 @@ The server bounds per-socket resource use with these limits:
   `FatalError`; past 4 MiB the socket closes without reading the rest. The client refuses arguments that don't fit
   in one message up front (`args_too_large`), and sends a query set that doesn't (it is re-added whole on every new
   socket) as several `ModifyQuerySet`s, each one version after the last.
-- At most 64 mutations and actions running per socket (`MAX_IN_FLIGHT`): past it, the server holds the next one and
-  stops reading the socket until one finishes (later messages queue in the client and TCP rather than in the server,
-  and keep their order). Meanwhile it goes on sending Transitions and Pings and ending the socket on token expiry or
-  revocation.
+- A `Connect.sessionId` of at most 128 bytes (`MAX_SESSION_ID_BYTES`; the client sends a UUID): a longer one is a
+  `FatalError`. It is part of every mutation's idempotency key (guarantee 7).
+- Function paths (`udfPath` of an `Add`, a `Mutation` or an `Action`) of at most 256 bytes (`MAX_UDF_PATH_BYTES`): a
+  longer one names no function and is a `FatalError`.
+- At most 64 mutations and actions running per socket (`MAX_IN_FLIGHT`): past it, the server holds the next ones, up
+  to 64 (`MAX_HELD`), each to run when a slot frees up, in order, as the identity the socket had when it arrived. It
+  reads on meanwhile, handling an `Authenticate` (a refreshed token, guarantee 9), `Pong` or `ModifyQuerySet` at once.
+  Unparsed messages and held calls may take at most 4 MiB of a socket's messages in all (`INBOUND_BYTES`, counted as
+  their text). Past either limit, the server stops reading the socket until a held call starts (later messages queue
+  in the client and TCP rather than in the server, and keep their order). Meanwhile it goes on sending Transitions and
+  Pings and ending the socket on token expiry or revocation: so a token refreshed behind more than that is only read
+  once calls finish, and may expire first.
 - A socket the client has sent nothing on for 45 seconds is closed with `FatalError` at the next ping tick
   (`SILENCE_LIMIT`; the server pings every 15 s and a client answers every `Ping` with `Pong`). Time spent with a
   mutation or action held (above) doesn't count: the client's answers are waiting unread behind it. A frame that takes over 30 s to send (a client that

@@ -472,7 +472,11 @@ async fn dispatch(app: &App) -> crate::Result<usize> {
         if let Err(e) = maybe_cleanup(app, clock.now_ms()).await {
             tracing::error!("scheduled job cleanup failed: {e:#}");
         }
-        cron::fire_due(app, &st.crons(), clock.now_ms()).await?;
+        // Like the cleanup, a failure here (it reads `_crons`; each cron's own failures are handled inside) mustn't
+        // hold back the jobs.
+        if let Err(e) = cron::fire_due(app, &st.crons(), clock.now_ms()).await {
+            tracing::error!("firing due crons failed: {e:#}");
+        }
         let mut round = run_due_mutations(app).await?;
         for (pool, slots) in st.all_slots() {
             round += start_due_actions(app, pool, &slots).await?;
@@ -550,9 +554,10 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
     Ok(started)
 }
 
-/// Start one job: a mutation runs now; an action is claimed and spawned, holding `permit` (a slot of its pool;
-/// taken here if the job was found as a mutation but is an action now). Returns false if it was no longer pending
-/// (someone else ran or canceled it).
+/// Start one job found by `run_due_mutations`, or one `start_due_actions` found that is no action any more (with the
+/// slot `permit` it took): a mutation runs now; an action (stored as a mutation job) is filed as an action job for
+/// `start_due_actions` to start. Returns false if it didn't run (no longer pending: someone else ran or canceled it;
+/// or filed as an action).
 async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphorePermit>) -> crate::Result<bool> {
     let kind = app.registry().get(&job.path).map(|def| def.handler.kind());
     match kind {
@@ -561,18 +566,28 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
             drop(permit);
             ran
         }
+        // Stored as a mutation job, but an action now (e.g. after a redeploy): only `run_due_mutations` finds it
+        // (`start_due_actions` looks for action jobs). Waiting here for a slot of its pool would hold the dispatch
+        // lock for as long as the pool's actions run, so it is filed as the action job it is, and the
+        // `start_due_actions` of this same round (or a later one) starts it when its pool has a free slot.
         Some(FunctionKind::Action) => {
-            let permit = match permit {
-                Some(p) => p,
-                None => app.scheduler_state().slots_of(&job.pool).semaphore.clone().acquire_owned().await?,
-            };
-            // Registered before the claim commits, so a cancel committed right after it finds the running job.
-            let registration = cancel::register(job.id, app.scheduler_state().options.cancel_grace);
-            if !claim_actions(app, vec![job.id]).await?[0] {
-                return Ok(false);
-            }
-            spawn_action(app, job, permit, registration);
-            Ok(true)
+            drop(permit);
+            // Make sure its pool has slots that `start_due_actions` goes through (a pool is created on first use).
+            app.scheduler_state().slots_of(&job.pool);
+            let id = job.id;
+            store::write(app, |db| async move {
+                if let Some(job) = db.get(id).await?
+                    && job.state == JobState::Pending
+                    && job.kind == JobKind::Mutation
+                {
+                    let mut value = job.value;
+                    value.kind = JobKind::Action;
+                    db.replace(id, value).await?;
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(false)
         }
         other => {
             let msg = match other {
@@ -868,7 +883,7 @@ async fn next_wake(app: &App) -> crate::Result<Option<f64>> {
         Ok(first)
     })
     .await?;
-    let cron = cron::next_due(app).await?;
+    let cron = cron::next_due(app, &st.crons()).await?;
     let cleanup = match (st.options.retention, *st.last_cleanup.lock().unwrap_or_else(|e| e.into_inner())) {
         (Some(_), Some(last)) => Some(last + st.options.cleanup_interval.as_secs_f64() * 1000.0),
         _ => None,
@@ -953,5 +968,48 @@ mod tests {
         assert_eq!(backoff(f64::MAX, 2.0, 64), MAX_BACKOFF, "infinite");
         assert_eq!(backoff(f64::NAN, 2.0, 1), MAX_BACKOFF);
         assert_eq!(backoff(-1.0, 2.0, 1), MAX_BACKOFF);
+    }
+
+    /// A job stored as a mutation whose function is an action now (after a redeploy) while its pool is full: the
+    /// dispatcher must not wait for a slot (it holds the dispatch lock, so nothing else would run meanwhile). The job
+    /// is filed as an action job and started once a slot frees up.
+    #[tokio::test]
+    async fn a_mutation_job_that_is_an_action_now_doesnt_block_dispatch_on_a_full_pool() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let app = t.app();
+        let now = app.db().clock().now_ms();
+        let job = store::NewJob {
+            path: <crate::storage::sweep_orphans as crate::FunctionRef>::path(),
+            kind: JobKind::Mutation,
+            args: serde_json::json!({}),
+            run_at: now,
+            max_attempts: 1,
+            origin: None,
+            pool: None,
+            on_complete: None,
+            backoff: None,
+            jitter: None,
+            origin_span: None,
+        };
+        let id = store::write(app, |db| async move { store::insert(&db, job, now).await }).await.unwrap();
+        let slots = app.scheduler_state().slots_of(&None);
+        let all = slots.semaphore.available_permits() as u32;
+        let held = slots.semaphore.clone().acquire_many_owned(all).await.unwrap();
+
+        app.init_scheduler().await.unwrap();
+        // `dispatch` (what the loop runs), not `run_due_jobs`, which waits for every slot to free up on purpose.
+        let ran = tokio::time::timeout(Duration::from_secs(10), dispatch(app))
+            .await
+            .expect("dispatch doesn't wait for a slot")
+            .unwrap();
+        assert_eq!(ran, 0);
+        let get = || store::read(app, |db| async move { db.get(id).await });
+        let stored = get().await.unwrap().unwrap();
+        assert_eq!((stored.kind, stored.state), (JobKind::Action, JobState::Pending));
+
+        drop(held);
+        assert_eq!(app.run_due_jobs().await.unwrap(), 1, "started once a slot is free");
+        app.finish_running_actions(Duration::from_secs(10)).await;
+        assert_eq!(get().await.unwrap().unwrap().state, JobState::Success);
     }
 }

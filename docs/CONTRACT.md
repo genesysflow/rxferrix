@@ -1309,7 +1309,8 @@ the same methods on `SchedulerOptions`; `CronSpec::cron` / `CronSpec::cron_tz` /
 in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is first declared (or changed), then
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
-with `_` (reserved for system crons), a zero interval, or args that don't serialize.
+with `_` (reserved for system crons), a zero interval, or args that don't serialize or are over the 1 MiB of JSON a
+job takes (`cron `<name>`: args are too large to schedule`).
 - **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
   compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
   `next_run` is recomputed, and a run that fell due while the app was down is not made up.
@@ -1357,6 +1358,11 @@ with `_` (reserved for system crons), a zero interval, or args that don't serial
   time.
 - **No pile-up:** while the job of the cron's previous run is still `pending` or `inProgress`, a due run is skipped
   (logged as a warning); its next run still advances.
+- **A run that can't be enqueued** doesn't hold back the other crons or the jobs: it is logged, recorded as the cron's
+  `lastJob` (a `failed` job without args whose `error` says why), and skipped to the cron's next run.
+- **Jobs whose function changed kind** (after a deploy): a job stored as a mutation whose function is now an action
+  is filed as an action job and waits for a slot of its pool like any other (the dispatcher never waits for a slot);
+  one stored as an action that is now a mutation runs as a mutation.
 - **Run now:** `_system/scheduler:run_cron_now { name, force? }` (admin, §4.1.2) enqueues a job due immediately and
   makes it the cron's `lastRun` / `lastJob` (`nextRun` unchanged); the no-pile-up rule applies unless `force`.
 

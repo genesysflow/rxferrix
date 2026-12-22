@@ -207,7 +207,9 @@ impl AuthService {
     }
 
     /// Accounts with a password must confirm it before their second factor is set up (a leaked access token must
-    /// not be enough). Accounts without one (OAuth or magic link only) have nothing to confirm.
+    /// not be enough). Accounts without one (OAuth or magic link only) have nothing to confirm. Each check spends the
+    /// account's password confirmation budget (`Limit::PasswordConfirm`, shared with changing the password), so a
+    /// leaked token used from many addresses doesn't make this a way to guess the password.
     async fn confirm_password(&self, app: &App, principal: Principal, password: Option<String>) -> AuthResult<()> {
         let stored = match principal {
             Principal::User(u) => store::password_hash_of(app, u).await?,
@@ -223,6 +225,11 @@ impl AuthService {
                 "Enter your password to set up two-factor authentication",
             ));
         };
+        let key = match principal {
+            Principal::User(u) => u.to_string(),
+            Principal::Admin(a) => a.to_string(),
+        };
+        self.limit(super::service::Limit::PasswordConfirm, &key)?;
         if !password::verify(password, Some(stored)).await {
             return Err(AuthFailure::new(400, "invalid_current_password", "The password is not correct"));
         }

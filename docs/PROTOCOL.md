@@ -311,7 +311,8 @@ seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Co
 that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
 email sending is also limited per address, and password sign-ins per account (users and administrators separately;
 three times the per-address burst and twice its rate), so a guess rate spread over many addresses still meets a budget,
-while one address can't keep an account locked. Sign-out shares the refresh budget. `serve --dev` turns
+while one address can't keep an account locked. Confirming the current password while signed in
+(`password/change`, `mfa/totp/setup`) spends a budget of the same size per account, apart from sign-in's. Sign-out shares the refresh budget. `serve --dev` turns
 these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
 
 | Endpoint | Body | Response / notes |

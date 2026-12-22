@@ -230,6 +230,11 @@ pub enum Limit {
     /// The same, per administrator account: a budget of its own, so guesses at a user account with the same email
     /// don't lock the administrator out.
     AdminAccount,
+    /// Confirmations of the current password by a signed-in account (changing the password, starting a second-factor
+    /// setup), keyed by the account's id, with the `Account` budget. Without it, a stolen access token used from many
+    /// addresses would guess the password with no limit but each address's. A budget apart from sign-in's, so that
+    /// a token holder can't spend the owner's sign-in budget either.
+    PasswordConfirm,
 }
 
 /// Auth state of an [`App`]. Get it with `app.auth()`.
@@ -438,8 +443,12 @@ impl AuthService {
             }
             Limit::Email => ("email", Rule { burst: limits.email_burst, per_minute: limits.email_per_minute }),
             Limit::Refresh => ("refresh", Rule { burst: limits.refresh_burst, per_minute: limits.refresh_per_minute }),
-            Limit::Account | Limit::AdminAccount => {
-                let name = if group == Limit::Account { "account" } else { "admin_account" };
+            Limit::Account | Limit::AdminAccount | Limit::PasswordConfirm => {
+                let name = match group {
+                    Limit::Account => "account",
+                    Limit::AdminAccount => "admin_account",
+                    _ => "password_confirm",
+                };
                 let rule = Rule {
                     burst: limits.credential_burst.saturating_mul(3),
                     per_minute: limits.credential_per_minute.saturating_mul(2),
@@ -1049,6 +1058,7 @@ impl AuthService {
         };
         let session = identity.session_id.as_deref().and_then(|s| s.parse::<Id<Session>>().ok());
         password::check_password_policy(&new_password)?;
+        self.limit(Limit::PasswordConfirm, &user.to_string())?;
         // Always runs the hash check (against a dummy for users without a password), like sign-in.
         let stored = store::password_hash_of(app, user).await?;
         if !password::verify(current, stored).await {

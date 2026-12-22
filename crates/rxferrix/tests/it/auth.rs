@@ -1345,3 +1345,53 @@ async fn change_password_keeps_this_session_and_ends_the_others() {
     assert_eq!(http.post("/api/auth/refresh", refresh(&here)).await.0, 200, "this session stays");
     assert_eq!(http.post("/api/auth/refresh", refresh(&elsewhere)).await.0, 401, "the others end");
 }
+
+/// With a stolen access token and many addresses, the endpoints that confirm the current password (changing it,
+/// starting a second-factor setup) are no faster a way to guess it than signing in: each account has a budget.
+#[tokio::test]
+async fn password_confirmations_are_limited_per_account() {
+    let limits = RateLimits { credential_burst: 3, credential_per_minute: 1, ..Default::default() };
+    let mailer = MemoryMailer::new();
+    let auth = config(&mailer).rate_limits(Some(limits)).trust_proxy(true);
+    let t = TestApp::with_auth(auth).await.unwrap();
+    let app = t.app().clone();
+    let http = Http::new(t.serve().await.unwrap());
+    let http = &http;
+    let ana = t.create_user("ana@example.com", Some("correct horse")).await.unwrap();
+    let user = app.auth().sign_in_as(&app, ana).await.unwrap();
+    let access = user.access_token.clone();
+    let access = access.as_str();
+    let attempt = |path: &'static str, ip: String, body: Value| async move {
+        let res = http
+            .client
+            .post(format!("{}{path}", http.base))
+            .header("x-forwarded-for", ip)
+            .bearer_auth(access)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        res.status().as_u16()
+    };
+    // Three addresses' worth of guesses (each address stays under its own limit) use up the account's budget.
+    let change = json!({ "currentPassword": "a guess", "newPassword": "brand new pass" });
+    let mut statuses = Vec::new();
+    for ip in 1..=4 {
+        for _ in 0..3 {
+            statuses.push(attempt("/api/auth/password/change", format!("203.0.113.{ip}"), change.clone()).await);
+        }
+    }
+    assert_eq!(statuses[..9], [400; 9], "{statuses:?}");
+    assert_eq!(statuses[9..], [429; 3], "{statuses:?}");
+    // A second-factor setup confirms the password from a budget of its own kind, per account as well.
+    let setup = json!({ "password": "a guess" });
+    let mut statuses = Vec::new();
+    for ip in 11..=14 {
+        for _ in 0..3 {
+            statuses.push(attempt("/api/auth/mfa/totp/setup", format!("203.0.113.{ip}"), setup.clone()).await);
+        }
+    }
+    assert!(statuses.contains(&429), "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|s| **s == 400).count(), 0, "the shared budget was already spent: {statuses:?}");
+}
+

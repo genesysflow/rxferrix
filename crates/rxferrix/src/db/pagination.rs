@@ -33,7 +33,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 
 use crate::db::catalog::{IndexId, IndexInfo};
-use crate::db::query::{Decode, SCAN_BATCH, ScanPlan};
+use crate::db::query::{Decode, RecordOnUnwind, SCAN_BATCH, ScanPlan};
 use crate::db::readset::KeyRange;
 use crate::db::storage;
 use crate::keys;
@@ -339,6 +339,8 @@ pub(super) async fn paginate<D: Send>(
     let mut last: Option<Vec<u8>> = None;
     let mut scanned = 0usize;
     let mut stopped_early = false;
+    // A panicking filter still leaves the whole span recorded (see `RecordOnUnwind`).
+    let guard = RecordOnUnwind::new(db, index.id, &scan);
     let result: anyhow::Result<()> = async {
         if scan.is_empty() {
             return Ok(());
@@ -380,6 +382,7 @@ pub(super) async fn paginate<D: Send>(
         }
     }
     .await;
+    guard.disarm();
 
     // What was read: the whole span, unless the scan stopped early, in which case only up to the last scanned key.
     // Writes past it cannot change this page (they belong to the next one).

@@ -225,6 +225,10 @@ The server bounds per-socket resource use with these limits:
   `FatalError`; past 4 MiB the socket closes without reading the rest. The client refuses arguments that don't fit
   in one message up front (`args_too_large`), and sends a query set that doesn't (it is re-added whole on every new
   socket) as several `ModifyQuerySet`s, each one version after the last.
+- A `Connect.sessionId` of at most 128 bytes (`MAX_SESSION_ID_BYTES`; the client sends a UUID): a longer one is a
+  `FatalError`. It is part of every mutation's idempotency key (guarantee 7).
+- Function paths (`udfPath` of an `Add`, a `Mutation` or an `Action`) of at most 256 bytes (`MAX_UDF_PATH_BYTES`): a
+  longer one names no function and is a `FatalError`.
 - At most 64 mutations and actions running per socket (`MAX_IN_FLIGHT`): past it, the server holds the next one and
   stops reading the socket until one finishes (later messages queue in the client and TCP rather than in the server,
   and keep their order). Meanwhile it goes on sending Transitions and Pings and ending the socket on token expiry or

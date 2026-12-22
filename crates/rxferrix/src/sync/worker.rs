@@ -35,6 +35,14 @@ pub const MAX_QUERIES: usize = 1024;
 /// The most bytes of arguments (as JSON) the live queries of one connection may hold in all, so that 1024 queries
 /// with large arguments can't hold gigabytes of the server's memory.
 pub const MAX_QUERY_ARGS_BYTES: usize = 8 * 1024 * 1024;
+/// The longest `Connect.sessionId`. It is a UUID (36 bytes), and it goes into the idempotency key every mutation of
+/// the socket records with its writes (`crate::db::dedup`), failed ones too: unbounded, a 2 MB one made each call
+/// write and fsync 2 MB.
+pub const MAX_SESSION_ID_BYTES: usize = 128;
+/// The longest function path (`udfPath`) a query, mutation or action may name. Paths are `module/path:name`, far
+/// shorter; a longer one names no function. Without a cap a query's path was counted against no budget (only its
+/// arguments are, [`MAX_QUERY_ARGS_BYTES`]), and a shared query was made for it all the same, whose error repeated it.
+pub const MAX_UDF_PATH_BYTES: usize = 256;
 /// The largest WebSocket message a client may send, like the HTTP API's request bodies (axum's default).
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 /// The most mutations and actions one connection may have running. Past it, the worker parks the next one and reads
@@ -290,6 +298,9 @@ impl SyncWorker {
     async fn handle_message(&mut self, msg: ClientMessage) -> Result<(), Fatal> {
         match msg {
             ClientMessage::Connect { session_id, connection_count, features, .. } => {
+                if session_id.len() > MAX_SESSION_ID_BYTES {
+                    return Err(Fatal(format!("sessionId may be at most {MAX_SESSION_ID_BYTES} bytes")));
+                }
                 tracing::debug!(%session_id, connection_count, ?features, "sync client connected");
                 self.session_id = Some(session_id);
                 self.diffs = features.iter().any(|f| f == "diffs");
@@ -309,7 +320,8 @@ impl SyncWorker {
                 let mut bytes = 0;
                 for m in modifications {
                     match &m {
-                        QuerySetModification::Add { query_id, args, .. } => {
+                        QuerySetModification::Add { query_id, args, udf_path } => {
+                            check_path(udf_path)?;
                             if self.live.contains_key(query_id) {
                                 return Err(Fatal(format!("duplicate queryId {query_id}")));
                             }
@@ -327,10 +339,7 @@ impl SyncWorker {
                             }
                             self.live.insert(*query_id, size);
                             self.live_args_bytes += size;
-                            bytes += ENTRY_BYTES + size;
-                            if let QuerySetModification::Add { udf_path, .. } = &m {
-                                bytes += udf_path.len();
-                            }
+                            bytes += ENTRY_BYTES + size + udf_path.len();
                             forwarded.push(m);
                         }
                         QuerySetModification::Remove { query_id } => {
@@ -374,6 +383,9 @@ impl SyncWorker {
                 self.conn.authenticate(self.identity_version, identity).await?;
             }
             msg @ (ClientMessage::Mutation { .. } | ClientMessage::Action { .. }) => {
+                if let ClientMessage::Mutation { udf_path, .. } | ClientMessage::Action { udf_path, .. } = &msg {
+                    check_path(udf_path)?;
+                }
                 if self.rate_limited(&msg) {
                     return Ok(());
                 }
@@ -457,6 +469,14 @@ impl SyncWorker {
         }
         Ok(())
     }
+}
+
+/// [`MAX_UDF_PATH_BYTES`].
+fn check_path(path: &str) -> Result<(), Fatal> {
+    if path.len() > MAX_UDF_PATH_BYTES {
+        return Err(Fatal(format!("a function path may be at most {MAX_UDF_PATH_BYTES} bytes")));
+    }
+    Ok(())
 }
 
 /// The tokio instant at which `at` (wall clock) is reached.

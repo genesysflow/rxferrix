@@ -340,3 +340,74 @@ async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation
     gated::GATE.add_permits(actions as usize);
     ended.expect("the socket ends when its session does, even with every slot taken");
 }
+
+/// Send `messages` to a new worker; the reason it closes the connection with.
+async fn fatal_after(app: &rxferrix::App, messages: Vec<ClientMessage>) -> String {
+    let (tx, mut rx) = worker::spawn(app.clone());
+    for m in messages {
+        if tx.send(Inbound::Message(m)).await.is_err() {
+            break;
+        }
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed") {
+            ServerMessage::FatalError { error } => return error,
+            ServerMessage::Ping | ServerMessage::Transition { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+fn connect(session_id: String) -> ClientMessage {
+    ClientMessage::Connect {
+        session_id,
+        connection_count: 0,
+        last_close_reason: None,
+        client_version: None,
+        features: vec![],
+    }
+}
+
+/// The session id goes into the idempotency key every mutation records (in the same transaction as its writes, failed
+/// ones too): a 2 MB one made each call write 2 MB. It is a UUID; anything much longer is refused.
+#[tokio::test]
+async fn a_long_session_id_is_refused() {
+    let t = TestApp::new().await.unwrap();
+    let long = "s".repeat(worker::MAX_SESSION_ID_BYTES + 1);
+    let error = fatal_after(t.app(), vec![connect(long)]).await;
+    assert!(error.contains("sessionId"), "{error}");
+    // A UUID (and the cap itself) is fine: the socket goes on to answer a mutation.
+    let (tx, mut rx) = worker::spawn(t.app().clone());
+    tx.send(Inbound::Message(connect("s".repeat(worker::MAX_SESSION_ID_BYTES)))).await.unwrap();
+    let mutation = ClientMessage::Mutation {
+        request_id: 1,
+        udf_path: crate::common::todos::add::path(),
+        args: json!({ "text": "x" }),
+    };
+    tx.send(Inbound::Message(mutation)).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+            ServerMessage::MutationResponse { result, .. } => break assert!(result.is_ok(), "{result:?}"),
+            ServerMessage::FatalError { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// A function path is short, but a query's path was counted against no budget: 1024 queries with 2 MB paths each held
+/// gigabytes, in shared queries whose error repeated the path. Paths over the cap name no function and are refused,
+/// in queries, mutations and actions alike.
+#[tokio::test]
+async fn a_long_function_path_is_refused() {
+    let t = TestApp::new().await.unwrap();
+    let long = format!("common/todos:{}", "x".repeat(worker::MAX_UDF_PATH_BYTES));
+    let add = QuerySetModification::Add { query_id: 1, udf_path: long.clone(), args: json!({}) };
+    let modify = ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![add] };
+    let mutation = ClientMessage::Mutation { request_id: 1, udf_path: long.clone(), args: json!({}) };
+    let action = ClientMessage::Action { request_id: 1, udf_path: long, args: json!({}) };
+    for message in [modify, mutation, action] {
+        let error = fatal_after(t.app(), vec![connect("s".into()), message]).await;
+        assert!(error.contains("function path"), "{error}");
+    }
+    crate::shared::assert_manager_empty(t.app()).await;
+}

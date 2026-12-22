@@ -472,17 +472,19 @@ async fn dispatch(app: &App) -> crate::Result<usize> {
         if let Err(e) = maybe_cleanup(app, clock.now_ms()).await {
             tracing::error!("scheduled job cleanup failed: {e:#}");
         }
-        // Like the cleanup, a failure here (it reads `_crons`; each cron's own failures are handled inside) mustn't
-        // hold back the jobs.
-        if let Err(e) = cron::fire_due(app, &st.crons(), clock.now_ms()).await {
-            tracing::error!("firing due crons failed: {e:#}");
-        }
+        // A failure here (reading `_crons`, or a cron that stays due because its run could neither be enqueued nor
+        // skipped) mustn't hold back the jobs: they run first. It is returned at the end, so that the loop backs off
+        // rather than waking at once for a cron that is still due.
+        let crons = cron::fire_due(app, &st.crons(), clock.now_ms()).await;
         let mut round = run_due_mutations(app).await?;
         for (pool, slots) in st.all_slots() {
             round += start_due_actions(app, pool, &slots).await?;
         }
         if round == 0 {
-            return Ok(started);
+            return crons.map(|_| started);
+        }
+        if let Err(e) = crons {
+            tracing::error!("firing due crons failed: {e:#}");
         }
         started += round;
     }

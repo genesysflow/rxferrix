@@ -436,7 +436,10 @@ pub(crate) async fn enqueue_now(
     Ok(Some(id))
 }
 
-/// Enqueue a job for every cron that is due at `now`; returns how many were enqueued.
+/// Enqueue a job for every cron that is due at `now`; returns how many were enqueued. A cron whose run can't be
+/// enqueued is skipped (`skip_failed_run`) without stopping the others; only if that fails too (e.g. no write goes
+/// through), so that the cron stays due, is an error returned, after every other cron had its turn: the caller backs
+/// off instead of waking for that cron again at once.
 pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate::Result<usize> {
     if crons.is_empty() {
         return Ok(0);
@@ -446,6 +449,7 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
     })
     .await?;
     let mut fired = 0;
+    let mut stuck: Option<crate::Error> = None;
     for row in due {
         // A row without its cron in memory (a runtime cron being set or withdrawn, see `App::set_runtime_cron`) is
         // left alone; `next_due` doesn't wait for it either.
@@ -504,12 +508,16 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
             Err(e) => {
                 tracing::error!(cron = %row_name, "a cron run could not be enqueued: {e:#}");
                 if let Err(e) = skip_failed_run(app, row_id, cron, now, &format!("{e:#}")).await {
-                    tracing::error!(cron = %row_name, "recording the failed cron run failed too: {e:#}");
+                    stuck =
+                        Some(e.context(format!("cron `{row_name}`: its run could neither be enqueued nor skipped")));
                 }
             }
         }
     }
-    Ok(fired)
+    match stuck {
+        Some(e) => Err(e),
+        None => Ok(fired),
+    }
 }
 
 /// A run of `cron` (row `row_id`) due at `now` couldn't be enqueued: move its `nextRun` past `now` (else it would be

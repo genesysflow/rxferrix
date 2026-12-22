@@ -12,6 +12,11 @@
 #                default features), the macro tests, the TS type check of generated code, the TS packages, apps from
 #                `rxferrix new`, the committed dashboard build, and the end-to-end tests (dashboard, todo example, chat
 #                example) in Chromium. On a v* tag, also that CHANGELOG.md has the version's section (the release notes).
+#   semver       cargo-semver-checks: the `rxferrix` crate's public API against the newest version on crates.io
+#                (`scripts/ci.sh semver`). Between releases Cargo.toml has the published version, so a pull request
+#                with a break gets a failed step that doesn't fail the run: it tells the reviewer the next release must
+#                be a minor one (0.x.0), and the changelog must say what changed. On a v* tag it is a gate: a minor
+#                version passes with breaks, a patch (0.x.y) fails on any. `#[doc(hidden)]` items aren't checked.
 #   macos        the library's unit tests, and a backend-only app from `rxferrix new` builds and passes its tests.
 #   windows      `cargo check` of the workspace: Windows isn't supported for deployments, but it must compile.
 #   olap         clippy and the tests with the `olap` feature, and the `chrono` and `uuid` ones (DuckDB, built from
@@ -26,7 +31,7 @@
 #   docker       the Dockerfile (FROM scratch), smoke-tested on amd64; on master and tags also built for arm64 (cross-
 #                compiled: no emulation). docker-push pushes both to ghcr.io for v* tags once the gates passed.
 #   publish-crates, publish-npm
-#                for v* tags once the gates and olap passed (the crates also wait for msrv): the crates to
+#                for v* tags once the gates and olap passed (the crates also wait for msrv and semver): the crates to
 #                crates.io, the @rxferrix packages to npm (with provenance), at the tag's version (`scripts/version.ts`
 #                must print it). Trusted publishing: no token is stored; each crate and package names this workflow as
 #                its trusted publisher (CONTRIBUTING.md, "Releasing"). A version already published is skipped, so a
@@ -202,6 +207,34 @@ jobs:
           name: e2e-screenshots
           path: ${{ runner.temp }}/e2e-shots
           if-no-files-found: ignore
+
+  # The public API against the newest published version (see the header).
+  semver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rust (mise.toml)
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+        with:
+          install: true
+          cache: true
+
+      - name: cargo-semver-checks (a prebuilt binary)
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-semver-checks
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: semver
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # Informative off tags: a break is reported (the step fails) without failing the run.
+      - name: cargo semver-checks against crates.io
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: scripts/ci.sh semver
 
   # The crates people depend on build with the Rust that `rust-version` in Cargo.toml promises.
   msrv:
@@ -446,7 +479,7 @@ jobs:
         run: scripts/github-release.sh "$GITHUB_REF_NAME" dist/todo-server-olap
 
   publish-crates:
-    needs: [gates, olap, msrv]
+    needs: [gates, olap, msrv, semver]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 60

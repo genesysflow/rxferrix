@@ -44,6 +44,7 @@ CI runs its checks through [`scripts/ci.sh`](scripts/ci.sh), and so can you. Eac
 scripts/ci.sh ci              # the gates job without its browser suites: everything below
 scripts/ci.sh ci-olap         # clippy and tests with `olap,chrono,uuid` (builds DuckDB: minutes on a clean build)
 CHROMIUM=$(which chromium) scripts/ci.sh e2e   # the browser suites (dashboard, todo, chat)
+scripts/ci.sh semver          # the public API against the latest release (cargo-semver-checks; needs the network)
 scripts/ci.sh                 # every step, one at a time: fmt, test, clippy, macros, ts, new, ...
 ```
 

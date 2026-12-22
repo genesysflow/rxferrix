@@ -409,6 +409,8 @@ struct AppInner {
     olap: OnceLock<Arc<crate::olap::OlapService>>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
+    /// `--dev`'s warnings about integers past 2^53 in results ([`crate::precision`]).
+    unsafe_ints: crate::precision::UnsafeIntWarnings,
     /// The app's background tasks ([`App::spawn`]).
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -622,6 +624,7 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
+                unsafe_ints: Default::default(),
                 tasks: Default::default(),
             }),
         };
@@ -1033,7 +1036,7 @@ impl App {
                 log_lines.push(format!("[WARN] {warning}"));
             }
         }
-        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish_timed(self, &result, &log_lines, trace, elapsed);
         QueryRun { result, read_set, ts, log_lines, auth_deps: auth_access.deps() }
     }
@@ -1216,7 +1219,7 @@ impl App {
             _ => None,
         };
         let value = result.as_ref().ok().map(|(value, _)| value);
-        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, value, &mut log_lines);
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, value, &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         MutationRun { result, log_lines }
     }
@@ -1259,7 +1262,7 @@ impl App {
         let run = crate::scheduler::cancellation::abortable(catch_panics(handled));
         let (result, crate::log::Captured { lines: mut log_lines, trace }) =
             crate::log::capture(exec.started, exec.system(), run).await;
-        crate::precision::warn_unsafe_integers(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         ActionRun { result, log_lines }
     }

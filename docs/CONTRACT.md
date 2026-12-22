@@ -268,7 +268,7 @@ In `--dev`, a function called by a client (not `ctx.run_*`, jobs or `_system/` f
 integer past `MAX_SAFE_INTEGER` in magnitude logs a warning (`tracing`, and a `[WARN]` log line, so the client's
 console and the dashboard's logs show it): `` `<path>` returned the integer <n> at `<json path>`, beyond 2^53 - 1
 (Number.MAX_SAFE_INTEGER): a JavaScript client reads it rounded. … ``, at most once a minute per function (per
-process).
+app).
 
 **Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
 milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:

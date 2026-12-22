@@ -4,13 +4,13 @@
 //!
 //! - [`I64String`] / [`U64String`]: an integer sent as a JSON string (`"9007199254740993"`), `string` in the generated
 //!   TypeScript, for values that may grow past 2^53.
-//! - In `--dev`, a function that returns an integer past 2^53 − 1 to a client logs a warning ([`warn_unsafe_integers`]),
-//!   at most once a minute per function.
+//! - In `--dev`, a function that returns an integer past 2^53 − 1 to a client logs a warning, at most once a minute
+//!   per function ([`UnsafeIntWarnings`], one per app).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::de::{self, Deserializer, Visitor};
@@ -185,15 +185,36 @@ pub(crate) fn find_unsafe_integer(value: &Value) -> Option<(String, String)> {
 /// At most one warning per function per [`WARN_EVERY`].
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
-/// When each function was last warned about (per process: the apps of one process share it, and the warning is a
-/// development aid, so one warning a minute for a function is enough whichever app ran it).
-struct RateLimiter {
+/// `--dev`'s warnings about integers past 2^53 in what functions return to clients, one set per app: when each
+/// function was last warned about.
+#[derive(Default)]
+pub(crate) struct UnsafeIntWarnings {
     last: Mutex<HashMap<String, Instant>>,
 }
 
-impl RateLimiter {
-    fn new() -> Self {
-        RateLimiter { last: Mutex::new(HashMap::new()) }
+impl UnsafeIntWarnings {
+    /// In `--dev`, warn when a function returns a client an integer that a JavaScript number can't hold exactly: a
+    /// `tracing` warning, and a `[WARN]` line in the call's log lines (which reach the client's console in `--dev`
+    /// and the dashboard's logs). Only calls from clients (not `ctx.run_*`, the scheduler, or `_system/` functions,
+    /// whose outputs go to rxferrix itself and the dashboard), and at most once a minute per function.
+    pub(crate) fn check(
+        &self,
+        dev: bool,
+        origin: Origin,
+        path: &str,
+        value: Option<&Value>,
+        log_lines: &mut Vec<String>,
+    ) {
+        if !dev || origin != Origin::Client || crate::private::is_system_path(path) {
+            return;
+        }
+        let Some((at, number)) = value.and_then(find_unsafe_integer) else { return };
+        if !self.allow(path, Instant::now()) {
+            return;
+        }
+        let warning = unsafe_integer_warning(path, &at, &number);
+        tracing::warn!(path, "{warning}");
+        log_lines.push(format!("[WARN] {warning}"));
     }
 
     /// Whether `path` may be warned about at `now` (then it can't again until [`WARN_EVERY`] later).
@@ -207,31 +228,6 @@ impl RateLimiter {
             }
         }
     }
-}
-
-static WARNED: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
-
-/// In `--dev`, warn when a function returns a client an integer that a JavaScript number can't hold exactly: a
-/// `tracing` warning, and a `[WARN]` line in the call's log lines (which reach the client's console in `--dev` and
-/// the dashboard's logs). Only calls from clients (not `ctx.run_*`, the scheduler, or `_system/` functions, whose
-/// outputs go to rxferrix itself and the dashboard), and at most once a minute per function.
-pub(crate) fn warn_unsafe_integers(
-    dev: bool,
-    origin: Origin,
-    path: &str,
-    value: Option<&Value>,
-    log_lines: &mut Vec<String>,
-) {
-    if !dev || origin != Origin::Client || crate::private::is_system_path(path) {
-        return;
-    }
-    let Some((at, number)) = value.and_then(find_unsafe_integer) else { return };
-    if !WARNED.allow(path, Instant::now()) {
-        return;
-    }
-    let warning = unsafe_integer_warning(path, &at, &number);
-    tracing::warn!(path, "{warning}");
-    log_lines.push(format!("[WARN] {warning}"));
 }
 
 fn unsafe_integer_warning(path: &str, at: &str, number: &str) -> String {
@@ -265,7 +261,7 @@ mod tests {
 
     #[test]
     fn warns_once_a_minute_per_function() {
-        let limiter = RateLimiter::new();
+        let limiter = UnsafeIntWarnings::default();
         let t0 = Instant::now();
         assert!(limiter.allow("m:a", t0));
         assert!(!limiter.allow("m:a", t0 + Duration::from_secs(59)));
@@ -276,9 +272,10 @@ mod tests {
     #[test]
     fn only_client_calls_in_dev_and_not_system_functions() {
         let big = json!({ "id": u64::MAX });
+        let warnings = UnsafeIntWarnings::default();
         let lines = |dev, origin, path: &str| {
             let mut lines = Vec::new();
-            warn_unsafe_integers(dev, origin, path, Some(&big), &mut lines);
+            warnings.check(dev, origin, path, Some(&big), &mut lines);
             lines
         };
         assert!(lines(false, Origin::Client, "precision_tests:prod").is_empty());

@@ -550,6 +550,27 @@ describe("RxFerrixAuth", () => {
     expect(auth.state()).toEqual({ isLoading: false, isAuthenticated: true, userId: null, isAdmin: true });
   });
 
+  it("warns when auth with a stored session is attached after queries went out anonymously", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/attached after queries were sent/));
+  });
+
+  it("doesn't warn when auth is attached first", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("getAuth returns one instance per client, and systemApi points at the built-in functions", () => {
     const { fetch } = mockFetch({});
     const a = getAuth(client, { storage, fetch, syncTabs: false });

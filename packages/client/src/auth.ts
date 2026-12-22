@@ -274,7 +274,7 @@ export class RxFerrixAuth {
     // another object (e.g. `this.fetchImpl(...)`).
     this.fetchImpl = (input, init) => f(input, init);
     this.baseUrl = client.url.replace(/\/+$/, "");
-    this.loaded = this.load();
+    this.loaded = this.load(client._hasSentQueries);
     // Holds the socket's subscriptions back until the stored session (if any) has been sent with Authenticate.
     this.client.setAuth(this.fetchToken, this.onServerAuthChange);
     if (options.syncTabs !== false) this.listenToOtherTabs();
@@ -335,11 +335,19 @@ export class RxFerrixAuth {
   // ---------------------------------------------------------------------------------------------------------------
   // Tokens
 
-  private async load(): Promise<void> {
+  /** `late`: queries went out before this auth was created (see the warning below). */
+  private async load(late = false): Promise<void> {
     try {
       this.tokens = parseStored(await this.storage.getItem(this.storageKey));
     } catch {
       this.tokens = null;
+    }
+    if (late && this.tokens) {
+      console.warn(
+        "[rxferrix] auth was attached after queries were sent: they ran anonymously, without the stored session. " +
+          "Attach it at startup: `<RxFerrixProvider client={client} auth>`, `setupRxFerrix(url, { auth: true })`, or " +
+          "`getAuth(client)` right after `new RxFerrixClient(...)`.",
+      );
     }
     this.setState(this.tokens ? this.pendingState(this.tokens) : SIGNED_OUT_STATE);
   }

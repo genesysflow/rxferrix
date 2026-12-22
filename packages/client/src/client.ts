@@ -225,6 +225,8 @@ export class RxFerrixClient {
   private resyncQuerySetVersion: number | null = null;
   /** A new socket opened and its first query-set flush hasn't gone out yet ({@link flushQuerySet}). */
   private awaitingFirstFlush = false;
+  /** A ModifyQuerySet has been sent (on any socket): see {@link _hasSentQueries}. */
+  private sentQueries = false;
 
   // Auth
   private auth: AuthState | null = null;
@@ -417,6 +419,7 @@ export class RxFerrixClient {
       this.recomputeAndNotify();
     }
     for (const message of messages) this.ws.send(message);
+    if (messages.length > 0) this.sentQueries = true;
     if (canSend && this.awaitingFirstFlush) {
       // The first flush a new socket lets through re-adds every query. Until their results arrive from this socket
       // the view still shows the previous socket's: a mutation that completed there must not settle against them.
@@ -907,6 +910,14 @@ export class RxFerrixClient {
     };
     w.addEventListener("beforeunload", handler);
     return () => w.removeEventListener?.("beforeunload", handler);
+  }
+
+  /**
+   * @internal Whether queries have been sent to the server already: `RxFerrixAuth` warns when it is attached after
+   * that (those queries ran without the stored session).
+   */
+  get _hasSentQueries(): boolean {
+    return this.sentQueries;
   }
 
   /** @internal Exposed for tests and devtools. */

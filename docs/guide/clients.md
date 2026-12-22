@@ -256,6 +256,8 @@ To regenerate on every development start instead, run `cargo run -- serve --dev 
 
 React has `useRxFerrixAuth`, `useAuthActions`, and `useCurrentUser`; Svelte has `useAuth` and `useCurrentUser`. See [Auth](/guide/auth) for setup, a React sign-in form, and external token providers.
 
+With the built-in auth, attach it when the app starts so a stored session is sent before the first query: `<RxFerrixProvider client={client} auth>` in React, `setupRxFerrix(url, { auth: true })` in Svelte. Either also takes the `getAuth` options in place of `true` (for example `auth={{ storage }}`). Without it, auth is attached by the first component that uses an auth hook, and queries rendered before that run anonymously; the client logs a warning when that happens with a stored session. Leave it out with an external token provider (`client.setAuth`).
+
 Svelte's `useAuth()` returns the state fields `isLoading`, `isAuthenticated`, `userId`, and `isAdmin`, which are reactive, together with the auth actions (`signIn`, `signUp`, `signOut`, `requestMagicLink`, `verifyCode`, `verifyMfa`, and the rest) and the underlying manager as `auth`. Call it during component initialization:
 
 ```svelte

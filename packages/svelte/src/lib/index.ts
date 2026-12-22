@@ -1,4 +1,4 @@
-export { setupRxFerrix, getRxFerrixClient } from "./context.js";
+export { setupRxFerrix, getRxFerrixClient, type SetupRxFerrixOptions } from "./context.js";
 export { useQuery, type UseQueryResult, type UseQueryOptions, type ArgsThunk } from "./use_query.svelte.js";
 export {
   usePaginatedQuery,

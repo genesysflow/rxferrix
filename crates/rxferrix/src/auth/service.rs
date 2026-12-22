@@ -610,6 +610,7 @@ impl AuthService {
         principal: Principal,
         refresh: String,
         session_expires_at: f64,
+        impersonated: bool,
     ) -> AuthTokens {
         let left_s = ((session_expires_at - now_ms()) / 1000.0).ceil().max(1.0) as u64;
         let ttl = self.access_ttl_s().min(left_s);
@@ -617,7 +618,9 @@ impl AuthService {
             Principal::User(u) => (u.to_string(), false, Some(u.to_string()), None),
             Principal::Admin(a) => (a.to_string(), true, None, Some(a.to_string())),
         };
-        let access_token = self.keys.sign(&AccessClaims::new(sub, session.to_string(), adm, now_s(), ttl));
+        let mut claims = AccessClaims::new(sub, session.to_string(), adm, now_s(), ttl);
+        claims.imp = impersonated;
+        let access_token = self.keys.sign(&claims);
         AuthTokens { access_token, refresh_token: refresh, expires_in: ttl, user_id, admin_id, device_token: None }
     }
 
@@ -637,7 +640,7 @@ impl AuthService {
             store::create_session(app, &self.keys, principal, client.clone(), now, ttl, password_hash).await?;
         // Deleted, or the password was reset, while this sign-in was being checked: as if the check had failed.
         let Some((session, refresh)) = created else { return Err(AuthFailure::invalid_credentials()) };
-        let mut tokens = self.issue(session, principal, refresh, now + ttl);
+        let mut tokens = self.issue(session, principal, refresh, now + ttl, false);
         // A sign-in (not `sign_in_as`, which has no method) proves this client: it gets a device token.
         if method.is_some() || matches!(principal, Principal::Admin(_)) {
             tokens.device_token = self.device_token_of(app, principal).await;
@@ -785,7 +788,7 @@ impl AuthService {
             store::create_impersonation_session(app, &self.keys, admin, user, client, now_ms(), ttl_ms, purpose)
                 .await?;
         Ok(created.map(|(session, refresh, expires_at)| {
-            (self.issue(session, Principal::User(user), refresh, expires_at), session, expires_at)
+            (self.issue(session, Principal::User(user), refresh, expires_at, true), session, expires_at)
         }))
     }
 
@@ -919,8 +922,8 @@ impl AuthService {
             store::rotate_refresh_token(app, &self.keys, refresh_token, client, now_ms(), self.session_ttl_ms(), grace)
                 .await?;
         match outcome {
-            RefreshOutcome::Rotated { session, principal, refresh, expires_at } => {
-                Ok(self.issue(session, principal, refresh, expires_at))
+            RefreshOutcome::Rotated { session, principal, refresh, expires_at, impersonated } => {
+                Ok(self.issue(session, principal, refresh, expires_at, impersonated))
             }
             RefreshOutcome::Invalid => Err(AuthFailure::new(401, "invalid_refresh_token", "Invalid refresh token")),
             RefreshOutcome::Expired => Err(AuthFailure::new(401, "session_expired", "The session has expired")),

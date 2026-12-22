@@ -794,13 +794,12 @@ async fn start_mock_oidc() -> (SocketAddr, Mock) {
 
 /// Run the whole browser flow for `profile`; returns the final redirect URL (to the app).
 async fn oauth_flow(http: &Http, mock: &Mock, profile: Value, redirect_to: &str, send_cookie: bool) -> url::Url {
-    let start = http
-        .client
-        .get(format!("{}/api/auth/oauth/mock", http.base))
-        .query(&[("redirect_to", redirect_to)])
-        .send()
-        .await
-        .unwrap();
+    oauth_flow_with(http, mock, profile, &[("redirect_to", redirect_to)], send_cookie).await
+}
+
+/// [`oauth_flow`] with the start's query given (`redirect_to`, `client_state`).
+async fn oauth_flow_with(http: &Http, mock: &Mock, profile: Value, query: &[(&str, &str)], send_cookie: bool) -> url::Url {
+    let start = http.client.get(format!("{}/api/auth/oauth/mock", http.base)).query(query).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let cookie = start.headers()["set-cookie"].to_str().unwrap().to_string();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
@@ -1517,4 +1516,67 @@ async fn verifying_an_address_does_not_verify_someone_elses_account() {
     // The link didn't get used up by the refused tries; the account is verified already by the reset.
     let (s, _) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "owner's pass" })).await;
     assert_eq!(s, 200);
+}
+
+/// The page that starts an OAuth sign-in passes a random `client_state` and gets it back with the tokens, so it can
+/// refuse tokens it didn't ask for (a URL someone else made, to sign it into their account). Impersonation links,
+/// which no page started, are marked in a way only the server can produce.
+#[tokio::test]
+async fn oauth_returns_the_client_state_and_impersonation_tokens_are_marked() {
+    let (mock_addr, mock) = start_mock_oidc().await;
+    let mailer = MemoryMailer::new();
+    let auth = config(&mailer).oauth(Oidc::new("mock", format!("http://{mock_addr}"), "client-1", "secret-1"));
+    let t = TestApp::with_auth(auth).await.unwrap();
+    let app = t.app().clone();
+    let http = Http::new(t.serve().await.unwrap());
+    let profile = json!({ "sub": "u-cs", "email": "cs@example.com", "email_verified": true });
+    let state = "Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0";
+    let landed =
+        oauth_flow_with(&http, &mock, profile.clone(), &[("redirect_to", "http://app.test/"), ("client_state", state)], true)
+            .await;
+    let f = fragment(&landed);
+    assert_eq!(f["rxferrix_state"], state);
+    assert!(f.contains_key("rxferrix_access_token"));
+    // Without one, the fragment has none (the TS client refuses such tokens).
+    let f = fragment(&oauth_flow(&http, &mock, profile, "http://app.test/", true).await);
+    assert!(f.contains_key("rxferrix_access_token") && !f.contains_key("rxferrix_state"), "{f:?}");
+    // A malformed one is refused at the start.
+    for bad in ["short", "has spaces in it, which isn't base64url", &"x".repeat(129)] {
+        let res = http
+            .client
+            .get(format!("{}/api/auth/oauth/mock", http.base))
+            .query(&[("redirect_to", "http://app.test/"), ("client_state", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+    }
+
+    // Impersonation tokens carry `imp` and a refresh token only impersonation sessions get, also once rotated.
+    let decode = |jwt: &str| -> Value {
+        let payload = jwt.split('.').nth(1).unwrap();
+        serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes()).unwrap()).unwrap()
+    };
+    let user = t.create_user("imp@example.com", Some("correct horse")).await.unwrap();
+    let admin = app.auth().create_admin(&app, "root@example.com", "admin password".into()).await.unwrap();
+    let signed_in = app.auth().sign_in_as(&app, user).await.unwrap();
+    assert!(!signed_in.refresh_token.starts_with("imp.") && decode(&signed_in.access_token).get("imp").is_none());
+    let minted = http
+        .post_with("/api/admin/impersonate", Some(&admin_token(&http).await), json!({ "user": user.to_string() }))
+        .await
+        .1;
+    assert!(token(&minted, "refreshToken").starts_with("imp."), "{minted}");
+    assert_eq!(decode(&token(&minted, "accessToken"))["imp"], true);
+    let (s, rotated) = http.post("/api/auth/refresh", json!({ "refreshToken": token(&minted, "refreshToken") })).await;
+    assert_eq!(s, 200, "{rotated}");
+    assert!(token(&rotated, "refreshToken").starts_with("imp."));
+    assert_eq!(decode(&token(&rotated, "accessToken"))["imp"], true);
+    let _ = admin;
+}
+
+async fn admin_token(http: &Http) -> String {
+    let (s, b) =
+        http.post("/api/auth/admin/signin", json!({ "email": "root@example.com", "password": "admin password" })).await;
+    assert_eq!(s, 200, "{b}");
+    token(&b, "accessToken")
 }

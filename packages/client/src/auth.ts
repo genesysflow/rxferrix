@@ -120,6 +120,12 @@ export type RedirectResult =
    * call `verifyEmail({ token }, { password })`. The link stays usable until then.
    */
   | { type: "emailVerificationPasswordRequired"; token: string }
+  /**
+   * A magic link opened while this browser is signed in. Signing in with it would replace the current session,
+   * maybe with another account (anyone can send a link to their own account), so nothing was redeemed: ask the user,
+   * then call `verifyMagicLink(token)` to switch, or ignore it.
+   */
+  | { type: "confirmMagicLink"; token: string }
   /** A password reset link: ask for a new password, then call `resetPassword({ token }, password)`. */
   | { type: "passwordReset"; token: string }
   | { type: "error"; error: RxFerrixError };
@@ -207,6 +213,55 @@ function defaultStorage(): AuthStorage {
     // fall through
   }
   return new MemoryAuthStorage();
+}
+
+/** A synchronous `localStorage`, if this environment has a usable one. */
+function webStorage(): { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void } | null {
+  try {
+    const ls = (globalThis as { localStorage?: Storage }).localStorage;
+    if (ls) {
+      ls.getItem("rxferrix.auth:probe");
+      return ls;
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+/** 32 random bytes, base64url: an OAuth `client_state`. Null without Web Crypto (no guessable stand-in). */
+function randomState(): string | null {
+  const c = (globalThis as { crypto?: { getRandomValues?<T extends Uint8Array>(a: T): T } }).crypto;
+  if (!c?.getRandomValues) return null;
+  const bytes = c.getRandomValues(new Uint8Array(32));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Compares in time independent of where the strings differ. */
+function sameString(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Whether tokens from a URL are an impersonation session's (`POST /api/admin/impersonate`): its refresh token starts
+ * with `imp.`, which the server gives no other session, and its access token carries `imp`. A forged access token
+ * is refused by the server, and the refresh token then can't sign in as anyone but the impersonated user, so neither
+ * half can be made up to sign the reader into another account.
+ */
+function isImpersonation(accessToken: string, refreshToken: string): boolean {
+  if (!refreshToken.startsWith("imp.")) return false;
+  try {
+    const payload = accessToken.split(".")[1] ?? "";
+    const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/")) as string;
+    return (JSON.parse(json) as { imp?: unknown }).imp === true;
+  } catch {
+    return false;
+  }
 }
 
 function parseStored(raw: string | null): StoredTokens | null {
@@ -817,12 +872,72 @@ export class RxFerrixAuth {
     return this.signedInOrMfa(await this.post("magic/verify", { token }));
   }
 
-  /** The URL that starts an OAuth sign-in with `provider`, returning to `redirectTo` (default: this page). */
+  /**
+   * The URL that starts an OAuth sign-in with `provider`, returning to `redirectTo` (default: this page). It carries
+   * this browser's `client_state` (a random value kept in `localStorage`, or in memory without one), which the server
+   * returns with the tokens: {@link handleRedirectCallback} accepts tokens only with it, so a link carrying someone
+   * else's tokens can't sign this browser into their account. Start OAuth sign-ins with this URL (or
+   * {@link signInWithOAuth}), not a hand-built one.
+   */
   oauthUrl(provider: string, options: { redirectTo?: string } = {}): string {
     const loc = (globalThis as { location?: { href: string } }).location;
     const redirectTo = options.redirectTo ?? (loc ? loc.href.split("#")[0] : undefined);
-    const query = redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : "";
-    return `${this.baseUrl}/api/auth/oauth/${encodeURIComponent(provider)}${query}`;
+    const params = new URLSearchParams();
+    if (redirectTo) params.set("redirect_to", redirectTo);
+    const state = this.oauthState();
+    if (state) params.set("client_state", state);
+    const query = params.toString();
+    return `${this.baseUrl}/api/auth/oauth/${encodeURIComponent(provider)}${query ? `?${query}` : ""}`;
+  }
+
+  /** Where the OAuth `client_state` is kept between the start and the redirect back. */
+  private get oauthStateKey(): string {
+    return `${this.storageKey}:oauth-state`;
+  }
+
+  private memoryOAuthState: string | null = null;
+
+  /**
+   * This browser's OAuth `client_state`: the one already kept, so several `oauthUrl` calls (a button per provider)
+   * and a flow finished in another tab agree, or a new one. Used up by the redirect that brings it back.
+   */
+  private oauthState(): string | null {
+    const ls = webStorage();
+    let state: string | null = null;
+    try {
+      state = ls ? ls.getItem(this.oauthStateKey) : this.memoryOAuthState;
+    } catch {
+      state = this.memoryOAuthState;
+    }
+    if (state) return state;
+    state = randomState();
+    if (!state) return null;
+    this.memoryOAuthState = state;
+    try {
+      ls?.setItem(this.oauthStateKey, state);
+    } catch {
+      // Kept in memory: a flow started and finished in this page (a popup, a native deep link) still works.
+    }
+    return state;
+  }
+
+  /** Whether `returned` is this browser's OAuth `client_state`; if so it is used up. */
+  private takeOAuthState(returned: string | undefined): boolean {
+    const ls = webStorage();
+    let kept: string | null = this.memoryOAuthState;
+    try {
+      kept = ls?.getItem(this.oauthStateKey) ?? kept;
+    } catch {
+      // the memory copy
+    }
+    if (!returned || !kept || !sameString(returned, kept)) return false;
+    this.memoryOAuthState = null;
+    try {
+      ls?.removeItem(this.oauthStateKey);
+    } catch {
+      // nothing to clean
+    }
+    return true;
   }
 
   /**
@@ -842,6 +957,16 @@ export class RxFerrixAuth {
    * two-factor authentication on the account, OAuth and magic links end in `{ type: "mfaRequired", mfaToken }`:
    * ask for a code and call {@link verifyMfa}. The `rxferrix_` parameters are removed from the address bar first,
    * so a reload can't replay them. Returns null when the URL has none.
+   *
+   * Anyone can make a URL, so what it carries only signs this browser in when it is this browser's own:
+   * - OAuth tokens (and an OAuth second-factor token) need the `client_state` this browser's {@link oauthUrl} sent;
+   *   otherwise `{ type: "error" }` with code `state_mismatch`. An administrator's impersonation link, which no page
+   *   started, is recognized by marks only the server can give it.
+   * - A magic link is meant to work on another device, so it carries no such value; but it doesn't replace a session
+   *   this browser already has: then the result is `{ type: "confirmMagicLink", token }` and nothing is redeemed.
+   *   Ask the user whether to switch accounts, then call {@link verifyMagicLink}`(token)`.
+   * - A verification link needs this browser's session of the account, or else the result is
+   *   `{ type: "emailVerificationPasswordRequired", token }` (see {@link verifyEmail}).
    */
   async handleRedirectCallback(url?: string): Promise<RedirectResult | null> {
     const g = globalThis as {
@@ -870,16 +995,26 @@ export class RxFerrixAuth {
       }
       const access = ours.get("rxferrix_access_token");
       const refresh = ours.get("rxferrix_refresh_token");
+      const stateMismatch = (): RedirectResult => ({
+        type: "error",
+        error: new RxFerrixError("This sign-in wasn't started in this browser; sign in again", { code: "state_mismatch" }),
+      });
       if (access && refresh) {
+        if (!this.takeOAuthState(ours.get("rxferrix_state")) && !isImpersonation(access, refresh)) return stateMismatch();
         const expiresIn = Number(ours.get("rxferrix_expires_in") ?? "900");
         const userId = ours.get("rxferrix_user_id");
         await this.signedIn({ accessToken: access, refreshToken: refresh, expiresIn, ...(userId ? { userId } : {}) });
         return { type: "signedIn" };
       }
       const mfaToken = ours.get("rxferrix_mfa_token");
-      if (mfaToken) return { type: "mfaRequired", mfaToken };
+      if (mfaToken) {
+        if (!this.takeOAuthState(ours.get("rxferrix_state"))) return stateMismatch();
+        return { type: "mfaRequired", mfaToken };
+      }
       const magic = ours.get("rxferrix_magic_token");
       if (magic) {
+        await this.loaded;
+        if (this.tokens) return { type: "confirmMagicLink", token: magic };
         const r = await this.verifyMagicLink(magic);
         return r.mfaRequired ? { type: "mfaRequired", mfaToken: r.mfaToken } : { type: "signedIn" };
       }

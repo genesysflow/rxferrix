@@ -42,6 +42,13 @@ if (result.mfaRequired) {
 
 `client` is the app's existing `RxFerrixClient`. Call `auth.handleRedirectCallback()` on the page receiving OAuth or email redirects, and handle a possible MFA challenge there too.
 
+`handleRedirectCallback()` acts only on what belongs to this browser, because anyone can make a link with tokens in it (to sign you into their account and collect what you save there):
+
+- OAuth tokens must come back with the random `client_state` that this browser's `signInWithOAuth()` or `oauthUrl()` sent. A link to `/api/auth/oauth/<provider>` built by hand has none, and its tokens are refused with `{ type: "error" }` and code `state_mismatch`. Use `oauthUrl()` for links and buttons.
+- A magic link may be opened on another device, so it carries no such value; it signs in only when this browser isn't signed in already. Otherwise the result is `{ type: "confirmMagicLink", token }`: ask whether to switch accounts and call `verifyMagicLink(token)` if so.
+- A verification link needs this browser's session of the account or the account's password, as described below.
+- An administrator's "open the app as this user" link is recognized by marks only the server can give it, and signs in.
+
 | Task | Client method |
 | --- | --- |
 | Create a password account | `signUp({ email, password, name? })` |

@@ -334,8 +334,8 @@ by itself, and is kept by the client across sign-outs to send with its next pass
 | `POST /api/auth/password/change` | `{ currentPassword, newPassword }`, with the user's `Authorization: Bearer` access token | `{}`. Ends the user's other sessions; this one stays. `invalid_current_password` (400), `weak_password` (400), `unauthenticated` / `invalid_token` (401), `forbidden` (403, admin tokens). A user without a password sets one through a reset. |
 | `POST /api/auth/magic/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account. Sends a link and a 6-digit code (15 minutes). 503 `email_not_configured` when no email is configured, 400 `invalid_email`, `invalid_redirect`; 404 `not_enabled` without magic-link sign-in. |
 | `POST /api/auth/magic/verify` | `{ token }` or `{ email, code }` | `Tokens` or `MfaRequired`. Creates the user (email verified) on first sign-in when sign-ups are allowed. |
-| `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
-| `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
+| `GET /api/auth/oauth/{provider}?redirect_to=<app url>&client_state=<random>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, `client_state`, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). `client_state` (optional, 16-128 base64url characters, else 400 `invalid_request`) is a random value the app's page keeps and gets back with the tokens: the TS client's `oauthUrl()` sends one and `handleRedirectCallback()` accepts OAuth tokens only with it, so a URL carrying someone else's tokens can't sign the page into their account (login CSRF). |
+| `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), each with `&rxferrix_state=<client_state>` when the start had one, or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
 | `POST /api/auth/oauth/{provider}/callback` | form `code, state, user?` (from Apple) | Apple only (`response_mode=form_post`; 405 for other providers): as the `GET`, answered with 303. `user` (the name) comes on the first sign-in only. |
 | `POST /api/auth/admin/signin` | `{ email, password, deviceToken? }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
 | `GET /api/auth/admin/setup` | | `{ needsSetup }` |
@@ -384,7 +384,14 @@ port as an entry, and, when the entry has a path, that path or one below it. In 
 loopback URL is allowed too. A URL that doesn't match is refused (400 `invalid_redirect`), never replaced. Without
 `redirectTo` the first allowlist entry is used. Email links point at the app with the token in the fragment:
 `<app url>#rxferrix_verify_token=…`, `#rxferrix_reset_token=…`, `#rxferrix_magic_token=…`; the TS client's
-`handleRedirectCallback()` consumes them (and the OAuth fragment) and removes them from the address bar.
+`handleRedirectCallback()` consumes them (and the OAuth fragment) and removes them from the address bar. Any URL can
+carry such a fragment, so it acts only on what belongs to this browser: OAuth tokens and second-factor tokens with the
+`rxferrix_state` its own `oauthUrl()` sent (else `state_mismatch`); a magic link (meant to work on another device)
+only when this browser isn't signed in, otherwise it returns the token for the app to confirm (`confirmMagicLink`);
+a verification link with this browser's session of the account, else it asks for the password. An impersonation link
+(`POST /api/admin/impersonate`) has no `rxferrix_state`; it is recognized by marks only the server gives: its refresh
+token starts with `imp.` (no other refresh token can: `.` is not in their base64url alphabet; kept on rotation) and its
+access token has the claim `imp: true`.
 
 ## Admin endpoints
 

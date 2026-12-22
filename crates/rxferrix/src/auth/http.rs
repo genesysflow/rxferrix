@@ -553,6 +553,9 @@ fn callback_url(app: &App, headers: &HeaderMap, provider: &str) -> String {
 #[derive(Deserialize)]
 struct StartQuery {
     redirect_to: Option<String>,
+    /// A random value the app's page keeps, returned with the tokens (`super::oauth`, "Which browser gets the
+    /// tokens").
+    client_state: Option<String>,
 }
 
 async fn oauth_start(
@@ -570,8 +573,12 @@ async fn oauth_start(
         let redirect = auth
             .resolve_redirect(q.redirect_to.as_deref())?
             .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
+        let client_state = q.client_state.filter(|s| !s.is_empty());
+        if client_state.as_deref().is_some_and(|s| !super::oauth::valid_client_state(s)) {
+            return Err(AuthFailure::new(400, "invalid_request", "client_state must be 16 to 128 base64url characters"));
+        }
         let callback = callback_url(&app, &headers, &provider_id);
-        let (url, sealed) = auth.oauth.start(&provider, redirect, &callback).await?;
+        let (url, sealed) = auth.oauth.start(&provider, redirect, client_state, &callback).await?;
         let https = callback.starts_with("https://");
         // A provider that posts the callback cross-site needs `SameSite=None` (https only); see `super::oauth`.
         let same_site = if provider.kind.form_post() && https { "None" } else { "Lax" };
@@ -720,8 +727,14 @@ async fn oauth_complete(
     .await;
     match result {
         // The account has two-factor authentication: the app gets the second-factor token to finish with a code.
+        // The page's `client_state` comes back with what signs it in, so it can tell its own sign-in from a URL
+        // someone else made (`super::oauth`).
         Ok(SignInOutcome::MfaRequired { mfa_token, .. }) => {
-            redirect(&with_fragment(&pending.redirect_to, &[("rxferrix_mfa_token", mfa_token.as_str())]))
+            let mut pairs = vec![("rxferrix_mfa_token", mfa_token.as_str())];
+            if let Some(s) = pending.client_state.as_deref() {
+                pairs.push(("rxferrix_state", s));
+            }
+            redirect(&with_fragment(&pending.redirect_to, &pairs))
         }
         Ok(SignInOutcome::Tokens(tokens)) => {
             let expires_in = tokens.expires_in.to_string();
@@ -732,6 +745,9 @@ async fn oauth_complete(
             ];
             if let Some(u) = tokens.user_id.as_deref() {
                 pairs.push(("rxferrix_user_id", u));
+            }
+            if let Some(s) = pending.client_state.as_deref() {
+                pairs.push(("rxferrix_state", s));
             }
             redirect(&with_fragment(&pending.redirect_to, &pairs))
         }

@@ -502,7 +502,7 @@ pub(crate) async fn create_impersonation_session(
     ttl_ms: f64,
     purpose: serde_json::Value,
 ) -> crate::Result<Option<(Id<Session>, String, f64)>> {
-    let refresh = random_token();
+    let refresh = format!("{}{}", crate::auth::tokens::IMPERSONATION_REFRESH_PREFIX, random_token());
     let refresh_token_hash = keys.hash_token(&refresh);
     let expires_at = now + ttl_ms;
     let found = write(app, |db| async move {
@@ -614,6 +614,8 @@ pub(crate) enum RefreshOutcome {
         principal: Principal,
         refresh: String,
         expires_at: f64,
+        /// An impersonation session.
+        impersonated: bool,
     },
     /// Unknown token.
     Invalid,
@@ -670,9 +672,9 @@ pub(crate) async fn rotate_refresh_token(
             if client.ip.is_some() {
                 session.ip = client.ip;
             }
-            let expires_at = session.expires_at;
+            let (expires_at, impersonated) = (session.expires_at, session.impersonated_by.is_some());
             db.replace(s.id, session).await?;
-            return Ok(RefreshOutcome::Rotated { session: s.id, principal, refresh: new_refresh, expires_at });
+            return Ok(RefreshOutcome::Rotated { session: s.id, principal, refresh: new_refresh, expires_at, impersonated });
         }
         let used = db
             .query::<UsedRefreshToken>()
@@ -694,7 +696,9 @@ pub(crate) async fn rotate_refresh_token(
                     (None, Some(a)) => Principal::Admin(a),
                     (None, None) => anyhow::bail!("session {} has no owner", s.id),
                 };
-                Ok(RefreshOutcome::Rotated { session: s.id, principal, refresh: new_refresh, expires_at: s.expires_at })
+                let impersonated = s.impersonated_by.is_some();
+                let expires_at = s.expires_at;
+                Ok(RefreshOutcome::Rotated { session: s.id, principal, refresh: new_refresh, expires_at, impersonated })
             }
             Some(u) => {
                 delete_session_in(&db, u.session).await?;

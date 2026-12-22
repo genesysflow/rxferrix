@@ -13,7 +13,7 @@
 //! Deleting the file signs everyone out: every access token and every stored token hash becomes invalid.
 //!
 //! **Access tokens** are compact JWTs with header `{"alg":"HS256","typ":"JWT"}` and claims
-//! `{ iss: "rxferrix", typ: "access", sub, sid, adm?, iat, exp }`. Verification accepts exactly that header (no
+//! `{ iss: "rxferrix", typ: "access", sub, sid, adm?, imp?, iat, exp }`. Verification accepts exactly that header (no
 //! algorithm negotiation, so no `alg: none` / key-confusion attacks) and compares the MAC in constant time.
 //! **Second-factor tokens** ([`MfaClaims`], `typ: "mfa"`) and **device tokens** ([`DeviceClaims`], `typ: "device"`)
 //! are signed the same way with the same key; the `typ` check keeps them apart.
@@ -26,6 +26,12 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+
+/// What the refresh tokens of impersonation sessions start with (and no other: `.` is not in the base64url
+/// alphabet of the others). With the access tokens' `imp` claim, it lets the client tell a link an administrator
+/// minted (`POST /api/admin/impersonate`) from tokens someone put in a URL to sign the reader into their own account:
+/// the server only ever issues such a refresh token for an impersonation session, so neither half can be forged.
+pub const IMPERSONATION_REFRESH_PREFIX: &str = "imp.";
 
 /// File name of the server secret inside the data directory.
 pub const SECRET_FILE: &str = "auth_secret.key";
@@ -105,11 +111,13 @@ impl Keys {
     /// Rotating the same token again therefore gives the same successor, so a refresh whose answer was lost, or one
     /// that raced another tab's, can be answered again with what the first one got (`store::rotate_refresh_token`).
     /// Without the server's key nobody can tell a token's successor; 256 bits, like a random one.
+    /// An impersonation session's tokens keep their [`IMPERSONATION_REFRESH_PREFIX`].
     pub fn next_refresh_token(&self, current: &str) -> String {
         // A key of its own, derived from the hashing key: what [`Keys::hash_token`] computes for some input (it
         // hashes whatever a client presents) is never a successor.
         let key = blake3::derive_key("rxferrix auth v1 refresh token successor", &self.hash);
-        BASE64URL_NOPAD.encode(blake3::keyed_hash(&key, current.as_bytes()).as_bytes())
+        let next = BASE64URL_NOPAD.encode(blake3::keyed_hash(&key, current.as_bytes()).as_bytes());
+        if current.starts_with(IMPERSONATION_REFRESH_PREFIX) { format!("{IMPERSONATION_REFRESH_PREFIX}{next}") } else { next }
     }
 
     /// Sign access token claims.
@@ -220,13 +228,17 @@ pub struct AccessClaims {
     pub sid: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adm: bool,
+    /// The session is an impersonation session (an administrator acting as the user).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imp: bool,
     pub iat: u64,
     pub exp: u64,
 }
 
 impl AccessClaims {
     pub fn new(sub: String, sid: String, adm: bool, now_s: u64, ttl_s: u64) -> Self {
-        AccessClaims { iss: ISSUER.into(), typ: ACCESS_TYPE.into(), sub, sid, adm, iat: now_s, exp: now_s + ttl_s }
+        let (iss, typ) = (ISSUER.into(), ACCESS_TYPE.into());
+        AccessClaims { iss, typ, sub, sid, adm, imp: false, iat: now_s, exp: now_s + ttl_s }
     }
 }
 

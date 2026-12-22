@@ -555,7 +555,10 @@ mod tests {
         let right = |at: u64| totp::code_at(&secret, totp::step_at(at));
         let wrong = |at: u64| {
             let r = right(at);
-            (0..).map(|i| format!("{:06}", 100_000 + i)).find(|w| *w != r && totp::matching_step(&secret, w, at).is_none()).unwrap()
+            (0..)
+                .map(|i| format!("{:06}", 100_000 + i))
+                .find(|w| *w != r && totp::matching_step(&secret, w, at).is_none())
+                .unwrap()
         };
         let mut failures = 0;
         while failures < MAX_MFA_FAILURES_LONG {

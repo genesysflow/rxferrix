@@ -1394,4 +1394,3 @@ async fn password_confirmations_are_limited_per_account() {
     assert!(statuses.contains(&429), "{statuses:?}");
     assert_eq!(statuses.iter().filter(|s| **s == 400).count(), 0, "the shared budget was already spent: {statuses:?}");
 }
-

@@ -296,6 +296,7 @@ impl AuthService {
         let config_mailer = super::effective::config_mailer(&config)?;
         // Settings are loaded once the database is open (`start`); until then the configuration alone applies.
         let effective = Effective::build(&config, dev, config_mailer.clone(), &StoredSettings::default(), 0)?;
+        effective.proxy.warn_if_open();
         let jwt = JwtVerifier::new(&config.jwt)?;
         let oauth = OAuthFlows::new(keys.oauth_box());
         Ok(AuthService {
@@ -344,6 +345,10 @@ impl AuthService {
         };
         let mut current = self.effective.write().unwrap_or_else(|e| e.into_inner());
         if next.ts >= current.ts {
+            // Warned when it starts (`new`) and whenever a change opens it, not on every reload.
+            if !current.proxy.trusts_any_peer() {
+                next.proxy.warn_if_open();
+            }
             self.path_limits_on.store(next.rate_limits.has_paths(), Ordering::Relaxed);
             self.function_limits_on.store(next.rate_limits.has_functions(), Ordering::Relaxed);
             *current = Arc::new(next);

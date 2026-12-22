@@ -387,7 +387,8 @@ impl AuthConfig {
         self
     }
 
-    /// Take the client IP from the last `X-Forwarded-For` entry (set this only behind a reverse proxy). Without it,
+    /// Take the client IP from the last `X-Forwarded-For` entry (set this only behind a reverse proxy), on requests
+    /// from the proxy's addresses ([`Self::trusted_proxies`]; by default loopback and the private ranges). Without it,
     /// the `trustedProxy` setting (dashboard: Settings → IP proxy headers) decides which headers are trusted.
     pub fn trust_proxy(mut self, trust: bool) -> Self {
         self.trust_proxy = trust;
@@ -398,7 +399,10 @@ impl AuthConfig {
     /// headers ([`Self::trust_proxy`], or the `trustedProxy` setting) then count only on requests that come from
     /// one of them; a request from anywhere else is taken at its peer address, so a client that reaches the server
     /// directly can't pick its IP. Replaces the addresses of the setting. Empty (the default): headers are trusted
-    /// from any address, so the server must be reachable only through the proxy. An invalid entry fails the start.
+    /// from loopback and the private ranges only (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`,
+    /// `fc00::/7`), where a proxy on the same host or network connects from; a proxy that connects from a public
+    /// address must be listed, and `["0.0.0.0/0", "::/0"]` trusts any address (logged as a warning at startup). An
+    /// invalid entry fails the start.
     pub fn trusted_proxies(mut self, addresses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.trusted_proxies = addresses.into_iter().map(Into::into).collect();
         self

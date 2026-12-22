@@ -802,7 +802,8 @@ mod tests {
     }
 
     fn proxy(names: &[&'static str], leftmost: bool) -> ProxyHeaders {
-        ProxyHeaders { headers: names.iter().map(|n| HeaderName::from_static(n)).collect(), leftmost, from: Vec::new() }
+        let headers = names.iter().map(|n| HeaderName::from_static(n)).collect();
+        ProxyHeaders { headers, leftmost, from: Vec::new(), default_from: false }
     }
 
     #[test]

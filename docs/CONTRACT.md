@@ -876,7 +876,8 @@ sign-ins and for confirmations of the current password by a signed-in account (c
 setup), per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
-requests from them; an invalid entry fails the start),
+requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
+§4.1.4),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate` and `run_function`'s `asUser`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
@@ -2966,7 +2967,9 @@ type EmailTemplate = { subject: string; html: string };
 // taken, or the leftmost with useLeftmostIp. `AuthConfig::trust_proxy` / `--trust-proxy` means
 // `{ headers: ["x-forwarded-for"], useLeftmostIp: false }` and wins over the setting. With `proxies` (IPs or CIDR
 // ranges, normalized to `10.0.0.0/8` form, at most 64), the headers count only on requests whose peer is one of them;
-// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from any peer.
+// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from loopback and the private
+// ranges only (127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7; a request with
+// no peer address too); `0.0.0.0/0` and `::/0` trust any peer, which the server logs as a warning.
 type TrustedProxy = { headers: string[]; useLeftmostIp: boolean; proxies?: string[] };
 // Request rate limits per client IP (as `trustedProxy` resolves it; IPv6 clients by their /64). Off: kept, not applied.
 // Each rule is a token bucket per client: bursts of up to maxRequests, refilled evenly over intervalSecs. A label is

@@ -213,7 +213,15 @@ export function useQueries<T extends Record<string, QuerySpec>>(
     let snapshot = {} as UseQueriesResult<T>;
     return {
       subscribe: (onStoreChange: () => void) => {
-        const unsubscribes = watches.map(([, watch]) => (watch ? watch.onUpdate(onStoreChange) : noopUnsubscribe));
+        const unsubscribes: (() => void)[] = [];
+        try {
+          for (const [, watch] of watches) if (watch) unsubscribes.push(watch.onUpdate(onStoreChange));
+        } catch (e) {
+          // One that can't be watched (`too_many_queries`, say) fails the render; without a cleanup function React
+          // never releases the ones already watched, and they'd hold the page's query budget for good.
+          for (const unsubscribe of unsubscribes) unsubscribe();
+          throw e;
+        }
         return () => {
           for (const unsubscribe of unsubscribes) unsubscribe();
         };

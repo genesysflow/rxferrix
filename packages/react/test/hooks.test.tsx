@@ -511,6 +511,37 @@ describe("useQueries", () => {
     ]);
   });
 
+  it("leaves no subscription behind when one of its queries can't be watched", async () => {
+    class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+      override state = { error: null as Error | null };
+      static getDerivedStateFromError(error: Error) {
+        return { error };
+      }
+      override render() {
+        return this.state.error ? <p>{`boundary: ${this.state.error.message}`}</p> : this.props.children;
+      }
+    }
+    function Many() {
+      // One more than the client lets a page watch: the last one throws `too_many_queries`.
+      const ids = Array.from({ length: 1025 }, (_, i) => `t${i}`);
+      useQueries(Object.fromEntries(ids.map((id) => [id, { query: api.todos.get, args: { id } }])));
+      return <p>many</p>;
+    }
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { unmount } = renderWithClient(
+      <Boundary>
+        <Many />
+      </Boundary>,
+    );
+    await settle();
+    expect(screen.getByText(/boundary: Too many live queries/)).toBeTruthy();
+    unmount();
+    await settle();
+    // The 1024 watched before the failing one were released: the page's whole budget is free again.
+    const unsubscribe = client.watchQuery(api.todos.get, { id: "fresh" }).onUpdate(() => {});
+    unsubscribe();
+  });
+
   it("checks each entry's args against its query, and skips", () => {
     const _check = () => {
       const r = useQueries({ one: { query: api.todos.get, args: { id: "a" } }, all: { query: api.todos.list, args: "skip" } });

@@ -769,6 +769,32 @@ async fn codes_for(db: &QueryDb, email: &str, purpose: &str) -> crate::Result<Ve
         .await
 }
 
+/// The code's row of a link token, if the token is valid, without using it up (a verification that needs more proof
+/// than the link checks first: `AuthService::confirm_email_verification`).
+pub(crate) async fn peek_token(
+    app: &App,
+    keys: &Keys,
+    purpose: &'static str,
+    token: &str,
+    now: f64,
+) -> crate::Result<Option<VerificationCode>> {
+    let hash = keys.hash_token(token);
+    read(app, |db| async move {
+        let row = db
+            .query::<VerificationCode>()
+            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
+            .first()
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let valid = row.purpose == purpose
+            && ct_eq(&row.token_hash, &hash)
+            && row.attempts < MAX_CODE_ATTEMPTS
+            && row.expires_at > now;
+        Ok(valid.then_some(row.value))
+    })
+    .await
+}
+
 /// Consume a link token. Returns the code's row if it was valid (it is deleted either way once found).
 pub(crate) async fn consume_token(
     app: &App,
@@ -807,6 +833,20 @@ pub(crate) async fn consume_code(
     code: &str,
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
+    check_code(app, keys, purpose, email, code, now, true).await
+}
+
+/// [`consume_code`], or with `!consume` only check it: a wrong code still counts, a right one is left in place (a
+/// verification that needs more proof than the code checks first: `AuthService::confirm_email_verification`).
+pub(crate) async fn check_code(
+    app: &App,
+    keys: &Keys,
+    purpose: &'static str,
+    email: String,
+    code: &str,
+    now: f64,
+    consume: bool,
+) -> crate::Result<Option<VerificationCode>> {
     let hash = keys.hash_token(code.trim());
     write(app, |db| async move {
         let Some(row) = codes_for(&db, &email, purpose).await?.into_iter().next() else { return Ok(None) };
@@ -822,7 +862,9 @@ pub(crate) async fn consume_code(
             return Ok(None);
         }
         if ct_eq(&row.code_hash, &hash) {
-            db.delete(row.id).await?;
+            if consume {
+                db.delete(row.id).await?;
+            }
             return Ok(Some(row.value));
         }
         let mut updated = row.value;

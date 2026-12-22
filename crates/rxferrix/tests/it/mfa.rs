@@ -459,11 +459,12 @@ async fn admins_enroll_too_and_the_dashboard_shows_and_resets_factors() {
     assert_eq!(app.db().verify_indexes().await.unwrap(), Vec::<String>::new());
 }
 
-/// Verify `email` with the link of its sign-up's verification email (#1).
+/// Verify `email` (password `correct horse`) with the link of its sign-up's verification email (#1).
 async fn verify_email(http: &Http, mailer: &MemoryMailer, email: &str) {
     let mail = wait_for_email(mailer, email, 1).await;
     let token = fragment_token(&mail.body, "rxferrix_verify_token");
-    let (s, b) = http.post("/api/auth/verify-email/confirm", None, json!({ "token": token })).await;
+    let body = json!({ "token": token, "password": "correct horse" });
+    let (s, b) = http.post("/api/auth/verify-email/confirm", None, body).await;
     assert_eq!(s, 200, "{b}");
 }
 

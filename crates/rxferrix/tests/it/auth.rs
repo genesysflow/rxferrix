@@ -580,10 +580,12 @@ async fn email_verification_password_reset_and_magic_link() {
     let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": "wrong" })).await;
     assert_eq!((s, code_of(&b)), (400, "invalid_code"));
     let vt = email_token(&verify.body, "rxferrix_verify_token");
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 200);
+    // Confirmed by the signed-in account itself (the same browser).
+    assert_eq!(http.post_with("/api/auth/verify-email/confirm", Some(&access), json!({ "token": vt })).await.0, 200);
     let (_, me) = http.call("query", "_system/auth:me", json!({}), Some(&access)).await;
     assert_eq!(me["value"]["emailVerified"], true);
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 400, "one use only");
+    let (s, _) = http.post_with("/api/auth/verify-email/confirm", Some(&access), json!({ "token": vt })).await;
+    assert_eq!(s, 400, "one use only");
 
     // Password reset: same answer for unknown emails, and no email is sent for them.
     let (s, b) = http.post("/api/auth/reset/request", json!({ "email": "nobody@example.com" })).await;
@@ -700,8 +702,11 @@ async fn required_email_verification_and_disabled_signups() {
     let (s, b) = http.sign_in("ivy@example.com", "correct horse").await;
     assert_eq!((s, code_of(&b)), (403, "email_not_verified"));
     let mail = wait_for_email(&mailer, "ivy@example.com", 1).await;
-    http.post("/api/auth/verify-email/confirm", json!({ "email": "ivy@example.com", "code": email_code(&mail.body) }))
-        .await;
+    let code = email_code(&mail.body);
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "email": "ivy@example.com", "code": code })).await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "no session to show: the password");
+    let confirm = json!({ "email": "ivy@example.com", "code": code, "password": "correct horse" });
+    assert_eq!(http.post("/api/auth/verify-email/confirm", confirm).await.0, 200, "the code was still good");
     assert_eq!(http.sign_in("ivy@example.com", "correct horse").await.0, 200);
 
     let closed = TestApp::with_auth(config(&mailer).signups(false)).await.unwrap();
@@ -1025,12 +1030,14 @@ async fn claiming_an_unverified_account_removes_its_linked_providers() {
     let back = signed_in_as(json!({ "sub": "u-attacker", "email_verified": false })).await;
     assert_ne!(back, pat, "the stale link is gone: a fresh account, not the owner's");
 
-    // Claimed through the verification link (which only the address's owner receives).
-    let sam = token(&http.sign_up("sam@example.com", "attacker pass").await, "userId");
+    // Verified through the link (which only the address's owner receives) with the account's password: whoever
+    // knows both holds the account, and providers linked while the address was unproven go.
+    let sam = token(&http.sign_up("sam@example.com", "sam's pass").await, "userId");
     link(&t, &sam, "u-attacker-2").await;
     let verify = wait_for_email(&mailer, "sam@example.com", 1).await;
     let vt = email_token(&verify.body, "rxferrix_verify_token");
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 200);
+    let confirm = json!({ "token": vt, "password": "sam's pass" });
+    assert_eq!(http.post("/api/auth/verify-email/confirm", confirm).await.0, 200);
     let back = signed_in_as(json!({ "sub": "u-attacker-2", "email_verified": false })).await;
     assert_ne!(back, sam);
 
@@ -1472,4 +1479,42 @@ async fn a_known_device_signs_in_while_the_account_budget_is_spent() {
     }
     assert_eq!(statuses[..2], [401; 2], "{statuses:?}");
     assert!(statuses[2..].iter().all(|s| *s == 429), "{statuses:?}");
+}
+
+/// Pre-hijacking through verification: someone signs up with another person's address and keeps the password and
+/// session. The address's owner clicking the verification link (sent at sign-up, or again on request) must not
+/// verify that account for them: it takes the account's password, or its own session, and the link stays usable.
+/// The owner takes the account over with a password reset instead, which ends the earlier holder's access.
+#[tokio::test]
+async fn verifying_an_address_does_not_verify_someone_elses_account() {
+    let mailer = MemoryMailer::new();
+    let t = TestApp::with_auth(config(&mailer)).await.unwrap();
+    let http = Http::new(t.serve().await.unwrap());
+    let attacker = http.sign_up("victim@example.com", "attacker pass").await;
+    let attacker_access = token(&attacker, "accessToken");
+    let vt = email_token(&wait_for_email(&mailer, "victim@example.com", 1).await.body, "rxferrix_verify_token");
+
+    // The owner's browser opens the link: no session of the account, no password.
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
+    // Signed in as someone else is no better.
+    let other = http.sign_up("other@example.com", "other pass").await;
+    let (s, b) = http.post_with("/api/auth/verify-email/confirm", Some(&token(&other, "accessToken")), json!({ "token": vt })).await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "a guess" })).await;
+    assert_eq!((s, code_of(&b)), (401, "invalid_credentials"), "{b}");
+    let (_, me) = http.call("query", "_system/auth:me", json!({}), Some(&attacker_access)).await;
+    assert_eq!(me["value"]["emailVerified"], false, "still unverified");
+
+    // The owner resets the password instead: the earlier holder's password and session end.
+    http.post("/api/auth/reset/request", json!({ "email": "victim@example.com" })).await;
+    let rt = email_token(&wait_for_email(&mailer, "victim@example.com", 2).await.body, "rxferrix_reset_token");
+    let (s, b) = http.post("/api/auth/reset/confirm", json!({ "token": rt, "password": "owner's pass" })).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(http.sign_in("victim@example.com", "attacker pass").await.0, 401);
+    let (s, _) = http.call("query", "_system/auth:me", json!({}), Some(&attacker_access)).await;
+    assert_eq!(s, 401, "the earlier holder's session ended");
+    // The link didn't get used up by the refused tries; the account is verified already by the reset.
+    let (s, _) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "owner's pass" })).await;
+    assert_eq!(s, 200);
 }

@@ -337,11 +337,20 @@ async fn verify_email_request(State(app): State<App>, caller: Caller, body: Byte
     reply(result)
 }
 
-async fn verify_email_confirm(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn verify_email_confirm(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body {
+        #[serde(flatten)]
+        proof: CodeBody,
+        /// The account's password, when the request isn't signed in as the account (see
+        /// `AuthService::confirm_email_verification`).
+        password: Option<String>,
+    }
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: CodeBody = parse(&body)?;
-        app.auth().confirm_email_verification(&app, b.proof()?).await?;
+        let b: Body = parse(&body)?;
+        app.auth().confirm_email_verification(&app, b.proof.proof()?, b.password, bearer_token(&headers)).await?;
         Ok(json!({}))
     }
     .await;

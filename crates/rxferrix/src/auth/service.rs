@@ -1054,10 +1054,65 @@ impl AuthService {
         Ok(())
     }
 
-    pub async fn confirm_email_verification(&self, app: &App, proof: CodeProof) -> AuthResult<()> {
+    /// Confirm an email address with the code or link of a verification email, from a client that proves it holds
+    /// the account too: signed in as that user (`access_token`), or with the account's `password`. An account without
+    /// a password (none to prove) needs only the code.
+    ///
+    /// The inbox alone isn't enough. A password sign-up doesn't prove the address, so anyone can create an account
+    /// with someone else's, keep its password and session, and have the verification email (re)sent to them. If the
+    /// inbox's owner clicking the link verified the account, the earlier holder's password and sessions would keep
+    /// working on an account that is now verified, and that later OAuth sign-ins link into: a pre-hijacked account.
+    /// The other ways of proving the inbox (a password reset, a magic link, an OAuth sign-in) take an unverified
+    /// account over from whoever set it up; a verification can't, or the real owner, who signed up on a laptop and
+    /// clicked the link on a phone, would lose their password. So: the same user, or their password, or nothing
+    /// changes, and the code isn't used up (400 `password_required`; 401 `invalid_credentials` for a wrong password,
+    /// spending the account's password confirmation budget). The inbox's owner, who doesn't know an attacker's
+    /// password, resets it instead, which takes the account over.
+    pub async fn confirm_email_verification(
+        &self,
+        app: &App,
+        proof: CodeProof,
+        password: Option<String>,
+        access_token: Option<&str>,
+    ) -> AuthResult<()> {
         self.require_password()?;
+        let now = now_ms();
+        // First check the proof without using it up: a missing or wrong password leaves it for the next try.
+        let row = match &proof {
+            CodeProof::Token(t) => store::peek_token(app, &self.keys, Purpose::VerifyEmail.as_str(), t, now).await?,
+            CodeProof::Code { email, code } => {
+                let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_code())?;
+                let purpose = Purpose::VerifyEmail.as_str();
+                store::check_code(app, &self.keys, purpose, email, code, now, false).await?
+            }
+        };
+        let user = row.and_then(|r| r.user).ok_or_else(AuthFailure::invalid_code)?;
+        let same_user = match access_token {
+            // A token that doesn't authenticate (expired, another user's) is as good as none.
+            Some(token) => self
+                .authenticate(app, token)
+                .await
+                .is_ok_and(|a| a.identity.user_id.as_deref() == Some(user.to_string().as_str())),
+            None => false,
+        };
+        if !same_user && let Some(stored) = store::password_hash_of(app, user).await? {
+            let Some(password) = password.filter(|p| !p.is_empty()) else {
+                return Err(AuthFailure::new(
+                    400,
+                    "password_required",
+                    "Enter the account's password to confirm this email address, or sign in first",
+                ));
+            };
+            self.limit(Limit::PasswordConfirm, &user.to_string())?;
+            if !password::verify(password, Some(stored)).await {
+                return Err(AuthFailure::invalid_credentials());
+            }
+        }
         let row = self.consume(app, Purpose::VerifyEmail, proof).await?;
-        let user = row.user.ok_or_else(AuthFailure::invalid_code)?;
+        // The code that was checked, for the same user (replaced meanwhile: as if it had been wrong).
+        if row.user != Some(user) {
+            return Err(AuthFailure::invalid_code());
+        }
         store::mark_email_verified(app, user).await?;
         Ok(())
     }

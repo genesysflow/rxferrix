@@ -114,6 +114,12 @@ export type RedirectResult =
   /** The account has two-factor authentication: ask for a code, then `verifyMfa(mfaToken, code)`. */
   | { type: "mfaRequired"; mfaToken: string }
   | { type: "emailVerified" }
+  /**
+   * A verification link opened in a browser without the account's session: confirming it takes the account's
+   * password (so that an account someone else created with this address isn't verified for them). Ask for it, then
+   * call `verifyEmail({ token }, { password })`. The link stays usable until then.
+   */
+  | { type: "emailVerificationPasswordRequired"; token: string }
   /** A password reset link: ask for a new password, then call `resetPassword({ token }, password)`. */
   | { type: "passwordReset"; token: string }
   | { type: "error"; error: RxFerrixError };
@@ -760,9 +766,16 @@ export class RxFerrixAuth {
     await this.post("verify-email/request", args);
   }
 
-  /** Confirm an email address with the link token or the code. */
-  async verifyEmail(proof: CodeProof): Promise<void> {
-    await this.post("verify-email/confirm", proof);
+  /**
+   * Confirm an email address with the link token or the code. The server also wants proof that this is the account's
+   * holder: the session of this client when it is signed in as the account (sent automatically), else the account's
+   * `password` (rejects with `password_required` without it, `invalid_credentials` for a wrong one, and leaves the
+   * code usable either way). An account without a password needs neither.
+   */
+  async verifyEmail(proof: CodeProof, options: { password?: string } = {}): Promise<void> {
+    const bearer = await this.getAccessToken().catch(() => null);
+    const body = options.password ? { ...proof, password: options.password } : proof;
+    await this.post("verify-email/confirm", body, bearer ?? undefined);
   }
 
   /** Email a password reset link and code. Succeeds whether or not the account exists. */
@@ -872,7 +885,14 @@ export class RxFerrixAuth {
       }
       const verify = ours.get("rxferrix_verify_token");
       if (verify) {
-        await this.verifyEmail({ token: verify });
+        try {
+          await this.verifyEmail({ token: verify });
+        } catch (e) {
+          if (e instanceof RxFerrixError && e.code === "password_required") {
+            return { type: "emailVerificationPasswordRequired", token: verify };
+          }
+          throw e;
+        }
         return { type: "emailVerified" };
       }
       const reset = ours.get("rxferrix_reset_token");

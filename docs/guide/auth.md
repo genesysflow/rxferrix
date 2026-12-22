@@ -54,6 +54,12 @@ if (result.mfaRequired) {
 
 `redirectTo` is the page an emailed link returns to; it must be an allowed redirect URL. A wrong or expired code rejects with `invalid_code`. A reset link carries a token instead: `handleRedirectCallback()` returns it, and `resetPassword({ token }, newPassword)` uses it.
 
+### Verify an email address
+
+A password sign-up sends a verification email (when email is configured). Confirming it takes the code or link and proof that the confirmation comes from the account's holder: the browser's own session of that account, or the account's password. `handleRedirectCallback()` confirms a verification link right away when this browser is signed in to the account; otherwise it returns `{ type: "emailVerificationPasswordRequired", token }`, and the page asks for the password and calls `verifyEmail({ token }, { password })`. With `require_email_verification(true)` (or a sign-up allowlist) a new account has no session until it is verified, so the password is always asked for there. The link stays usable until it is confirmed.
+
+This is because a password sign-up doesn't prove the address. Someone could sign up with another person's address, keep the password and the session, and have the verification email resent to its owner. If clicking the link were enough, that person would verify an account its creator can still sign in to, and that the owner's later OAuth sign-ins would link into. The owner, who doesn't know that password, uses **Forgot password** instead: a password reset (like a magic link or an OAuth sign-in) takes an unverified account over and ends its earlier holder's password, sessions, linked providers and second factor.
+
 React exposes state through `useRxFerrixAuth()`, which returns `{ isLoading, isAuthenticated, userId, isAdmin }`; actions through `useAuthActions()`, an object with the methods above plus `verifyMfa` and the two-factor methods; and the user's document through `useCurrentUser()`, which is `undefined` while loading and `null` when signed out. Svelte combines state and actions in `useAuth()` and also provides `useCurrentUser()`; see [Clients](/guide/clients#auth-connection-state-and-retries).
 
 An email-code sign-in in React:

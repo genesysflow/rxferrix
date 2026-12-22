@@ -38,7 +38,8 @@ export interface WebSocketManagerCallbacks {
 export interface WebSocketManagerOptions {
   url: string;
   sessionId: string;
-  webSocketConstructor: typeof WebSocket;
+  /** Required by `start()` (the client checks there is one before starting). */
+  webSocketConstructor: typeof WebSocket | undefined;
   logger: Logger;
 }
 
@@ -54,7 +55,7 @@ export interface WebSocketManagerOptions {
 export class WebSocketManager {
   private readonly url: string;
   private readonly sessionId: string;
-  private readonly WS: typeof WebSocket;
+  private readonly WS: typeof WebSocket | undefined;
   private readonly logger: Logger;
   private readonly callbacks: WebSocketManagerCallbacks;
 
@@ -209,6 +210,7 @@ export class WebSocketManager {
     this.clearReconnectTimer();
     let ws: WebSocket;
     try {
+      if (!this.WS) throw new Error("no WebSocket implementation");
       ws = new this.WS(this.url);
     } catch (e) {
       this.logger.warn("failed to construct WebSocket", e);

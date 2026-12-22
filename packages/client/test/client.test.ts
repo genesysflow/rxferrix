@@ -3,6 +3,7 @@ import {
   CONNECTION_LOST,
   RxFerrixClient,
   RxFerrixError,
+  type RxFerrixClientOptions,
   makeFunctionReference,
   type ConnectionState,
   type Id,
@@ -173,6 +174,85 @@ describe("connection", () => {
     void client.mutation(api.todos.add, { text: "x" }).catch(() => {});
     expect(client.connectionState().hasInflightRequests).toBe(true);
     expect(client.connectionState().inflightMutations).toBe(1);
+  });
+});
+
+describe("lazy connection", () => {
+  function lazyClient(lazy: FakeServer, options: Partial<RxFerrixClientOptions> = {}): RxFerrixClient {
+    return new RxFerrixClient("http://localhost:3210", {
+      webSocketConstructor: lazy.WebSocket,
+      unsavedChangesWarning: false,
+      ...options,
+    });
+  }
+
+  it("opens no socket until the first subscription", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = lazyClient(lazy);
+    const watch = c.watchQuery(api.todos.count); // a watch alone (a render) sends nothing
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(0);
+    expect(c.connectionState()).toMatchObject({ isWebSocketConnected: false, hasEverConnected: false });
+    watch.onUpdate(() => {});
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await flushMicrotasks();
+    expect(lazy.drain().map((m) => m.type)).toEqual(["Connect", "ModifyQuerySet"]);
+    c.close();
+  });
+
+  it("opens the socket for a mutation, an action, or a token to confirm, but not for no token", async () => {
+    for (const start of [
+      (c: RxFerrixClient) => void c.mutation(api.todos.add, { text: "x" }).catch(() => {}),
+      (c: RxFerrixClient) => void c.action(api.ai.summarize, { text: "x" }).catch(() => {}),
+    ]) {
+      const lazy = new FakeServer({ connect: "lazy" });
+      const c = lazyClient(lazy);
+      start(c);
+      expect(lazy.sockets).toHaveLength(1);
+      c.close();
+    }
+    const lazy = new FakeServer({ connect: "lazy" });
+    const anonymous = lazyClient(lazy);
+    const onChange = vi.fn();
+    anonymous.setAuth(async () => null, onChange);
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(0);
+    expect(onChange).toHaveBeenCalledWith(false);
+    anonymous.close();
+
+    const signedIn = lazyClient(lazy);
+    signedIn.setAuth(async () => "tok", onChange);
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await flushMicrotasks();
+    expect(lazy.drain()).toMatchObject([{ type: "Connect" }, { type: "Authenticate", token: "tok" }]);
+    lazy.transition({ identity: 1, ts: 1 });
+    expect(onChange).toHaveBeenLastCalledWith(true);
+    signedIn.close();
+  });
+
+  it("connects in the constructor with connect: eager", () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = lazyClient(lazy, { connect: "eager" });
+    expect(lazy.sockets).toHaveLength(1);
+    c.close();
+  });
+
+  it("can be created without a WebSocket (server-side rendering), and fails only when it needs one", async () => {
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      const c = new RxFerrixClient("http://localhost:3210", { unsavedChangesWarning: false });
+      const watch = c.watchQuery(api.todos.count);
+      expect(watch.localQueryState()).toEqual({ status: "loading" });
+      expect(() => watch.onUpdate(() => {})).toThrow(/no global WebSocket/);
+      await expect(c.mutation(api.todos.add, { text: "x" })).rejects.toThrow(/no global WebSocket/);
+      c.close();
+      expect(() => new RxFerrixClient("http://localhost:3210", { connect: "eager" })).toThrow(/no global WebSocket/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

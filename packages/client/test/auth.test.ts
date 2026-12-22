@@ -571,6 +571,33 @@ describe("RxFerrixAuth", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it("connects a lazy client for a stored session, so isLoading ends even with no query", async () => {
+    // An app that renders its queries only once signed in must not wait forever for a socket nothing opens.
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    lazy.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true });
+    c.close();
+  });
+
+  it("opens no socket for a lazy client without a stored session", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    expect(lazy.sockets).toHaveLength(0);
+    c.close();
+  });
+
   it("getAuth returns one instance per client, and systemApi points at the built-in functions", () => {
     const { fetch } = mockFetch({});
     const a = getAuth(client, { storage, fetch, syncTabs: false });

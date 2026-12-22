@@ -41,6 +41,12 @@ import { WebSocketManager } from "./web_socket_manager.js";
 export interface RxFerrixClientOptions {
   /** WebSocket implementation to use (defaults to `globalThis.WebSocket`). Needed on Node < 22 or for tests. */
   webSocketConstructor?: typeof WebSocket;
+  /**
+   * When to open the WebSocket. `"lazy"` (the default): on the first subscription, mutation or action, or once there
+   * is an auth token for the server to confirm, so a client created during server-side rendering (or one that is
+   * never used) opens no socket. `"eager"`: right away, in the constructor.
+   */
+  connect?: "lazy" | "eager";
   /** Log every protocol message to `console.debug`. */
   verbose?: boolean;
   /** Log connection diagnostics (reconnects and their reasons) to `console.info`. */
@@ -208,6 +214,10 @@ export class RxFerrixClient {
 
   private readonly logger: Logger;
   private readonly ws: WebSocketManager;
+  /** The WebSocket implementation, if there is one (checked when the socket is first needed). */
+  private readonly webSocketConstructor: typeof WebSocket | undefined;
+  /** The socket has been started ({@link ensureConnected}). */
+  private started = false;
   private readonly localQueries = new LocalQuerySet();
   private readonly remoteQueries = new RemoteQuerySet();
   private readonly requests = new RequestManager();
@@ -264,11 +274,7 @@ export class RxFerrixClient {
     this.optimistic = new OptimisticQueryResults(this.logger);
 
     const WS = options.webSocketConstructor ?? (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
-    if (!WS) {
-      throw new Error(
-        "RxFerrixClient: no global WebSocket available; pass `webSocketConstructor` (e.g. from the `ws` package)",
-      );
-    }
+    this.webSocketConstructor = WS;
     this.ws = new WebSocketManager(
       { url: this.syncUrl, sessionId: this.sessionId, webSocketConstructor: WS, logger: this.logger },
       {
@@ -281,6 +287,23 @@ export class RxFerrixClient {
     );
     this.cachedConnectionState = this.computeConnectionState();
     this.removeUnloadListener = this.installUnloadListener(options.unsavedChangesWarning);
+    // `FakeServer` (`@rxferrix/client/testing`) sockets ask for an eager connect: tests open them right away.
+    const connect = options.connect ?? (WS as { rxferrixConnect?: "lazy" | "eager" } | undefined)?.rxferrixConnect;
+    if (connect === "eager") this.ensureConnected();
+  }
+
+  /**
+   * Opens the socket if it isn't yet (connections are lazy: see {@link RxFerrixClientOptions.connect}). Throws when
+   * there is no WebSocket implementation.
+   */
+  private ensureConnected(): void {
+    if (this.started || this.closed) return;
+    if (!this.webSocketConstructor) {
+      throw new Error(
+        "RxFerrixClient: no global WebSocket available; pass `webSocketConstructor` (e.g. from the `ws` package)",
+      );
+    }
+    this.started = true;
     this.ws.start();
   }
 
@@ -379,6 +402,7 @@ export class RxFerrixClient {
       if (large) throw large;
       if (this.localQueries.argsBytes + cost > MAX_QUERY_ARGS_BYTES) throw tooMuchWatched(udfPath);
     }
+    this.ensureConnected();
     let set = this.listeners.get(token);
     if (!set) {
       set = new Set();
@@ -453,6 +477,11 @@ export class RxFerrixClient {
     // update, on every replay) gets the client's frozen copy, not the caller's object.
     const args = encodeArgs(ref._path, normalizeArgs(argsAndOptions[0]));
     if (args instanceof RxFerrixError) return Promise.reject(args);
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const requestId = this.requests.allocateRequestId();
     const message: MutationMessage = { type: "Mutation", requestId, udfPath: ref._path, args };
     const promise = this.requests.trackMutation(message) as Promise<OutputOf<M>>;
@@ -472,6 +501,11 @@ export class RxFerrixClient {
     if (this.closed) return Promise.reject(new RxFerrixError("Client is closed", { code: CLIENT_CLOSED }));
     const copy = encodeArgs(ref._path, normalizeArgs(args[0]));
     if (copy instanceof RxFerrixError) return Promise.reject(copy);
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const requestId = this.requests.allocateRequestId();
     const message: ActionMessage = { type: "Action", requestId, udfPath: ref._path, args: copy };
     const promise = this.requests.trackAction(message) as Promise<OutputOf<A>>;
@@ -557,6 +591,7 @@ export class RxFerrixClient {
       this.tokenFetchFailures = 0;
       this.awaitingToken = false;
       this.applyToken(token);
+      if (token !== null) this.connectForToken();
       if (token === null) this.setAuthenticated(false, auth.onChange);
       else if (token === this.serverToken && this.awaitingAuthConfirmation === null && this.isAuthenticated) {
         // The server already holds (and confirmed) this very token, so no Authenticate goes out and no confirmation
@@ -569,6 +604,19 @@ export class RxFerrixClient {
       // Whichever fetch finishes last lets sends through again: a superseded fetch (a newer `setAuth` or
       // `clearAuth`) must not leave the socket paused for good.
       if (this.tokenFetchesInFlight === 0 && this.ws.isPaused && !this.closed && !this.awaitingToken) this.ws.resume();
+    }
+  }
+
+  /**
+   * A token waits for the server's confirmation (`RxFerrixAuth` shows `isLoading` until then, and apps gate their
+   * queries on it): it needs the socket, even with nothing subscribed yet. (No token needs none: being anonymous
+   * needs no confirmation, so a client rendered on the server, where there is no stored session, stays offline.)
+   */
+  private connectForToken(): void {
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      this.logger.warn("can't send the auth token", e);
     }
   }
 

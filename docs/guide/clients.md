@@ -26,6 +26,8 @@ The generated app already does this. `window.location.origin` works when Vite pr
 
 The provider makes the client available to descendant hooks. If you own the client lifetime, call `client.close()` when the app no longer needs it.
 
+A client opens its WebSocket lazily: on the first subscription, mutation or action, or once it has an auth token for the server to confirm. Creating one is cheap and opens nothing, also during server rendering, where there may be no `WebSocket` at all. Pass `{ connect: "eager" }` to connect in the constructor instead.
+
 ## Read data in React
 
 ```tsx

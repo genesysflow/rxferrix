@@ -147,7 +147,7 @@ For dashboard-triggered restarts, configure `--restart-exit-code 75` (or `RXFERR
 | --- | --- | --- |
 | Linux x86-64 | Development and production | Every pull request: the whole test suite, clippy, the browser suites, apps from `rxferrix new` |
 | Linux x86-64, static (musl) | Production: the release binaries and the Docker image | On master and every release: built, started and health-checked |
-| Linux arm64, static (musl) | Production: the release binaries and the arm64 Docker image | On master and every release: cross-compiled; not run in CI |
+| Linux arm64, static (musl) | Production: the release binaries and the arm64 Docker image | On master and every release: cross-compiled, not run. Not yet tested on arm64 hardware |
 | macOS (Apple silicon) | Development | Every pull request: the library's unit tests, and an app from `rxferrix new` builds and passes its tests |
 | Windows x86-64 | Not supported; compiles | Every pull request: `cargo check` of the workspace |
 

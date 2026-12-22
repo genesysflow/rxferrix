@@ -19,7 +19,8 @@
 ARG RUST_VERSION=1.99
 ARG BUN_VERSION=1.4.4
 
-FROM oven/bun:${BUN_VERSION} AS bun
+# bun runs in the build stage, on the builder's platform, whatever the image's.
+FROM --platform=$BUILDPLATFORM oven/bun:${BUN_VERSION} AS bun
 
 # The build runs on the builder's own platform and cross-compiles for the image's (zig as the C compiler and linker,
 # through cargo-zigbuild), so an arm64 image builds as fast as an amd64 one, without emulation.

@@ -88,10 +88,27 @@ fn codegen_through_serve_dev(app: &Path) {
 /// The app's `build.rs` makes cargo rebuild the binary once `web/dist` changed (it embeds it), and only then.
 fn rebuilt_for_the_web_app(app: &Path, name: &str) {
     let build = || ok("cargo build", cargo(app).args(["build", "-v"]).output().unwrap());
+    let (compiling, fresh) = (format!("Compiling {name}"), format!("Fresh {name}"));
     let log = build();
-    assert!(log.contains(&format!("Compiling {name}")), "a new web/dist didn't rebuild {name}:\n{log}");
+    assert!(log.contains(&compiling), "a new web/dist didn't rebuild {name}:\n{log}");
+    // Then the builds settle. One more rebuild is allowed: cargo compares `web/dist`'s modification times with when
+    // the build script last ran, and on CI the files vite just wrote were once seen as newer than the build that
+    // followed (a filesystem's timestamps, not the app's doing). What must not happen is a rebuild every time.
+    let mut log = build();
+    if !log.contains(&fresh) {
+        log = build();
+    }
+    assert!(log.contains(&fresh), "{name} keeps being rebuilt with nothing changed:\n{log}");
+    // A later change to the web app's build is picked up again, and only that one.
+    std::thread::sleep(Duration::from_millis(1100)); // past the filesystem's timestamp resolution
+    std::fs::write(app.join("web/dist/changed.txt"), "a new build").unwrap();
     let log = build();
-    assert!(log.contains(&format!("Fresh {name}")), "{name} was rebuilt with nothing changed:\n{log}");
+    assert!(log.contains(&compiling), "a change in web/dist didn't rebuild {name}:\n{log}");
+    let mut log = build();
+    if !log.contains(&fresh) {
+        log = build();
+    }
+    assert!(log.contains(&fresh), "{name} keeps being rebuilt with nothing changed:\n{log}");
 }
 
 fn bun(web: &Path, args: &[&str]) {

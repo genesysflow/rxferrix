@@ -1328,7 +1328,7 @@ in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
 with `_` (reserved for system crons), a zero interval, or args that don't serialize or are over the 1 MiB of JSON a
-job takes (`cron `<name>`: args are too large to schedule`).
+job takes (``cron `<name>`: args are too large to schedule``).
 - **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
   compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
   `next_run` is recomputed, and a run that fell due while the app was down is not made up.
@@ -2732,7 +2732,7 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
   ts-rs' `inline_flattened`, so the TS type is `{ authorName: string, … } & Doc<"messages">`. Field names must not
   clash with the table's (rename the view's field, e.g. `file` next to the document's `attachment`).
 - Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen"). Some names are refused there,
-  with "rename the Rust type with `#[ts(rename = \"...\")]`": the names the generated files declare or import
+  with "rename the Rust type with `#[ts(rename = "...")]`": the names the generated files declare or import
   (`DataModel`, `SystemDataModel`, `TableNames`, `Id`, `Doc`, `GenericId`, `api`, `devApi`, `makeFunctionReference`),
   TypeScript's `Array` and `Record` (the generated code writes vectors as `Array<T>` and the args of a function without
   parameters as `Record<string, never>`, and a user type of that name would hide the built-in), and TypeScript's

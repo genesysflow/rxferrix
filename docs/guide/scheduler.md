@@ -52,6 +52,8 @@ Cron expressions have six fields: **second, minute, hour, day, month, weekday**.
 
 Missed runs are coalesced into one run on startup. A cron skips a run if its previous job is still running. Administrators can use **Scheduler → Run now**.
 
+A cron's arguments are limited to 1 MiB of JSON, like any job's: larger ones stop the app from starting. A run that can't be enqueued anyway is logged, shows on the dashboard as a failed job of that cron, and is skipped to the next run, without holding back the other crons or jobs.
+
 ## Understand execution and retries
 
 | Job | Behavior |

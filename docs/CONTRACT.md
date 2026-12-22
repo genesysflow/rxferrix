@@ -875,7 +875,7 @@ an HTML version is sent as `multipart/alternative`; apps send their own email th
 sign-ins and for confirmations of the current password by a signed-in account (changing it, starting a second-factor
 setup, confirming an email address with the password), per account, except that a password sign-in with a valid `deviceToken` of the account (returned by an
 earlier sign-in, `AuthTokens::device_token`; `AuthService::sign_in_from` / `admin_sign_in_from`) is counted per
-device instead; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
+device instead, until the account's password changes (tokens given before stop counting); `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
@@ -2956,7 +2956,8 @@ type SettingsView = {
                          // | "backups.schedule" | "backups.destination"
   effective: { signups: boolean; accessTokenTtlSecs: number; sessionTtlSecs: number; redirectUrls: string[];
                oauthProviders: string[]; emailConfigured: boolean; corsOrigins: string[] | null /* null: any */;
-               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address */;
+               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address;
+               `proxies` as applied: with headers but no addresses given, loopback and the private ranges */;
                appName: string /* {app_name}: the setting, else the display name of the SMTP sender in use, else "" */ };
 };
 // The verification, password reset and sign-in emails. A template not set: the built-in plain-text email. A template

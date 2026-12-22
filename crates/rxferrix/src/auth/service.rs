@@ -652,37 +652,51 @@ impl AuthService {
     }
 
     /// What a device token of `email`'s account carries in `acc` (a keyed hash: the token doesn't hold the address).
+    /// It covers the account's password hash too, so a new password (changed, reset, or removed when an unverified
+    /// account is claimed) retires every device token given before: whoever knew the old one and collected tokens
+    /// then (each a budget of its own) can't use them to guess the new one faster than the account's budget allows.
     /// Users and administrators with the same address are different accounts.
-    fn device_account(&self, admin: bool, email: &str) -> String {
+    fn device_account(&self, admin: bool, email: &str, password_hash: Option<&str>) -> String {
         let kind = if admin { "admin" } else { "user" };
-        self.keys.hash_token(&format!("device-account:{kind}:{email}"))
+        let password = password_hash.map(|h| self.keys.hash_token(&format!("device-password:{h}"))).unwrap_or_default();
+        self.keys.hash_token(&format!("device-account:{kind}:{email}:{password}"))
     }
 
     /// A fresh device token for `principal`'s account, if it has an email (password sign-ins are by email).
     async fn device_token_of(&self, app: &App, principal: Principal) -> Option<String> {
         let found = store::read(app, |db| async move {
             Ok(match principal {
-                Principal::User(u) => db.get(u).await?.and_then(|d| d.value.email),
-                Principal::Admin(a) => db.get(a).await?.map(|d| d.value.email),
+                Principal::User(u) => match db.get(u).await?.and_then(|d| d.value.email) {
+                    Some(email) => Some((email, store::credential_of(&db, u).await?.map(|c| c.value.password_hash))),
+                    None => None,
+                },
+                Principal::Admin(a) => db.get(a).await?.map(|d| (d.value.email, Some(d.value.password_hash))),
             })
         })
         .await;
-        let email = match found {
-            Ok(email) => email?,
+        let (email, password_hash) = match found {
+            Ok(found) => found?,
             Err(e) => {
                 tracing::warn!("auth: no device token for a sign-in: {e:#}");
                 return None;
             }
         };
-        let acc = self.device_account(matches!(principal, Principal::Admin(_)), &email);
+        let acc = self.device_account(matches!(principal, Principal::Admin(_)), &email, password_hash.as_deref());
         let claims = super::tokens::DeviceClaims::new(acc, random_token(), now_s(), DEVICE_TOKEN_TTL.as_secs());
         Some(self.keys.sign_device(&claims))
     }
 
     /// Take the budget a password sign-in to `email` is counted on: the device's own, when `device_token` is a valid
-    /// token of that account, else the account's (`account`: `Limit::Account` or `Limit::AdminAccount`).
-    fn limit_sign_in(&self, account: Limit, email: &str, device_token: Option<&str>) -> AuthResult<()> {
-        let acc = self.device_account(account == Limit::AdminAccount, email);
+    /// token of that account and its current password (`password_hash`), else the account's (`account`:
+    /// `Limit::Account` or `Limit::AdminAccount`).
+    fn limit_sign_in(
+        &self,
+        account: Limit,
+        email: &str,
+        password_hash: Option<&str>,
+        device_token: Option<&str>,
+    ) -> AuthResult<()> {
+        let acc = self.device_account(account == Limit::AdminAccount, email, password_hash);
         let device = device_token
             .and_then(|t| self.keys.verify_device(t, now_s()).ok())
             .filter(|claims| ct_eq(&claims.acc, &acc));
@@ -871,12 +885,13 @@ impl AuthService {
         self.require_password()?;
         // An invalid email gets the same answer as a wrong password (no enumeration through validation either).
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit_sign_in(Limit::Account, &email, device_token)?;
-        let found = store::password_login(app, email).await?;
+        // The account is looked up first: which budget the attempt takes depends on its password hash.
+        let found = store::password_login(app, email.clone()).await?;
         let (user, stored) = match found {
             Some((u, h)) => (Some(u), Some(h)),
             None => (None, None),
         };
+        self.limit_sign_in(Limit::Account, &email, stored.as_deref(), device_token)?;
         // An imported (bcrypt) hash becomes argon2id once the password is known to be right.
         let rehash = stored.clone().filter(|h| password::needs_rehash(h)).map(|h| (h, password.clone()));
         // The hash the password is checked against: the session only starts if it is still the user's by then.
@@ -1337,9 +1352,9 @@ impl AuthService {
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit_sign_in(Limit::AdminAccount, &email, device_token)?;
-        let admin = store::admin_by_email(app, email).await?;
+        let admin = store::admin_by_email(app, email.clone()).await?;
         let stored = admin.as_ref().map(|a| a.password_hash.clone());
+        self.limit_sign_in(Limit::AdminAccount, &email, stored.as_deref(), device_token)?;
         if !password::verify(password, stored).await {
             return Err(AuthFailure::invalid_credentials());
         }

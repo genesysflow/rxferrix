@@ -75,7 +75,7 @@ pub(crate) async fn user_by_email(db: &QueryDb, email: &str) -> crate::Result<Op
     db.query::<User>().with_index(User::by_email, |q| q.eq(User::email, Some(email.to_string()))).first().await
 }
 
-async fn credential_of(db: &QueryDb, user: Id<User>) -> crate::Result<Option<Doc<Credential>>> {
+pub(crate) async fn credential_of(db: &QueryDb, user: Id<User>) -> crate::Result<Option<Doc<Credential>>> {
     db.query::<Credential>().with_index(Credential::by_user, |q| q.eq(Credential::user, user)).first().await
 }
 

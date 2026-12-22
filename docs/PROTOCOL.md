@@ -314,7 +314,8 @@ three times the per-address burst and twice its rate), so a guess rate spread ov
 while one address can't keep an account locked. A few addresses can empty an account's budget, so a client that
 signed in to the account before sends the `deviceToken` its sign-in returned: a valid one of that account is counted on
 a budget of its own (the per-address size, per device) instead of the account's, so guesses from elsewhere don't keep
-the owner's devices out; a missing, invalid or other account's token is the account's budget. Confirming the current password while signed in
+the owner's devices out; a missing, invalid or other account's token is the account's budget, and so is one given before the account's
+password last changed (a change, reset or claim retires them). Confirming the current password while signed in
 (`password/change`, `mfa/totp/setup`) spends a budget of the same size per account, apart from sign-in's. Sign-out shares the refresh budget. `serve --dev` turns
 these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId?, deviceToken? }`; `deviceToken` (on sessions a
 sign-in started, for accounts with an email; valid 180 days, a new one with every sign-in) is opaque, grants nothing

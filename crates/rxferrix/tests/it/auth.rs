@@ -1484,6 +1484,13 @@ async fn a_known_device_signs_in_while_the_account_budget_is_spent() {
     }
     assert_eq!(statuses[..2], [401; 2], "{statuses:?}");
     assert!(statuses[2..].iter().all(|s| *s == 429), "{statuses:?}");
+    // A new password retires the device tokens given before it: whoever knew the old password (and collected
+    // tokens, a budget each) meets the account's budget like everyone else.
+    let unspent = token(&again, "deviceToken");
+    let access = token(&again, "accessToken");
+    app.auth().change_password(&app, &access, "correct horse".into(), "a new password".into()).await.unwrap();
+    let (s, _) = sign_in("/api/auth/signin", fresh(30), "ana@example.com", "a new password", Some(unspent)).await;
+    assert_eq!(s, 429, "a token from before the change is no token");
 }
 
 /// Pre-hijacking through verification: someone signs up with another person's address and keeps the password and

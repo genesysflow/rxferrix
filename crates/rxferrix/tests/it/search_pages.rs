@@ -686,7 +686,11 @@ async fn hnsw_recall_against_exact_search() {
 /// never a rolled-back write; tombstones are dropped by a rebuild.
 #[tokio::test]
 async fn hnsw_follows_commits_tombstones_and_rebuilds() {
-    let t = TestApp::new().await.unwrap();
+    // Inserting 8000 vectors in one mutation takes about a second in a debug build, and well past the default 5 s
+    // mutation timeout on a loaded machine (the whole suite running beside other builds): this tests the graph, not
+    // the timeout.
+    let options = AppOptions { mutation_timeout: Duration::from_secs(60), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
     let mut rng = StdRng::seed_from_u64(5);
     // Enough that the survivors of the deletes below are still above BRUTE_FORCE_MAX (searched in the graph).
     let items: Vec<(String, Vec<f32>)> = (0..8000).map(|i| (format!("k{}", i % 4), random_vector(&mut rng))).collect();

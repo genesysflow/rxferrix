@@ -62,7 +62,7 @@ async fn queued_modifications_count_towards_the_argument_cap() {
     let mut c = Client::new(t.app()).await;
     // Its first query takes a while: everything after it waits.
     let slow =
-        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 3000 }) };
+        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 30_000 }) };
     c.send(ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![slow] }).await;
     // Twenty megabytes of arguments, one megabyte live at a time.
     let megabyte = "x".repeat(1 << 20);
@@ -82,8 +82,10 @@ async fn queued_modifications_count_towards_the_argument_cap() {
             }
         }
     };
+    // Well before the slow query ends, with room for sending 20 MB on a loaded machine (a 3 s query with a 2 s
+    // window failed there).
     let error =
-        tokio::time::timeout(Duration::from_secs(2), dropped).await.expect("dropped before the slow query ends");
+        tokio::time::timeout(Duration::from_secs(20), dropped).await.expect("dropped before the slow query ends");
     assert!(error.contains("too many query-set changes"), "{error}");
 }
 

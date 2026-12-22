@@ -61,7 +61,7 @@ The server doesn't check the client's version. `@rxferrix/client` sends its vers
 - **Your app's functions and types.** The generated `api.ts` and `dataModel.ts` describe the server they were generated from. A browser tab still running the previous frontend talks to the new server: renamed or removed functions, and changed argument or return types, fail there until the page reloads.
 - **The HTTP endpoints** that `@rxferrix/client` uses for auth and file storage, which can change in a minor version like the rest of the API (the changelog says when).
 
-So deploy a matching pair: the server and the frontend built against the same `@rxferrix/*` version, which is the server's version. A frontend embedded in the binary (`embed_static`) can't drift from it. Clients from the previous minor version usually keep working until they reload, but that is not a promise.
+So deploy a matching pair: the server and the frontend built against the same `@rxferrix/*` version, which is the server's version. Some releases need it: since the release after 0.23.0, the client refuses OAuth sign-ins from an older server, which doesn't return the state it checks (`rxferrix_state`); the changelog says so under **Changed: check these when upgrading** when that happens. A frontend embedded in the binary (`embed_static`) can't drift from it. Clients from the previous minor version usually keep working until they reload, but that is not a promise.
 
 ## Version policy
 

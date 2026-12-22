@@ -1591,6 +1591,12 @@ async fn oauth_returns_the_client_state_and_impersonation_tokens_are_marked() {
     assert_eq!(s, 200, "{rotated}");
     assert!(token(&rotated, "refreshToken").starts_with("imp."));
     assert_eq!(decode(&token(&rotated, "accessToken"))["imp"], true);
+    // The client can't check a token's signature, so it trusts the marks: an ordinary session's refresh token with
+    // the prefix put in front by hand must be worth nothing, or a crafted link would pass for an impersonation one
+    // and carry someone's real session into another browser.
+    let forged = format!("imp.{}", signed_in.refresh_token);
+    let (s, refused) = http.post("/api/auth/refresh", json!({ "refreshToken": forged })).await;
+    assert_eq!(s, 401, "{refused}");
     let _ = admin;
 }
 

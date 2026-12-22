@@ -1,3 +1,5 @@
+import { setOwn } from "./diff.js";
+
 /**
  * Canonical JSON: `JSON.stringify` with object keys sorted recursively. Two arg objects that are structurally equal
  * produce the same string, regardless of key insertion order. `undefined` object values are dropped, as in JSON.
@@ -16,7 +18,9 @@ function sortKeys(value: unknown): unknown {
   for (const key of Object.keys(value).sort()) {
     const v = (value as Record<string, unknown>)[key];
     if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-    out[key] = sortKeys(v);
+    // Not `out[key] = …`: for an own `"__proto__"` key that would set the prototype and drop the key from the JSON,
+    // so `{"__proto__": {...}}` and `{}` would share a query token.
+    setOwn(out, key, sortKeys(v));
   }
   return out;
 }

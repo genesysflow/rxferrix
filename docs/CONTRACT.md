@@ -669,9 +669,9 @@ impl App {
 **Execution log** (`<dir>/aux.db`, table `_logs`; `aux.db` also holds the scheduler's job history, §1.7). Every execution is recorded: queries (including subscription
 reruns: one entry per shared rerun, however many sockets it served, with the identity it ran as), mutations,
 actions, and nested `ctx.run_*` calls. Duplicate mutations answered from the dedup table and
-calls to unknown functions are not recorded. Writes go through a bounded channel (8192 entries) to a background
-thread that inserts in batches. When the channel is full, entries are dropped and counted rather than slowing the
-function down.
+calls to unknown functions are not recorded. Writes go through a bounded channel (8192 entries, and about 64 MiB of
+entries in all) to a background thread that inserts in batches. When the channel is full, entries are dropped and
+counted rather than slowing the function down.
 
 ```rust
 impl App {

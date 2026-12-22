@@ -2,8 +2,8 @@
 //!
 //! A separate SQLite file keeps logging off the writer lock of `data.db`. Executions are recorded with
 //! [`Logs::record`], which never blocks: entries go through a bounded channel to a background thread that inserts
-//! them in batches (one transaction per batch). When the channel is full, entries are dropped and counted
-//! ([`Logs::dropped`]). After each batch is written, its entries (now with ids) are broadcast to live-tail
+//! them in batches (one transaction per batch). When the channel is full (by count, or by bytes:
+//! [`MAX_QUEUED_BYTES`]), entries are dropped and counted ([`Logs::dropped`]). After each batch is written, its entries (now with ids) are broadcast to live-tail
 //! subscribers ([`Logs::subscribe`]).
 //!
 //! Retention ([`LogRetention`], from [`AppOptions`](crate::AppOptions)): rows older than `max_age`, and the oldest
@@ -23,7 +23,7 @@
 //! work: the executions of scheduled jobs (crons and workflow steps included), whose caller is [`SCHEDULER`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +41,11 @@ use crate::private::FunctionKind;
 pub const MAX_ARGS_BYTES: usize = 2048;
 /// Capacity of the channel between executions and the writer thread.
 const CHANNEL_CAPACITY: usize = 8192;
+/// The most bytes the entries waiting for the writer (queued, or in the batch it is writing) may hold, about. Past
+/// it, entries are dropped and counted like those past [`CHANNEL_CAPACITY`]: an entry may hold 1 MiB of log lines
+/// (`crate::log::MAX_LINES` of `MAX_LINE_BYTES`) and an error of any length, so with the writer stalled (aux.db's
+/// disk slow or full) the count alone let the queue hold gigabytes.
+const MAX_QUEUED_BYTES: usize = 64 << 20;
 /// Entries inserted per transaction at most.
 const BATCH: usize = 512;
 /// How long the writer lets entries gather before it writes a batch that isn't full. It sleeps meanwhile, so the
@@ -320,6 +325,23 @@ pub struct LogEntry {
     pub trace: ExecTrace,
 }
 
+impl LogEntry {
+    /// About how many bytes it holds ([`MAX_QUEUED_BYTES`]): its strings, plus a little per string and for the rest.
+    fn approx_bytes(&self) -> usize {
+        const PER_STRING: usize = 24;
+        let lines: usize = self.log_lines.iter().map(|l| l.len() + PER_STRING).sum();
+        let steps: usize = self.trace.steps.iter().map(|s| s.name.len() + std::mem::size_of::<TraceStep>()).sum();
+        std::mem::size_of::<LogEntry>()
+            + self.path.len()
+            + self.identity.as_ref().map_or(0, String::len)
+            + self.error.as_ref().map_or(0, String::len)
+            + self.args.len()
+            + self.trace.job_id.as_ref().map_or(0, String::len)
+            + lines
+            + steps
+    }
+}
+
 mod kind_serde {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -574,7 +596,8 @@ pub struct WriterHolder {
 type WriteFn = Box<dyn FnOnce(&mut Connection) + Send>;
 
 enum Msg {
-    Entry(Box<LogEntry>),
+    /// An entry, and about how many bytes it holds ([`MAX_QUEUED_BYTES`]).
+    Entry(Box<LogEntry>, usize),
     /// Run on the writer's connection (it replies itself).
     Write(WriteFn),
     /// Reply once everything sent before this message is written.
@@ -587,6 +610,8 @@ struct Shared {
     path: PathBuf,
     live: broadcast::Sender<LogEntry>,
     dropped: AtomicU64,
+    /// About how many bytes the entries the writer hasn't written yet hold ([`MAX_QUEUED_BYTES`]).
+    queued_bytes: AtomicUsize,
     /// Lazily opened read-only connection for queries.
     reader: Mutex<Option<Connection>>,
 }
@@ -622,8 +647,13 @@ impl Logs {
         trim(&conn, &retention)?;
 
         let (live, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let shared =
-            Arc::new(Shared { path: path.to_path_buf(), live, dropped: AtomicU64::new(0), reader: Mutex::new(None) });
+        let shared = Arc::new(Shared {
+            path: path.to_path_buf(),
+            live,
+            dropped: AtomicU64::new(0),
+            queued_bytes: AtomicUsize::new(0),
+            reader: Mutex::new(None),
+        });
         let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
         let thread_shared = shared.clone();
         std::thread::Builder::new()
@@ -633,11 +663,20 @@ impl Logs {
         Ok(Logs { tx, shared })
     }
 
-    /// Record an execution. Never blocks: if the writer is behind, the entry is dropped and counted.
+    /// Record an execution. Never blocks: if the writer is behind (its queue is full, or holds
+    /// [`MAX_QUEUED_BYTES`]), the entry is dropped and counted.
     pub fn record(&self, entry: LogEntry) {
-        match self.tx.try_send(Msg::Entry(Box::new(entry))) {
+        let bytes = entry.approx_bytes();
+        let queued = &self.shared.queued_bytes;
+        if queued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES {
+            queued.fetch_sub(bytes, Ordering::Relaxed);
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.tx.try_send(Msg::Entry(Box::new(entry), bytes)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                queued.fetch_sub(bytes, Ordering::Relaxed);
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -770,6 +809,8 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
     // Rows written since the last trim, and how many of them call for the next ([`TRIM_SHARE`]).
     let (mut written, trim_after) = (0u64, (retention.max_rows / TRIM_SHARE).max(BATCH as u64));
     let mut batch: Vec<LogEntry> = Vec::new();
+    // What the batch's entries hold, given back to the queue's budget once they are written (or dropped).
+    let mut batch_bytes = 0;
     let mut replies: Vec<(oneshot::Sender<()>, bool)> = Vec::new();
     loop {
         let timeout = next_trim.saturating_duration_since(Instant::now());
@@ -780,7 +821,10 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
         };
         let mut want_trim = first.is_none();
         let mut handle = |msg: Msg, batch: &mut Vec<LogEntry>, replies: &mut Vec<_>| match msg {
-            Msg::Entry(e) => batch.push(*e),
+            Msg::Entry(e, bytes) => {
+                batch.push(*e);
+                batch_bytes += bytes;
+            }
             Msg::Write(work) => work(&mut conn),
             Msg::Flush(reply) => replies.push((reply, false)),
             Msg::Trim(reply) => replies.push((reply, true)),
@@ -825,6 +869,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
                 }
             }
         }
+        shared.queued_bytes.fetch_sub(std::mem::take(&mut batch_bytes), Ordering::Relaxed);
         if let Some(work) = after_batch {
             work(&mut conn);
         }
@@ -1474,6 +1519,49 @@ mod tests {
             let plan: Vec<String> = stmt.query_map([0], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
             assert!(plan[0].starts_with("SEARCH _logs USING INDEX _logs_by_timestamp"), "{plan:?}");
         }
+    }
+
+    /// While the writer is stalled (aux.db's disk is slow or full), entries wait in the queue, which is bounded by
+    /// their bytes as well as their count: 8192 entries of 256 log lines of 4 KB each held 8 GiB.
+    #[tokio::test]
+    async fn queued_entries_are_bounded_by_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        // The writer waits on `release` until the test lets it go.
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let writer = logs.clone();
+        let stall = tokio::spawn(async move {
+            writer
+                .write_with(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = stalled.recv();
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        let big = || {
+            let mut e = entry("todos:add", FunctionKind::Mutation, LogOutcome::Success, 1, now);
+            e.log_lines = vec!["x".repeat(crate::log::MAX_LINE_BYTES); crate::log::MAX_LINES];
+            e
+        };
+        let entries = 2 * MAX_QUEUED_BYTES / (crate::log::MAX_LINE_BYTES * crate::log::MAX_LINES);
+        for _ in 0..entries {
+            logs.record(big());
+        }
+        let dropped = logs.dropped() as usize;
+        assert!(dropped >= entries / 2 - 1 && dropped < entries, "{dropped} of {entries} dropped");
+        // Once the writer catches up, the queue has room again.
+        release.send(()).unwrap();
+        stall.await.unwrap().unwrap();
+        logs.flush().await.unwrap();
+        logs.record(big());
+        logs.flush().await.unwrap();
+        assert_eq!(logs.dropped() as usize, dropped);
+        let written = logs.query(LogFilter { limit: Some(1000), ..Default::default() }).await.unwrap().len();
+        assert_eq!(written, entries - dropped + 1);
     }
 
     /// A busy server doesn't wait for the timer to trim: the log stays near `max_rows` while it is written.

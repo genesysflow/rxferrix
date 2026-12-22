@@ -1120,9 +1120,10 @@ impl App {
             Err(e) => {
                 // A client resending, after a takeover, a mutation the previous version ran, of a function this
                 // version renamed or removed: its recorded response still answers it (protocol guarantee 7). Only
-                // looked up when the function isn't found, so other calls don't take the writer for it twice.
+                // looked up when the function isn't found, so other calls don't take the writer for it twice. Not
+                // under the path's label: the writer keeps a duration per label, and this path names no function.
                 if let Some(key) = idempotency_key
-                    && let Ok(txn) = self.db().begin_write_as(path).await
+                    && let Ok(txn) = self.db().begin_write().await
                 {
                     match replay_recorded(&txn, key, path).await {
                         Some(run) => return run,

@@ -495,6 +495,7 @@ mod held {
     pub static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     pub static SILENT_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     pub static BIG_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static OTHER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
     /// `gate` keeps the protocol fuzzer out, as in `gated::wait_for_gate`; it picks the semaphore.
     #[action]
@@ -502,10 +503,18 @@ mod held {
         let gate = match gate {
             0 => &GATE,
             1 => &SILENT_GATE,
-            _ => &BIG_GATE,
+            2 => &BIG_GATE,
+            _ => &OTHER_GATE,
         };
         gate.acquire().await?.forget();
         Ok(())
+    }
+
+    /// Who it runs as (`gate` keeps the fuzzer out).
+    #[mutation]
+    pub async fn who_held(ctx: &MutationCtx, gate: u32) -> Result<String> {
+        let _ = gate;
+        Ok(ctx.auth.user_id().map_or_else(|| "anonymous".into(), |u| u.to_string()))
     }
 }
 
@@ -637,4 +646,41 @@ async fn unread_messages_behind_held_calls_are_bounded_by_bytes() {
         }
     });
     tokio::time::timeout(Duration::from_secs(30), reader).await.expect("answered").unwrap();
+}
+
+/// A call held for a slot runs as the identity the socket had when it arrived, though the worker reads (and applies)
+/// an `Authenticate` sent after it before it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_runs_as_the_identity_it_arrived_under() {
+    use rxferrix::auth::AuthConfig;
+
+    let t = TestApp::with_auth(AuthConfig::password().rate_limits(None)).await.unwrap();
+    let app = t.app().clone();
+    let (alice, alice_token) = crate::shared::sign_up(&app, "held-alice@example.com").await;
+    let (bob, bob_token) = crate::shared::sign_up(&app, "held-bob@example.com").await;
+    let mut c = Client::new(&app).await;
+    c.authenticate(Some(&alice_token)).await;
+    let actions = worker::MAX_IN_FLIGHT as u64;
+    for request_id in 0..actions {
+        c.send(held_action(request_id, 3)).await;
+    }
+    let who = |request_id| ClientMessage::Mutation {
+        request_id,
+        udf_path: held::who_held::path(),
+        args: json!({ "gate": 0 }),
+    };
+    c.send(who(1000)).await;
+    c.send(ClientMessage::Authenticate { base_version: 1, token: Some(bob_token) }).await;
+    c.send(who(1001)).await;
+    // Bob's identity is applied while both mutations wait (its Transition comes), then they run.
+    c.until(|c| c.version.identity == 2).await;
+    held::OTHER_GATE.add_permits(actions as usize);
+    let mut ran_as = std::collections::BTreeMap::new();
+    while ran_as.len() < 2 {
+        if let ServerMessage::MutationResponse { request_id, result, .. } = c.recv().await {
+            ran_as.insert(request_id, result.unwrap().0);
+        }
+    }
+    assert_eq!(ran_as[&1000], json!(alice));
+    assert_eq!(ran_as[&1001], json!(bob));
 }

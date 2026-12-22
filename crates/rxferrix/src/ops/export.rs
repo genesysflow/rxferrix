@@ -17,7 +17,8 @@
 //! `super::csv`). Documents go
 //! through the normal write path in batches of [`ImportOptions::batch_size`] per transaction, so they are validated
 //! against the table's Rust type, every index and search index is maintained, and subscriptions see each batch
-//! commit. Ids and creation times are kept (a line without `_id` gets a new one). Before writing anything, every line
+//! commit. Ids and creation times are kept (a line without `_id` gets a new one; a creation time more than a day past
+//! the clock is refused: `crate::db::check_imported_creation_time`). Before writing anything, every line
 //! is parsed and validated (and, in `insert` mode, checked not to exist yet), so a bad file fails without partial
 //! writes; a crash halfway leaves the batches committed so far. Modes:
 //!

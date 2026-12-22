@@ -107,7 +107,7 @@ fn args(rng: &mut StdRng) -> Value {
 /// Fixtures of other tests that block their thread (`std::thread::sleep`) for as long as their arguments say, or
 /// change state other tests count on. A fuzzed `{"ms": 18446744073709551615}` to `insert_then_block` held the writer
 /// for good: the worker's session ended on time, its detached mutation didn't, and `healthy` then waited forever for
-/// the writer (a CI run hit its 90-minute job timeout this way).
+/// the writer (seed 21 did it; a CI run that hit its 90-minute job timeout in this test is consistent with it).
 const NOT_FUZZED: &[&str] = &[
     "hardening/fns:insert_then_block",
     "bench/fns:bench_slow",
@@ -129,8 +129,8 @@ fn paths(t: &TestApp) -> Vec<String> {
     paths
 }
 
-/// Aborts the process, naming `what` and the seed, unless dropped within `limit`. A tokio timeout can't stand in for
-/// it: a function blocking a runtime thread keeps the runtime (and the test) from ever finishing, timeout or not.
+/// Aborts the process, naming `what`, unless dropped within `limit`. A tokio timeout can't stand in for it: a function
+/// blocking a runtime thread keeps the runtime (and the test) from ever finishing, timeout or not.
 struct Watchdog {
     _dropped: std::sync::mpsc::Sender<()>,
 }
@@ -224,6 +224,16 @@ fn client_message(rng: &mut StdRng, paths: &[String], session: &mut Session, hos
     }
 }
 
+/// Run `test` on a runtime of 4 threads, watched by a [`Watchdog`] that outlives the runtime: dropping a runtime waits
+/// for its threads, so one blocked for good would hang the test after a watchdog inside `test` was gone.
+fn watched(name: &str, test: impl std::future::Future<Output = ()>) {
+    let (seed, _) = rng();
+    let _watchdog = Watchdog::new(format!("{name} (seed {seed})"), Duration::from_secs(300 * scale() as u64));
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    runtime.block_on(test);
+    drop(runtime);
+}
+
 /// After fuzzing: nothing left behind, indexes intact, and a well-behaved client works.
 async fn healthy(t: &TestApp) {
     assert_manager_empty(t.app()).await;
@@ -235,11 +245,14 @@ async fn healthy(t: &TestApp) {
         .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn random_protocol_sessions_never_crash_a_worker() {
+#[test]
+fn random_protocol_sessions_never_crash_a_worker() {
+    watched("random_protocol_sessions_never_crash_a_worker", fuzz_protocol_sessions_never_crash_a_worker());
+}
+
+async fn fuzz_protocol_sessions_never_crash_a_worker() {
     let t = TestApp::new().await.unwrap();
     let (seed, mut rng) = rng();
-    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     let (mut fatal, mut results) = (0, 0);
     for session in 0..40 * scale() {
@@ -304,14 +317,17 @@ async fn random_protocol_sessions_never_crash_a_worker() {
     healthy(&t).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn random_websocket_frames_never_crash_the_server() {
+#[test]
+fn random_websocket_frames_never_crash_the_server() {
+    watched("random_websocket_frames_never_crash_the_server", fuzz_websocket_frames_never_crash_the_server());
+}
+
+async fn fuzz_websocket_frames_never_crash_the_server() {
     use tokio_tungstenite::tungstenite::Message;
 
     let t = TestApp::new().await.unwrap();
     let addr = t.serve().await.unwrap();
     let (seed, mut rng) = rng();
-    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     for socket in 0..30 * scale() {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
@@ -356,12 +372,15 @@ async fn random_websocket_frames_never_crash_the_server() {
     healthy(&t).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn random_http_requests_always_get_an_answer() {
+#[test]
+fn random_http_requests_always_get_an_answer() {
+    watched("random_http_requests_always_get_an_answer", fuzz_http_requests_always_get_an_answer());
+}
+
+async fn fuzz_http_requests_always_get_an_answer() {
     let t = TestApp::new().await.unwrap();
     let addr = t.serve().await.unwrap();
     let (seed, mut rng) = rng();
-    let _watchdog = Watchdog::new(format!("fuzz seed {seed}"), Duration::from_secs(300 * scale() as u64));
     let paths = paths(&t);
     let id = t.mutation::<todos::add>(("x".to_string(),)).await.unwrap();
     let routes = [

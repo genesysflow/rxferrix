@@ -2713,7 +2713,13 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
   document's fields (`_id`, `_creationTime` and the table's) at the top level of the object: `Doc<T>` implements
   ts-rs' `inline_flattened`, so the TS type is `{ authorName: string, … } & Doc<"messages">`. Field names must not
   clash with the table's (rename the view's field, e.g. `file` next to the document's `attachment`).
-- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen").
+- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen"). Some names are refused there,
+  with "rename the Rust type with `#[ts(rename = \"...\")]`": the names the generated files declare or import
+  (`DataModel`, `SystemDataModel`, `TableNames`, `Id`, `Doc`, `GenericId`, `api`, `devApi`, `makeFunctionReference`),
+  TypeScript's `Array` and `Record` (the generated code writes vectors as `Array<T>` and the args of a function without
+  parameters as `Record<string, never>`, and a user type of that name would hide the built-in), and TypeScript's
+  predefined types (`string`, `number`, `any`, …). Other built-in names (`Promise`, `Map`, `Set`, `Date`, `Error`, …)
+  are fine: the generated code doesn't use them.
 
 ### 3.5 `#[rxferrix::app]` / `#[rxferrix::test]`
 

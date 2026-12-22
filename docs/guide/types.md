@@ -47,6 +47,9 @@ as JSON; this is how each Rust type looks on the client.
   (`patch!(Note { created_at: now })` names them as in Rust). The fields of
   an enum's struct variants keep their Rust names unless the enum sets `#[serde(rename_all_fields = "camelCase")]`.
 - **Function names stay as written** (`api.todos.set_done`).
+- **A few type names are taken.** Codegen refuses a type named `Array` or `Record` (the generated code uses
+  TypeScript's own), or like one of the names it declares (`Id`, `Doc`, `DataModel`, `api`, …). Rename it for
+  TypeScript with `#[ts(rename = "...")]`.
 - **Your own types need `#[object]`** (or hand-written `Serialize`, `Deserialize` and `ts_rs::TS` derives) to appear in
   a function signature; the compiler says so when one is missing.
 

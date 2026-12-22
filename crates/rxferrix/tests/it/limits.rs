@@ -331,8 +331,8 @@ mod gated {
     }
 }
 
-/// A connection with every mutation/action slot taken parks the next request (and reads nothing more), but stays
-/// alive: query updates keep coming, the parked request runs once a slot frees up, and revocation still ends it.
+/// A connection with every mutation/action slot taken holds the next request, but stays
+/// alive: query updates keep coming, the held request runs once a slot frees up, and revocation still ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation() {
     use rxferrix::auth::AuthConfig;
@@ -349,12 +349,12 @@ async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation
         let udf_path = gated::wait_for_gate::path();
         c.send(ClientMessage::Action { request_id, udf_path, args: json!({ "gate": 1 }) }).await;
     }
-    // Every slot is taken and one action is parked. A write elsewhere still reaches this socket.
+    // Every slot is taken and one action is held. A write elsewhere still reaches this socket.
     tokio::time::sleep(Duration::from_millis(100)).await;
     app.run_mutation(&crate::common::todos::add::path(), json!({ "text": "x" }), &Identity::default()).await.unwrap();
     c.until(|c| c.results.get(&1) == Some(&Ok(json!(1)))).await;
 
-    // Letting the actions finish frees slots: all of them answer, the parked one included.
+    // Letting the actions finish frees slots: all of them answer, the held one included.
     gated::GATE.add_permits(actions as usize);
     let mut answered = std::collections::BTreeSet::new();
     while answered.len() < actions as usize {
@@ -486,4 +486,155 @@ async fn open_sockets_are_capped() {
             }
         }
     }
+}
+
+/// Actions that wait until the test lets them finish, for the tests below (their own permits: tests run in parallel).
+mod held {
+    use rxferrix::prelude::*;
+
+    pub static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static SILENT_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static BIG_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+    /// `gate` keeps the protocol fuzzer out, as in `gated::wait_for_gate`; it picks the semaphore.
+    #[action]
+    pub async fn wait_held(_ctx: &ActionCtx, gate: u32) -> Result<()> {
+        let gate = match gate {
+            0 => &GATE,
+            1 => &SILENT_GATE,
+            _ => &BIG_GATE,
+        };
+        gate.acquire().await?.forget();
+        Ok(())
+    }
+}
+
+fn held_action(request_id: u64, gate: u32) -> ClientMessage {
+    ClientMessage::Action { request_id, udf_path: held::wait_held::path(), args: json!({ "gate": gate }) }
+}
+
+/// Guarantee 9: a client that sent a fresher token before its token's `exp` keeps its socket. With every mutation and
+/// action slot taken, the server held the next call and read nothing behind it, so the fresh token waited unread
+/// while the old one expired: the socket ended with AuthError, and the calls in flight with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_refreshed_while_every_slot_is_taken_keeps_the_socket() {
+    use rxferrix::auth::AuthConfig;
+
+    // Token `exp`s are whole seconds: wide margins.
+    let ttl = Duration::from_secs(6);
+    let t = TestApp::with_auth(AuthConfig::password().rate_limits(None).access_token_ttl(ttl)).await.unwrap();
+    let app = t.app().clone();
+    let (user, token) = crate::shared::sign_up(&app, "held-refresh@example.com").await;
+    let started = tokio::time::Instant::now();
+    let mut c = Client::new(&app).await;
+    c.authenticate(Some(&token)).await;
+    let actions = worker::MAX_IN_FLIGHT as u64 + 2;
+    for request_id in 0..actions {
+        c.send(held_action(request_id, 0)).await;
+    }
+    tokio::time::sleep_until(started + Duration::from_secs(3)).await;
+    let fresh = app.auth().sign_in_as(&app, user.parse().unwrap()).await.unwrap().access_token;
+    c.send(ClientMessage::Authenticate { base_version: 1, token: Some(fresh) }).await;
+    // Past the first token's expiry, the socket is still open.
+    let past_expiry = started + ttl + Duration::from_millis(1500);
+    while let Ok(msg) = tokio::time::timeout_at(past_expiry, c.recv()).await {
+        assert!(!matches!(msg, ServerMessage::AuthError { .. } | ServerMessage::FatalError { .. }), "{msg:?}");
+    }
+    held::GATE.add_permits(actions as usize);
+    let mut answered = 0;
+    while answered < actions {
+        match c.recv().await {
+            ServerMessage::ActionResponse { result, .. } => {
+                assert!(result.is_ok(), "{result:?}");
+                answered += 1;
+            }
+            msg @ (ServerMessage::AuthError { .. } | ServerMessage::FatalError { .. }) => panic!("{msg:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// Time with a call held doesn't count as silence (the client's answers may wait unread), and when the held calls
+/// start, the silence is counted from then: not from the client's last message before the hold.
+#[tokio::test(start_paused = true)]
+async fn a_client_is_not_silent_for_the_time_its_calls_were_held() {
+    let t = TestApp::new().await.unwrap();
+    let (tx, mut rx) = worker::spawn(t.app().clone());
+    tx.send(Inbound::Message(connect("s".into()))).await.unwrap();
+    let actions = worker::MAX_IN_FLIGHT as u64 + 1;
+    for request_id in 0..actions {
+        tx.send(Inbound::Message(held_action(request_id, 1))).await.unwrap();
+    }
+    // Held for longer than the silence limit, with nothing heard: still open.
+    let until = tokio::time::Instant::now() + 2 * worker::SILENCE_LIMIT;
+    while let Ok(msg) = tokio::time::timeout_at(until, rx.recv()).await {
+        assert!(matches!(msg, Some(ServerMessage::Ping)), "{msg:?}");
+    }
+    held::SILENT_GATE.add_permits(actions as usize);
+    let mut answered = 0;
+    while answered < actions {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+            ServerMessage::ActionResponse { .. } => answered += 1,
+            ServerMessage::Ping => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    // From here on the client answers every ping: it is never closed for the time before.
+    let until = tokio::time::Instant::now() + 2 * worker::SILENCE_LIMIT;
+    while let Ok(msg) = tokio::time::timeout_at(until, rx.recv()).await {
+        match msg.unwrap() {
+            ServerMessage::Ping => tx.send(Inbound::Message(ClientMessage::Pong)).await.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// With every slot taken, the server reads on behind the held calls (for an Authenticate or a Pong), but only within
+/// a budget of unread bytes: messages past it wait in the client and TCP, not parsed in the server's memory, where
+/// the 64 its queue held, of up to 2 MiB each (a parsed `[0,0,...]` takes some 16 times its text), held gigabytes
+/// over a few sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_messages_behind_held_calls_are_bounded_by_bytes() {
+    use tokio_tungstenite::tungstenite::Message;
+
+    let t = TestApp::new().await.unwrap();
+    let addr = t.serve().await.unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
+    use futures::{SinkExt, StreamExt};
+    let (mut sink, mut stream) = ws.split();
+    let text = |m: &ClientMessage| Message::text(serde_json::to_string(m).unwrap());
+    sink.send(text(&connect("s".into()))).await.unwrap();
+    let actions = worker::MAX_IN_FLIGHT as u64;
+    for request_id in 0..actions {
+        sink.send(text(&held_action(request_id, 2))).await.unwrap();
+    }
+    // 60 MB more: nearly 2 MiB calls, each held behind the ones before.
+    let big = "x".repeat(worker::MAX_MESSAGE_BYTES - 1024);
+    let more = 30u64;
+    let sends = async {
+        for request_id in actions..actions + more {
+            let call = ClientMessage::Action {
+                request_id,
+                udf_path: held::wait_held::path(),
+                args: json!({ "gate": 2, "padding": big }),
+            };
+            sink.send(text(&call)).await.unwrap();
+        }
+    };
+    // The server reads a few of them, and the sockets' buffers take a few more; then sending waits.
+    let sent = tokio::time::timeout(Duration::from_secs(5), sends).await;
+    assert!(sent.is_err(), "the server read 60 MB behind calls it holds");
+    // Every call goes through once let through (the server's writes need reading: drain them).
+    held::BIG_GATE.add_permits((actions + more) as usize);
+    let reader = tokio::spawn(async move {
+        let mut answered = 0;
+        while answered < actions {
+            let msg = stream.next().await.unwrap().unwrap();
+            let Message::Text(msg) = msg else { continue };
+            if serde_json::from_str::<serde_json::Value>(msg.as_str()).unwrap()["type"] == "ActionResponse" {
+                answered += 1;
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reader).await.expect("answered").unwrap();
 }

@@ -219,6 +219,8 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
     let (in_tx, mut out_rx) = worker::spawn_from(app, ip);
+    // What the reader may have read that the worker hasn't used yet (`worker::INBOUND_BYTES`).
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 
     let mut writer = tokio::spawn(async move {
         loop {
@@ -254,10 +256,16 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
                 Ok(Message::Text(text)) if text.len() > worker::MAX_MESSAGE_BYTES => {
                     Inbound::Malformed(format!("messages may be at most {} MiB", worker::MAX_MESSAGE_BYTES >> 20))
                 }
-                Ok(Message::Text(text)) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
-                    Ok(m) => Inbound::Message(m),
-                    Err(e) => Inbound::Malformed(e.to_string()),
-                },
+                Ok(Message::Text(text)) => {
+                    // Taken before parsing (a parsed message may be many times its text), and given back when the
+                    // worker is done with the message: while it holds calls, this waits, and so does the client.
+                    let share = u32::try_from(text.len().max(1)).expect("at most MAX_MESSAGE_BYTES");
+                    let Ok(bytes) = budget.clone().acquire_many_owned(share).await else { break };
+                    match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                        Ok(m) => Inbound::Counted(m, worker::InboundBytes::new(bytes)),
+                        Err(e) => Inbound::Malformed(e.to_string()),
+                    }
+                }
                 Ok(Message::Binary(_)) => Inbound::Malformed("binary frames are not supported".into()),
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 Ok(Message::Close(_)) | Err(_) => break,

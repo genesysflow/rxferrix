@@ -232,10 +232,14 @@ after any failed connection. It bounds per-socket resource use with these limits
   `FatalError`. It is part of every mutation's idempotency key (guarantee 7).
 - Function paths (`udfPath` of an `Add`, a `Mutation` or an `Action`) of at most 256 bytes (`MAX_UDF_PATH_BYTES`): a
   longer one names no function and is a `FatalError`.
-- At most 64 mutations and actions running per socket (`MAX_IN_FLIGHT`): past it, the server holds the next one and
-  stops reading the socket until one finishes (later messages queue in the client and TCP rather than in the server,
-  and keep their order). Meanwhile it goes on sending Transitions and Pings and ending the socket on token expiry or
-  revocation.
+- At most 64 mutations and actions running per socket (`MAX_IN_FLIGHT`): past it, the server holds the next ones, up
+  to 64 (`MAX_HELD`), each to run when a slot frees up, in order, as the identity the socket had when it arrived. It
+  reads on meanwhile, handling an `Authenticate` (a refreshed token, guarantee 9), `Pong` or `ModifyQuerySet` at once.
+  Unparsed messages and held calls may take at most 4 MiB of a socket's messages in all (`INBOUND_BYTES`, counted as
+  their text). Past either limit, the server stops reading the socket until a held call starts (later messages queue
+  in the client and TCP rather than in the server, and keep their order). Meanwhile it goes on sending Transitions and
+  Pings and ending the socket on token expiry or revocation: so a token refreshed behind more than that is only read
+  once calls finish, and may expire first.
 - A socket the client has sent nothing on for 45 seconds is closed with `FatalError` at the next ping tick
   (`SILENCE_LIMIT`; the server pings every 15 s and a client answers every `Ping` with `Pong`). Time spent with a
   mutation or action held (above) doesn't count: the client's answers are waiting unread behind it. A frame that takes over 30 s to send (a client that

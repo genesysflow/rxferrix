@@ -316,6 +316,13 @@ async fn pages_walk_every_match_once_in_relevance_order() {
             .contains("does not belong")
     );
     assert!(err(page(&t, "apple", None, PaginationOpts::after("bogus!", 3)).await).contains("malformed"));
+    // Both are user errors coded `invalid_cursor` (clients reset the paginated query on it); a reversed pair is not.
+    let code = |r: rxferrix::Result<PaginationResult<rxferrix::Doc<Msg>>>| {
+        rxferrix::UserError::of(&r.unwrap_err()).map(|e| e.code.clone())
+    };
+    let invalid = Some(rxferrix::db::pagination::INVALID_CURSOR.to_string());
+    assert_eq!(code(page(&t, "pear", None, PaginationOpts::after(&p.continue_cursor, 3)).await), invalid);
+    assert_eq!(code(page(&t, "apple", None, PaginationOpts::after("bogus!", 3)).await), invalid);
     let p2 = page(&t, "apple", None, PaginationOpts::after(&p.continue_cursor, 3)).await.unwrap();
     let reversed = PaginationOpts::after(&p2.continue_cursor, 3).with_end_cursor(&p.continue_cursor);
     assert!(err(page(&t, "apple", None, reversed).await).contains("endCursor is before cursor"));
@@ -616,7 +623,7 @@ async fn dashboard_search_documents() {
     );
     assert_eq!(
         code(call(args("a", Value::Null, json!({ "numItems": 2, "cursor": "bad" })), admin.clone()).await),
-        "invalid_query"
+        "invalid_cursor"
     );
     // Admins only.
     assert_eq!(code(call(args("apple", Value::Null, opts.clone()), Identity::anonymous()).await), "unauthenticated");

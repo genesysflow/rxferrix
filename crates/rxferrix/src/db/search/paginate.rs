@@ -49,11 +49,11 @@
 //! [`super`]), plus a `by_id` point per examined document. A write to a matching document therefore reruns every page
 //! of the search (cheap: each page fetches only its own interval), and a write to another filter value reruns none.
 
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 use data_encoding::BASE64URL_NOPAD;
 
 use crate::db::catalog::TableInfo;
-use crate::db::pagination::{PaginationOpts, PaginationResult};
+use crate::db::pagination::{PaginationOpts, PaginationResult, invalid_cursor};
 use crate::db::query::QueryDb;
 use crate::db::readset::KeyRange;
 use crate::db::search::text::{MAX_SEARCH_RESULTS, Rank, SearchPlan, fetch_ranked};
@@ -106,14 +106,14 @@ fn encode_cursor(fp: &[u8; FINGERPRINT_LEN], pos: Position) -> String {
 }
 
 fn decode_cursor(s: &str, what: &str, fp: &[u8; FINGERPRINT_LEN]) -> anyhow::Result<Position> {
-    let malformed = || anyhow!("paginate: malformed {what} {s:?}: not a cursor returned by paginate()");
+    let malformed = || invalid_cursor(format!("paginate: malformed {what} {s:?}: not a cursor returned by paginate()"));
     let bytes = BASE64URL_NOPAD.decode(s.as_bytes()).map_err(|_| malformed())?;
     let [version, rest @ ..] = bytes.as_slice() else { return Err(malformed()) };
     let foreign = || {
-        anyhow!(
+        invalid_cursor(format!(
             "paginate: {what} does not belong to this query: it was returned for a different search (text, filters \
              or index), or by another kind of query"
-        )
+        ))
     };
     if *version != CURSOR_VERSION {
         // An index-pagination cursor (version 1) is well-formed, just not for this query.

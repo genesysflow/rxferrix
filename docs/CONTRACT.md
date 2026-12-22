@@ -249,7 +249,8 @@ with an order-preserving body (bytes compare byte-wise; a prefix sorts first), s
 `$bytes` is not canonical base64, stays an Object. Adding the tag renumbered Array and Object, so the key encoding
 has a version in `_meta` (`key_encoding`, now 4, see §1.2; absent = 1): opening a database written with v1
 rebuilds every index (ordinary, search and vector) before anything else. Pagination cursors from before such an
-upgrade then fail with `paginate: cursor does not belong to this query` (the version is part of their fingerprint).
+upgrade then fail with `paginate: cursor does not belong to this query`, code `invalid_cursor` (the version is part
+of their fingerprint).
 
 **Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
 milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:
@@ -483,6 +484,10 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
   A cursor that is not valid base64 or not in this format fails with
   `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args),
   order, or before the index's fields changed fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
+  Both are `UserError`s with the code `invalid_cursor` (`rxferrix::db::pagination::INVALID_CURSOR`), so the client
+  gets the code outside `--dev` too. Their usual cause is a deploy that changed a paginated query's index, range or
+  order (or upgraded the key encoding) while clients still hold cursors from before it: clients treat
+  `invalid_cursor` as "reset this paginated query" and load it again from the first page.
 - **Without `end_cursor`**: the page holds the first `num_items` matching documents after `cursor`.
   `continue_cursor` points just past the last *scanned* document (a document rejected by `filter` can be the last
   one scanned). When the range is exhausted, `continue_cursor` is the end-of-range cursor and `is_done = true`; a
@@ -1685,7 +1690,8 @@ client behaviour as §1.2.1, so `usePaginatedQuery` works unchanged).
   `[2][fingerprint: 8 bytes][0][score: f64 bits BE][rowid: i64 BE]` or `[2][fingerprint][1]`, the fingerprint being a
   blake3 hash of the index id, the FTS5 match expression (the normalized terms: whitespace and punctuation don't
   matter) and the `eq` filters. A cursor of another search (text, filters, index) or of index pagination fails with
-  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`.
+  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`. Both are coded
+  `invalid_cursor`, as in §1.2.1.
 - **Without `end_cursor`**: the first `numItems` matches after `cursor` (clamped to 1024) passing `.filter(..)`,
   examining at most 1024 matches; `continueCursor` is just past the last examined match. `isDone` is exact (one more
   match is looked up), so a page ending at the last match is done (`continueCursor` = the end) and no trailing empty
@@ -2770,8 +2776,8 @@ are called over the normal sync protocol (or the HTTP function API), so every da
 | Path `_system/dashboard:…` | Kind | Args → result |
 |---|---|---|
 | `tables` | query | `{}` → `TableSummary[]`: `{ name, number, system, defined, documents, indexes: [{ name, fields, builtin, usable }], searchIndexes: [{ name, kind: "search" \| "vector", field, filterFields, dimensions, tokenizer: "unicode61" \| "porter" \| "trigram" \| "snowball" \| null, language, removeDiacritics, method: "exact" \| "hnsw" \| null, hnsw: { m, efConstruction, efSearch } \| null }], ts, secretFields, access: "readWrite" \| "limited" \| "readOnly", analytics, columns: [{ name, sqlType }], aggregates: [{ name, groupFields, sumFields }] }`, app tables first. Reruns on any write (it counts every table). |
-| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `index_not_allowed`. |
-| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field, a bad cursor), `index_not_allowed` (an index over a secret field). |
+| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `invalid_cursor` (a bad cursor), `index_not_allowed`. |
+| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field), `invalid_cursor` (a bad cursor), `index_not_allowed` (an index over a secret field). |
 | `document` | query | `{ id }` → `{ table, document } \| null` (any table; the table number is in the id). `invalid_id`. |
 | `insert_document` | mutation | `{ table, document }` → new id. System fields in `document` are ignored. |
 | `patch_document` | mutation | `{ id, patch }` → `null`. Shallow merge, validated. |

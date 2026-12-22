@@ -4,7 +4,7 @@ Use this page to look up exact Rust signatures, macro output, system functions, 
 
 The public API describes what an app can call. The internal sections define the interface between `crates/rxferrix` and `crates/rxferrix-macros`; macro expansions may refer only to the listed public or `::rxferrix::__private` paths. Signature blocks describe the interface and sometimes omit implementation details; they are not complete app files.
 
-**Stability.** The [version policy](/operations/upgrading#version-policy) (breaking changes only in minor versions) covers the Rust API that `cargo doc` shows: the macros, the crate root's re-exports, the `prelude`, and the public items of the modules `auth`, `bytes`, `env`, `error`, `guard`, `id`, `log`, `migrations`, `olap`, `ops`, `precision`, `scheduler`, `schema`, `settings`, `shape`, `storage`, `testing`, `time` and `workflow`. CI checks it with `cargo-semver-checks` against the latest release. Items marked `#[doc(hidden)]` are not covered and can change in any release, a patch included: `__private` (§2), the internal modules (`db`, `keys`, `writelog`, `runtime`, `exec_log`, `sync`, `server`, `codegen`, `audit`) and the internal submodules of the modules above (import their types from the parent module or the crate root instead). They are public only for the macros' output, the framework's own tests and the CLI. Methods that return their types (`App::db()`, `App::subscriptions()`) are escape hatches with the same status. Enums and structs marked `#[non_exhaustive]` can gain variants and fields in any release: match them with a `_` arm, and build those structs with their constructors and builder methods.
+**Stability.** The [version policy](/operations/upgrading#version-policy) (breaking changes only in minor versions) covers the Rust API that `cargo doc` shows: the macros, the crate root's re-exports, the `prelude`, and the public items of the modules `auth`, `bytes`, `env`, `error`, `guard`, `id`, `log`, `migrations`, `olap`, `ops`, `precision`, `scheduler`, `schema`, `settings`, `shape`, `storage`, `testing`, `time` and `workflow`. CI checks it with `cargo-semver-checks` against the latest release (every feature but `olap`, whose API it doesn't see). Items marked `#[doc(hidden)]` are not covered and can change in any release, a patch included: `__private` (§2), the internal modules (`db`, `keys`, `writelog`, `runtime`, `exec_log`, `sync`, `server`, `codegen`, `audit`) and the internal submodules of the modules above (import their types from the parent module or the crate root instead). They are public only for the macros' output, the framework's own tests and the CLI. Methods that return their types (`App::db()`, `App::subscriptions()`) are escape hatches with the same status. Enums and structs marked `#[non_exhaustive]` can gain variants and fields in any release: match them with a `_` arm, and build those structs with their constructors and builder methods.
 
 ## Find a topic
 
@@ -2586,6 +2586,7 @@ Output:
 /// Lists todos.                                                  (the user's fn is emitted unchanged)
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
 
+#[doc(hidden)]                                                    // `<list as FunctionRef>::Args` names it
 #[allow(non_camel_case_types)]
 #[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize, ::rxferrix::__private::ts_rs::TS)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
@@ -3416,10 +3417,11 @@ enclosing one, with their fields). `RUST_LOG` filters every format; function log
 (`rxferrix::log::layer`, §1.4).
 
 ```rust
-// crate::ops (selected)
+// crate::ops (selected). The `rxferrix::ops` API is OpsOptions and the types it holds, and the `backup` and `export`
+// modules; `restore`, `replicate`, `takeover` and the rest are internal (#[doc(hidden)], outside the semver contract).
 pub struct OpsOptions { pub metrics: MetricsOptions /* enabled, token */, pub backup_target: Option<String>,
-                        pub restart: restore::RestartHandle /* --restart-exit-code */,
-                        pub replication: Option<replicate::ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
+                        pub restart: RestartHandle /* --restart-exit-code */,
+                        pub replication: Option<ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
 backup::create(&app, &BackupSpec { include_aux, include_files, include_secret }, &BackupTarget, scheduled) -> Result<BackupInfo>;
 backup::restore(archive: &Path, dir: &Path, &RestoreOptions { storage_dir, skip_verify }) -> Result<RestoreReport>;
 backup::prepare(archive, staging, skip_verify) -> Result<Manifest>;   // extract + check, no data dir touched
@@ -3427,12 +3429,12 @@ backup::apply_staged(staging, dir, manifest, storage_dir, previous) -> Result<Re
 restore::{stage(dir, archive, label, staged_by) -> Result<PendingRestore>, pending(dir), cancel(dir) -> Result<bool>,
           stage_point_in_time(dir, &BackupTarget, &PointInTime, staged_by) -> Result<PendingRestore>,
           apply_pending(dir, storage_dir) -> Result<Option<RestoreReport>>};   // serve calls apply_pending at startup
-replicate::ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
-                                segment_max_entries, segment_max_bytes,
-                                background /* default true; false = only sync_now/snapshot_now drive it */ };
-                                // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
-                                // startup commits, so the first snapshot includes them.
-app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured
+ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
+                     segment_max_entries, segment_max_bytes,
+                     background /* default true; false = only sync_now/snapshot_now drive it */ };
+                     // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
+                     // startup commits, so the first snapshot includes them.
+app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured (internal)
 Replicator::{sync_now(&app), flush(&app), snapshot_now(&app) -> Result<SnapshotInfo>, status(&app) -> ReplicationStatus, target()};
 replicate::{list_generations(&target) -> Result<Vec<Generation>>, read_segment(&target, generation, from, to),
             plan_restore(&gens, &PointInTime { to_ts, to_time, generation }) -> Result<RestorePlan>,

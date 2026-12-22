@@ -579,6 +579,60 @@ describe("mutations", () => {
   });
 });
 
+describe("arguments", () => {
+  it("keeps a copy of mutation and action args: changing the caller's object afterwards changes nothing", async () => {
+    // E.g. `send(form); form.text = ""` with a Svelte `$state` proxy.
+    await openAndDrain();
+    const watch = client.watchQuery(api.todos.list, {});
+    watch.onUpdate(() => {});
+    await flushMicrotasks();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    server.drain();
+    server.close(1006, "network"); // queued while disconnected, sent on the next socket
+
+    const form = { text: "hello" };
+    const seen: string[] = [];
+    void client.mutation(api.todos.add, form, {
+      optimisticUpdate: (store, args) => {
+        seen.push(args.text);
+        expect(Object.isFrozen(args)).toBe(true);
+        store.setQuery(api.todos.list, {}, [{ _id: "tmp" as Id<"todos">, text: args.text }]);
+      },
+    });
+    const action = { text: "summarize me" };
+    void client.action(api.ai.summarize, action).catch(() => {});
+    form.text = "";
+    action.text = "";
+    expect(Object.isFrozen(form)).toBe(false); // the caller's object is left alone
+
+    vi.advanceTimersByTime(20_000);
+    const sent = await openAndDrain();
+    expect(sent.filter((m) => m.type === "Mutation" || m.type === "Action")).toMatchObject([
+      { type: "Mutation", args: { text: "hello" } },
+      { type: "Action", args: { text: "summarize me" } },
+    ]);
+    // Replayed on the new socket's results: still the args as they were when the mutation was called.
+    server.transition({ querySet: 1, ts: 2 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    expect(seen.every((t) => t === "hello")).toBe(true);
+    expect(watch.localQueryResult()).toEqual([{ _id: "tmp", text: "hello" }]);
+  });
+
+  it("keeps a copy of query args, for the subscription and for every re-add", async () => {
+    const args: { done: boolean | null } = { done: false };
+    const watch = client.watchQuery(api.todos.list, args);
+    args.done = true; // between creating the watch (a render) and subscribing (an effect)
+    watch.onUpdate(() => {});
+    const sent = await openAndDrain();
+    expect(sent[1]).toMatchObject({ modifications: [{ type: "Add", args: { done: false } }] });
+    args.done = null;
+    server.close(1006, "network");
+    vi.advanceTimersByTime(20_000);
+    const resent = await openAndDrain();
+    expect(resent[1]).toMatchObject({ modifications: [{ type: "Add", args: { done: false } }] });
+    expect(Object.isFrozen(args)).toBe(false);
+  });
+});
+
 describe("actions", () => {
   it("resolves on ActionResponse and maps errors", async () => {
     await openAndDrain();

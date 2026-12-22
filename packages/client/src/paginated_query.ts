@@ -14,7 +14,7 @@
  * Only the last page is unpinned; it grows up to its `numItems` when documents are added after it.
  */
 import type { ArgsOf, FunctionReference, OutputOf } from "./api.js";
-import { jsonEqual, normalizeArgs } from "./canonical.js";
+import { canonicalJSON, frozenArgs, jsonEqual, normalizeArgs } from "./canonical.js";
 import type { RxFerrixClient, QueryWatch } from "./client.js";
 import type { RxFerrixError } from "./errors.js";
 import type { OptimisticLocalStore } from "./optimistic_updates.js";
@@ -118,7 +118,8 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
   ) {
     validateNumItems(options?.initialNumItems, "initialNumItems");
     const { paginationOpts: _ignored, ...rest } = normalizeArgs(args);
-    this.args = rest;
+    // A deep copy: later pages are subscribed with these args long after the caller may have changed its object.
+    this.args = frozenArgs(canonicalJSON(rest));
     this.pages.push({ current: this.makeSub({ numItems: options.initialNumItems, cursor: null }), pending: null });
   }
 

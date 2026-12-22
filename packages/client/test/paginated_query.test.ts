@@ -272,6 +272,23 @@ describe("paginatedQuery", () => {
     expect(() => q.getCurrent().loadMore(1.5)).toThrow(/loadMore/);
   });
 
+  it("keeps a copy of its args: changing the caller's object doesn't reach later pages", async () => {
+    const search = makeFunctionReference<
+      "query",
+      { filter: { channel: string }; paginationOpts: PaginationOpts },
+      PaginationResult<Message>
+    >("query", "messages:search");
+    const filter = { channel: "a" };
+    const q = client.paginatedQuery(search, { filter }, { initialNumItems: 1 });
+    q.subscribe(() => {});
+    await sentModifications();
+    server.transition({ querySet: 1, ts: 1 }, [update(0, page(["m1"], "c1"))]);
+    filter.channel = "b";
+    q.getCurrent().loadMore(1);
+    const mods = (await sentModifications()) as { type: string; args?: { filter: { channel: string } } }[];
+    expect(mods.filter((x) => x.type === "Add").map((x) => x.args?.filter.channel)).toEqual(["a", "a"]);
+  });
+
   it("surfaces a failed page as an error", async () => {
     const { q } = await loadedFirstPage();
     q.getCurrent().loadMore(2);

@@ -55,6 +55,24 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+/**
+ * A deeply frozen object parsed from `json`: the client's own copy of function args. The caller's object can change
+ * after the call (`send(form); form.text = ""`, a Svelte `$state` proxy), and the client still needs the args as they
+ * were for optimistic replays, resends after a reconnect and query re-adds. Parsed from the JSON the client already
+ * builds (to check the args' size, or as the query token), so it is exactly what goes on the wire.
+ */
+export function frozenArgs(json: string): Record<string, unknown> {
+  return deepFreeze(JSON.parse(json)) as Record<string, unknown>;
+}
+
+function deepFreeze(value: unknown): unknown {
+  if (value !== null && typeof value === "object") {
+    for (const v of Object.values(value)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 /** Normalizes user-supplied args: `undefined` becomes `{}`; anything else must be a plain object. */
 export function normalizeArgs(args: unknown): Record<string, unknown> {
   if (args === undefined || args === null) return {};

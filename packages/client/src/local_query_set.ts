@@ -1,4 +1,4 @@
-import { queryToken, type QueryToken } from "./canonical.js";
+import type { QueryToken } from "./canonical.js";
 import { MODIFY_QUERY_SET_CHARS, REMOVE_CHARS, utf8Length } from "./limits.js";
 import type { ModifyQuerySetMessage, QueryId, QuerySetModification } from "./protocol.js";
 
@@ -60,9 +60,11 @@ export class LocalQuerySet {
     return tracked.refCount > 0 ? 0 : tracked.bytes;
   }
 
-  /** Adds a watcher; returns the query (created if needed) and whether a flush is needed. */
-  addRef(udfPath: string, args: Record<string, unknown>): { query: LocalQuery; needsFlush: boolean } {
-    const token = queryToken(udfPath, args);
+  /**
+   * Adds a watcher of the query `token` (`udfPath + canonicalJSON(args)`); returns the query (created if needed) and
+   * whether a flush is needed. `args` is kept as is: the client's frozen copy.
+   */
+  addRef(token: QueryToken, udfPath: string, args: Record<string, unknown>): { query: LocalQuery; needsFlush: boolean } {
     const existing = this.byToken.get(token);
     if (existing) {
       if (existing.refCount === 0) this.bytes += existing.bytes;

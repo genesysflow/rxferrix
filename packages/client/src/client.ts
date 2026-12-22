@@ -5,7 +5,7 @@ import type {
   OptionalArgs,
   OutputOf,
 } from "./api.js";
-import { normalizeArgs, queryToken, type QueryToken } from "./canonical.js";
+import { canonicalJSON, frozenArgs, normalizeArgs, type QueryToken } from "./canonical.js";
 import { CLIENT_CLOSED, RxFerrixError } from "./errors.js";
 import { MAX_QUERY_ARGS_BYTES, tooLarge, tooMuchWatched } from "./limits.js";
 import { LocalQuerySet } from "./local_query_set.js";
@@ -168,10 +168,10 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 export const MAX_LIVE_QUERIES = 1024;
 
 /**
- * The error for function args that can't be sent: not encodable as JSON (a cycle, a BigInt, ...), or too large for
- * one message. Null if they can.
+ * The client's frozen copy of function args ({@link frozenArgs}), or the error for args that can't be sent: not
+ * encodable as JSON (a cycle, a BigInt, ...), or too large for one message.
  */
-function unsendable(udfPath: string, args: Record<string, unknown>): RxFerrixError | null {
+function encodeArgs(udfPath: string, args: Record<string, unknown>): Record<string, unknown> | RxFerrixError {
   let json: string;
   try {
     json = JSON.stringify(args);
@@ -179,7 +179,7 @@ function unsendable(udfPath: string, args: Record<string, unknown>): RxFerrixErr
     const detail = e instanceof Error ? e.message : String(e);
     return new RxFerrixError(`Arguments can't be serialized as JSON: ${detail}`, { code: "invalid_args", cause: e });
   }
-  return tooLarge(udfPath, json);
+  return tooLarge(udfPath, json) ?? frozenArgs(json);
 }
 
 interface AuthState {
@@ -291,10 +291,12 @@ export class RxFerrixClient {
    */
   watchQuery<Q extends FunctionReference<"query">>(ref: Q, ...args: OptionalArgs<Q>): QueryWatch<OutputOf<Q>> {
     const udfPath = ref._path;
-    const normalized = normalizeArgs(args[0]);
-    const token = queryToken(udfPath, normalized);
+    const json = canonicalJSON(normalizeArgs(args[0]));
+    const token: QueryToken = udfPath + json;
+    // Copied now, not when subscribing: the caller's object may change in between (a render, then an effect).
+    const copy = frozenArgs(json);
     return {
-      onUpdate: (callback) => this.subscribe(token, udfPath, normalized, callback),
+      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback),
       localQueryResult: () => {
         const state = this.optimistic.get(token) as QueryState<OutputOf<Q>>;
         if (state.status === "error") throw state.error;
@@ -383,7 +385,7 @@ export class RxFerrixClient {
     // Wrap so the same callback can be registered twice and removed independently.
     const entry = () => callback();
     set.add(entry);
-    const { needsFlush } = this.localQueries.addRef(udfPath, args);
+    const { needsFlush } = this.localQueries.addRef(token, udfPath, args);
     if (needsFlush) this.scheduleFlush();
     let active = true;
     return () => {
@@ -442,12 +444,12 @@ export class RxFerrixClient {
     ...argsAndOptions: ArgsAndOptions<M, MutationOptions<ArgsOf<M>>>
   ): Promise<OutputOf<M>> {
     if (this.closed) return Promise.reject(new RxFerrixError("Client is closed", { code: CLIENT_CLOSED }));
-    const args = normalizeArgs(argsAndOptions[0]);
     const options = argsAndOptions[1] as MutationOptions<ArgsOf<M>> | undefined;
     // Checked before it is queued: a message that can't be encoded, or that the server refuses for its size, would
-    // otherwise be retried on every socket and block every later request behind it.
-    const invalid = unsendable(ref._path, args);
-    if (invalid) return Promise.reject(invalid);
+    // otherwise be retried on every socket and block every later request behind it. The message (and the optimistic
+    // update, on every replay) gets the client's frozen copy, not the caller's object.
+    const args = encodeArgs(ref._path, normalizeArgs(argsAndOptions[0]));
+    if (args instanceof RxFerrixError) return Promise.reject(args);
     const requestId = this.requests.allocateRequestId();
     const message: MutationMessage = { type: "Mutation", requestId, udfPath: ref._path, args };
     const promise = this.requests.trackMutation(message) as Promise<OutputOf<M>>;
@@ -465,11 +467,10 @@ export class RxFerrixClient {
   /** Runs an action. Rejects with a "connection lost" error if the socket drops while it is in flight. */
   action<A extends FunctionReference<"action">>(ref: A, ...args: OptionalArgs<A>): Promise<OutputOf<A>> {
     if (this.closed) return Promise.reject(new RxFerrixError("Client is closed", { code: CLIENT_CLOSED }));
-    const normalized = normalizeArgs(args[0]);
-    const invalid = unsendable(ref._path, normalized);
-    if (invalid) return Promise.reject(invalid);
+    const copy = encodeArgs(ref._path, normalizeArgs(args[0]));
+    if (copy instanceof RxFerrixError) return Promise.reject(copy);
     const requestId = this.requests.allocateRequestId();
-    const message: ActionMessage = { type: "Action", requestId, udfPath: ref._path, args: normalized };
+    const message: ActionMessage = { type: "Action", requestId, udfPath: ref._path, args: copy };
     const promise = this.requests.trackAction(message) as Promise<OutputOf<A>>;
     this.sendUnsentRequests();
     this.notifyConnectionState();

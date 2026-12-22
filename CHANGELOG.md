@@ -4,6 +4,71 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Security
+
+- **Email verification no longer verifies an account for whoever created it.** Confirming a verification code or link takes the account's session or its password, so someone who signed up with your address can't have it verified when you click the link, and keep their password and sessions.
+- **`handleRedirectCallback()` accepts OAuth tokens only together with the random `client_state` this browser's `oauthUrl()` / `signInWithOAuth()` sent.** A URL carrying someone else's tokens can no longer sign a page into their account (login CSRF). A magic link opened while signed in no longer replaces the session: the result is `{ type: "confirmMagicLink", token }`.
+- **Guesses from many addresses can no longer lock an account out of password sign-in.** Password sign-ins return a device token; a browser that signed in before counts on its own budget. A new password retires older tokens.
+- **Confirming the current password while signed in** (changing it, starting a two-factor setup, verifying an email with the password) **has a per-account budget**, not only a per-address one.
+- **Two-factor codes are capped at 30 wrong attempts a week**, on top of the 5-minute lock. Recovery codes keep working during a lock.
+- **`impersonation(false)` also refuses the dashboard's "run as user"** (`run_function` with `asUser`), as SECURITY.md describes.
+- **Cached thumbnail variants are capped per file** (`thumbnail_max_variants`, default 16, the oldest making room): with any size allowed, one image could fill the disk with variants.
+- **Limits on what a WebSocket client sends:** `Connect.sessionId` is capped at 128 bytes (it went into every mutation's idempotency record) and function paths at 256 bytes, longer ones are a `FatalError`; messages read from a socket but not yet used are bounded by a 4 MiB budget taken before parsing (they could hold gigabytes of parsed JSON per socket); the execution log's queue is bounded by 64 MiB as well as by entries.
+- **An imported `_creationTime` of `f64::MAX` made every later insert fail, permanently.** Imports refuse a non-finite one or one more than a day past the clock.
+
+### Added
+
+- **A cap on open WebSockets**: `--max-sockets` (`RXFERRIX_MAX_SOCKETS`, `AppOptions::max_sockets`, default 10,000) and `--max-sockets-per-ip` (off by default). Past it, an upgrade gets 503 with `Retry-After: 5` and clients retry.
+- **`I64String` / `U64String`** (in the prelude): a 64-bit integer sent as a JSON string, typed `string` in the generated TypeScript, for values past 2^53 − 1 that a JavaScript number would round (snowflake ids, nanoseconds). In `--dev`, a function that returns such an integer as a number to a client logs a warning in its log lines, at most once a minute per function.
+- **`RxFerrixHttpClient`** calls queries, mutations and actions over the HTTP API (`POST /api/query|mutation|action`) with the same typed references, optionally with a bearer token (fixed or fetched per request).
+- **Server rendering:** `preloadQuery(http, ref, args)` returns a query result as plain JSON, and `usePreloadedQuery` (React and Svelte) renders it at once, on the server and while hydrating, then switches to the live result.
+- **React `useSuspenseQuery`** suspends until the first result; **`useQueries`** subscribes to a set of queries that changes between renders.
+- **`useMutation(ref, { optimisticUpdate })`** (React and Svelte): in React the returned function is stable, and each call uses the latest render's update.
+- **`<RxFerrixProvider auth>` / `setupRxFerrix(url, { auth })`** attach the built-in auth before any query is sent. A warning is logged when auth with a stored session is attached after queries went out.
+- **Paginated lists:** `reset()`, `keepPreviousData` / `isStale`, and pinned pages that grow past twice their size are split in two.
+- **`connect: "eager"`** client option; `new FakeServer({ connect: "lazy" })`.
+- `deviceToken` in `Tokens` and the sign-in bodies; `AuthService::sign_in_from` / `admin_sign_in_from`. OAuth start takes `client_state` (16–128 base64url characters) and returns it as `rxferrix_state`; impersonation refresh tokens start with `imp.` and their access tokens carry the `imp` claim. New client redirect results `confirmMagicLink` and `emailVerificationPasswordRequired`, and the error code `state_mismatch`.
+- **An upgrade guide** (docs: Operations, "Upgrade RxFerrix"): which version jumps are supported, what to back up first, the versions that change the database one way, how to go back by restoring a backup, how client and server versions relate, and the version policy.
+- **Apps from `rxferrix new` get a `Dockerfile` and `.dockerignore`**: a static musl binary with the web app embedded, in a `FROM scratch` image, for amd64 and arm64 (`docker buildx build --platform linux/amd64,linux/arm64`), cross-compiled with Zig on the build machine, without emulation.
+- **arm64 builds**: releases attach a static `todo-server-aarch64-linux-musl` binary, and the Docker image is published for linux/amd64 and linux/arm64. The arm64 builds are cross-compiled; CI doesn't run them.
+- **The release's notes are the version's section of CHANGELOG.md.** CI also checks macOS (tests of the library and a new app) and Windows (`cargo check`), and a nightly workflow runs the rollout end-to-end tests, every feature on its own, the documentation's Rust snippets and coverage.
+
+
+### Fixed
+
+- **A slow query no longer gets a busy client dropped.** Each mutation's read-your-writes request queued behind an unanswered `ModifyQuerySet`, and past 1024 the connection was closed as too slow (a bulk import while a query loaded, for example).
+- **A query whose `.filter()` panicked reruns when the document is fixed.** The panic skipped recording what the scan had read, so the failed subscription never reran (also for `paginate`).
+- **A token refreshed while every mutation/action slot is taken is read in time.** The server reads past up to 64 held calls (and 4 MiB) for `Authenticate`, `Pong` and `ModifyQuerySet`; each held call runs as the identity it arrived under. A client is no longer closed as silent for the time its calls were held.
+- **A resent mutation gets its recorded response even after a takeover to a version that renamed or removed its function** (guarantee 7), instead of `function_not_found`.
+- **A query retry that brings back the result from before a timeout reaches the subscribers that were sent the timeout.**
+- **Cancelling a workflow engine job no longer leaves the workflow running forever.** Cancelling `_system/workflow:advance`, `step_done` or `wake` of a running workflow is refused with `workflow_job`; cancel the workflow instead.
+- **The scheduler no longer stalls:** it no longer wakes every millisecond for a `_crons` row whose cron is being withdrawn; one cron that can't be enqueued no longer stops every job (its run is recorded as failed and skipped); and it no longer waits for a pool slot, holding the dispatcher, for a job stored as a mutation whose function became an action after a deploy.
+- **Signing in while already signed in** (`signInAsAdmin`, `resetPassword`, magic links, another tab signing in as someone else) no longer leaves the client's auth at `isLoading: true` until a reload.
+- **Changing an object after passing it to a mutation, action or query** (`send(form); form.text = ""`) no longer changes what optimistic replays, resends and re-subscriptions use.
+- **`canonicalJSON` keeps an own `__proto__` key**, so args that differ only there no longer share a query token.
+- **`useQueryKeepingPrevious` no longer shows a value of a render React never committed.**
+- **A paginated list whose cursors the server rejects with `invalid_cursor` starts over from its first page** instead of failing. Page updates no longer deep-compare every loaded item.
+- **The protocol fuzz test no longer hangs**: it called a test fixture that blocks a thread forever. Seeds replay exactly, and a watchdog aborts a hung run with its seed.
+- **A web app's changes reach a release build without `touch src/app.rs`.** Web apps from `rxferrix new` get a `build.rs` that rebuilds the server when `web/dist` changes. In an app created before, copy that `build.rs` from a new app.
+
+
+### Changed: check these when upgrading
+
+- **Upgrade the server and the TS client together.** A new client refuses OAuth tokens from an older server, which doesn't return `rxferrix_state`. Start OAuth with `oauthUrl()` or `signInWithOAuth()`: links built by hand fail with `state_mismatch`.
+- **`POST /api/auth/verify-email/confirm` needs the account's session (bearer) or `password`** when the account has a password, otherwise 400 `password_required`. A verification link opened in another browser now asks for the password: `verifyEmail(token, { password })`.
+- **Trusted proxy headers without proxy addresses count only from loopback and private ranges.** If your proxy reaches the server from a public address (a CDN to the origin, for example), list its addresses with `--trust-proxy-from`, `AuthConfig::trusted_proxies` or the `trustedProxy.proxies` setting. `0.0.0.0/0,::/0` restores the old behavior, with a startup warning.
+- **The client connects lazily**: on the first subscription, mutation or action, or once it has an auth token to confirm. Until then `connectionState()` is disconnected. Creating a client without a global `WebSocket` no longer throws. `connect: "eager"` restores the old behavior; custom fake sockets in your own tests are lazy unless you pass it.
+- **A pagination cursor that doesn't fit the query is a user error coded `invalid_cursor`** (it was an uncoded server error, "Server Error" outside `--dev`). The dashboard's `documents` and `search_documents` return `invalid_cursor` for a bad cursor instead of `invalid_query`.
+- **At most 10,000 WebSockets are accepted at once** by default: raise `--max-sockets` (and the process's file limit) for more.
+- **Codegen refuses user types named `Array` or `Record`** (or a TypeScript predefined type such as `string`): they hid the built-ins the generated code uses and the output didn't compile. Rename them for TypeScript with `#[ts(rename = "...")]`.
+- **Cron args over 1 MiB stop the app from starting** (every run would have failed). `ctx.scheduler.cancel` can return `workflow_job` for a workflow engine job.
+- **Imports refuse a `_creationTime`** that isn't finite or is more than a day past the server's clock.
+- **Thumbnail caching keeps at most 16 sizes per file** by default; `thumbnail_max_variants(None)` for no cap. `impersonation(false)` also disables the dashboard's "run as user".
+- `setAuth`'s `onChange(true)` fires on every confirmation (refreshes and reconnects included), not only when `isAuthenticated` flips. Optimistic updates, `getAllQueries` and resends get the client's frozen, JSON-round-tripped copy of the args (`undefined` keys dropped, `Date`s become strings, as on the wire). `PaginatedQueryResult` and the hook results include `reset` (and the hooks `isStale`): code building them by hand must add them.
+- New `AppOptions` fields `max_sockets` and `max_sockets_per_ip` (struct literals without `..Default::default()` need them), and a new `sync::worker::Inbound::Counted` variant.
+- **rxferrix no longer sets the global allocator by default** (the `mimalloc` feature is off). For the same performance in a static musl binary, declare it in your app: add `mimalloc = { version = "0.1.52", default-features = false }` to `[dependencies]` and `#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;` to `main.rs`, or enable `rxferrix = { ..., features = ["mimalloc"] }`. Not both: an app that declares an allocator while the feature is on doesn't compile. Apps from `rxferrix new` declare it.
+- **`deploy/docker/compose.yaml` needs `IMAGE`** (`IMAGE=my-app:latest docker compose up -d`), and **`deploy/k8s` sets its image in `kustomization.yaml`** (`kubectl apply -k deploy/k8s`).
+
 ## 0.23.0 - 2026-12-10
 
 ### Added

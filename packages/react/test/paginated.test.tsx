@@ -133,6 +133,39 @@ describe("usePaginatedQuery", () => {
     expect(sentModifications()).toEqual([{ type: "Remove", queryId: 0 }]);
   });
 
+  it("reset() starts over from the first page", async () => {
+    let reset!: () => void;
+    let loadMore!: (n: number) => void;
+    function List() {
+      const r = usePaginatedQuery(api.messages.list, { channel: "a" }, { initialNumItems: 2 });
+      reset = r.reset;
+      loadMore = r.loadMore;
+      return <p data-testid="status">{`${r.status} ${r.results.length}`}</p>;
+    }
+    render(
+      <RxFerrixProvider client={client}>
+        <List />
+      </RxFerrixProvider>,
+    );
+    await settle();
+    sentModifications();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [update(0, page(["m1", "m2"], "c1"))]));
+    act(() => loadMore(1));
+    await settle();
+    act(() => server.transition({ querySet: 2, ts: 2 }, [update(1, page(["m1", "m2"], "c1")), update(2, page(["m3"], "c2"))]));
+    await settle();
+    sentModifications();
+    expect(status()).toBe("CanLoadMore 3");
+    act(() => reset());
+    expect(status()).toBe("LoadingFirstPage 0");
+    await settle();
+    expect(sentModifications()).toEqual([
+      { type: "Remove", queryId: 1 },
+      { type: "Remove", queryId: 2 },
+      { type: "Add", queryId: 3, udfPath: "messages:list", args: { channel: "a", paginationOpts: { numItems: 2, cursor: null } } },
+    ]);
+  });
+
   it("starts over when the args change, and subscribes to nothing when skipped", async () => {
     const { rerender } = renderMessages(null);
     await settle();

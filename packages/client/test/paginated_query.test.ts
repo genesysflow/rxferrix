@@ -304,6 +304,127 @@ describe("paginatedQuery", () => {
   });
 });
 
+describe("paginatedQuery resets", () => {
+  /** Page 0 pinned (query 1, ["m1", "m2"] up to c1) and page 1 (query 2, ["m3"] up to c2), both loaded. */
+  async function twoPages() {
+    const loaded = await loadedFirstPage();
+    loaded.q.getCurrent().loadMore(2);
+    await sentModifications();
+    server.transition({ querySet: 2, ts: 2 }, [update(1, page(["m1", "m2"], "c1")), update(2, page(["m3"], "c2"))]);
+    expect(await sentModifications()).toEqual([{ type: "Remove", queryId: 0 }]);
+    return loaded;
+  }
+
+  it("starts over from the first page when the server says a pinned cursor is invalid_cursor", async () => {
+    const { q } = await twoPages();
+    // E.g. the index changed under the cursors (a migration, a new deploy).
+    server.transition({ ts: 3 }, [
+      { type: "QueryFailed", queryId: 1, errorMessage: "stale cursor", errorData: { code: "invalid_cursor" }, logLines: [] },
+    ]);
+    expect(q.getCurrent()).toMatchObject({ status: "LoadingFirstPage", error: undefined, results: [] });
+    expect(await sentModifications()).toEqual([
+      { type: "Remove", queryId: 1 },
+      { type: "Remove", queryId: 2 },
+      {
+        type: "Add",
+        queryId: 3,
+        udfPath: "messages:list",
+        args: { channel: "a", paginationOpts: { numItems: 2, cursor: null } },
+      },
+    ]);
+    server.transition({ querySet: 3, ts: 3 }, [update(3, page(["m0", "m1"], "c0"))]);
+    expect(ids(q)).toEqual(["m0", "m1"]);
+    expect(q.getCurrent().status).toBe("CanLoadMore");
+  });
+
+  it("shows invalid_cursor as an error when the first page has no cursor to blame (no reset loop)", async () => {
+    const q = client.paginatedQuery(api.messages.list, { channel: "a" }, { initialNumItems: 2 });
+    q.subscribe(() => {});
+    await sentModifications();
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryFailed", queryId: 0, errorMessage: "odd", errorData: { code: "invalid_cursor" }, logLines: [] },
+    ]);
+    expect(q.getCurrent().error?.code).toBe("invalid_cursor");
+    expect(await sentModifications()).toEqual([]);
+  });
+
+  it("reset() starts over from the first page", async () => {
+    const { q } = await twoPages();
+    q.getCurrent().reset();
+    expect(q.getCurrent()).toMatchObject({ status: "LoadingFirstPage", results: [] });
+    const mods = (await sentModifications()) as { type: string; args?: { paginationOpts: unknown } }[];
+    expect(mods.map((x) => x.args?.paginationOpts ?? x.type)).toEqual(["Remove", "Remove", { numItems: 2, cursor: null }]);
+  });
+});
+
+describe("paginatedQuery page splits", () => {
+  it("splits a pinned page that grew past twice its size into two pinned pages, without a visible change", async () => {
+    const { q, statuses } = await loadedFirstPage();
+    q.getCurrent().loadMore(2);
+    await sentModifications();
+    server.transition({ querySet: 2, ts: 2 }, [update(1, page(["m1", "m2"], "c1")), update(2, page(["m3"], "c2"))]);
+    await sentModifications();
+
+    // Newest first: new items land in page 0, which is pinned and keeps growing.
+    server.transition({ ts: 3 }, [update(1, page(["n1", "n2", "n3", "m1"], "c1"))]);
+    expect(await sentModifications()).toEqual([]); // 4 items: not past twice its size (2) yet
+    server.transition({ ts: 4 }, [update(1, page(["n0", "n1", "n2", "n3", "m1"], "c1"))]);
+    // A probe from the page's start finds where its first `size` items end.
+    expect(await sentModifications()).toEqual([
+      {
+        type: "Add",
+        queryId: 3,
+        udfPath: "messages:list",
+        args: { channel: "a", paginationOpts: { numItems: 2, cursor: null } },
+      },
+    ]);
+    server.transition({ querySet: 3, ts: 4 }, [update(3, page(["n0", "n1"], "x"))]);
+    expect(await sentModifications()).toEqual([
+      {
+        type: "Add",
+        queryId: 4,
+        udfPath: "messages:list",
+        args: { channel: "a", paginationOpts: { numItems: 2, cursor: null, endCursor: "x" } },
+      },
+      {
+        type: "Add",
+        queryId: 5,
+        udfPath: "messages:list",
+        args: { channel: "a", paginationOpts: { numItems: 2, cursor: "x", endCursor: "c1" } },
+      },
+    ]);
+    const before = q.getCurrent();
+    server.transition({ querySet: 4, ts: 4 }, [update(4, page(["n0", "n1"], "x"))]);
+    expect(q.getCurrent()).toBe(before); // one half isn't enough to swap
+    server.transition({ ts: 4 }, [update(5, page(["n2", "n3", "m1"], "c1"))]);
+    expect(q.getCurrent()).toBe(before); // same items: no new snapshot
+    expect(await sentModifications()).toEqual([
+      { type: "Remove", queryId: 1 },
+      { type: "Remove", queryId: 3 },
+    ]);
+    // The halves are live pages now.
+    server.transition({ ts: 5 }, [update(4, page(["n", "n0", "n1"], "x"))]);
+    expect(ids(q)).toEqual(["n", "n0", "n1", "n2", "n3", "m1", "m3"]);
+    expect(statuses.at(-1)).toBe("CanLoadMore");
+  });
+
+  it("gives up a split the probe can't place, and doesn't retry until the page doubles again", async () => {
+    const { q } = await loadedFirstPage();
+    q.getCurrent().loadMore(2);
+    await sentModifications();
+    server.transition({ querySet: 2, ts: 2 }, [update(1, page(["m1", "m2"], "c1")), update(2, page(["m3"], "c2"))]);
+    await sentModifications();
+    server.transition({ ts: 3 }, [update(1, page(["n0", "n1", "n2", "n3", "m1"], "c1"))]);
+    await sentModifications(); // probe = query 3
+    // The probe ended at the page's own end (sparse matches): nothing to split at.
+    server.transition({ querySet: 3, ts: 3 }, [update(3, page(["n0", "n1"], "c1"))]);
+    expect(await sentModifications()).toEqual([{ type: "Remove", queryId: 3 }]);
+    server.transition({ ts: 4 }, [update(1, page(["n0", "n1", "n2", "n3", "m1", "m2"], "c1"))]);
+    expect(await sentModifications()).toEqual([]);
+    expect(ids(q)).toEqual(["n0", "n1", "n2", "n3", "m1", "m2", "m3"]);
+  });
+});
+
 describe("optimistic updates on paginated queries", () => {
   it("getAllQueries / getAllPages list every page; insertAtTop prepends to the first page", async () => {
     const { q } = await loadedFirstPage();

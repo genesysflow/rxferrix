@@ -22,6 +22,11 @@ export interface UsePaginatedQueryResult<Item> {
   readonly error: RxFerrixError | undefined;
   /** Loads `numItems` more items; a no-op unless `status` is `"CanLoadMore"`. */
   loadMore(numItems: number): void;
+  /**
+   * Drops the loaded pages and starts over from the first one. Done automatically when the server answers a page with
+   * `invalid_cursor` (its cursors no longer belong to the query).
+   */
+  reset(): void;
 }
 
 export interface UsePaginatedQueryOptions {
@@ -37,6 +42,7 @@ const SKIPPED: PaginatedQueryResult<never> = Object.freeze({
   isLoading: true,
   error: undefined,
   loadMore: () => false,
+  reset: () => {},
 });
 
 /**
@@ -103,6 +109,9 @@ export function usePaginatedQuery<Q extends PaginatedQueryReference>(
     },
     loadMore(numItems: number) {
       current().loadMore(numItems);
+    },
+    reset() {
+      current().reset();
     },
   };
 }

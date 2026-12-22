@@ -19,6 +19,11 @@ export interface UsePaginatedQueryResult<Item> {
   isLoading: boolean;
   /** Loads `numItems` more items; a no-op unless `status` is `"CanLoadMore"`. */
   loadMore: (numItems: number) => void;
+  /**
+   * Drops the loaded pages and starts over from the first one. Done automatically when the server answers a page with
+   * `invalid_cursor` (its cursors no longer belong to the query).
+   */
+  reset: () => void;
 }
 
 /** The result of {@link usePaginatedQueryWithStatus}: {@link UsePaginatedQueryResult} plus the error. */
@@ -38,6 +43,7 @@ const SKIPPED: PaginatedQueryResult<never> = Object.freeze({
   isLoading: true,
   error: undefined,
   loadMore: () => false,
+  reset: () => {},
 });
 
 const noopUnsubscribe = () => {};
@@ -113,6 +119,7 @@ export function usePaginatedQueryWithStatus<Q extends PaginatedQueryReference>(
       loadMore: (numItems: number) => {
         current.loadMore(numItems);
       },
+      reset: () => current.reset(),
     }),
     [current],
   );

@@ -134,7 +134,11 @@ const { results, status, loadMore } = usePaginatedQuery(
 
 Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryWithStatus` for inline page errors. Svelte's hook returns a reactive object with `results`, `status`, `error`, and `loadMore`; pass its arguments as a function and read its fields directly.
 
-Loaded pages remain live. `insertAtTop` and `getAllPages` support optimistic changes to paginated results; the [chat example](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) uses both.
+Loaded pages remain live. Once a page has a successor, it is pinned to the cursor where the successor starts, so items inserted into its span make it grow instead of pushing items into the next page. A pinned page that grows past twice its size (page 0 of a newest-first list gets every new item) is split in two: the client asks for its first items to find a cut, subscribes both halves, and swaps them in together once both have results, without a visible change.
+
+`reset()` on the result drops the loaded pages and starts over from the first one. The client does that by itself when the server answers a page with `invalid_cursor` (its cursors no longer belong to the query, for example after the index changed), instead of showing an error.
+
+`insertAtTop` and `getAllPages` support optimistic changes to paginated results; the [chat example](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) uses both.
 
 Each loaded page is a separate query in the optimistic store. `getAllPages(store, ref, argsToMatch?)` returns `{ args, value }` for each loaded page whose arguments match, where `value` is the page result with its items in `page`. To change an item wherever it appears, write each page back with `store.setQuery`:
 

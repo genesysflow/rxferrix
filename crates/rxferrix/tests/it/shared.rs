@@ -131,6 +131,7 @@ impl Client {
                             StateModification::QueryRemoved { query_id } => {
                                 assert!(self.results.remove(query_id).is_some(), "removed a query without a result");
                             }
+                            other => panic!("unexpected modification {other:?}"),
                         }
                     }
                     self.version = *end_version;

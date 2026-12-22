@@ -16,6 +16,15 @@
 //!    the fragment: `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…`. Fragments are never sent to
 //!    servers, so the tokens stay out of access logs and `Referer` headers.
 //!
+//! **Which browser gets the tokens.** The state cookie binds the callback to the browser that started the flow, but
+//! the tokens then travel to the app in a URL fragment, and any URL can carry a fragment: someone could send a link
+//! to `https://app/callback#rxferrix_access_token=<theirs>&…`, and a page that stored whatever it found there would
+//! sign its reader into their account (login CSRF: the reader then saves their data into it). So the app's page
+//! passes a random `client_state` to the start (`?client_state=`), which it keeps; it is sealed in the cookie and
+//! returned in the fragment as `rxferrix_state`, and the TS client accepts tokens (or a second-factor token) only
+//! when it matches the value it kept (`handleRedirectCallback`). A start without one still works; its fragment has
+//! no `rxferrix_state`, which the TS client refuses (`state_mismatch`).
+//!
 //! For GitHub, Google, Discord and OIDC, ID tokens are not used: the profile comes from the userinfo endpoint over TLS
 //! with the access token, which avoids JWKS handling while relying on the same trust (the provider's TLS endpoint).
 //! Apple has no userinfo endpoint, so its ID token is verified against Apple's JWKS (`super::apple`).
@@ -52,6 +61,15 @@ const MAX_RECENT: usize = 10_000;
 const COOKIE_AAD: &str = "oauth_flow";
 /// Longest sealed cookie: browsers keep cookies of about 4 KiB.
 const MAX_COOKIE: usize = 3800;
+/// Length bounds of a `client_state` (the TS client sends 43 characters: 32 random bytes, base64url).
+pub const CLIENT_STATE_MIN: usize = 16;
+pub const CLIENT_STATE_MAX: usize = 128;
+
+/// Whether `s` can be a `client_state`: [`CLIENT_STATE_MIN`]..=[`CLIENT_STATE_MAX`] characters of base64url.
+pub(crate) fn valid_client_state(s: &str) -> bool {
+    (CLIENT_STATE_MIN..=CLIENT_STATE_MAX).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// A started flow, as sealed into the cookie.
 #[derive(serde::Serialize, Deserialize)]
@@ -62,6 +80,11 @@ pub(crate) struct Pending {
     pub redirect_to: String,
     /// Sent with the authorization request and required in the ID token (Apple).
     pub nonce: Option<String>,
+    /// The `client_state` the app's page passed to the start (a random value it keeps, `CLIENT_STATE_*`), returned to
+    /// it in the fragment with the tokens (`rxferrix_state`): the page accepts tokens only with the value it started
+    /// with, so a URL carrying someone else's tokens doesn't sign it in (see the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_state: Option<String>,
     /// Unix seconds.
     expires_at: u64,
 }
@@ -170,6 +193,7 @@ impl OAuthFlows {
         &self,
         provider: &OAuthProvider,
         redirect_to: String,
+        client_state: Option<String>,
         callback_url: &str,
     ) -> AuthResult<(String, String)> {
         let endpoints = self.endpoints(provider).await?;
@@ -198,6 +222,7 @@ impl OAuthFlows {
             verifier,
             redirect_to: redirect_to.clone(),
             nonce,
+            client_state,
             expires_at: now_s() + STATE_TTL.as_secs(),
         };
         let cookie = self.cookies.seal(COOKIE_AAD, &serde_json::to_vec(&flow).expect("serializable"));
@@ -467,16 +492,16 @@ mod tests {
     async fn started_flows_never_crowd_out_another() {
         let flows = OAuthFlows::new(super::super::secretbox::SecretBox::new([7; 32]));
         let callback = "https://api.test/api/auth/oauth/github/callback";
-        let (url, cookie) = flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+        let (url, cookie) = flows.start(&github(), "https://app.test/".into(), None, callback).await.unwrap();
         let state = state_of(&url);
         for _ in 0..MAX_RECENT + 10 {
-            flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+            flows.start(&github(), "https://app.test/".into(), None, callback).await.unwrap();
         }
         let flow = flows.open(&cookie).expect("the cookie still opens");
         assert_eq!((flow.state.as_str(), flow.provider.as_str()), (state.as_str(), "github"));
         assert!(flows.spend(&state) && !flows.spend(&state), "once, though the server no longer lists it");
         // A fresh state is spent once.
-        let (url, _) = flows.start(&github(), "https://app.test/".into(), callback).await.unwrap();
+        let (url, _) = flows.start(&github(), "https://app.test/".into(), None, callback).await.unwrap();
         let fresh = state_of(&url);
         assert!(flows.spend(&fresh) && !flows.spend(&fresh));
         // Tampered or foreign cookies don't open.

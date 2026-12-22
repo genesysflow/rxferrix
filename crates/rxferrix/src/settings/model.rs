@@ -58,6 +58,7 @@ pub const KEYS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum OAuthKind {
     Github,
     Google,
@@ -124,7 +125,8 @@ pub struct TrustedProxy {
     #[serde(default)]
     pub use_leftmost_ip: bool,
     /// The proxy's addresses, IPs or CIDR ranges (`10.0.0.0/8`): the headers count only on requests from one of
-    /// them. None or empty: from any address (then the server must be reachable only through the proxy).
+    /// them. None or empty: from loopback and the private ranges (`auth::effective::DEFAULT_PROXY_RANGES`); list
+    /// `0.0.0.0/0` and `::/0` to trust any address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub proxies: Option<Vec<String>>,
@@ -159,6 +161,7 @@ pub struct RateLimitRule {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum RateLimitAudience {
     #[default]
     All,

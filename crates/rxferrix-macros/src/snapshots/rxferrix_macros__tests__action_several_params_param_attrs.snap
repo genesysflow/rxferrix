@@ -11,6 +11,7 @@ pub async fn add_many(
 ) -> Result<()> {
     Ok(())
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

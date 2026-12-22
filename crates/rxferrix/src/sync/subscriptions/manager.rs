@@ -403,7 +403,11 @@ impl Manager {
                 let c = cmd.conn();
                 // Unknown: dropped for being too slow; its worker is about to stop.
                 let Some(conn) = self.conns.get_mut(&c) else { return };
-                if conn.waiting {
+                // A Cover doesn't wait its turn: it changes neither the query set nor the identity, so applying it
+                // early reorders nothing the client sees (it only asks that some update at or past its ts follow,
+                // and the answer the connection waits for is still its next update). Queued, there was one per
+                // mutation, and a client committing many while a query loaded was dropped for it.
+                if conn.waiting && !matches!(cmd, Command::Cover { .. }) {
                     if let Command::Modify { bytes, .. } = &cmd {
                         conn.deferred_bytes += bytes;
                     }

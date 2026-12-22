@@ -824,6 +824,35 @@ async fn thumbnail_generation_is_rate_limited_per_address() {
     assert_eq!(s.get(id, &[]).await.status(), 200);
 }
 
+/// Any size up to the maximum is served, but a file keeps only so many cached variants: the oldest make room, so
+/// requesting every size of a public image fills neither the disk nor the bucket.
+#[tokio::test]
+async fn cached_thumbnails_per_file_are_capped() {
+    let config = StorageConfig::default().thumbnail_rate_limit(None).thumbnail_max_variants(Some(3));
+    let s = server_with(config).await;
+    let id = s.upload(&png_bytes(400, 300, false), "image/png", None).await;
+    let thumb = |q: &str| format!("{}/api/storage/{id}?{q}", s.base);
+    let storage = s.t.app().storage().clone();
+    let cached = || async {
+        let dir = storage.thumbnail_path(&id.to_string(), "x");
+        let dir = dir.parts().take(dir.parts().count() - 1).collect::<ObjectPath>();
+        let listed: Vec<_> = storage.object_store().list(Some(&dir)).collect().await;
+        listed.into_iter().map(|m| m.unwrap().location.filename().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    for size in 10..20 {
+        assert_eq!(s.get_url(&thumb(&format!("thumb={size}x{size}")), &[]).await.status(), 200);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut kept = cached().await;
+    kept.sort();
+    assert_eq!(kept, ["17x17-contain", "18x18-contain", "19x19-contain"], "the newest three");
+    // An evicted size is still served (generated again, and cached in place of the oldest).
+    assert_eq!(s.get_url(&thumb("thumb=10x10"), &[]).await.status(), 200);
+    let mut kept = cached().await;
+    kept.sort();
+    assert_eq!(kept, ["10x10-contain", "18x18-contain", "19x19-contain"]);
+}
+
 #[tokio::test]
 async fn public_url_makes_absolute_urls() {
     let t = TestApp::with_options(AppOptions {

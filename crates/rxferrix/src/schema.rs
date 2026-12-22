@@ -81,6 +81,7 @@ pub struct SearchIndexDef {
 /// The FTS5 tokenizer of a search index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum TokenizerKind {
     /// Words (Unicode letters and digits), case-insensitive. The default.
     Unicode61,
@@ -228,6 +229,7 @@ impl Default for HnswParams {
 /// How a vector index answers nearest-neighbour searches (`#[vector_index(.., kind = "hnsw")]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum VectorIndexKind {
     /// sqlite-vec `vec0`: an exact brute-force scan. Fine up to roughly 100k vectors.
     #[default]

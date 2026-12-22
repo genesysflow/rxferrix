@@ -307,6 +307,12 @@ pub(crate) fn parse_all(specs: &[CronSpec]) -> crate::Result<Vec<ParsedCron>> {
             }
         };
         let args = spec.args.clone().map_err(|e| anyhow::anyhow!("cron `{name}`: args don't serialize: {e}"))?;
+        // What every run's job would be refused for (`store::insert`): refused here, at startup (or when set at
+        // runtime), rather than failing each run.
+        let size = serde_json::to_string(&args)?.len();
+        if size > store::MAX_ARGS_BYTES {
+            bail!("cron `{name}`: args are too large to schedule ({size} bytes, max {})", store::MAX_ARGS_BYTES);
+        }
         let kind = store::kind_of(&spec.path).with_context(|| format!("cron `{name}`"))?;
         out.push(ParsedCron { name, display, timezone, schedule, path: spec.path.clone(), kind, args });
     }
@@ -430,7 +436,10 @@ pub(crate) async fn enqueue_now(
     Ok(Some(id))
 }
 
-/// Enqueue a job for every cron that is due at `now`; returns how many were enqueued.
+/// Enqueue a job for every cron that is due at `now`; returns how many were enqueued. A cron whose run can't be
+/// enqueued is skipped (`skip_failed_run`) without stopping the others; only if that fails too (e.g. no write goes
+/// through), so that the cron stays due, is an error returned, after every other cron had its turn: the caller backs
+/// off instead of waking for that cron again at once.
 pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate::Result<usize> {
     if crons.is_empty() {
         return Ok(0);
@@ -440,9 +449,13 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
     })
     .await?;
     let mut fired = 0;
+    let mut stuck: Option<crate::Error> = None;
     for row in due {
+        // A row without its cron in memory (a runtime cron being set or withdrawn, see `App::set_runtime_cron`) is
+        // left alone; `next_due` doesn't wait for it either.
         let Some(cron) = crons.iter().find(|c| c.name == row.name) else { continue };
-        let enqueued: Option<Id<ScheduledJob>> = store::write(app, |db| async move {
+        let (row_id, row_name) = (row.id, row.name.clone());
+        let enqueued: crate::Result<Option<Id<ScheduledJob>>> = store::write(app, |db| async move {
             // Re-read under the writer lock: another dispatcher may have fired it already.
             let Some(current) = db.get(row.id).await? else { return Ok(None) };
             if current.next_run > now {
@@ -487,18 +500,80 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
             db.replace(row.id, value).await?;
             Ok(job)
         })
-        .await?;
-        fired += usize::from(enqueued.is_some());
+        .await;
+        match enqueued {
+            Ok(job) => fired += usize::from(job.is_some()),
+            // One cron that can't be enqueued must not stop the others, nor the jobs the dispatcher runs after the
+            // crons (it would fail the same way every round). Its run is recorded as failed and skipped.
+            Err(e) => {
+                tracing::error!(cron = %row_name, "a cron run could not be enqueued: {e:#}");
+                if let Err(e) = skip_failed_run(app, row_id, cron, now, &format!("{e:#}")).await {
+                    stuck =
+                        Some(e.context(format!("cron `{row_name}`: its run could neither be enqueued nor skipped")));
+                }
+            }
+        }
     }
-    Ok(fired)
+    match stuck {
+        Some(e) => Err(e),
+        None => Ok(fired),
+    }
 }
 
-/// When the next cron is due, if any.
-pub(crate) async fn next_due(app: &App) -> crate::Result<Option<f64>> {
-    let first =
-        store::read(app, |db| async move { db.query::<Cron>().with_index(Cron::by_next_run, |q| q).first().await })
-            .await?;
-    Ok(first.map(|c| c.next_run).filter(|t| *t < NEVER))
+/// A run of `cron` (row `row_id`) due at `now` couldn't be enqueued: move its `nextRun` past `now` (else it would be
+/// due again at once, every round), and record the failure as the cron's last job, a `failed` job without args, so
+/// the dashboard shows it like a run that failed.
+async fn skip_failed_run(app: &App, row_id: Id<Cron>, cron: &ParsedCron, now: f64, error: &str) -> crate::Result<()> {
+    store::write(app, |db| async move {
+        let Some(current) = db.get(row_id).await? else { return Ok(()) };
+        if current.next_run > now {
+            return Ok(());
+        }
+        let job = NewJob {
+            path: cron.path.clone(),
+            kind: cron.kind,
+            args: Value::Null,
+            run_at: now,
+            max_attempts: 1,
+            pool: None,
+            on_complete: None,
+            backoff: None,
+            jitter: None,
+            origin_span: None,
+            origin: Some(format!("cron:{}", cron.name)),
+        };
+        let id = store::insert(&db, job, now).await?;
+        if let Some(job) = db.get(id).await? {
+            let mut failed = job.value;
+            failed.state = super::tables::JobState::Failed;
+            failed.completed_at = Some(now);
+            failed.error = Some(store::truncate(format!("The cron's run could not be enqueued: {error}")));
+            db.replace(id, failed).await?;
+        }
+        let mut value = current.value;
+        value.next_run = cron.next_after(now);
+        value.last_run = Some(now);
+        value.last_job = Some(id);
+        db.replace(row_id, value).await
+    })
+    .await
+}
+
+/// When the next of `crons` is due, if any. Only rows of crons in memory count: [`fire_due`] skips any other row
+/// without moving its `nextRun`, so waking for it would wake the dispatcher every millisecond for as long as the row
+/// stays past due (e.g. while `App::set_runtime_cron` withdraws a cron: memory first, then the row).
+pub(crate) async fn next_due(app: &App, crons: &[ParsedCron]) -> crate::Result<Option<f64>> {
+    if crons.is_empty() {
+        return Ok(None);
+    }
+    // `_crons` holds one row per declared cron: reading them all is cheap.
+    let rows = store::read(app, |db| async move { db.query::<Cron>().collect().await }).await?;
+    Ok(rows
+        .iter()
+        .filter(|row| crons.iter().any(|c| c.name == row.name))
+        .map(|row| row.next_run)
+        .filter(|t| *t < NEVER)
+        .reduce(f64::min))
 }
 
 #[cfg(test)]
@@ -638,5 +713,97 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(300)), "5m");
         assert_eq!(format_duration(Duration::from_secs(90)), "90s");
         assert_eq!(format_duration(Duration::from_millis(1500)), "1500ms");
+    }
+
+    /// An interval cron (every minute) running `_system/scheduler:cancel_pool` (a harmless mutation) with `args`.
+    fn cancel_pool_cron(name: &str, args: Value) -> ParsedCron {
+        ParsedCron {
+            name: name.into(),
+            display: "every 1m".into(),
+            timezone: None,
+            schedule: Parsed::IntervalMs(60_000.0),
+            path: <crate::scheduler::cancel_pool as crate::FunctionRef>::path(),
+            kind: JobKind::Mutation,
+            args,
+        }
+    }
+
+    fn pool_args(pool: String) -> Value {
+        serde_json::json!({ "pool": pool, "reason": "test" })
+    }
+
+    async fn row(app: &App, name: &str) -> crate::schema::Doc<Cron> {
+        let name = name.to_string();
+        store::read(app, |db| async move {
+            db.query::<Cron>().with_index(Cron::by_name, |q| q.eq(Cron::name, name)).first().await
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A `_crons` row whose cron isn't in memory is skipped by `fire_due` without moving its `nextRun`: `next_due`
+    /// must not wake the dispatcher for it, or it would wake every millisecond while the row stays past due.
+    #[tokio::test]
+    async fn a_row_without_its_cron_in_memory_is_not_waited_for() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let app = t.app();
+        let tick = cancel_pool_cron("tick", pool_args("p".into()));
+        let ghost = cancel_pool_cron("ghost", pool_args("p".into()));
+        let now = app.db().clock().now_ms();
+        reconcile(app, &[tick.clone(), ghost], now).await.unwrap();
+        // `ghost` is withdrawn from memory (its row is still there), and both come due.
+        let crons = [tick];
+        t.app().db().clock().advance(Duration::from_secs(120));
+        let now = app.db().clock().now_ms();
+        assert_eq!(next_due(app, &crons).await.unwrap(), Some(row(app, "tick").await.next_run));
+        assert_eq!(fire_due(app, &crons, now).await.unwrap(), 1);
+        let next = next_due(app, &crons).await.unwrap().unwrap();
+        assert!(next > now, "only `tick` counts, and it is due again in a minute: {next} vs {now}");
+        assert!(row(app, "ghost").await.next_run <= now, "the ghost row is still past due");
+        assert_eq!(next_due(app, &[]).await.unwrap(), None);
+    }
+
+    /// A cron whose run can't be enqueued (here args over the limit, which `parse_all` refuses but a row can still
+    /// hold) doesn't stop the others: its run is recorded as a failed job and skipped to its next time.
+    #[tokio::test]
+    async fn a_cron_that_cant_be_enqueued_doesnt_stop_the_others() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let app = t.app();
+        let huge = cancel_pool_cron("huge", pool_args("x".repeat(store::MAX_ARGS_BYTES)));
+        let fine = cancel_pool_cron("fine", pool_args("p".into()));
+        let crons = [huge, fine];
+        reconcile(app, &crons, app.db().clock().now_ms()).await.unwrap();
+        t.app().db().clock().advance(Duration::from_secs(61));
+        let now = app.db().clock().now_ms();
+        assert_eq!(fire_due(app, &crons, now).await.unwrap(), 1, "`fine` fired");
+
+        let fine = row(app, "fine").await;
+        assert!(fine.next_run > now && fine.last_job.is_some(), "{fine:?}");
+        let huge = row(app, "huge").await;
+        assert_eq!(huge.next_run, now + 60_000.0, "skipped to its next run, not due again at once");
+        let job = huge.last_job.expect("the failed run is recorded");
+        let job = store::read(app, |db| async move { db.get(job).await }).await.unwrap().unwrap();
+        assert_eq!(job.state, super::super::tables::JobState::Failed);
+        assert_eq!(job.origin.as_deref(), Some("cron:huge"));
+        assert!(job.error.as_deref().unwrap().contains("too large to schedule"), "{:?}", job.error);
+        // Nothing due any more: a second round fires nothing and fails nothing.
+        assert_eq!(fire_due(app, &crons, now).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn args_too_large_to_schedule_are_refused_when_declared() {
+        let path = <crate::scheduler::cancel_pool as crate::FunctionRef>::path();
+        let spec = |pool: String| CronSpec {
+            name: "big".into(),
+            schedule: Every::Interval(Duration::from_secs(60)),
+            path: path.clone(),
+            args: Ok(pool_args(pool)),
+            timezone: None,
+            system: false,
+        };
+        assert!(parse_all(&[spec("p".into())]).is_ok());
+        let err = parse_all(&[spec("x".repeat(store::MAX_ARGS_BYTES))]).err().unwrap();
+        assert!(format!("{err:#}").contains("cron `big`: args are too large to schedule"), "{err:#}");
     }
 }

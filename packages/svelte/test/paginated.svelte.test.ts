@@ -128,17 +128,48 @@ describe("usePaginatedQuery", () => {
 
   it("works outside components with an explicit client", async () => {
     const seen: string[][] = [];
+    let q: ReturnType<typeof usePaginatedQuery<typeof api.messages.list>> | undefined;
     const stop = $effect.root(() => {
-      const q = usePaginatedQuery(api.messages.list, () => ({ channel: "x" }), { initialNumItems: 1, client });
+      q = usePaginatedQuery(api.messages.list, () => ({ channel: "x" }), { initialNumItems: 1, client });
       $effect(() => {
-        seen.push(q.results.map((r) => r._id));
+        seen.push(q!.results.map((r) => r._id));
       });
     });
     await settle();
     deliver({ querySet: 1, ts: 1 }, [update(0, page(["x1"], "c1"))]);
     expect(seen).toEqual([[], ["x1"]]);
+    q!.loadMore(1);
+    await settle();
+    deliver({ querySet: 2, ts: 2 }, [update(1, page(["x1"], "c1")), update(2, page(["x2"], "c2"))]);
+    await settle();
+    expect(seen.at(-1)).toEqual(["x1", "x2"]);
+    q!.reset(); // page 0 is pinned now: the first page starts over from scratch
+    flushSync();
+    expect(seen.at(-1)).toEqual([]);
     stop();
     await settle();
-    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual([{ type: "Remove", queryId: 0 }]);
+    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual([{ type: "Remove", queryId: 3 }]);
+  });
+
+  it("keeps the previous args' results, marked stale, with keepPreviousData", async () => {
+    const seen: string[] = [];
+    const filter = $state({ channel: "a" });
+    const stop = $effect.root(() => {
+      const q = usePaginatedQuery(api.messages.list, () => ({ channel: filter.channel }), {
+        initialNumItems: 1,
+        client,
+        keepPreviousData: true,
+      });
+      $effect(() => {
+        seen.push(`${q.status} ${q.results.map((r) => r._id).join(",")}${q.isStale ? " stale" : ""}`);
+      });
+    });
+    await settle();
+    deliver({ querySet: 1, ts: 1 }, [update(0, page(["a1"], "c1"))]);
+    filter.channel = "b";
+    await settle();
+    deliver({ querySet: 2, ts: 2 }, [update(1, page(["b1"], "c1"))]);
+    expect(seen).toEqual(["LoadingFirstPage ", "CanLoadMore a1", "LoadingFirstPage a1 stale", "CanLoadMore b1"]);
+    stop();
   });
 });

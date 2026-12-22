@@ -19,12 +19,13 @@ fn repo_root() -> PathBuf {
 }
 
 /// A command with none of the environment that this repository's `.cargo/config.toml` gives the test process: an app
-/// must get it from its own config.
+/// must get it from its own config. Cargo's output is plain text (CI asks for color), so the checks can read it.
 fn command(program: &str, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir)
         .env_remove("LIBSQLITE3_FLAGS")
         .env_remove("RXFERRIX_CODEGEN_OUT")
+        .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", repo_root().join("target/tests/rxferrix-new"));
     cmd
 }
@@ -85,6 +86,23 @@ fn codegen_through_serve_dev(app: &Path) {
     assert!(api.contains("tasks"), "the generated API has the template's functions:\n{api}");
 }
 
+/// The app's `build.rs` makes cargo rebuild the binary once `web/dist` changed (it embeds it), and only then.
+fn rebuilt_for_the_web_app(app: &Path, name: &str) {
+    let build = || ok("cargo build", cargo(app).args(["build", "-v"]).output().unwrap());
+    let (compiling, fresh) = (format!("Compiling {name}"), format!("Fresh {name}"));
+    let log = build();
+    assert!(log.contains(&compiling), "a new web/dist didn't rebuild {name}:\n{log}");
+    let log = build();
+    assert!(log.contains(&fresh), "{name} was rebuilt with nothing changed:\n{log}");
+    // A later change to the web app's build is picked up again, and only that one.
+    std::thread::sleep(Duration::from_millis(1100)); // past the filesystem's timestamp resolution
+    std::fs::write(app.join("web/dist/changed.txt"), "a new build").unwrap();
+    let log = build();
+    assert!(log.contains(&compiling), "a change in web/dist didn't rebuild {name}:\n{log}");
+    let log = build();
+    assert!(log.contains(&fresh), "{name} was rebuilt with nothing changed:\n{log}");
+}
+
 fn bun(web: &Path, args: &[&str]) {
     let output = command("bun", web).args(args).output().expect("failed to run bun (is it installed?)");
     ok(&format!("bun {}", args.join(" ")), output);
@@ -110,5 +128,6 @@ fn new_apps_build_and_typecheck() {
         bun(&web_dir, &["run", "typecheck"]);
         bun(&web_dir, &["run", "build"]);
         assert!(web_dir.join("dist/index.html").is_file(), "{web}: vite build wrote dist/index.html");
+        rebuilt_for_the_web_app(&app, &format!("{web}-app"));
     }
 }

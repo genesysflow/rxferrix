@@ -608,3 +608,71 @@ async fn log_lines_reach_clients_only_in_dev() {
         assert!(logged.iter().all(|e| e.log_lines == vec!["[WARN] about to fail".to_string()]));
     }
 }
+
+/// A subscribed query whose `.filter()` panics on one document fails, and fixing that document reruns it: the panic
+/// unwinds past the scan's own read-set recording, which records the scanned range anyway (`db::query::RecordOnUnwind`).
+#[tokio::test]
+async fn a_query_whose_filter_panicked_reruns_once_the_document_is_fixed() {
+    use crate::readsets::panicking;
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<items::insert>((1, 1, "a".to_string())).await.unwrap();
+    let inserted = t.mutation::<items::insert>((1, 2, "boom".to_string())).await.unwrap();
+    let boom = inserted.iter().find(|d| d.name == "boom").unwrap().id;
+    let addr = t.serve().await.unwrap();
+    let mut a = Ws::connect(addr).await;
+    let first = a.subscribe(0, 1, &panicking::boom_filter::path(), json!({ "group": 1 })).await;
+    assert_eq!(first["modifications"][0]["type"], "QueryFailed", "{first}");
+
+    let mut b = Ws::connect(addr).await;
+    b.mutate(0, &panicking::rename::path(), json!({ "id": boom, "name": "fixed" }), &mut Vec::new()).await;
+    let update = a.recv_type("Transition").await;
+    let mods = update["modifications"].as_array().unwrap();
+    assert_eq!(mods.len(), 1, "{update}");
+    assert_eq!(mods[0]["type"], "QueryUpdated", "{update}");
+    let names: Vec<&str> = mods[0]["value"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a", "fixed"]);
+}
+
+pub mod big_ints {
+    use rxferrix::prelude::*;
+
+    /// A snowflake-sized id as a number (rounded by a JavaScript client) and as a string.
+    #[query]
+    pub async fn ids(_ctx: &QueryCtx) -> Result<(u64, I64String)> {
+        Ok((9_007_199_254_740_993, I64String(-9_007_199_254_740_993)))
+    }
+
+    #[mutation]
+    pub async fn make_id(_ctx: &MutationCtx) -> Result<i64> {
+        Ok(-9_007_199_254_740_993)
+    }
+}
+
+/// In `--dev`, a function that returns an integer past 2^53 - 1 gets a warning in its log lines (so in the browser's
+/// console): a JavaScript client reads it rounded. `I64String` / `U64String` travel as strings and don't warn.
+#[tokio::test]
+async fn integers_past_2_pow_53_are_warned_about_in_dev() {
+    let t = TestApp::new().await.unwrap();
+    let mut a = Ws::connect(t.serve().await.unwrap()).await;
+    let first = a.subscribe(0, 0, &big_ints::ids::path(), json!({})).await;
+    let update = &first["modifications"][0];
+    assert_eq!(update["value"], json!([9_007_199_254_740_993u64, "-9007199254740993"]));
+    let lines: Vec<String> = serde_json::from_value(update["logLines"].clone()).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "[WARN] `{}` returned the integer 9007199254740993 at `[0]`, beyond 2^53 - 1",
+            big_ints::ids::path()
+        )),
+        "{lines:?}"
+    );
+    let (resp, _) = a.mutate(0, &big_ints::make_id::path(), json!({}), &mut Vec::new()).await;
+    let lines: Vec<String> = serde_json::from_value(resp["logLines"].clone()).unwrap();
+    assert!(lines.len() == 1 && lines[0].contains("returned the integer -9007199254740993,"), "{lines:?}");
+
+    // In TypeScript, the string form is a `string`.
+    let files =
+        rxferrix::codegen::generate(rxferrix::registry().unwrap(), &rxferrix::runtime::registered_tables()).unwrap();
+    let ids = "ids: makeFunctionReference<\"query\", Record<string, never>, [number, string]>(";
+    assert!(files.api_ts.contains(ids), "{}", files.api_ts);
+}

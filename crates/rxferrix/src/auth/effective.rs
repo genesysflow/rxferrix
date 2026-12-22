@@ -51,14 +51,51 @@ pub(crate) struct ProxyHeaders {
     pub headers: Vec<HeaderName>,
     /// Take the leftmost entry of a list rather than the rightmost.
     pub leftmost: bool,
-    /// The proxy's addresses: the headers count only on requests from one of them. Empty: from any address.
+    /// The proxy's addresses: the headers count only on requests from one of them. Empty: from any address (only
+    /// built by hand: [`Effective::build`] fills in [`DEFAULT_PROXY_RANGES`] when headers are trusted and no address
+    /// is given).
     pub from: Vec<ipnet::IpNet>,
+    /// `from` is [`DEFAULT_PROXY_RANGES`], not addresses the configuration or the setting gave.
+    pub default_from: bool,
 }
 
+/// The proxy addresses assumed when proxy headers are trusted but no addresses are given (`--trust-proxy` without
+/// `--trust-proxy-from`, the `trustedProxy` setting without `proxies`): loopback, the private ranges (RFC 1918, IPv6
+/// unique local) and the shared address space (RFC 6598: Tailscale, carrier and platform networks). A reverse proxy on
+/// the same host, in a container network, a Kubernetes cluster or a cloud VPC connects from one of those; a client on
+/// the internet doesn't, so it can't pick the address it is rate limited by. A proxy that connects from a public
+/// address (a CDN reaching the server directly) has to be listed; `0.0.0.0/0` and `::/0` trust any peer.
+pub(crate) const DEFAULT_PROXY_RANGES: &[&str] =
+    &["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"];
+
 impl ProxyHeaders {
-    /// Whether a request from `peer` may carry the client IP in the headers.
+    /// Whether a request from `peer` may carry the client IP in the headers. A request without a peer address (a
+    /// router served without connection info, by the app itself) is trusted under the default ranges, as before
+    /// they existed: there is no address to check, nor one to fall back on.
     pub(crate) fn trusts(&self, peer: Option<std::net::IpAddr>) -> bool {
-        self.from.is_empty() || peer.is_some_and(|p| self.from.iter().any(|net| net.contains(&p.to_canonical())))
+        match peer {
+            Some(p) => self.from.is_empty() || self.from.iter().any(|net| net.contains(&p.to_canonical())),
+            None => self.from.is_empty() || self.default_from,
+        }
+    }
+
+    /// Whether the headers are trusted from any peer (`0.0.0.0/0`, `::/0`, or a hand-built empty list): then
+    /// whoever reaches the server directly picks the address every per-IP limit counts.
+    pub(crate) fn trusts_any_peer(&self) -> bool {
+        !self.headers.is_empty() && (self.from.is_empty() || self.from.iter().any(|net| net.prefix_len() == 0))
+    }
+
+    /// The warning to log when proxy headers are trusted from any peer.
+    pub(crate) fn warn_if_open(&self) {
+        if self.trusts_any_peer() {
+            tracing::warn!(
+                "auth: proxy headers ({}) are trusted from any address: anyone who reaches this server directly sets \
+                 the client IP that sign-in, email and request rate limits count. Make sure only the proxy can reach \
+                 it, or list the proxy's addresses (--trust-proxy-from, AuthConfig::trusted_proxies, or the \
+                 trustedProxy setting's proxies)",
+                self.headers.iter().map(HeaderName::as_str).collect::<Vec<_>>().join(", ")
+            );
+        }
     }
 }
 
@@ -139,17 +176,24 @@ impl Effective {
                 headers: vec![HeaderName::from_static("x-forwarded-for")],
                 leftmost: false,
                 from: Vec::new(),
+                default_from: false,
             },
             Some(p) => ProxyHeaders {
                 headers: p.headers.iter().filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok()).collect(),
                 leftmost: p.use_leftmost_ip,
                 from: stored_from(p),
+                default_from: false,
             },
             None => ProxyHeaders::default(),
         };
         // Addresses the configuration gives apply to whichever headers are in effect.
         if !config_from.is_empty() {
             proxy.from = config_from;
+        }
+        // Headers without addresses are trusted from the local and private ranges only (`DEFAULT_PROXY_RANGES`).
+        if !proxy.headers.is_empty() && proxy.from.is_empty() {
+            proxy.from = DEFAULT_PROXY_RANGES.iter().filter_map(|a| parse_proxy_address(a)).collect();
+            proxy.default_from = true;
         }
         let rate_limits = RateLimitRules::build(stored.rate_limits.as_ref());
         let email_templates = stored.email_templates.clone().unwrap_or_default();
@@ -220,4 +264,55 @@ pub(crate) fn config_mailer(config: &AuthConfig) -> crate::Result<Option<Arc<dyn
 /// Build an SMTP mailer for a test email from an SMTP config.
 pub(crate) fn smtp_mailer(smtp: &SmtpConfig) -> crate::Result<Arc<dyn Mailer>> {
     Ok(Arc::new(SmtpMailer::new(smtp)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::model::TrustedProxy;
+
+    fn proxy_of(config: &AuthConfig, stored: &StoredSettings) -> ProxyHeaders {
+        Effective::build(config, false, None, stored, 0).unwrap().proxy
+    }
+
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    /// Trusting proxy headers without saying from where means from the local and private ranges, not from anyone:
+    /// a client on the internet can't pick the address its rate limits count.
+    #[test]
+    fn proxy_headers_without_addresses_are_trusted_from_private_ranges_only() {
+        let open = AuthConfig::password().trust_proxy(true);
+        let p = proxy_of(&open, &StoredSettings::default());
+        for peer in
+            ["127.0.0.1", "::1", "10.1.2.3", "172.20.0.5", "192.168.1.1", "100.100.1.1", "fd12::1", "::ffff:10.0.0.1"]
+        {
+            assert!(p.trusts(ip(peer)), "{peer}");
+        }
+        for peer in ["203.0.113.9", "8.8.8.8", "2001:db8::1", "172.32.0.1"] {
+            assert!(!p.trusts(ip(peer)), "{peer}");
+        }
+        assert!(p.trusts(None), "no peer address: as before");
+        assert!(!p.trusts_any_peer());
+        // The same for the dashboard's setting without `proxies`.
+        let stored = StoredSettings {
+            trusted_proxy: Some(TrustedProxy {
+                headers: vec!["cf-connecting-ip".into()],
+                use_leftmost_ip: false,
+                proxies: None,
+            }),
+            ..Default::default()
+        };
+        let p = proxy_of(&AuthConfig::password(), &stored);
+        assert!(p.trusts(ip("10.0.0.2")) && !p.trusts(ip("203.0.113.9")));
+        // Addresses given replace the default; `0.0.0.0/0` and `::/0` trust anyone (and are warned about).
+        let p = proxy_of(&open.clone().trusted_proxies(["203.0.113.0/24"]), &StoredSettings::default());
+        assert!(p.trusts(ip("203.0.113.9")) && !p.trusts(ip("10.0.0.2")) && !p.trusts(None));
+        let p = proxy_of(&open.trusted_proxies(["0.0.0.0/0", "::/0"]), &StoredSettings::default());
+        assert!(p.trusts(ip("203.0.113.9")) && p.trusts(ip("2001:db8::1")));
+        assert!(p.trusts_any_peer());
+        // Without trusted headers there is nothing to trust.
+        assert!(!proxy_of(&AuthConfig::password(), &StoredSettings::default()).trusts_any_peer());
+    }
 }

@@ -580,10 +580,12 @@ async fn email_verification_password_reset_and_magic_link() {
     let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": "wrong" })).await;
     assert_eq!((s, code_of(&b)), (400, "invalid_code"));
     let vt = email_token(&verify.body, "rxferrix_verify_token");
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 200);
+    // Confirmed by the signed-in account itself (the same browser).
+    assert_eq!(http.post_with("/api/auth/verify-email/confirm", Some(&access), json!({ "token": vt })).await.0, 200);
     let (_, me) = http.call("query", "_system/auth:me", json!({}), Some(&access)).await;
     assert_eq!(me["value"]["emailVerified"], true);
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 400, "one use only");
+    let (s, _) = http.post_with("/api/auth/verify-email/confirm", Some(&access), json!({ "token": vt })).await;
+    assert_eq!(s, 400, "one use only");
 
     // Password reset: same answer for unknown emails, and no email is sent for them.
     let (s, b) = http.post("/api/auth/reset/request", json!({ "email": "nobody@example.com" })).await;
@@ -700,8 +702,11 @@ async fn required_email_verification_and_disabled_signups() {
     let (s, b) = http.sign_in("ivy@example.com", "correct horse").await;
     assert_eq!((s, code_of(&b)), (403, "email_not_verified"));
     let mail = wait_for_email(&mailer, "ivy@example.com", 1).await;
-    http.post("/api/auth/verify-email/confirm", json!({ "email": "ivy@example.com", "code": email_code(&mail.body) }))
-        .await;
+    let code = email_code(&mail.body);
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "email": "ivy@example.com", "code": code })).await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "no session to show: the password");
+    let confirm = json!({ "email": "ivy@example.com", "code": code, "password": "correct horse" });
+    assert_eq!(http.post("/api/auth/verify-email/confirm", confirm).await.0, 200, "the code was still good");
     assert_eq!(http.sign_in("ivy@example.com", "correct horse").await.0, 200);
 
     let closed = TestApp::with_auth(config(&mailer).signups(false)).await.unwrap();
@@ -789,13 +794,18 @@ async fn start_mock_oidc() -> (SocketAddr, Mock) {
 
 /// Run the whole browser flow for `profile`; returns the final redirect URL (to the app).
 async fn oauth_flow(http: &Http, mock: &Mock, profile: Value, redirect_to: &str, send_cookie: bool) -> url::Url {
-    let start = http
-        .client
-        .get(format!("{}/api/auth/oauth/mock", http.base))
-        .query(&[("redirect_to", redirect_to)])
-        .send()
-        .await
-        .unwrap();
+    oauth_flow_with(http, mock, profile, &[("redirect_to", redirect_to)], send_cookie).await
+}
+
+/// [`oauth_flow`] with the start's query given (`redirect_to`, `client_state`).
+async fn oauth_flow_with(
+    http: &Http,
+    mock: &Mock,
+    profile: Value,
+    query: &[(&str, &str)],
+    send_cookie: bool,
+) -> url::Url {
+    let start = http.client.get(format!("{}/api/auth/oauth/mock", http.base)).query(query).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let cookie = start.headers()["set-cookie"].to_str().unwrap().to_string();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
@@ -1025,12 +1035,14 @@ async fn claiming_an_unverified_account_removes_its_linked_providers() {
     let back = signed_in_as(json!({ "sub": "u-attacker", "email_verified": false })).await;
     assert_ne!(back, pat, "the stale link is gone: a fresh account, not the owner's");
 
-    // Claimed through the verification link (which only the address's owner receives).
-    let sam = token(&http.sign_up("sam@example.com", "attacker pass").await, "userId");
+    // Verified through the link (which only the address's owner receives) with the account's password: whoever
+    // knows both holds the account, and providers linked while the address was unproven go.
+    let sam = token(&http.sign_up("sam@example.com", "sam's pass").await, "userId");
     link(&t, &sam, "u-attacker-2").await;
     let verify = wait_for_email(&mailer, "sam@example.com", 1).await;
     let vt = email_token(&verify.body, "rxferrix_verify_token");
-    assert_eq!(http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await.0, 200);
+    let confirm = json!({ "token": vt, "password": "sam's pass" });
+    assert_eq!(http.post("/api/auth/verify-email/confirm", confirm).await.0, 200);
     let back = signed_in_as(json!({ "sub": "u-attacker-2", "email_verified": false })).await;
     assert_ne!(back, sam);
 
@@ -1344,4 +1356,253 @@ async fn change_password_keeps_this_session_and_ends_the_others() {
     let refresh = |v: &Value| json!({ "refreshToken": token(v, "refreshToken") });
     assert_eq!(http.post("/api/auth/refresh", refresh(&here)).await.0, 200, "this session stays");
     assert_eq!(http.post("/api/auth/refresh", refresh(&elsewhere)).await.0, 401, "the others end");
+}
+
+/// With a stolen access token and many addresses, the endpoints that confirm the current password (changing it,
+/// starting a second-factor setup) are no faster a way to guess it than signing in: each account has a budget.
+#[tokio::test]
+async fn password_confirmations_are_limited_per_account() {
+    let limits = RateLimits { credential_burst: 3, credential_per_minute: 1, ..Default::default() };
+    let mailer = MemoryMailer::new();
+    let auth = config(&mailer).rate_limits(Some(limits)).trust_proxy(true);
+    let t = TestApp::with_auth(auth).await.unwrap();
+    let app = t.app().clone();
+    let http = Http::new(t.serve().await.unwrap());
+    let http = &http;
+    let ana = t.create_user("ana@example.com", Some("correct horse")).await.unwrap();
+    let user = app.auth().sign_in_as(&app, ana).await.unwrap();
+    let access = user.access_token.clone();
+    let access = access.as_str();
+    let attempt = |path: &'static str, ip: String, body: Value| async move {
+        let res = http
+            .client
+            .post(format!("{}{path}", http.base))
+            .header("x-forwarded-for", ip)
+            .bearer_auth(access)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        res.status().as_u16()
+    };
+    // Three addresses' worth of guesses (each address stays under its own limit) use up the account's budget.
+    let change = json!({ "currentPassword": "a guess", "newPassword": "brand new pass" });
+    let mut statuses = Vec::new();
+    for ip in 1..=4 {
+        for _ in 0..3 {
+            statuses.push(attempt("/api/auth/password/change", format!("203.0.113.{ip}"), change.clone()).await);
+        }
+    }
+    assert_eq!(statuses[..9], [400; 9], "{statuses:?}");
+    assert_eq!(statuses[9..], [429; 3], "{statuses:?}");
+    // A second-factor setup confirms the password from a budget of its own kind, per account as well.
+    let setup = json!({ "password": "a guess" });
+    let mut statuses = Vec::new();
+    for ip in 11..=14 {
+        for _ in 0..3 {
+            statuses.push(attempt("/api/auth/mfa/totp/setup", format!("203.0.113.{ip}"), setup.clone()).await);
+        }
+    }
+    assert!(statuses.contains(&429), "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|s| **s == 400).count(), 0, "the shared budget was already spent: {statuses:?}");
+}
+
+/// Guesses from enough addresses empty an account's sign-in budget, which would keep its owner out too. A browser
+/// that signed in to the account before shows the device token it got then, and is counted on a budget of its own.
+#[tokio::test]
+async fn a_known_device_signs_in_while_the_account_budget_is_spent() {
+    let limits = RateLimits { credential_burst: 3, credential_per_minute: 1, ..Default::default() };
+    let mailer = MemoryMailer::new();
+    let t = TestApp::with_auth(config(&mailer).rate_limits(Some(limits)).trust_proxy(true)).await.unwrap();
+    let app = t.app().clone();
+    t.create_user("ana@example.com", Some("correct horse")).await.unwrap();
+    t.create_user("bo@example.com", Some("correct horse")).await.unwrap();
+    app.auth().create_admin(&app, "root@example.com", "admin password".into()).await.unwrap();
+    let http = Http::new(t.serve().await.unwrap());
+    let http = &http;
+    let sign_in = |path: &'static str,
+                   ip: String,
+                   email: &'static str,
+                   password: &'static str,
+                   device: Option<String>| async move {
+        let mut body = json!({ "email": email, "password": password });
+        if let Some(d) = device {
+            body["deviceToken"] = json!(d);
+        }
+        let res = http
+            .client
+            .post(format!("{}{path}", http.base))
+            .header("x-forwarded-for", ip)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (res.status().as_u16(), res.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    // The owner signs in once: the answer carries a device token (users and administrators alike).
+    let (s, ana) = sign_in("/api/auth/signin", "198.51.100.1".into(), "ana@example.com", "correct horse", None).await;
+    assert_eq!(s, 200, "{ana}");
+    let device = token(&ana, "deviceToken");
+    let (_, bo) = sign_in("/api/auth/signin", "198.51.100.2".into(), "bo@example.com", "correct horse", None).await;
+    let bo_device = token(&bo, "deviceToken");
+    let (s, root) =
+        sign_in("/api/auth/admin/signin", "198.51.100.3".into(), "root@example.com", "admin password", None).await;
+    assert_eq!(s, 200, "{root}");
+    let root_device = token(&root, "deviceToken");
+    // Guesses from four addresses spend both accounts' budgets.
+    for ip in 1..=4 {
+        for _ in 0..3 {
+            sign_in("/api/auth/signin", format!("203.0.113.{ip}"), "ana@example.com", "a guess", None).await;
+            sign_in("/api/auth/admin/signin", format!("203.0.113.1{ip}"), "root@example.com", "a guess", None).await;
+        }
+    }
+    let fresh = |n: u8| format!("192.0.2.{n}");
+    let (s, _) = sign_in("/api/auth/signin", fresh(1), "ana@example.com", "correct horse", None).await;
+    assert_eq!(s, 429, "a browser that never signed in waits");
+    let (s, _) =
+        sign_in("/api/auth/signin", fresh(2), "ana@example.com", "correct horse", Some("garbage".into())).await;
+    assert_eq!(s, 429, "a made-up token is no token");
+    let (s, _) = sign_in("/api/auth/signin", fresh(3), "ana@example.com", "correct horse", Some(bo_device)).await;
+    assert_eq!(s, 429, "another account's token is no token");
+    let (s, again) =
+        sign_in("/api/auth/signin", fresh(4), "ana@example.com", "correct horse", Some(device.clone())).await;
+    assert_eq!(s, 200, "the owner's browser gets in: {again}");
+    assert!(again["deviceToken"].is_string(), "renewed on every sign-in");
+    let (s, _) = sign_in("/api/auth/admin/signin", fresh(5), "root@example.com", "admin password", None).await;
+    assert_eq!(s, 429);
+    let (s, _) =
+        sign_in("/api/auth/admin/signin", fresh(6), "root@example.com", "admin password", Some(device.clone())).await;
+    assert_eq!(s, 429, "a user's token doesn't stand for an administrator with the same address");
+    let (s, b) =
+        sign_in("/api/auth/admin/signin", fresh(7), "root@example.com", "admin password", Some(root_device)).await;
+    assert_eq!(s, 200, "{b}");
+    // A known device's budget is its own, and limited too: a stolen token is no unlimited way in.
+    let mut statuses = Vec::new();
+    for n in 10..20 {
+        statuses
+            .push(sign_in("/api/auth/signin", fresh(n), "ana@example.com", "a guess", Some(device.clone())).await.0);
+    }
+    assert_eq!(statuses[..2], [401; 2], "{statuses:?}");
+    assert!(statuses[2..].iter().all(|s| *s == 429), "{statuses:?}");
+    // A new password retires the device tokens given before it: whoever knew the old password (and collected
+    // tokens, a budget each) meets the account's budget like everyone else.
+    let unspent = token(&again, "deviceToken");
+    let access = token(&again, "accessToken");
+    app.auth().change_password(&app, &access, "correct horse".into(), "a new password".into()).await.unwrap();
+    let (s, _) = sign_in("/api/auth/signin", fresh(30), "ana@example.com", "a new password", Some(unspent)).await;
+    assert_eq!(s, 429, "a token from before the change is no token");
+}
+
+/// Pre-hijacking through verification: someone signs up with another person's address and keeps the password and
+/// session. The address's owner clicking the verification link (sent at sign-up, or again on request) must not
+/// verify that account for them: it takes the account's password, or its own session, and the link stays usable.
+/// The owner takes the account over with a password reset instead, which ends the earlier holder's access.
+#[tokio::test]
+async fn verifying_an_address_does_not_verify_someone_elses_account() {
+    let mailer = MemoryMailer::new();
+    let t = TestApp::with_auth(config(&mailer)).await.unwrap();
+    let http = Http::new(t.serve().await.unwrap());
+    let attacker = http.sign_up("victim@example.com", "attacker pass").await;
+    let attacker_access = token(&attacker, "accessToken");
+    let vt = email_token(&wait_for_email(&mailer, "victim@example.com", 1).await.body, "rxferrix_verify_token");
+
+    // The owner's browser opens the link: no session of the account, no password.
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt })).await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
+    // Signed in as someone else is no better.
+    let other = http.sign_up("other@example.com", "other pass").await;
+    let (s, b) = http
+        .post_with("/api/auth/verify-email/confirm", Some(&token(&other, "accessToken")), json!({ "token": vt }))
+        .await;
+    assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
+    let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "a guess" })).await;
+    assert_eq!((s, code_of(&b)), (401, "invalid_credentials"), "{b}");
+    let (_, me) = http.call("query", "_system/auth:me", json!({}), Some(&attacker_access)).await;
+    assert_eq!(me["value"]["emailVerified"], false, "still unverified");
+
+    // The owner resets the password instead: the earlier holder's password and session end.
+    http.post("/api/auth/reset/request", json!({ "email": "victim@example.com" })).await;
+    let rt = email_token(&wait_for_email(&mailer, "victim@example.com", 2).await.body, "rxferrix_reset_token");
+    let (s, b) = http.post("/api/auth/reset/confirm", json!({ "token": rt, "password": "owner's pass" })).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(http.sign_in("victim@example.com", "attacker pass").await.0, 401);
+    let (s, _) = http.call("query", "_system/auth:me", json!({}), Some(&attacker_access)).await;
+    assert_eq!(s, 401, "the earlier holder's session ended");
+    // The link didn't get used up by the refused tries; the account is verified already by the reset.
+    let (s, _) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "owner's pass" })).await;
+    assert_eq!(s, 200);
+}
+
+/// The page that starts an OAuth sign-in passes a random `client_state` and gets it back with the tokens, so it can
+/// refuse tokens it didn't ask for (a URL someone else made, to sign it into their account). Impersonation links,
+/// which no page started, are marked in a way only the server can produce.
+#[tokio::test]
+async fn oauth_returns_the_client_state_and_impersonation_tokens_are_marked() {
+    let (mock_addr, mock) = start_mock_oidc().await;
+    let mailer = MemoryMailer::new();
+    let auth = config(&mailer).oauth(Oidc::new("mock", format!("http://{mock_addr}"), "client-1", "secret-1"));
+    let t = TestApp::with_auth(auth).await.unwrap();
+    let app = t.app().clone();
+    let http = Http::new(t.serve().await.unwrap());
+    let profile = json!({ "sub": "u-cs", "email": "cs@example.com", "email_verified": true });
+    let state = "Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0";
+    let landed = oauth_flow_with(
+        &http,
+        &mock,
+        profile.clone(),
+        &[("redirect_to", "http://app.test/"), ("client_state", state)],
+        true,
+    )
+    .await;
+    let f = fragment(&landed);
+    assert_eq!(f["rxferrix_state"], state);
+    assert!(f.contains_key("rxferrix_access_token"));
+    // Without one, the fragment has none (the TS client refuses such tokens).
+    let f = fragment(&oauth_flow(&http, &mock, profile, "http://app.test/", true).await);
+    assert!(f.contains_key("rxferrix_access_token") && !f.contains_key("rxferrix_state"), "{f:?}");
+    // A malformed one is refused at the start.
+    for bad in ["short", "has spaces in it, which isn't base64url", &"x".repeat(129)] {
+        let res = http
+            .client
+            .get(format!("{}/api/auth/oauth/mock", http.base))
+            .query(&[("redirect_to", "http://app.test/"), ("client_state", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+    }
+
+    // Impersonation tokens carry `imp` and a refresh token only impersonation sessions get, also once rotated.
+    let decode = |jwt: &str| -> Value {
+        let payload = jwt.split('.').nth(1).unwrap();
+        serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes()).unwrap()).unwrap()
+    };
+    let user = t.create_user("imp@example.com", Some("correct horse")).await.unwrap();
+    let admin = app.auth().create_admin(&app, "root@example.com", "admin password".into()).await.unwrap();
+    let signed_in = app.auth().sign_in_as(&app, user).await.unwrap();
+    assert!(!signed_in.refresh_token.starts_with("imp.") && decode(&signed_in.access_token).get("imp").is_none());
+    let minted = http
+        .post_with("/api/admin/impersonate", Some(&admin_token(&http).await), json!({ "user": user.to_string() }))
+        .await
+        .1;
+    assert!(token(&minted, "refreshToken").starts_with("imp."), "{minted}");
+    assert_eq!(decode(&token(&minted, "accessToken"))["imp"], true);
+    let (s, rotated) = http.post("/api/auth/refresh", json!({ "refreshToken": token(&minted, "refreshToken") })).await;
+    assert_eq!(s, 200, "{rotated}");
+    assert!(token(&rotated, "refreshToken").starts_with("imp."));
+    assert_eq!(decode(&token(&rotated, "accessToken"))["imp"], true);
+    // The client can't check a token's signature, so it trusts the marks: an ordinary session's refresh token with
+    // the prefix put in front by hand must be worth nothing, or a crafted link would pass for an impersonation one
+    // and carry someone's real session into another browser.
+    let forged = format!("imp.{}", signed_in.refresh_token);
+    let (s, refused) = http.post("/api/auth/refresh", json!({ "refreshToken": forged })).await;
+    assert_eq!(s, 401, "{refused}");
+    let _ = admin;
+}
+
+async fn admin_token(http: &Http) -> String {
+    let (s, b) =
+        http.post("/api/auth/admin/signin", json!({ "email": "root@example.com", "password": "admin password" })).await;
+    assert_eq!(s, 200, "{b}");
+    token(&b, "accessToken")
 }

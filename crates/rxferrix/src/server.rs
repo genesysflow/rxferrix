@@ -128,6 +128,141 @@ pub async fn serve_with_shutdown(
 /// How long one WebSocket frame may take to send before the connection is given up.
 pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What one read takes from a WebSocket. Every open socket keeps a buffer of this size (it grows for a larger message),
+/// and the library's default, 128 KiB, was most of an idle connection's memory. Clients' messages are mostly small.
+const READ_BUFFER_SIZE: usize = 8 * 1024;
+
+/// Open WebSockets, in all and per client IP ([`crate::AppOptions::max_sockets`], `max_sockets_per_ip`). Counted from
+/// before the upgrade, so that concurrent upgrades can't all pass a check of the count and overshoot it together.
+#[derive(Default)]
+pub(crate) struct SocketCount {
+    open: std::sync::atomic::AtomicUsize,
+    /// By `rate_limits::client_key` (IPv6 clients by their /64). Only the sockets a per-IP limit applies to.
+    per_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    refused: std::sync::Mutex<Refused>,
+}
+
+/// Refused upgrades since the last warning: a flood of them logs one line per [`Refused::WARN_EVERY`].
+#[derive(Default)]
+struct Refused {
+    since_warning: u64,
+    warned_at: Option<std::time::Instant>,
+}
+
+impl Refused {
+    const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Count one; the number to warn about if a warning is due.
+    fn count(&mut self, now: std::time::Instant) -> Option<u64> {
+        self.since_warning += 1;
+        if self.warned_at.is_some_and(|at| now.saturating_duration_since(at) < Self::WARN_EVERY) {
+            return None;
+        }
+        self.warned_at = Some(now);
+        Some(std::mem::take(&mut self.since_warning))
+    }
+}
+
+/// Which limit an upgrade was refused by, and its value.
+#[derive(Debug)]
+enum SocketLimit {
+    Total(usize),
+    PerIp(usize, std::net::IpAddr),
+}
+
+impl SocketCount {
+    fn refuse(&self, limit: &SocketLimit) {
+        let due = self.refused.lock().unwrap_or_else(|e| e.into_inner()).count(std::time::Instant::now());
+        let Some(refused) = due else { return };
+        match limit {
+            SocketLimit::Total(max) => tracing::warn!(
+                refused,
+                "refusing WebSockets: {max} are open, the most --max-sockets allows (AppOptions::max_sockets)"
+            ),
+            SocketLimit::PerIp(max, ip) => tracing::warn!(
+                refused,
+                "refusing WebSockets: {ip} has {max} open, the most --max-sockets-per-ip allows \
+                 (AppOptions::max_sockets_per_ip). If that is a proxy's address, not a client's, fix the \
+                 trusted client IP headers"
+            ),
+        }
+    }
+}
+
+/// The per-IP limit for a client: [`crate::AppOptions::max_sockets_per_ip`] if set, for every client. If not, the
+/// default counts the addresses a trusted proxy header gave; a peer's address may be a proxy's, shared by all of its
+/// clients.
+fn socket_limit_per_ip(set: Option<usize>, from_header: bool) -> Option<usize> {
+    let default = if from_header { crate::runtime::DEFAULT_MAX_SOCKETS_PER_IP } else { 0 };
+    let limit = set.unwrap_or(default);
+    (limit > 0).then_some(limit)
+}
+
+/// Logged at startup when no per-IP limit can apply: one client may then take all of `max_sockets`.
+pub(crate) fn warn_without_socket_limit_per_ip(app: &App) {
+    let options = app.options();
+    let no_header = app.auth().current().proxy.headers.is_empty();
+    if options.dev || options.max_sockets == 0 || options.max_sockets_per_ip.is_some() || !no_header {
+        return;
+    }
+    tracing::warn!(
+        "one client can open all {} WebSockets the server accepts: no limit per IP is set. Behind a proxy, trust its \
+         client IP header (--trust-proxy, or the dashboard's Settings), which turns one on; without a proxy, set \
+         --max-sockets-per-ip (0 for no limit, and no warning)",
+        options.max_sockets
+    );
+}
+
+/// One WebSocket's place in [`SocketCount`], given back when dropped (the socket closed, or its upgrade failed).
+struct SocketSlot {
+    app: App,
+    /// Counted per IP too: the key in [`SocketCount::per_ip`].
+    ip: Option<std::net::IpAddr>,
+}
+
+impl SocketSlot {
+    /// A place for one more socket from `ip` (`from_header`: a trusted proxy header gave it), or the limit it would
+    /// be past.
+    fn take(app: &App, ip: Option<std::net::IpAddr>, from_header: bool) -> Result<SocketSlot, SocketLimit> {
+        use std::sync::atomic::Ordering;
+        let (count, options) = (app.socket_count(), app.options());
+        let open = count.open.fetch_add(1, Ordering::Relaxed);
+        // Made now, so that a refusal below gives the place back.
+        let mut slot = SocketSlot { app: app.clone(), ip: None };
+        if options.max_sockets > 0 && open >= options.max_sockets {
+            return Err(SocketLimit::Total(options.max_sockets));
+        }
+        let per_ip_limit = ip.and_then(|ip| Some((ip, socket_limit_per_ip(options.max_sockets_per_ip, from_header)?)));
+        if let Some((ip, limit)) = per_ip_limit {
+            let ip = rate_limits::client_key(ip);
+            let mut per_ip = count.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let n = per_ip.entry(ip).or_default();
+            if *n >= limit {
+                return Err(SocketLimit::PerIp(limit, ip));
+            }
+            *n += 1;
+            slot.ip = Some(ip);
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        let count = self.app.socket_count();
+        count.open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ip) = self.ip {
+            let mut per_ip = count.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = per_ip.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    per_ip.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
 async fn sync_handler(
     ws: WebSocketUpgrade,
     State(app): State<App>,
@@ -135,17 +270,28 @@ async fn sync_handler(
     headers: HeaderMap,
 ) -> Response {
     // The client IP the connection's mutations and actions are rate limited by.
-    let ip = rate_limits::request_ip(&app, &extensions, &headers);
+    let (ip, from_header) = rate_limits::request_client(&app, &extensions, &headers);
+    let slot = match SocketSlot::take(&app, ip, from_header) {
+        Ok(slot) => slot,
+        Err(limit) => {
+            tracing::debug!(?ip, ?limit, "refusing a WebSocket: too many open");
+            app.socket_count().refuse(&limit);
+            // The client reconnects with backoff, like after any failed connection.
+            let headers = [(axum::http::header::RETRY_AFTER, "5")];
+            return (StatusCode::SERVICE_UNAVAILABLE, headers, "too many open connections").into_response();
+        }
+    };
     // The transport's own limit is a backstop at twice the protocol's, so that a message over `MAX_MESSAGE_BYTES` (but
     // under the backstop) is read and refused with a reason (`handle_socket`); past the backstop the socket just closes.
-    ws.max_message_size(2 * worker::MAX_MESSAGE_BYTES)
+    ws.read_buffer_size(READ_BUFFER_SIZE)
+        .max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(app, socket, ip))
+        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot))
 }
 
 /// Wire a socket to a sync worker: a reader loop parses frames into the worker's input; a writer task serializes the
 /// worker's output. When the worker stops (fatal error), the writer flushes, closes the socket, and we stop reading.
-async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>) {
+async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>, _slot: SocketSlot) {
     struct Open(App);
     impl Drop for Open {
         fn drop(&mut self) {
@@ -157,6 +303,8 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
     let (in_tx, mut out_rx) = worker::spawn_from(app, ip);
+    // What the reader may have read that the worker hasn't used yet (`worker::INBOUND_BYTES`).
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 
     let mut writer = tokio::spawn(async move {
         loop {
@@ -192,10 +340,16 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
                 Ok(Message::Text(text)) if text.len() > worker::MAX_MESSAGE_BYTES => {
                     Inbound::Malformed(format!("messages may be at most {} MiB", worker::MAX_MESSAGE_BYTES >> 20))
                 }
-                Ok(Message::Text(text)) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
-                    Ok(m) => Inbound::Message(m),
-                    Err(e) => Inbound::Malformed(e.to_string()),
-                },
+                Ok(Message::Text(text)) => {
+                    // Taken before parsing (a parsed message may be many times its text), and given back when the
+                    // worker is done with the message: while it holds calls, this waits, and so does the client.
+                    let share = u32::try_from(text.len().max(1)).expect("at most MAX_MESSAGE_BYTES");
+                    let Ok(bytes) = budget.clone().acquire_many_owned(share).await else { break };
+                    match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                        Ok(m) => Inbound::Counted(m, worker::InboundBytes::new(bytes)),
+                        Err(e) => Inbound::Malformed(e.to_string()),
+                    }
+                }
                 Ok(Message::Binary(_)) => Inbound::Malformed("binary frames are not supported".into()),
                 Ok(Message::Ping(_) | Message::Pong(_)) => continue,
                 Ok(Message::Close(_)) | Err(_) => break,
@@ -355,5 +509,66 @@ async fn http_action(
     match run.result {
         Ok(value) => success_response(&value, None, &log_lines),
         Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::runtime::{DEFAULT_MAX_SOCKETS, DEFAULT_MAX_SOCKETS_PER_IP};
+
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    /// Without `max_sockets_per_ip`, only an address known to be one client's is limited.
+    #[tokio::test]
+    async fn the_default_socket_limit_per_ip_counts_only_clients_a_trusted_header_names() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let app = t.app();
+        let mut open = Vec::new();
+        for _ in 0..DEFAULT_MAX_SOCKETS_PER_IP {
+            open.push(SocketSlot::take(app, ip("198.51.100.7"), true).unwrap());
+        }
+        let refused = SocketSlot::take(app, ip("198.51.100.7"), true).err();
+        assert!(matches!(refused, Some(SocketLimit::PerIp(DEFAULT_MAX_SOCKETS_PER_IP, _))), "{refused:?}");
+        // Other clients still get in; so does one more of that address once a socket closed.
+        open.push(SocketSlot::take(app, ip("198.51.100.8"), true).unwrap());
+        open.remove(0);
+        open.push(SocketSlot::take(app, ip("198.51.100.7"), true).unwrap());
+        // A private address in the header is a client's like any other (a LAN, a VPN).
+        for _ in 0..DEFAULT_MAX_SOCKETS_PER_IP {
+            open.push(SocketSlot::take(app, ip("10.0.0.5"), true).unwrap());
+        }
+        assert!(SocketSlot::take(app, ip("10.0.0.5"), true).is_err());
+        // A peer's address may be a proxy's whose headers aren't trusted.
+        for _ in 0..=DEFAULT_MAX_SOCKETS_PER_IP {
+            open.push(SocketSlot::take(app, ip("203.0.113.1"), false).unwrap());
+        }
+        assert!(open.len() < DEFAULT_MAX_SOCKETS);
+        // Every place, and every address, is given back.
+        drop(open);
+        assert_eq!(app.socket_count().open.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(app.socket_count().per_ip.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_set_socket_limit_per_ip_counts_every_client() {
+        for from_header in [true, false] {
+            assert_eq!(socket_limit_per_ip(Some(5), from_header), Some(5));
+            assert_eq!(socket_limit_per_ip(Some(0), from_header), None, "0: no limit");
+        }
+    }
+
+    #[test]
+    fn refused_sockets_are_warned_about_once_a_minute_with_their_number() {
+        let (mut refused, start) = (Refused::default(), Instant::now());
+        assert_eq!(refused.count(start), Some(1));
+        assert_eq!(refused.count(start + Duration::from_secs(1)), None);
+        assert_eq!(refused.count(start + Duration::from_secs(59)), None);
+        assert_eq!(refused.count(start + Duration::from_secs(60)), Some(3));
+        assert_eq!(refused.count(start + Duration::from_secs(61)), None);
     }
 }

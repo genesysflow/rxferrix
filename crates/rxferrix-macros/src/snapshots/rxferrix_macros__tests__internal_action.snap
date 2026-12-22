@@ -7,6 +7,7 @@ pub async fn ia(ctx: &ActionCtx) -> std::result::Result<String, MyError> {
     todo!()
 }
 #[cfg(feature = "x")]
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

@@ -574,6 +574,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         #func
 
         #(#cfgs)*
+        #[doc(hidden)]
         #[allow(non_camel_case_types)]
         #[derive(
             ::rxferrix::__private::serde::Serialize,

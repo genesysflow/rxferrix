@@ -270,6 +270,14 @@ struct ServeArgs {
     #[arg(long, env = "RXFERRIX_WRITER_CACHE_SIZE", value_name = "SIZE", default_value = "32MB")]
     #[arg(value_parser = parse_size)]
     writer_cache_size: u64,
+    /// The most WebSockets open at once; past it, new ones are refused with 503 and clients retry. 0: no limit.
+    #[arg(long, env = "RXFERRIX_MAX_SOCKETS", value_name = "N", default_value_t = crate::runtime::DEFAULT_MAX_SOCKETS)]
+    max_sockets: usize,
+    /// The most WebSockets one client IP (IPv6: one /64) may have open at once; 0: no limit. Default: 1000 for clients
+    /// whose IP comes from a trusted proxy header, none for others. Behind a proxy, set `--trust-proxy` (or the trusted
+    /// headers in the dashboard) before this, or every client counts as the proxy's IP.
+    #[arg(long, env = "RXFERRIX_MAX_SOCKETS_PER_IP", value_name = "N")]
+    max_sockets_per_ip: Option<usize>,
     /// How many queries (and other reads) can run at once: the number of read-only database connections. Default:
     /// one and a half per core. A query holds one for its whole run.
     #[arg(long, env = "RXFERRIX_READERS", value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
@@ -1011,6 +1019,8 @@ fn serve(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rxferrix=info".into());
     let format = args.log_format.unwrap_or_else(crate::log::LogFormat::default_for_stdout);
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
+    #[cfg(unix)]
+    crate::ops::open_files::raise_for(args.max_sockets, !args.dev);
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
         match out.filter(|o| !o.as_os_str().is_empty()) {
@@ -1061,6 +1071,8 @@ fn serve(
             },
             fsync_commits: args.fsync_commits,
             writer_cache_size: args.writer_cache_size,
+            max_sockets: args.max_sockets,
+            max_sockets_per_ip: args.max_sockets_per_ip,
             readers: args.readers.map_or_else(crate::db::default_readers, usize::from),
             determinism_check: args.dev.then_some(crate::runtime::DEV_DETERMINISM_CHECK),
             auth,
@@ -1121,6 +1133,7 @@ fn serve(
         let restart = options.ops.restart.clone();
         let app = App::open(&args.dir, options).await?;
         crate::auth::warn_without_mailer(&app);
+        crate::server::warn_without_socket_limit_per_ip(&app);
         // Before anything else writes (on_start hooks, jobs, clients): an empty table stays empty meanwhile, so these
         // migrations only record themselves done.
         let pending = if args.migrate { Vec::new() } else { app.complete_empty_migrations().await? };

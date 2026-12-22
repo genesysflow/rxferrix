@@ -221,7 +221,9 @@ impl TestApp {
     }
 
     /// Run a query (internal ones too) and return the whole run: result, read set, ts and log lines. With
-    /// `read_set.overlaps(commit)` a test can check which writes invalidate it.
+    /// `read_set.overlaps(commit)` a test can check which writes invalidate it. Internal (`QueryRun` is), outside
+    /// the semver contract.
+    #[doc(hidden)]
     pub async fn query_run<F: QueryFunction>(
         &self,
         args: impl Into<F::Args>,

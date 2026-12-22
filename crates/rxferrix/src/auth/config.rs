@@ -38,6 +38,7 @@ pub(crate) type SignUpHook = Arc<
 /// The default (`AuthConfig::default()`) enables no user sign-in method: access tokens are still validated and admin
 /// sign-in works, but `/api/auth/signup` and friends answer 404 until a method is enabled.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct AuthConfig {
     pub(crate) password: bool,
     pub(crate) magic_link: bool,
@@ -215,8 +216,10 @@ impl AuthConfig {
         self
     }
 
-    /// Whether administrators may mint short-lived impersonation tokens to open the app as a user
-    /// (`POST /api/admin/impersonate`). Default: true. The dashboard's "run as user" works either way.
+    /// Whether administrators may act as a user: mint short-lived impersonation tokens to open the app as them
+    /// (`POST /api/admin/impersonate`), and run functions as them from the dashboard (`run_function`'s `asUser`).
+    /// Default: true. Off, both are refused (`impersonation_disabled`); administrators still run functions as
+    /// themselves and edit data directly.
     pub fn impersonation(mut self, allowed: bool) -> Self {
         self.impersonation = allowed;
         self
@@ -385,7 +388,8 @@ impl AuthConfig {
         self
     }
 
-    /// Take the client IP from the last `X-Forwarded-For` entry (set this only behind a reverse proxy). Without it,
+    /// Take the client IP from the last `X-Forwarded-For` entry (set this only behind a reverse proxy), on requests
+    /// from the proxy's addresses ([`Self::trusted_proxies`]; by default loopback and the private ranges). Without it,
     /// the `trustedProxy` setting (dashboard: Settings → IP proxy headers) decides which headers are trusted.
     pub fn trust_proxy(mut self, trust: bool) -> Self {
         self.trust_proxy = trust;
@@ -396,7 +400,10 @@ impl AuthConfig {
     /// headers ([`Self::trust_proxy`], or the `trustedProxy` setting) then count only on requests that come from
     /// one of them; a request from anywhere else is taken at its peer address, so a client that reaches the server
     /// directly can't pick its IP. Replaces the addresses of the setting. Empty (the default): headers are trusted
-    /// from any address, so the server must be reachable only through the proxy. An invalid entry fails the start.
+    /// from loopback and the private ranges only (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`,
+    /// `fc00::/7`), where a proxy on the same host or network connects from; a proxy that connects from a public
+    /// address must be listed, and `["0.0.0.0/0", "::/0"]` trusts any address (logged as a warning at startup). An
+    /// invalid entry fails the start.
     pub fn trusted_proxies(mut self, addresses: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.trusted_proxies = addresses.into_iter().map(Into::into).collect();
         self
@@ -412,6 +419,7 @@ impl AuthConfig {
 
 /// SMTP settings.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct SmtpConfig {
     /// `smtp://user:pass@host:587` (STARTTLS, required), `smtps://user:pass@host:465` (TLS), or
     /// `smtp://localhost:1025` for a local catcher such as Mailpit (no TLS to a loopback host). `smtp://` to any other

@@ -1,3 +1,5 @@
+import { setOwn } from "./diff.js";
+
 /**
  * Canonical JSON: `JSON.stringify` with object keys sorted recursively. Two arg objects that are structurally equal
  * produce the same string, regardless of key insertion order. `undefined` object values are dropped, as in JSON.
@@ -16,7 +18,9 @@ function sortKeys(value: unknown): unknown {
   for (const key of Object.keys(value).sort()) {
     const v = (value as Record<string, unknown>)[key];
     if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-    out[key] = sortKeys(v);
+    // Not `out[key] = …`: for an own `"__proto__"` key that would set the prototype and drop the key from the JSON,
+    // so `{"__proto__": {...}}` and `{}` would share a query token.
+    setOwn(out, key, sortKeys(v));
   }
   return out;
 }
@@ -49,6 +53,24 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
     if (!Object.prototype.hasOwnProperty.call(bo, k) || !jsonEqual(ao[k], bo[k])) return false;
   }
   return true;
+}
+
+/**
+ * A deeply frozen object parsed from `json`: the client's own copy of function args. The caller's object can change
+ * after the call (`send(form); form.text = ""`, a Svelte `$state` proxy), and the client still needs the args as they
+ * were for optimistic replays, resends after a reconnect and query re-adds. Parsed from the JSON the client already
+ * builds (to check the args' size, or as the query token), so it is exactly what goes on the wire.
+ */
+export function frozenArgs(json: string): Record<string, unknown> {
+  return deepFreeze(JSON.parse(json)) as Record<string, unknown>;
+}
+
+function deepFreeze(value: unknown): unknown {
+  if (value !== null && typeof value === "object") {
+    for (const v of Object.values(value)) deepFreeze(v);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 /** Normalizes user-supplied args: `undefined` becomes `{}`; anything else must be a plain object. */

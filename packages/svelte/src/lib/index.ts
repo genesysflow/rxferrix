@@ -1,15 +1,27 @@
-export { setupRxFerrix, getRxFerrixClient } from "./context.js";
-export { useQuery, type UseQueryResult, type UseQueryOptions, type ArgsThunk } from "./use_query.svelte.js";
+export { setupRxFerrix, getRxFerrixClient, type SetupRxFerrixOptions } from "./context.js";
+export {
+  useQuery,
+  usePreloadedQuery,
+  type UseQueryResult,
+  type UseQueryOptions,
+  type UsePreloadedQueryResult,
+  type ArgsThunk,
+} from "./use_query.svelte.js";
 export {
   usePaginatedQuery,
   type UsePaginatedQueryResult,
   type UsePaginatedQueryOptions,
 } from "./use_paginated_query.svelte.js";
-export { useMutation, useAction, type Mutation, type Action } from "./use_mutation.js";
+export { useMutation, useAction, type Mutation, type Action, type UseMutationOptions } from "./use_mutation.js";
 export { useConnectionState } from "./connection.js";
 export { useAuth, useCurrentUser, type UseAuthResult } from "./auth.js";
 export {
   RxFerrixClient,
+  RxFerrixHttpClient,
+  preloadQuery,
+  type Preloaded,
+  type RxFerrixHttpClientOptions,
+  type RxFerrixClientOptions,
   RxFerrixError,
   RxFerrixAuth,
   getAuth,

@@ -62,7 +62,7 @@ async fn queued_modifications_count_towards_the_argument_cap() {
     let mut c = Client::new(t.app()).await;
     // Its first query takes a while: everything after it waits.
     let slow =
-        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 3000 }) };
+        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 30_000 }) };
     c.send(ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![slow] }).await;
     // Twenty megabytes of arguments, one megabyte live at a time.
     let megabyte = "x".repeat(1 << 20);
@@ -82,9 +82,53 @@ async fn queued_modifications_count_towards_the_argument_cap() {
             }
         }
     };
+    // Well before the slow query ends, with room for sending 20 MB on a loaded machine (a 3 s query with a 2 s
+    // window failed there).
     let error =
-        tokio::time::timeout(Duration::from_secs(2), dropped).await.expect("dropped before the slow query ends");
+        tokio::time::timeout(Duration::from_secs(20), dropped).await.expect("dropped before the slow query ends");
     assert!(error.contains("too many query-set changes"), "{error}");
+}
+
+/// Read-your-writes: each mutation a connection commits asks the manager to cover its ts. While the connection waits
+/// for a slow query (a `ModifyQuerySet` not answered yet), its later commands wait too; Covers queued there one per
+/// mutation, and past `MAILBOX_LIMIT` of them the connection was dropped, as too slow: a bulk import while a query
+/// loads did it. A Cover changes no version, so it needn't wait its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn covers_while_waiting_for_a_query_never_pile_up() {
+    use rxferrix::sync::subscriptions::MAILBOX_LIMIT;
+
+    let t = TestApp::new().await.unwrap();
+    let app = t.app().clone();
+    let (conn, mailbox, mut doorbell) = app.subscriptions().connect().await.unwrap();
+    let slow =
+        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 1500 }) };
+    conn.modify(1, vec![slow], 0).await.unwrap();
+    let (identity, add) = (Identity::default(), crate::common::todos::add::path());
+    let mut last = 0;
+    for i in 0..MAILBOX_LIMIT + 10 {
+        // A few real commits; the rest cover the last one again, as a client's many quick mutations would.
+        if i % 256 == 0 {
+            let args = json!({ "text": format!("todo {i}") });
+            last = app.execute_mutation(&add, args, &identity, None).await.result.unwrap().1;
+        }
+        conn.cover(last).await.unwrap();
+    }
+    // The first update answers the ModifyQuerySet; one follows (or it is the one) that covers the mutations.
+    let updates = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut updates = Vec::new();
+        while updates.last().is_none_or(|u: &rxferrix::sync::subscriptions::Update| u.ts < last) {
+            let (update, _, overflowed) = mailbox.take_one();
+            assert!(!overflowed, "dropped: {:?}", mailbox.dropped_because());
+            match update {
+                Some(update) => updates.push(update),
+                None => drop(doorbell.recv().await),
+            }
+        }
+        updates
+    })
+    .await
+    .expect("answered and covered");
+    assert_eq!(updates[0].query_set, 1);
 }
 
 #[tokio::test]
@@ -289,8 +333,8 @@ mod gated {
     }
 }
 
-/// A connection with every mutation/action slot taken parks the next request (and reads nothing more), but stays
-/// alive: query updates keep coming, the parked request runs once a slot frees up, and revocation still ends it.
+/// A connection with every mutation/action slot taken holds the next request, but stays
+/// alive: query updates keep coming, the held request runs once a slot frees up, and revocation still ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation() {
     use rxferrix::auth::AuthConfig;
@@ -307,12 +351,12 @@ async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation
         let udf_path = gated::wait_for_gate::path();
         c.send(ClientMessage::Action { request_id, udf_path, args: json!({ "gate": 1 }) }).await;
     }
-    // Every slot is taken and one action is parked. A write elsewhere still reaches this socket.
+    // Every slot is taken and one action is held. A write elsewhere still reaches this socket.
     tokio::time::sleep(Duration::from_millis(100)).await;
     app.run_mutation(&crate::common::todos::add::path(), json!({ "text": "x" }), &Identity::default()).await.unwrap();
     c.until(|c| c.results.get(&1) == Some(&Ok(json!(1)))).await;
 
-    // Letting the actions finish frees slots: all of them answer, the parked one included.
+    // Letting the actions finish frees slots: all of them answer, the held one included.
     gated::GATE.add_permits(actions as usize);
     let mut answered = std::collections::BTreeSet::new();
     while answered.len() < actions as usize {
@@ -339,4 +383,331 @@ async fn a_connection_with_every_slot_taken_keeps_serving_updates_and_revocation
     .await;
     gated::GATE.add_permits(actions as usize);
     ended.expect("the socket ends when its session does, even with every slot taken");
+}
+
+/// Send `messages` to a new worker; the reason it closes the connection with.
+async fn fatal_after(app: &rxferrix::App, messages: Vec<ClientMessage>) -> String {
+    let (tx, mut rx) = worker::spawn(app.clone());
+    for m in messages {
+        if tx.send(Inbound::Message(m)).await.is_err() {
+            break;
+        }
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timed out").expect("closed") {
+            ServerMessage::FatalError { error } => return error,
+            ServerMessage::Ping | ServerMessage::Transition { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+fn connect(session_id: String) -> ClientMessage {
+    ClientMessage::Connect {
+        session_id,
+        connection_count: 0,
+        last_close_reason: None,
+        client_version: None,
+        features: vec![],
+    }
+}
+
+/// The session id goes into the idempotency key every mutation records (in the same transaction as its writes, failed
+/// ones too): a 2 MB one made each call write 2 MB. It is a UUID; anything much longer is refused.
+#[tokio::test]
+async fn a_long_session_id_is_refused() {
+    let t = TestApp::new().await.unwrap();
+    let long = "s".repeat(worker::MAX_SESSION_ID_BYTES + 1);
+    let error = fatal_after(t.app(), vec![connect(long)]).await;
+    assert!(error.contains("sessionId"), "{error}");
+    // A UUID (and the cap itself) is fine: the socket goes on to answer a mutation.
+    let (tx, mut rx) = worker::spawn(t.app().clone());
+    tx.send(Inbound::Message(connect("s".repeat(worker::MAX_SESSION_ID_BYTES)))).await.unwrap();
+    let mutation = ClientMessage::Mutation {
+        request_id: 1,
+        udf_path: crate::common::todos::add::path(),
+        args: json!({ "text": "x" }),
+    };
+    tx.send(Inbound::Message(mutation)).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+            ServerMessage::MutationResponse { result, .. } => break assert!(result.is_ok(), "{result:?}"),
+            ServerMessage::FatalError { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+/// A function path is short, but a query's path was counted against no budget: 1024 queries with 2 MB paths each held
+/// gigabytes, in shared queries whose error repeated the path. Paths over the cap name no function and are refused,
+/// in queries, mutations and actions alike.
+#[tokio::test]
+async fn a_long_function_path_is_refused() {
+    let t = TestApp::new().await.unwrap();
+    let long = format!("common/todos:{}", "x".repeat(worker::MAX_UDF_PATH_BYTES));
+    let add = QuerySetModification::Add { query_id: 1, udf_path: long.clone(), args: json!({}) };
+    let modify = ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![add] };
+    let mutation = ClientMessage::Mutation { request_id: 1, udf_path: long.clone(), args: json!({}) };
+    let action = ClientMessage::Action { request_id: 1, udf_path: long, args: json!({}) };
+    for message in [modify, mutation, action] {
+        let error = fatal_after(t.app(), vec![connect("s".into()), message]).await;
+        assert!(error.contains("function path"), "{error}");
+    }
+    crate::shared::assert_manager_empty(t.app()).await;
+}
+
+/// Every other limit is per socket; `max_sockets` bounds them all together, and `max_sockets_per_ip` one client's.
+/// Past either, the upgrade is refused with 503, and a socket that closes makes room again.
+#[tokio::test]
+async fn open_sockets_are_capped() {
+    use tokio_tungstenite::tungstenite::Error;
+
+    async fn status(addr: std::net::SocketAddr) -> Result<impl Sized, u16> {
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    for (max_sockets, max_sockets_per_ip) in [(2, Some(0)), (0, Some(2))] {
+        let options = AppOptions { max_sockets, max_sockets_per_ip, ..Default::default() };
+        let t = TestApp::with_options(options).await.unwrap();
+        let addr = t.serve().await.unwrap();
+        let first = status(addr).await.expect("first");
+        let _second = status(addr).await.expect("second");
+        assert_eq!(status(addr).await.err(), Some(503), "{max_sockets}, {max_sockets_per_ip:?}");
+        drop(first);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match status(addr).await {
+                Ok(_) => break,
+                Err(503) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(status) => panic!("{max_sockets}, {max_sockets_per_ip:?}: still refused ({status})"),
+            }
+        }
+    }
+}
+
+/// The per-IP limit counts IPv6 clients by their /64, as the rate limits do: one subscriber usually has a whole one, and
+/// would otherwise get the limit anew with every address in it.
+#[tokio::test]
+async fn an_ipv6_client_has_one_socket_limit_for_its_whole_64() {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+    let auth = rxferrix::auth::AuthConfig::default().trust_proxy(true);
+    let t =
+        TestApp::with_options(AppOptions { max_sockets_per_ip: Some(2), auth, ..Default::default() }).await.unwrap();
+    let addr = t.serve().await.unwrap();
+    let connect = async |client: &str| {
+        let mut request = format!("ws://{addr}/api/sync").into_client_request().unwrap();
+        request.headers_mut().insert("x-forwarded-for", client.parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let _first = connect("2001:db8:0:1::1").await.expect("first");
+    let _second = connect("2001:db8:0:1::2").await.expect("second, from another address of the /64");
+    assert_eq!(connect("2001:db8:0:1:ffff::3").await.err(), Some(503), "a third address of the /64");
+    let _other = connect("2001:db8:0:2::1").await.expect("another /64");
+}
+
+/// Actions that wait until the test lets them finish, for the tests below (their own permits: tests run in parallel).
+mod held {
+    use rxferrix::prelude::*;
+
+    pub static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static SILENT_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static BIG_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    pub static OTHER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+    /// `gate` keeps the protocol fuzzer out, as in `gated::wait_for_gate`; it picks the semaphore.
+    #[action]
+    pub async fn wait_held(_ctx: &ActionCtx, gate: u32) -> Result<()> {
+        let gate = match gate {
+            0 => &GATE,
+            1 => &SILENT_GATE,
+            2 => &BIG_GATE,
+            _ => &OTHER_GATE,
+        };
+        gate.acquire().await?.forget();
+        Ok(())
+    }
+
+    /// Who it runs as (`gate` keeps the fuzzer out).
+    #[mutation]
+    pub async fn who_held(ctx: &MutationCtx, gate: u32) -> Result<String> {
+        let _ = gate;
+        Ok(ctx.auth.user_id().map_or_else(|| "anonymous".into(), |u| u.to_string()))
+    }
+}
+
+fn held_action(request_id: u64, gate: u32) -> ClientMessage {
+    ClientMessage::Action { request_id, udf_path: held::wait_held::path(), args: json!({ "gate": gate }) }
+}
+
+/// Guarantee 9: a client that sent a fresher token before its token's `exp` keeps its socket. With every mutation and
+/// action slot taken, the server held the next call and read nothing behind it, so the fresh token waited unread
+/// while the old one expired: the socket ended with AuthError, and the calls in flight with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_refreshed_while_every_slot_is_taken_keeps_the_socket() {
+    use rxferrix::auth::AuthConfig;
+
+    // Token `exp`s are whole seconds: wide margins.
+    let ttl = Duration::from_secs(6);
+    let t = TestApp::with_auth(AuthConfig::password().rate_limits(None).access_token_ttl(ttl)).await.unwrap();
+    let app = t.app().clone();
+    let (user, token) = crate::shared::sign_up(&app, "held-refresh@example.com").await;
+    let started = tokio::time::Instant::now();
+    let mut c = Client::new(&app).await;
+    c.authenticate(Some(&token)).await;
+    let actions = worker::MAX_IN_FLIGHT as u64 + 2;
+    for request_id in 0..actions {
+        c.send(held_action(request_id, 0)).await;
+    }
+    tokio::time::sleep_until(started + Duration::from_secs(3)).await;
+    let fresh = app.auth().sign_in_as(&app, user.parse().unwrap()).await.unwrap().access_token;
+    c.send(ClientMessage::Authenticate { base_version: 1, token: Some(fresh) }).await;
+    // Past the first token's expiry, the socket is still open.
+    let past_expiry = started + ttl + Duration::from_millis(1500);
+    while let Ok(msg) = tokio::time::timeout_at(past_expiry, c.recv()).await {
+        assert!(!matches!(msg, ServerMessage::AuthError { .. } | ServerMessage::FatalError { .. }), "{msg:?}");
+    }
+    held::GATE.add_permits(actions as usize);
+    let mut answered = 0;
+    while answered < actions {
+        match c.recv().await {
+            ServerMessage::ActionResponse { result, .. } => {
+                assert!(result.is_ok(), "{result:?}");
+                answered += 1;
+            }
+            msg @ (ServerMessage::AuthError { .. } | ServerMessage::FatalError { .. }) => panic!("{msg:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// Time with a call held doesn't count as silence (the client's answers may wait unread), and when the held calls
+/// start, the silence is counted from then: not from the client's last message before the hold.
+#[tokio::test(start_paused = true)]
+async fn a_client_is_not_silent_for_the_time_its_calls_were_held() {
+    let t = TestApp::new().await.unwrap();
+    let (tx, mut rx) = worker::spawn(t.app().clone());
+    tx.send(Inbound::Message(connect("s".into()))).await.unwrap();
+    let actions = worker::MAX_IN_FLIGHT as u64 + 1;
+    for request_id in 0..actions {
+        tx.send(Inbound::Message(held_action(request_id, 1))).await.unwrap();
+    }
+    // Held for longer than the silence limit, with nothing heard: still open.
+    let until = tokio::time::Instant::now() + 2 * worker::SILENCE_LIMIT;
+    while let Ok(msg) = tokio::time::timeout_at(until, rx.recv()).await {
+        assert!(matches!(msg, Some(ServerMessage::Ping)), "{msg:?}");
+    }
+    held::SILENT_GATE.add_permits(actions as usize);
+    let mut answered = 0;
+    while answered < actions {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+            ServerMessage::ActionResponse { .. } => answered += 1,
+            ServerMessage::Ping => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    // From here on the client answers every ping: it is never closed for the time before.
+    let until = tokio::time::Instant::now() + 2 * worker::SILENCE_LIMIT;
+    while let Ok(msg) = tokio::time::timeout_at(until, rx.recv()).await {
+        match msg.unwrap() {
+            ServerMessage::Ping => tx.send(Inbound::Message(ClientMessage::Pong)).await.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// With every slot taken, the server reads on behind the held calls (for an Authenticate or a Pong), but only within
+/// a budget of unread bytes: messages past it wait in the client and TCP, not parsed in the server's memory, where
+/// the 64 its queue held, of up to 2 MiB each (a parsed `[0,0,...]` takes some 16 times its text), held gigabytes
+/// over a few sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_messages_behind_held_calls_are_bounded_by_bytes() {
+    use tokio_tungstenite::tungstenite::Message;
+
+    let t = TestApp::new().await.unwrap();
+    let addr = t.serve().await.unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
+    use futures::{SinkExt, StreamExt};
+    let (mut sink, mut stream) = ws.split();
+    let text = |m: &ClientMessage| Message::text(serde_json::to_string(m).unwrap());
+    sink.send(text(&connect("s".into()))).await.unwrap();
+    let actions = worker::MAX_IN_FLIGHT as u64;
+    for request_id in 0..actions {
+        sink.send(text(&held_action(request_id, 2))).await.unwrap();
+    }
+    // 60 MB more: nearly 2 MiB calls, each held behind the ones before.
+    let big = "x".repeat(worker::MAX_MESSAGE_BYTES - 1024);
+    let more = 30u64;
+    let sends = async {
+        for request_id in actions..actions + more {
+            let call = ClientMessage::Action {
+                request_id,
+                udf_path: held::wait_held::path(),
+                args: json!({ "gate": 2, "padding": big }),
+            };
+            sink.send(text(&call)).await.unwrap();
+        }
+    };
+    // The server reads a few of them, and the sockets' buffers take a few more; then sending waits.
+    let sent = tokio::time::timeout(Duration::from_secs(5), sends).await;
+    assert!(sent.is_err(), "the server read 60 MB behind calls it holds");
+    // Every call goes through once let through (the server's writes need reading: drain them).
+    held::BIG_GATE.add_permits((actions + more) as usize);
+    let reader = tokio::spawn(async move {
+        let mut answered = 0;
+        while answered < actions {
+            let msg = stream.next().await.unwrap().unwrap();
+            let Message::Text(msg) = msg else { continue };
+            if serde_json::from_str::<serde_json::Value>(msg.as_str()).unwrap()["type"] == "ActionResponse" {
+                answered += 1;
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reader).await.expect("answered").unwrap();
+}
+
+/// A call held for a slot runs as the identity the socket had when it arrived, though the worker reads (and applies)
+/// an `Authenticate` sent after it before it starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_call_runs_as_the_identity_it_arrived_under() {
+    use rxferrix::auth::AuthConfig;
+
+    let t = TestApp::with_auth(AuthConfig::password().rate_limits(None)).await.unwrap();
+    let app = t.app().clone();
+    let (alice, alice_token) = crate::shared::sign_up(&app, "held-alice@example.com").await;
+    let (bob, bob_token) = crate::shared::sign_up(&app, "held-bob@example.com").await;
+    let mut c = Client::new(&app).await;
+    c.authenticate(Some(&alice_token)).await;
+    let actions = worker::MAX_IN_FLIGHT as u64;
+    for request_id in 0..actions {
+        c.send(held_action(request_id, 3)).await;
+    }
+    let who = |request_id| ClientMessage::Mutation {
+        request_id,
+        udf_path: held::who_held::path(),
+        args: json!({ "gate": 0 }),
+    };
+    c.send(who(1000)).await;
+    c.send(ClientMessage::Authenticate { base_version: 1, token: Some(bob_token) }).await;
+    c.send(who(1001)).await;
+    // Bob's identity is applied while both mutations wait (its Transition comes), then they run.
+    c.until(|c| c.version.identity == 2).await;
+    held::OTHER_GATE.add_permits(actions as usize);
+    let mut ran_as = std::collections::BTreeMap::new();
+    while ran_as.len() < 2 {
+        if let ServerMessage::MutationResponse { request_id, result, .. } = c.recv().await {
+            ran_as.insert(request_id, result.unwrap().0);
+        }
+    }
+    assert_eq!(ran_as[&1000], json!(alice));
+    assert_eq!(ran_as[&1001], json!(bob));
 }

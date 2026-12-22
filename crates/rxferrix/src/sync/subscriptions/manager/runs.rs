@@ -501,10 +501,13 @@ impl Manager {
                     .unwrap_or(OPEN),
             }
         };
-        if q.versions.back().is_some_and(|v| v.ts == run.ts && v.result.outcome.is_err()) {
-            // A retry of a run that failed (timed out) at the same ts, with nothing committed since: it replaces it.
-            q.versions.pop_back();
-        }
+        // A retry of a run that failed (timed out) at the same ts, with nothing committed since: it replaces it.
+        let replaced = q
+            .versions
+            .back()
+            .is_some_and(|v| v.ts == run.ts && v.result.outcome.is_err())
+            .then(|| q.versions.pop_back())
+            .flatten();
         // A retry at a later ts (commits the timed-out run didn't depend on came in between): the error held until
         // just before this run. Left open, it would be the version found at every ts after this run's validity ends.
         // A commit it did depend on (a timed-out run keeps what it read until then) may have closed it meanwhile,
@@ -517,7 +520,12 @@ impl Manager {
         }
         debug_assert!(q.versions.back().is_none_or(|v| v.ts < run.ts), "versions in ts order");
         debug_assert!(q.versions.back().is_none_or(|v| v.through < run.ts), "versions don't overlap");
-        let changed = q.versions.back().is_none_or(|v| v.result.hash != hash);
+        // Against what it replaces, if anything: subscribers may have been sent the error. The version before the
+        // error (kept while older jobs are in flight) may well have this very result.
+        let changed = match &replaced {
+            Some(error) => error.result.hash != hash,
+            None => q.versions.back().is_none_or(|v| v.result.hash != hash),
+        };
         q.versions.push_back(Version { ts: run.ts, through, result });
         q.deps = auth_deps;
         q.reads_clock = reads_clock;
@@ -563,5 +571,86 @@ impl Manager {
         while q.versions.len() > 1 && q.versions[0].through < floor {
             q.versions.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn ok(n: i64) -> Arc<CachedResult> {
+        let value = QueryValue::new(json!(n));
+        Arc::new(CachedResult {
+            hash: hash_bytes(b"ok", value.json().as_bytes()),
+            outcome: Ok(value),
+            log_lines: vec![],
+        })
+    }
+
+    fn run(ts: u64, result: Arc<CachedResult>) -> Prepared {
+        Prepared { ts, result, ranges: vec![], auth_deps: AuthDeps::None, reads_clock: false, timed_out: false }
+    }
+
+    /// A query's run at ts 10 timed out, and its subscriber was sent the error. The retry, at the same ts (nothing
+    /// committed since), takes the error's place and brings back the result from before it. That one is still kept
+    /// while an older job is in flight: "changed" must be against the error it replaces, not against it, or the
+    /// subscriber is never told and stays on the error until the next commit the query depends on.
+    #[tokio::test]
+    async fn a_retry_that_restores_the_result_before_a_timeout_reaches_those_sent_the_timeout() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let (_commands, rx) = mpsc::channel(1);
+        let (cache, reruns) = (Arc::new(QueryCache::new(false)), Arc::new(Reruns::default()));
+        let mut m = Manager::new(t.app(), Arc::new(Metrics::default()), rx, cache, reruns);
+        m.ts = 10;
+        let (mailbox, _doorbell) = Mailbox::new();
+        let (c, qid, id) = (1, 7, 0);
+        let error = ClientError { kind: crate::error::ErrorKind::Server, message: "timed out".into(), data: None };
+        let error =
+            Arc::new(CachedResult { hash: hash_bytes(b"err", b"timed out"), outcome: Err(error), log_lines: vec![] });
+        let key = QueryKey { path: "q:f".into(), args: "{}".into(), scope: Scope::Any };
+        m.queries.insert(
+            id,
+            SharedQuery {
+                key: key.clone(),
+                args: json!({}),
+                identity: Identity::default(),
+                subscribers: [(c, qid)].into(),
+                // Valid through 9 (a commit at 10 wrote into its read set), then the timeout at 10.
+                versions: [
+                    Version { ts: 5, through: 9, result: ok(1) },
+                    Version { ts: 10, through: OPEN, result: error.clone() },
+                ]
+                .into(),
+                deps: AuthDeps::None,
+                ranges: vec![],
+                in_flight: Some(10),
+                job: Some(2),
+                cost_us: 0,
+                idle: None,
+                reads_clock: false,
+                cause: None,
+            },
+        );
+        m.by_key.insert(key, id);
+        let mut conn = Conn::new(mailbox.clone());
+        conn.subs.insert(qid, Sub { shared: id, sent: Some((10, error.hash)), runs: (0, 0) });
+        conn.sent = (0, 0, 10);
+        m.conns.insert(c, conn);
+        m.subscriptions = 1;
+        // Another query's job, queued before the commit at 10, still runs; the retry's job was queued at 10.
+        m.in_flight.extend([(1, 9), (2, 10)]);
+
+        m.apply_run(id, run(10, ok(1)));
+        m.in_flight.remove(&2);
+        assert_eq!(m.queries[&id].versions.len(), 2, "the version before the timeout is kept (the case at hand)");
+        m.flush(c, 10);
+        let (update, _, _) = mailbox.take_one();
+        let changed = update.map(|u| u.changed).unwrap_or_default();
+        assert!(
+            matches!(changed.get(&qid), Some(StateModification::QueryUpdated { .. })),
+            "the subscriber sent the timeout gets the result again: {changed:?}"
+        );
     }
 }

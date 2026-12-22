@@ -1,0 +1,51 @@
+name: Bug report
+description: Something doesn't work as the documentation says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems don't go here: see [SECURITY.md](https://github.com/genesysflow/rxferrix/blob/master/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. The smallest code that shows it helps most.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: RxFerrix version
+      description: The `rxferrix` crate (`cargo tree -i rxferrix`) and, if a client is involved, the `@rxferrix/*` packages.
+      placeholder: rxferrix 0.23.0, @rxferrix/client 0.23.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture
+      description: Where the server runs (and how it was built, e.g. `scripts/release.sh`, the Docker image, `cargo run`).
+      placeholder: Linux x86-64, static musl binary in Docker
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: Data directory history
+      description: |
+        Which versions have opened this data directory, oldest first, and whether it was restored from a backup or
+        taken over (`serve --takeover`) along the way. Some versions change the data format for good
+        ([Upgrading](https://genesysflow.github.io/rxferrix/operations/upgrading#one-way-versions)).
+      placeholder: Created with 0.20.2, upgraded to 0.23.0 last week; no restores.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The server's log around the problem (`RUST_LOG=debug` gives more), and the browser console for client problems. Remove secrets and personal data.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Configuration (`serve` flags, features such as `olap`), the client (React, Svelte, plain), how often it happens.

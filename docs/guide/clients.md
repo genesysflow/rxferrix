@@ -26,6 +26,8 @@ The generated app already does this. `window.location.origin` works when Vite pr
 
 The provider makes the client available to descendant hooks. If you own the client lifetime, call `client.close()` when the app no longer needs it.
 
+A client opens its WebSocket lazily: on the first subscription, mutation or action, or once it has an auth token for the server to confirm. Creating one is cheap and opens nothing, also during server rendering, where there may be no `WebSocket` at all. Pass `{ connect: "eager" }` to connect in the constructor instead.
+
 ## Read data in React
 
 ```tsx
@@ -40,6 +42,28 @@ Use one of these hooks for a given view. `useQuery` returns `undefined` while lo
 
 Arguments are compared by value, so a fresh inline object does not resubscribe. Pass `"skip"` as the arguments when required inputs are unavailable. Changing arguments normally shows loading until the new result arrives. `useQueryKeepingPrevious` retains the previous result and marks it with `isStale` while the next result loads.
 
+`useSuspenseQuery` suspends for the nearest `<Suspense>` boundary until the first result arrives, so its value is never `undefined`; errors go to the error boundary. It holds the subscription while the component is suspended, and later updates re-render without suspending. New arguments suspend again; wrap the change in `startTransition` to keep the old value on screen meanwhile. It runs in the browser only: for server rendering, see [Server rendering](#server-rendering-and-http).
+
+```tsx
+function TaskList() {
+  const tasks = useSuspenseQuery(api.tasks.list, {});
+  return <ul>{tasks.map((task) => <li key={task._id}>{task.text}</li>)}</ul>;
+}
+
+<Suspense fallback={<p>Loading…</p>}>
+  <TaskList />
+</Suspense>
+```
+
+`useQueries` subscribes to a set of queries that changes between renders, such as one query per item of a list, where calling a hook in a loop would break the rules of hooks. It takes an object of `{ query, args }` entries (`args` may be `"skip"`) and returns `{ data, error, isLoading }` per key. The returned object and each entry stay the same while their results don't change.
+
+```tsx
+const users = useQueries(
+  Object.fromEntries(ids.map((id) => [id, { query: api.users.get, args: { id } }])),
+);
+const first = users[ids[0]]?.data;
+```
+
 ## Set up Svelte 5
 
 Install `@rxferrix/svelte`. Call `setupRxFerrix` during component initialization, usually in the root component:
@@ -51,7 +75,7 @@ Install `@rxferrix/svelte`. Call `setupRxFerrix` during component initialization
 </script>
 ```
 
-A URL creates a client that closes when the component is destroyed. Passing an existing client leaves its lifetime to you. This browser setup uses `window`; a server-rendered application needs to manage client creation for its own lifecycle.
+A URL creates a client that closes when the component is destroyed. Passing an existing client leaves its lifetime to you. The client connects lazily, so creating it during server rendering opens no socket; with SvelteKit, pass the backend URL from your configuration instead of `window.location.origin` (which only exists in the browser), and see [Server rendering](#server-rendering-and-http) for data in the server-rendered HTML.
 
 In a component using the client:
 
@@ -97,19 +121,23 @@ Subscriptions update automatically after a mutation. You do not call a refetch m
 Show a change before the server confirms it by updating matching local query results. For example, inside a React component:
 
 ```tsx
-const setDone = useMutation(api.tasks.set_done).withOptimisticUpdate((store, args) => {
-  const current = store.getQuery(api.tasks.list, {});
-  if (current !== undefined) {
-    store.setQuery(api.tasks.list, {}, current.map((task) =>
-      task._id === args.id ? { ...task, done: args.done } : task
-    ));
-  }
+const setDone = useMutation(api.tasks.set_done, {
+  optimisticUpdate: (store, args) => {
+    const current = store.getQuery(api.tasks.list, {});
+    if (current !== undefined) {
+      store.setQuery(api.tasks.list, {}, current.map((task) =>
+        task._id === args.id ? { ...task, done: args.done } : task
+      ));
+    }
+  },
 });
 ```
 
+The returned function is stable across renders, and each call uses the update from the latest render, so an inline update may read props and state. Svelte's `useMutation` takes the same option. `useMutation(ref).withOptimisticUpdate(update)` still works, but in React it returns a new function on every render: avoid it where the function is an effect or memo dependency.
+
 This updates the unfiltered `list` subscription with `{}` arguments. If you show filtered lists too, update those matching cached queries with the appropriate membership rules.
 
-The client replays optimistic updates over every server result until the mutation is visible or fails. Build new arrays and objects. For optimistic inserts, generate temporary IDs and timestamps once per invocation, outside the replayed closure.
+The client replays optimistic updates over every server result until the mutation is visible or fails. The update receives the client's frozen copy of the arguments as they were sent (changing your object after the call changes nothing). Build new arrays and objects. For optimistic inserts, generate temporary IDs and timestamps once per invocation, outside the replayed closure.
 
 ## Paginate a list
 
@@ -128,20 +156,26 @@ const { results, status, loadMore } = usePaginatedQuery(
 </button>
 ```
 
-Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryWithStatus` for inline page errors. Svelte's hook returns a reactive object with `results`, `status`, `error`, and `loadMore`; pass its arguments as a function and read its fields directly.
+Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryWithStatus` for inline page errors. Svelte's hook returns a reactive object with `results`, `status`, `error`, `loadMore`, and `reset`; pass its arguments as a function and read its fields directly. With `keepPreviousData: true` in the options, changing the arguments keeps the previous list in `results`, with `isStale` true, while the new first page loads.
 
-Loaded pages remain live. `insertAtTop` and `getAllPages` support optimistic changes to paginated results; the [chat example](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) uses both.
+Loaded pages remain live. Once a page has a successor, it is pinned to the cursor where the successor starts, so items inserted into its span make it grow instead of pushing items into the next page. A pinned page that grows past twice its size (page 0 of a newest-first list gets every new item) is split in two: the client asks for its first items to find a cut, subscribes both halves, and swaps them in together once both have results, without a visible change.
+
+`reset()` on the result drops the loaded pages and starts over from the first one. The client does that by itself when the server answers a page with `invalid_cursor` (its cursors no longer belong to the query, for example after the index changed), instead of showing an error.
+
+`insertAtTop` and `getAllPages` support optimistic changes to paginated results; the [chat example](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) uses both.
 
 Each loaded page is a separate query in the optimistic store. `getAllPages(store, ref, argsToMatch?)` returns `{ args, value }` for each loaded page whose arguments match, where `value` is the page result with its items in `page`. To change an item wherever it appears, write each page back with `store.setQuery`:
 
 ```tsx
 import { getAllPages, useMutation } from "@rxferrix/react";
 
-const setDone = useMutation(api.tasks.set_done).withOptimisticUpdate((store, args) => {
-  for (const { args: pageArgs, value } of getAllPages(store, api.tasks.page)) {
-    const page = value.page.map((task) => (task._id === args.id ? { ...task, done: args.done } : task));
-    store.setQuery(api.tasks.page, pageArgs, { ...value, page });
-  }
+const setDone = useMutation(api.tasks.set_done, {
+  optimisticUpdate: (store, args) => {
+    for (const { args: pageArgs, value } of getAllPages(store, api.tasks.page)) {
+      const page = value.page.map((task) => (task._id === args.id ? { ...task, done: args.done } : task));
+      store.setQuery(api.tasks.page, pageArgs, { ...value, page });
+    }
+  },
 });
 ```
 
@@ -172,9 +206,67 @@ client.close();
 
 `watchQuery` follows a query: it subscribes when you register a callback with `onUpdate` and stays subscribed while one is registered. `localQueryState()` never throws. It returns `{ status: "loading" }`, `{ status: "success", value }`, or `{ status: "error", error }`, where `error` is an `RxFerrixError`. `localQueryResult()` returns the value, `undefined` while loading, or throws the error. `query` is for a one-off read: it waits for the first result, unsubscribes, and resolves with the value or rejects with the error.
 
-A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore }`. Pages stay subscribed while a callback is registered.
+A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore, reset }`. Pages stay subscribed while a callback is registered.
 
-The core client uses a WebSocket even for one-shot `query` calls. For direct HTTP requests, use the [HTTP API reference](/PROTOCOL#http-api-non-realtime).
+The core client uses a WebSocket even for one-shot `query` calls. For one request per call, use `RxFerrixHttpClient` ([below](#server-rendering-and-http)).
+
+## Server rendering and HTTP
+
+`RxFerrixHttpClient` calls functions with the [HTTP API](/PROTOCOL#http-api-non-realtime) (`POST /api/query`, `/api/mutation`, `/api/action`): no WebSocket, no subscriptions, the same typed references. Use it in server code (a SvelteKit `load`, a Next.js server component, a loader), edge functions, webhooks and scripts:
+
+```ts
+import { RxFerrixHttpClient } from "@rxferrix/client";
+
+const http = new RxFerrixHttpClient("http://127.0.0.1:8090", { auth: accessToken });
+const tasks = await http.query(api.tasks.list, { done: false });
+await http.mutation(api.tasks.add, { text: "Buy milk" });
+```
+
+Calls are anonymous unless you pass `auth`: an access token, or a function returning one for each request (`() => auth.getAccessToken()`, or a token read from the request's cookies). `setAuth` changes it later. Results are not live, there are no optimistic updates, and HTTP mutations are not deduplicated: retrying after a lost answer may run a mutation twice. Failures reject with an `RxFerrixError` carrying the server's `code` and `data`, `invalid_token` for a token the server refuses, `http_error` (with `data.status`) for an answer that isn't the API's, or `network_error`.
+
+To render data on the server and keep it live in the browser, fetch it with `preloadQuery` and render it with `usePreloadedQuery`. `preloadQuery(http, ref, args)` returns `{ path, args, value }`, plain JSON that can travel as page data or component props. `usePreloadedQuery` shows `value` at once, during the server render and the hydration, subscribes to the query with the same arguments, and shows the live result once it arrives. In React:
+
+Server code imports from `@rxferrix/client`: `@rxferrix/react` and `@rxferrix/svelte` are for components (React's context, for one, can't load in a Next.js server component).
+
+```tsx
+// A Next.js server component
+import { preloadQuery } from "@rxferrix/client";
+
+const tasks = await preloadQuery(http, api.tasks.list, {});
+return <TaskList preloaded={tasks} />;
+
+// TaskList.tsx ("use client")
+import { usePreloadedQuery, type Preloaded } from "@rxferrix/react";
+
+export function TaskList({ preloaded }: { preloaded: Preloaded<typeof api.tasks.list> }) {
+  const tasks = usePreloadedQuery(preloaded);
+  return <ul>{tasks.map((task) => <li key={task._id}>{task.text}</li>)}</ul>;
+}
+```
+
+In SvelteKit, preload in `+page.server.ts` and pass a function to `usePreloadedQuery`, so it follows the data of the next page:
+
+```ts
+// +page.server.ts
+import { preloadQuery } from "@rxferrix/client";
+
+export const load = async () => ({ tasks: await preloadQuery(http, api.tasks.list, {}) });
+```
+
+```svelte
+<script lang="ts">
+  import { usePreloadedQuery } from "@rxferrix/svelte";
+
+  let { data } = $props();
+  const tasks = usePreloadedQuery(() => data.tasks);
+</script>
+
+{#each tasks.data as task (task._id)}
+  <li>{task.text}</li>
+{/each}
+```
+
+The preloaded value is only a starting point for that one hook: it isn't put into the client's cache, so other components reading the same query load it as usual. A preload runs as whoever the HTTP client is authenticated as. To preload a signed-in user's data, the server needs their access token, which the built-in auth keeps in the browser's `localStorage`; without one, preload only public data and let the browser load the rest.
 
 ### Sign in from a script
 
@@ -249,6 +341,8 @@ To regenerate on every development start instead, run `cargo run -- serve --dev 
 ## Auth, connection state, and retries
 
 React has `useRxFerrixAuth`, `useAuthActions`, and `useCurrentUser`; Svelte has `useAuth` and `useCurrentUser`. See [Auth](/guide/auth) for setup, a React sign-in form, and external token providers.
+
+With the built-in auth, attach it when the app starts so a stored session is sent before the first query: `<RxFerrixProvider client={client} auth>` in React, `setupRxFerrix(url, { auth: true })` in Svelte. Either also takes the `getAuth` options in place of `true` (for example `auth={{ storage }}`). Without it, auth is attached by the first component that uses an auth hook, and queries rendered before that run anonymously; the client logs a warning when that happens with a stored session. Leave it out with an external token provider (`client.setAuth`).
 
 Svelte's `useAuth()` returns the state fields `isLoading`, `isAuthenticated`, `userId`, and `isAdmin`, which are reactive, together with the auth actions (`signIn`, `signUp`, `signOut`, `requestMagicLink`, `verifyCode`, `verifyMfa`, and the rest) and the underlying manager as `auth`. Call it during component initialization:
 

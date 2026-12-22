@@ -8,6 +8,7 @@ import KeepView from "./KeepView.svelte";
 import QueryView from "./QueryView.svelte";
 import Root from "./Root.svelte";
 import TodoList from "./TodoList.svelte";
+import PreloadedView from "./PreloadedView.svelte";
 
 let server: FakeServer;
 let client: RxFerrixClient;
@@ -222,6 +223,21 @@ describe("useMutation / useAction", () => {
     await expect(result).resolves.toMatchObject({ code: "X", message: "no" });
   });
 
+  it("takes the optimistic update as an option", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    const stop = watch.onUpdate(() => {});
+    await settle();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    const add = useMutation(api.todos.add, {
+      client,
+      optimisticUpdate: (store, args) => store.setQuery(api.todos.list, {}, [{ _id: "tmp", text: args.text }] as never),
+    });
+    void add({ text: "x" }).catch(() => {});
+    expect(watch.localQueryResult()).toEqual([{ _id: "tmp", text: "x" }]);
+    expect(() => add.withOptimisticUpdate(() => {})).toThrow(/already has an optimistic update/);
+    stop();
+  });
+
   it("runs actions with an explicit client", async () => {
     const run = useAction(api.ai.run, { client });
     const add = useMutation(api.todos.add, { client });
@@ -274,3 +290,64 @@ describe("useQuery with keepPreviousData", () => {
   });
 });
 
+describe("usePreloadedQuery", () => {
+  it("shows the preloaded value at once, then goes live, and follows new preloaded data", async () => {
+    const props = $state({ data: { path: "todos:get", args: { id: "a" }, value: { _id: "a", text: "preloaded" } } });
+    mounted = mount(Root, { target, props: { client, child: PreloadedView, props } });
+    flushSync();
+    expect(text()).toBe("todo: preloaded");
+    await settle();
+    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual([
+      { type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } },
+    ]);
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]);
+    flushSync();
+    expect(text()).toBe("todo: live");
+
+    // Another page's load result: the new preloaded value, until its args' live result arrives.
+    props.data = { path: "todos:get", args: { id: "b" }, value: { _id: "b", text: "preloaded b" } };
+    await settle();
+    expect(text()).toBe("todo: preloaded b");
+  });
+
+  it("follows preloaded data of another query with the same args", async () => {
+    const props = $state({ data: { path: "todos:get", args: { id: "a" }, value: { _id: "a", text: "preloaded" } } });
+    mounted = mount(Root, { target, props: { client, child: PreloadedView, props } });
+    await settle();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]);
+    flushSync();
+    expect(text()).toBe("todo: live");
+
+    // The same args, another function: its preloaded value, and a subscription to that function (not the first).
+    props.data = { path: "todos:getArchived", args: { id: "a" }, value: { _id: "a", text: "archived" } };
+    await settle();
+    expect(text()).toBe("todo: archived");
+    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual(
+      expect.arrayContaining([
+        { type: "Add", queryId: 1, udfPath: "todos:getArchived", args: { id: "a" } },
+        { type: "Remove", queryId: 0 },
+      ]),
+    );
+  });
+});
+
+describe("lazy connection", () => {
+  it("opens the socket when a component first subscribes", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    const props = $state({ id: "a" as string | null });
+    expect(lazy.sockets).toHaveLength(0);
+    mounted = mount(Root, { target, props: { client: c, child: QueryView, props } });
+    flushSync();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    expect(lazy.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    unmount(mounted);
+    mounted = null;
+    c.close();
+  });
+});

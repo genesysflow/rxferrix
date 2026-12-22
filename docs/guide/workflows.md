@@ -8,6 +8,14 @@ A workflow journals each step's result. After a restart, it replays the body and
 
 This example assumes internal functions `email_of`, `send_welcome`, and `save_answer`, and a registered `emails` workpool:
 
+<!-- snippet: before
+#[internal_query]
+pub async fn email_of(ctx: &QueryCtx, user: Id<User>) -> Result<String> { Ok(String::new()) }
+#[internal_action]
+pub async fn send_welcome(ctx: &ActionCtx, email: String) -> Result<()> { Ok(()) }
+#[internal_mutation]
+pub async fn save_answer(ctx: &MutationCtx, user: Id<User>, answer: String) -> Result<()> { Ok(()) }
+-->
 ```rust
 use std::time::Duration;
 use rxferrix::auth::User;
@@ -54,5 +62,7 @@ Keep in-flight workflows in mind when changing their step order or meaning. Exis
 ## Track completion and cancellation
 
 `ctx.workflows.on_complete::<callback>(context).start::<onboard>(args)` schedules a completion mutation. `ctx.workflows.cancel(id)` stops the workflow; for one that finished, even one deleted after the retention, it does nothing. `_workflows` stores status, and `_workflow_steps` stores step progress, so you can expose a live progress query. The dashboard's **Workflows** page displays both.
+
+The workflow engine runs as scheduled jobs of its own (`_system/workflow:advance`, `step_done` and `wake`), which appear in the scheduler's job list. Canceling one of them directly, from the dashboard or with `ctx.scheduler.cancel`, fails with the error code `workflow_job` while its workflow is running, because the workflow could never finish. Cancel the workflow instead.
 
 Steps can run concurrently with `try_join!` by passing each step's `.into_future()`. See the [workflow reference](/CONTRACT#_1-7-1-workflows) for callback signatures, event behavior, and replay details.

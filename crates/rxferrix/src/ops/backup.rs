@@ -684,7 +684,7 @@ pub(crate) async fn create_with_manifest(
     Ok((BackupInfo { name, bytes, created_at: at, scheduled, ts: Some(manifest.ts) }, manifest))
 }
 
-/// The settings of scheduled backups: the args of the [`run_scheduled`] cron.
+/// The settings of scheduled backups: the args of the [`run_scheduled`](fn@run_scheduled) cron.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
@@ -1087,7 +1087,7 @@ struct RestoringMarker {
 /// [`apply_staged`], crash-safely: a marker written (and synced) before anything moves lets the next start finish
 /// a restore a crash cut short ([`finish_interrupted_restore`]), instead of opening (or creating) a database with
 /// the old one moved aside and the restored one not yet in place. Afterwards the directory is synced, the marker and
-/// the staging directory removed, and old `pre-restore-*` copies beyond the newest [`PRE_RESTORE_KEPT`] deleted.
+/// the staging directory removed, and old `pre-restore-*` copies beyond the newest `PRE_RESTORE_KEPT` deleted.
 pub fn apply_staged_durably(
     staging: &Path,
     dir: &Path,
@@ -1233,6 +1233,8 @@ pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = existed;
     Ok(())
 }
 

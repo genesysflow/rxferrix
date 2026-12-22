@@ -470,7 +470,10 @@ describe("RxFerrixAuth", () => {
     const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
     await openAndDrain();
 
-    location.href = `http://app.test/cb?x=1#tab=2&rxferrix_access_token=${t.accessToken}&rxferrix_refresh_token=r1&rxferrix_expires_in=900&rxferrix_user_id=u9`;
+    // The OAuth start carries this browser's client_state; the redirect back returns it with the tokens.
+    const state = new URL(auth.oauthUrl("github", { redirectTo: "http://app.test/cb?x=1" })).searchParams.get("client_state")!;
+    expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    location.href = `http://app.test/cb?x=1#tab=2&rxferrix_access_token=${t.accessToken}&rxferrix_refresh_token=r1&rxferrix_expires_in=900&rxferrix_user_id=u9&rxferrix_state=${state}`;
     expect(await auth.handleRedirectCallback()).toEqual({ type: "signedIn" });
     expect(replaceState).toHaveBeenLastCalledWith(null, "", "http://app.test/cb?x=1#tab=2");
     expect(JSON.parse(storage.getItem(KEY)!)).toMatchObject({ accessToken: t.accessToken, refreshToken: "r1", userId: "u9" });
@@ -485,24 +488,124 @@ describe("RxFerrixAuth", () => {
     location.href = "http://app.test/reset#rxferrix_reset_token=rt";
     expect(await auth.handleRedirectCallback()).toEqual({ type: "passwordReset", token: "rt" });
 
+    // Signed in already: a magic link isn't redeemed over the session, the app is asked to confirm.
     location.href = "http://app.test/#rxferrix_magic_token=mt";
-    expect(await auth.handleRedirectCallback()).toEqual({ type: "signedIn" });
+    expect(await auth.handleRedirectCallback()).toEqual({ type: "confirmMagicLink", token: "mt" });
+    expect(calls).toEqual([]);
+    await auth.verifyMagicLink("mt");
     expect(calls).toEqual([{ path: "/api/auth/magic/verify", body: { token: "mt" } }]);
+    // Signed out, it signs in.
+    await auth.signOut();
+    calls.length = 0;
+    location.href = "http://app.test/#rxferrix_magic_token=mt2";
+    expect(await auth.handleRedirectCallback()).toEqual({ type: "signedIn" });
+    expect(calls).toEqual([{ path: "/api/auth/magic/verify", body: { token: "mt2" } }]);
 
     // An account with two-factor authentication: OAuth returns the second-factor token in the fragment.
-    location.href = "http://app.test/cb#rxferrix_mfa_token=mfa-9";
+    const mfaState = new URL(auth.oauthUrl("github")).searchParams.get("client_state");
+    location.href = `http://app.test/cb#rxferrix_mfa_token=mfa-9&rxferrix_state=${mfaState}`;
     expect(await auth.handleRedirectCallback()).toEqual({ type: "mfaRequired", mfaToken: "mfa-9" });
     expect(replaceState).toHaveBeenLastCalledWith(null, "", "http://app.test/cb");
 
     location.href = "http://app.test/#nothing=here";
     expect(await auth.handleRedirectCallback()).toBeNull();
 
-    expect(auth.oauthUrl("github", { redirectTo: "http://app.test/cb?a=b" })).toBe(
-      `${URL_BASE}/api/auth/oauth/github?redirect_to=${encodeURIComponent("http://app.test/cb?a=b")}`,
-    );
+    const url = new URL(auth.oauthUrl("github", { redirectTo: "http://app.test/cb?a=b" }));
+    expect(`${url.origin}${url.pathname}`).toBe(`${URL_BASE}/api/auth/oauth/github`);
+    expect(url.searchParams.get("redirect_to")).toBe("http://app.test/cb?a=b");
+    // One client_state until a redirect uses it up: buttons for several providers agree.
+    expect(url.searchParams.get("client_state")).toBe(new URL(auth.oauthUrl("google")).searchParams.get("client_state"));
     location.href = "http://app.test/page#frag";
     auth.signInWithOAuth("google");
-    expect(location.assign).toHaveBeenCalledWith(`${URL_BASE}/api/auth/oauth/google?redirect_to=${encodeURIComponent("http://app.test/page")}`);
+    const assigned = new URL((location.assign.mock.calls.at(-1) as [string])[0]);
+    expect(assigned.pathname).toBe("/api/auth/oauth/google");
+    expect(assigned.searchParams.get("redirect_to")).toBe("http://app.test/page");
+  });
+
+  it("refuses tokens in a URL that this browser's sign-in didn't ask for (login CSRF)", async () => {
+    const t = tokens("x");
+    const { fetch } = mockFetch({});
+    vi.stubGlobal("location", { href: "", assign: vi.fn() });
+    vi.stubGlobal("history", { state: null, replaceState: vi.fn() });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    const loc = globalThis.location as unknown as { href: string };
+    const attacker = `rxferrix_access_token=${t.accessToken}&rxferrix_refresh_token=r-attacker&rxferrix_expires_in=900`;
+
+    // No sign-in started here, or another one's state: nothing is stored.
+    for (const extra of ["", "&rxferrix_state=made-up-by-the-attacker"]) {
+      loc.href = `http://app.test/cb#${attacker}${extra}`;
+      expect(await auth.handleRedirectCallback()).toMatchObject({ type: "error", error: { code: "state_mismatch" } });
+      expect(storage.getItem(KEY)).toBeNull();
+    }
+    const state = new URL(auth.oauthUrl("github")).searchParams.get("client_state")!;
+    loc.href = `http://app.test/cb#rxferrix_mfa_token=theirs`;
+    expect(await auth.handleRedirectCallback()).toMatchObject({ type: "error", error: { code: "state_mismatch" } });
+    // A wrong one doesn't use up the browser's own: its real sign-in still lands.
+    loc.href = `http://app.test/cb#${attacker}&rxferrix_state=${state.slice(1)}x`;
+    expect(await auth.handleRedirectCallback()).toMatchObject({ type: "error" });
+    loc.href = `http://app.test/cb#${attacker}&rxferrix_state=${state}`;
+    expect(await auth.handleRedirectCallback()).toEqual({ type: "signedIn" });
+    // Used once: the same URL again is refused.
+    await auth.signOut();
+    loc.href = `http://app.test/cb#${attacker}&rxferrix_state=${state}`;
+    expect(await auth.handleRedirectCallback()).toMatchObject({ type: "error", error: { code: "state_mismatch" } });
+
+    // An administrator's impersonation link: marked by the server (an `imp.` refresh token and the `imp` claim).
+    const b64 = (o: unknown) => btoa(JSON.stringify(o)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+    const impAccess = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: "u", imp: true, exp: 9999999999 })}.sig`;
+    loc.href = `http://app.test/#rxferrix_access_token=${impAccess}&rxferrix_refresh_token=imp.abc&rxferrix_expires_in=900`;
+    expect(await auth.handleRedirectCallback()).toEqual({ type: "signedIn" });
+    await auth.signOut();
+    // Half the marks is no mark: the attacker's own access token with a made-up `imp.` refresh token, or a claim
+    // on an ordinary refresh token.
+    for (const [access, refresh] of [[t.accessToken, "imp.abc"], [impAccess, "r-attacker"]]) {
+      loc.href = `http://app.test/#rxferrix_access_token=${access}&rxferrix_refresh_token=${refresh}&rxferrix_expires_in=900`;
+      expect(await auth.handleRedirectCallback()).toMatchObject({ type: "error", error: { code: "state_mismatch" } });
+    }
+    expect(storage.getItem(KEY)).toBeNull();
+  });
+
+  it("asks for the password when a verification link is opened without the account's session", async () => {
+    const t = tokens("v");
+    const { fetch, calls } = mockFetch({
+      "/api/auth/signin": () => ({ status: 200, body: t }),
+      "/api/auth/verify-email/confirm": (body) =>
+        body.password === "pw" ? { status: 200, body: {} } : authError(400, "password_required"),
+    });
+    vi.stubGlobal("location", { href: "", assign: vi.fn() });
+    vi.stubGlobal("history", { state: null, replaceState: vi.fn() });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    const loc = globalThis.location as unknown as { href: string };
+    loc.href = "http://app.test/#rxferrix_verify_token=vt";
+    expect(await auth.handleRedirectCallback()).toEqual({ type: "emailVerificationPasswordRequired", token: "vt" });
+    await auth.verifyEmail({ token: "vt" }, { password: "pw" });
+    expect(calls.at(-1)!.body).toEqual({ token: "vt", password: "pw" });
+    // Signed in, the session goes along (the server checks that it is the account's).
+    await auth.signIn({ email: "a@b.co", password: "pw" });
+    await auth.verifyEmail({ token: "vt2" }, { password: "pw" });
+    const init = (fetch as unknown as { mock: { calls: [unknown, RequestInit][] } }).mock.calls.at(-1)![1];
+    expect((init.headers as Record<string, string>).Authorization).toBe(`Bearer ${t.accessToken}`);
+  });
+
+  it("keeps the device token of a sign-in, also after signing out, and sends it with the next one", async () => {
+    const t = { ...tokens("d"), deviceToken: "device-1" };
+    const { fetch, calls } = mockFetch({
+      "/api/auth/signin": () => ({ status: 200, body: t }),
+      "/api/auth/admin/signin": () => ({ status: 200, body: { ...t, deviceToken: "device-2" } }),
+      "/api/auth/signout": () => ({ status: 200, body: {} }),
+    });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    await auth.signIn({ email: "a@b.co", password: "pw" });
+    expect(calls[0]!.body).toEqual({ email: "a@b.co", password: "pw" });
+    await auth.signOut();
+    await auth.signIn({ email: "a@b.co", password: "pw" });
+    expect(calls.at(-1)!.body).toEqual({ email: "a@b.co", password: "pw", deviceToken: "device-1" });
+    await auth.signInAsAdmin({ email: "a@b.co", password: "pw" });
+    expect(calls.at(-1)!.body).toEqual({ email: "a@b.co", password: "pw", deviceToken: "device-1" });
+    expect(storage.getItem(`${KEY}:device`)).toBe("device-2");
   });
 
   it("follows sign-in and sign-out in other tabs", async () => {
@@ -530,6 +633,72 @@ describe("RxFerrixAuth", () => {
     expect(auth.state().isAuthenticated).toBe(false);
     handler!({ key: "unrelated", newValue: "x" });
     auth.dispose();
+  });
+
+  it("leaves isLoading after signing in as an admin while already signed in", async () => {
+    const session = stored("a", Date.now() + 600_000);
+    storage.setItem(KEY, session);
+    const admin = { ...tokens("admin"), userId: undefined, adminId: "admin1" };
+    const { fetch } = mockFetch({ "/api/auth/admin/signin": () => ({ status: 200, body: admin }) });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true, isAdmin: false });
+
+    await auth.signInAsAdmin({ email: "a@b.co", password: "pw" });
+    await settle();
+    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 1, token: admin.accessToken }]);
+    expect(auth.state()).toMatchObject({ isLoading: true, isAdmin: true });
+    server.transition({ identity: 2, ts: 1 });
+    expect(auth.state()).toEqual({ isLoading: false, isAuthenticated: true, userId: null, isAdmin: true });
+  });
+
+  it("warns when auth with a stored session is attached after queries went out anonymously", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/attached after queries were sent/));
+  });
+
+  it("doesn't warn when auth is attached first", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("connects a lazy client for a stored session, so isLoading ends even with no query", async () => {
+    // An app that renders its queries only once signed in must not wait forever for a socket nothing opens.
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    lazy.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true });
+    c.close();
+  });
+
+  it("opens no socket for a lazy client without a stored session", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    expect(lazy.sockets).toHaveLength(0);
+    c.close();
   });
 
   it("getAuth returns one instance per client, and systemApi points at the built-in functions", () => {

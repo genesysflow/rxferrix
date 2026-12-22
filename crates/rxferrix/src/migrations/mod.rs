@@ -48,6 +48,8 @@
 //! the dependencies' changes, if those haven't run).
 
 mod runner;
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod tables;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,6 +363,7 @@ pub(crate) fn coverage(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum RunOutcome {
     /// Every document was processed; the migration is done.
     Completed,
@@ -398,6 +401,7 @@ pub struct ChangeExample {
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MigrationReport {
     pub name: String,
     pub table: String,
@@ -602,6 +606,7 @@ fn lookup(name: &str) -> crate::Result<&'static MigrationDef> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum StartOutcome {
     Started,
     AlreadyRunning,

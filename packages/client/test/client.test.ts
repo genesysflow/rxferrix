@@ -3,6 +3,7 @@ import {
   CONNECTION_LOST,
   RxFerrixClient,
   RxFerrixError,
+  type RxFerrixClientOptions,
   makeFunctionReference,
   type ConnectionState,
   type Id,
@@ -173,6 +174,85 @@ describe("connection", () => {
     void client.mutation(api.todos.add, { text: "x" }).catch(() => {});
     expect(client.connectionState().hasInflightRequests).toBe(true);
     expect(client.connectionState().inflightMutations).toBe(1);
+  });
+});
+
+describe("lazy connection", () => {
+  function lazyClient(lazy: FakeServer, options: Partial<RxFerrixClientOptions> = {}): RxFerrixClient {
+    return new RxFerrixClient("http://localhost:3210", {
+      webSocketConstructor: lazy.WebSocket,
+      unsavedChangesWarning: false,
+      ...options,
+    });
+  }
+
+  it("opens no socket until the first subscription", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = lazyClient(lazy);
+    const watch = c.watchQuery(api.todos.count); // a watch alone (a render) sends nothing
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(0);
+    expect(c.connectionState()).toMatchObject({ isWebSocketConnected: false, hasEverConnected: false });
+    watch.onUpdate(() => {});
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await flushMicrotasks();
+    expect(lazy.drain().map((m) => m.type)).toEqual(["Connect", "ModifyQuerySet"]);
+    c.close();
+  });
+
+  it("opens the socket for a mutation, an action, or a token to confirm, but not for no token", async () => {
+    for (const start of [
+      (c: RxFerrixClient) => void c.mutation(api.todos.add, { text: "x" }).catch(() => {}),
+      (c: RxFerrixClient) => void c.action(api.ai.summarize, { text: "x" }).catch(() => {}),
+    ]) {
+      const lazy = new FakeServer({ connect: "lazy" });
+      const c = lazyClient(lazy);
+      start(c);
+      expect(lazy.sockets).toHaveLength(1);
+      c.close();
+    }
+    const lazy = new FakeServer({ connect: "lazy" });
+    const anonymous = lazyClient(lazy);
+    const onChange = vi.fn();
+    anonymous.setAuth(async () => null, onChange);
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(0);
+    expect(onChange).toHaveBeenCalledWith(false);
+    anonymous.close();
+
+    const signedIn = lazyClient(lazy);
+    signedIn.setAuth(async () => "tok", onChange);
+    await flushMicrotasks();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await flushMicrotasks();
+    expect(lazy.drain()).toMatchObject([{ type: "Connect" }, { type: "Authenticate", token: "tok" }]);
+    lazy.transition({ identity: 1, ts: 1 });
+    expect(onChange).toHaveBeenLastCalledWith(true);
+    signedIn.close();
+  });
+
+  it("connects in the constructor with connect: eager", () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = lazyClient(lazy, { connect: "eager" });
+    expect(lazy.sockets).toHaveLength(1);
+    c.close();
+  });
+
+  it("can be created without a WebSocket (server-side rendering), and fails only when it needs one", async () => {
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      const c = new RxFerrixClient("http://localhost:3210", { unsavedChangesWarning: false });
+      const watch = c.watchQuery(api.todos.count);
+      expect(watch.localQueryState()).toEqual({ status: "loading" });
+      expect(() => watch.onUpdate(() => {})).toThrow(/no global WebSocket/);
+      await expect(c.mutation(api.todos.add, { text: "x" })).rejects.toThrow(/no global WebSocket/);
+      c.close();
+      expect(() => new RxFerrixClient("http://localhost:3210", { connect: "eager" })).toThrow(/no global WebSocket/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -576,6 +656,62 @@ describe("mutations", () => {
       { args: { id: "1" }, value: { _id: "1", text: "one" } },
       { args: { id: "2" }, value: null },
     ]);
+  });
+});
+
+describe("arguments", () => {
+  it("keeps a copy of mutation and action args: changing the caller's object afterwards changes nothing", async () => {
+    // E.g. `send(form); form.text = ""` with a Svelte `$state` proxy.
+    await openAndDrain();
+    const watch = client.watchQuery(api.todos.list, {});
+    watch.onUpdate(() => {});
+    await flushMicrotasks();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    server.drain();
+    server.close(1006, "network"); // queued while disconnected, sent on the next socket
+
+    const form = { text: "hello" };
+    const seen: string[] = [];
+    void client
+      .mutation(api.todos.add, form, {
+        optimisticUpdate: (store, args) => {
+          seen.push(args.text);
+          expect(Object.isFrozen(args)).toBe(true);
+          store.setQuery(api.todos.list, {}, [{ _id: "tmp" as Id<"todos">, text: args.text }]);
+        },
+      })
+      .catch(() => {});
+    const action = { text: "summarize me" };
+    void client.action(api.ai.summarize, action).catch(() => {});
+    form.text = "";
+    action.text = "";
+    expect(Object.isFrozen(form)).toBe(false); // the caller's object is left alone
+
+    vi.advanceTimersByTime(20_000);
+    const sent = await openAndDrain();
+    expect(sent.filter((m) => m.type === "Mutation" || m.type === "Action")).toMatchObject([
+      { type: "Mutation", args: { text: "hello" } },
+      { type: "Action", args: { text: "summarize me" } },
+    ]);
+    // Replayed on the new socket's results: still the args as they were when the mutation was called.
+    server.transition({ querySet: 1, ts: 2 }, [{ type: "QueryUpdated", queryId: 0, value: [] }]);
+    expect(seen.every((t) => t === "hello")).toBe(true);
+    expect(watch.localQueryResult()).toEqual([{ _id: "tmp", text: "hello" }]);
+  });
+
+  it("keeps a copy of query args, for the subscription and for every re-add", async () => {
+    const args: { done: boolean | null } = { done: false };
+    const watch = client.watchQuery(api.todos.list, args);
+    args.done = true; // between creating the watch (a render) and subscribing (an effect)
+    watch.onUpdate(() => {});
+    const sent = await openAndDrain();
+    expect(sent[1]).toMatchObject({ modifications: [{ type: "Add", args: { done: false } }] });
+    args.done = null;
+    server.close(1006, "network");
+    vi.advanceTimersByTime(20_000);
+    const resent = await openAndDrain();
+    expect(resent[1]).toMatchObject({ modifications: [{ type: "Add", args: { done: false } }] });
+    expect(Object.isFrozen(args)).toBe(false);
   });
 });
 
@@ -1089,6 +1225,38 @@ describe("auth", () => {
     server.push({ type: "MutationResponse", requestId: 0, success: true, result: "t1", ts: 1 });
     server.transition({ querySet: 1, identity: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: 1 }]);
     await expect(p).resolves.toBe("t1");
+  });
+
+  it("confirms a new identity set while already authenticated (another user's token)", async () => {
+    const first = vi.fn();
+    client.setAuth(async () => "tok-a", first);
+    await flushMicrotasks();
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+    expect(first).toHaveBeenLastCalledWith(true);
+
+    // E.g. signInAsAdmin or a password reset while signed in: the identity changes, `isAuthenticated` doesn't.
+    const second = vi.fn();
+    client.setAuth(async () => "tok-b", second);
+    await flushMicrotasks();
+    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 1, token: "tok-b" }]);
+    expect(second).not.toHaveBeenCalled();
+    server.transition({ identity: 2, ts: 1 });
+    expect(second).toHaveBeenCalledWith(true);
+    expect(client.connectionState().isAuthenticated).toBe(true);
+  });
+
+  it("confirms at once a new setAuth whose token the server already holds", async () => {
+    client.setAuth(async () => "tok", vi.fn());
+    await flushMicrotasks();
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+
+    const onChange = vi.fn();
+    client.setAuth(async () => "tok", onChange);
+    await flushMicrotasks();
+    expect(server.drain()).toEqual([]); // nothing to send: no confirmation will come from the server
+    expect(onChange).toHaveBeenCalledWith(true);
   });
 
   it("refreshes a token that is already within the expiry leeway after a short delay, not in a loop", async () => {

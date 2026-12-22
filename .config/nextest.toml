@@ -1,0 +1,26 @@
+# cargo-nextest (https://nexte.st), which CI runs the Rust tests with (`scripts/ci.sh test`): each test in a process
+# of its own, so one that hangs is killed and reported instead of holding the job until its timeout (a master run once
+# hung for 90 minutes in `fuzz::random_protocol_sessions_never_crash_a_worker`). `cargo test` works as before; nextest
+# doesn't run doctests, which `scripts/ci.sh test` runs with `cargo test --doc`.
+#
+# Every test of the ordinary suite takes seconds (the slowest about 20 s on a 24-core machine); the benchmarks, which
+# take longer, are `#[ignore]`d and CI doesn't run them.
+
+[profile.default]
+# Reported as slow after a minute, killed (and failed) after five.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# CI: every failure, not only the first; and what failed listed again at the end of the log.
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+
+# The `#[ignore]`d suites CI runs by name build things: whole apps with cargo and bun (`rxferrix new`, cold in
+# minutes), and the generated TypeScript with tsc.
+[[profile.default.overrides]]
+filter = "test(=new_apps_build_and_typecheck)"
+slow-timeout = { period = "60s", terminate-after = 40 }
+
+[[profile.default.overrides]]
+filter = "test(=codegen::codegen_typechecks_with_tsc)"
+slow-timeout = { period = "60s", terminate-after = 15 }

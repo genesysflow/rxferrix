@@ -6,6 +6,9 @@ publish = false
 
 [dependencies]
 rxferrix = {{rxferrix_dep}}
+# The global allocator (`main.rs`): musl's own malloc, which a static release binary would use, serializes allocations
+# across threads.
+mimalloc = { version = "0.1.52", default-features = false }
 
 # Password hashing (argon2id) is unbearably slow unoptimized; debug builds hash for real.
 [profile.dev.package.argon2]

@@ -289,7 +289,23 @@ pub struct AppOptions {
     pub olap: crate::olap::OlapOptions,
     /// Runs before every client call of a public function and can refuse it ([`crate::guard`]).
     pub guard: Option<Guard>,
+    /// The most WebSockets open at once (`/api/sync`); past it, an upgrade is refused with 503 and the client
+    /// retries. Every other limit is per socket: this bounds what all of them hold together. Default:
+    /// [`DEFAULT_MAX_SOCKETS`]. `0`: no limit.
+    pub max_sockets: usize,
+    /// The most WebSockets one client IP may have open at once (the IP as the trusted proxy settings resolve it, and
+    /// an IPv6 one by its /64, like the rate limits'), refused like [`AppOptions::max_sockets`]. `Some(0)`: no limit.
+    /// Default (`None`): [`DEFAULT_MAX_SOCKETS_PER_IP`] for clients whose IP comes from a trusted proxy header, and no
+    /// limit for the others: without one, the address may be a proxy's, which all of its clients share.
+    pub max_sockets_per_ip: Option<usize>,
 }
+
+/// Default [`AppOptions::max_sockets`].
+pub const DEFAULT_MAX_SOCKETS: usize = 10_000;
+
+/// Default [`AppOptions::max_sockets_per_ip`], for clients whose IP comes from a trusted proxy header: a tenth of
+/// [`DEFAULT_MAX_SOCKETS`], and room for an office behind one address.
+pub const DEFAULT_MAX_SOCKETS_PER_IP: usize = 1_000;
 
 /// [`AppOptions::determinism_check`] in `rxferrix serve --dev` and `TestApp`.
 pub const DEV_DETERMINISM_CHECK: Duration = Duration::from_secs(10);
@@ -337,6 +353,8 @@ impl Default for AppOptions {
             determinism_check: None,
             olap: Default::default(),
             guard: None,
+            max_sockets: DEFAULT_MAX_SOCKETS,
+            max_sockets_per_ip: None,
         }
     }
 }
@@ -409,6 +427,10 @@ struct AppInner {
     olap: OnceLock<Arc<crate::olap::OlapService>>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
+    /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
+    socket_count: crate::server::SocketCount,
+    /// `--dev`'s warnings about integers past 2^53 in results ([`crate::precision`]).
+    unsafe_ints: crate::precision::UnsafeIntWarnings,
     /// The app's background tasks ([`App::spawn`]).
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -622,6 +644,8 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
+                socket_count: Default::default(),
+                unsafe_ints: Default::default(),
                 tasks: Default::default(),
             }),
         };
@@ -653,6 +677,7 @@ impl App {
     }
 
     /// The replicator, when the app runs with `AppOptions::ops.replication` (`--replicate-to`).
+    #[doc(hidden)] // internal (the replicator lives in a hidden module)
     pub fn replication(&self) -> Option<&Arc<crate::ops::replicate::Replicator>> {
         self.inner.replication.get()
     }
@@ -972,6 +997,10 @@ impl App {
         &self.inner.read_lanes
     }
 
+    pub(crate) fn socket_count(&self) -> &crate::server::SocketCount {
+        &self.inner.socket_count
+    }
+
     pub(crate) async fn call_query(&self, path: &str, args: Value, identity: &Identity, origin: Origin) -> QueryRun {
         let lanes = &self.inner.read_lanes;
         let _slow = lanes.enter(path).await;
@@ -1033,6 +1062,7 @@ impl App {
                 log_lines.push(format!("[WARN] {warning}"));
             }
         }
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish_timed(self, &result, &log_lines, trace, elapsed);
         QueryRun { result, read_set, ts, log_lines, auth_deps: auth_access.deps() }
     }
@@ -1091,15 +1121,29 @@ impl App {
         hook: Option<&dyn MutationHook>,
     ) -> MutationRun {
         let not_run = |e| MutationRun { result: Err(e), log_lines: Vec::new() };
-        let def = match self.lookup(path, FunctionKind::Mutation, origin) {
-            Ok(d) => d,
-            Err(e) => return not_run(e),
-        };
-        let Handler::Mutation(handler) = def.handler else { unreachable!("kind checked by lookup") };
         // Responses are stored per identity: a caller who learns (or guesses) another client's session id can't
         // replay that client's responses, nor can a socket that changed identity see its earlier identity's.
         let scoped_key = idempotency_key.map(|k| k.scoped_to(identity));
         let idempotency_key = scoped_key.as_ref();
+        let def = match self.lookup(path, FunctionKind::Mutation, origin) {
+            Ok(d) => d,
+            Err(e) => {
+                // A client resending, after a takeover, a mutation the previous version ran, of a function this
+                // version renamed or removed: its recorded response still answers it (protocol guarantee 7). Only
+                // looked up when the function isn't found, so other calls don't take the writer for it twice. Not
+                // under the path's label: the writer keeps a duration per label, and this path names no function.
+                if let Some(key) = idempotency_key
+                    && let Ok(txn) = self.db().begin_write().await
+                {
+                    match replay_recorded(&txn, key, path).await {
+                        Some(run) => return run,
+                        None => txn.rollback(),
+                    }
+                }
+                return not_run(e);
+            }
+        };
+        let Handler::Mutation(handler) = def.handler else { unreachable!("kind checked by lookup") };
         // The log's copy of the arguments, made before taking the writer lock (every other mutation waits for it).
         let logged_args = Execution::logged_args(path, &args);
         let queued = Instant::now();
@@ -1112,20 +1156,10 @@ impl App {
         let mut exec = Execution::start_with(path, FunctionKind::Mutation, identity, logged_args);
         exec.wait = Some(exec.started.saturating_duration_since(queued));
         // Checked under the writer lock, so a concurrent duplicate waits for the first and then finds its response.
-        if let Some(key) = idempotency_key {
-            match txn.with_state(|s| s.recorded_response(key)) {
-                Ok(None) => {}
-                Ok(Some(stored)) => {
-                    // Not before the original's batch has committed (group commit): if that commit failed, the
-                    // stored response would describe writes that never happened.
-                    if let Err(e) = txn.commit_with(|_, _| Ok(())).await {
-                        return not_run(e);
-                    }
-                    tracing::debug!(path, session = %key.session_id, request_id = key.request_id, "duplicate mutation; replaying its response");
-                    return MutationRun { result: stored.into_result(), log_lines: Vec::new() };
-                }
-                Err(e) => return not_run(e),
-            }
+        if let Some(key) = idempotency_key
+            && let Some(run) = replay_recorded(&txn, key, path).await
+        {
+            return run;
         }
         if let Some(hook) = hook
             && let Err(e) = hook.before(&MutationDb::new(txn.clone())).await
@@ -1206,7 +1240,7 @@ impl App {
             };
             (result, None)
         };
-        let ((result, committing), crate::log::Captured { lines: log_lines, trace }) =
+        let ((result, committing), crate::log::Captured { lines: mut log_lines, trace }) =
             crate::log::capture(exec.started, exec.system(), run).await;
         exec.committing = committing.map(|(at, _)| at);
         // The ts its writes committed at: the subscription reruns it caused are recorded under it.
@@ -1214,6 +1248,8 @@ impl App {
             (Ok((_, ts)), Some((_, true))) => Some(*ts),
             _ => None,
         };
+        let value = result.as_ref().ok().map(|(value, _)| value);
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, value, &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         MutationRun { result, log_lines }
     }
@@ -1254,8 +1290,9 @@ impl App {
         };
         // Inside a scheduled job that gets canceled, the handler is dropped after the grace period.
         let run = crate::scheduler::cancellation::abortable(catch_panics(handled));
-        let (result, crate::log::Captured { lines: log_lines, trace }) =
+        let (result, crate::log::Captured { lines: mut log_lines, trace }) =
             crate::log::capture(exec.started, exec.system(), run).await;
+        self.inner.unsafe_ints.check(self.options().dev, origin, path, result.as_ref().ok(), &mut log_lines);
         exec.finish(self, &result, &log_lines, trace);
         ActionRun { result, log_lines }
     }
@@ -1271,6 +1308,25 @@ fn log_task_end(result: Result<(), tokio::task::JoinError>) {
 
 fn mutation_timeout_error(path: &str, timeout: Duration) -> anyhow::Error {
     MutationTimeout { path: path.to_string(), timeout }.into()
+}
+
+/// The response recorded for `key` (already scoped to the caller), replayed, or the error that kept it from being
+/// checked; `None` if there is none, with `txn` (which holds the writer) still open.
+async fn replay_recorded(txn: &crate::db::WriteTxn, key: &IdempotencyKey, path: &str) -> Option<MutationRun> {
+    let not_run = |e| Some(MutationRun { result: Err(e), log_lines: Vec::new() });
+    match txn.with_state(|s| s.recorded_response(key)) {
+        Ok(None) => None,
+        Ok(Some(stored)) => {
+            // Not before the original's batch has committed (group commit): if that commit failed, the stored
+            // response would describe writes that never happened.
+            if let Err(e) = txn.commit_with(|_, _| Ok(())).await {
+                return not_run(e);
+            }
+            tracing::debug!(path, session = %key.session_id, request_id = key.request_id, "duplicate mutation; replaying its response");
+            Some(MutationRun { result: stored.into_result(), log_lines: Vec::new() })
+        }
+        Err(e) => not_run(e),
+    }
 }
 
 fn query_timeout_error(path: &str, timeout: Duration) -> anyhow::Error {

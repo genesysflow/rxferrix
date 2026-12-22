@@ -30,9 +30,15 @@ cargo run -- --help
 From this directory, after stopping the development backend:
 
 ```sh
-{{build_steps}}touch src/main.rs             # ensure rebuilt frontend assets are embedded, when present
-cargo build --release
+{{build_steps}}cargo build --release
 ./target/release/{{name}} serve --dir /var/lib/{{name}}
+```
+
+Or build a container image: the `Dockerfile` builds a static binary (musl){{docker_blurb}} into a `FROM scratch` image, for amd64 and arm64:
+
+```sh
+docker build -t {{name}} .
+docker run -p 8090:8090 -v {{name}}-data:/data {{name}}
 ```
 
 Keep `.cargo/config.toml`: it configures SQLite for parallel reads. The data directory must persist across releases. Configure public URLs, TLS, sign-in permissions, and backups for production.

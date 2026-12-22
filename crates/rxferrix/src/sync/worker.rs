@@ -35,12 +35,34 @@ pub const MAX_QUERIES: usize = 1024;
 /// The most bytes of arguments (as JSON) the live queries of one connection may hold in all, so that 1024 queries
 /// with large arguments can't hold gigabytes of the server's memory.
 pub const MAX_QUERY_ARGS_BYTES: usize = 8 * 1024 * 1024;
+/// The longest `Connect.sessionId`. It is a UUID (36 bytes), and it goes into the idempotency key every mutation of
+/// the socket records with its writes (`crate::db::dedup`), failed ones too: unbounded, a 2 MB one made each call
+/// write and fsync 2 MB.
+pub const MAX_SESSION_ID_BYTES: usize = 128;
+/// The longest function path (`udfPath`) a query, mutation or action may name. Paths are `module/path:name`, far
+/// shorter; a longer one names no function. Without a cap a query's path was counted against no budget (only its
+/// arguments are, [`MAX_QUERY_ARGS_BYTES`]), and a shared query was made for it all the same, whose error repeated it.
+pub const MAX_UDF_PATH_BYTES: usize = 256;
 /// The largest WebSocket message a client may send, like the HTTP API's request bodies (axum's default).
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
-/// The most mutations and actions one connection may have running. Past it, the worker parks the next one and reads
-/// nothing more from the client until a slot frees up (so its messages wait, in order, in the socket), while it goes
-/// on sending query updates and pings and enforcing token expiry and revocation.
+/// The most mutations and actions one connection may have running. Past it, the worker holds the next ones (at most
+/// [`MAX_HELD`], within the socket's [`INBOUND_BYTES`]), each to start when a slot frees up, in order, as the identity
+/// and session it arrived under. Meanwhile it reads on: an `Authenticate` (a token refreshed before the old one
+/// expires, protocol guarantee 9), a `Pong`, a `ModifyQuerySet` behind the held calls are handled at once. Past the
+/// hold, it reads nothing more from the client until a slot frees up (its messages wait, in order, in the socket),
+/// while it goes on sending query updates and pings and enforcing token expiry and revocation.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// The most mutations and actions waiting for a slot ([`MAX_IN_FLIGHT`]) that the worker reads ahead.
+pub const MAX_HELD: usize = 64;
+/// The most bytes of messages a socket's reader may have read and the worker not yet used (queued for the worker, or
+/// held calls), counted as their text before parsing (`crate::server`). Past it, the reader reads nothing more, so
+/// the client's messages wait in the client and TCP. Parsed, a message may take some 16 times its text (`[0,0,...]`):
+/// unbounded, the reader's queue of 64 messages of up to 2 MiB could hold 2 GiB per socket. Two messages of the
+/// largest size, so one always fits beside one held.
+pub const INBOUND_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
+/// Capacity of the queue from the socket's reader to the worker, in messages (it is bounded by [`INBOUND_BYTES`]
+/// too).
+const INBOUND_QUEUE: usize = 16;
 
 /// How many messages may wait between the worker and the socket writer. A Transition is only made from the mailbox once
 /// one of these slots is free, so while a client reads slower than its results change, its updates wait in the mailbox,
@@ -55,8 +77,34 @@ pub const OUT_QUEUE: usize = 2;
 #[derive(Debug)]
 pub enum Inbound {
     Message(ClientMessage),
+    /// A message with its frame's share of the socket's [`INBOUND_BYTES`], given back once the worker is done with it
+    /// (`crate::server`).
+    Counted(ClientMessage, InboundBytes),
     /// A frame that could not be parsed; the worker answers with `FatalError` and stops.
     Malformed(String),
+}
+
+/// A share of a socket's [`INBOUND_BYTES`], given back when dropped.
+#[derive(Debug)]
+pub struct InboundBytes {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl InboundBytes {
+    pub(crate) fn new(permit: tokio::sync::OwnedSemaphorePermit) -> InboundBytes {
+        InboundBytes { _permit: permit }
+    }
+}
+
+/// A mutation or action that arrived while every slot was taken ([`MAX_IN_FLIGHT`]), waiting for one.
+struct Held {
+    msg: ClientMessage,
+    /// The socket's identity and session id when it arrived: it runs as the client sent it, whatever the client
+    /// sent after it (an `Authenticate` read while it waits).
+    identity: Identity,
+    session_id: Option<String>,
+    /// Its share of the read budget, kept until it starts.
+    _bytes: Option<InboundBytes>,
 }
 
 /// A finished mutation or action. `log_lines` are already empty outside `--dev`.
@@ -118,9 +166,9 @@ pub struct SyncWorker {
     last_heard: Instant,
     /// One permit per running mutation or action ([`MAX_IN_FLIGHT`]).
     in_flight: Arc<tokio::sync::Semaphore>,
-    /// A mutation or action that arrived while every slot was taken: it starts when one frees up, and nothing more is
-    /// read from the client until then.
-    parked: Option<ClientMessage>,
+    /// Mutations and actions that arrived while every slot was taken, in order: each starts when one frees up. At
+    /// most [`MAX_HELD`]; nothing more is read from the client while it is full.
+    held: std::collections::VecDeque<Held>,
     /// The client's IP, which its mutations and actions are rate limited by (`crate::settings::rate_limits`).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -132,7 +180,7 @@ pub fn spawn(app: App) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>)
 
 /// [`spawn`] for a client at `ip` (the WebSocket handler).
 pub fn spawn_from(app: App, ip: Option<std::net::IpAddr>) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>) {
-    let (in_tx, in_rx) = mpsc::channel(64);
+    let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
     tokio::spawn(run_from(app, ip, in_rx, out_tx));
     (in_tx, out_rx)
@@ -179,7 +227,7 @@ async fn run_from(
         session_watch: None,
         last_heard: Instant::now(),
         in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
-        parked: None,
+        held: Default::default(),
         client_ip,
     };
     worker.run(inbound, doorbell).await
@@ -195,19 +243,28 @@ impl SyncWorker {
                 let auth_expiry = self.auth_expires_at;
                 let session_ended = self.session_watch.as_ref().map(|w| w.ended());
                 tokio::select! {
-                    msg = inbound.recv(), if self.parked.is_none() => match msg {
+                    msg = inbound.recv(), if self.held.len() < MAX_HELD => match msg {
                         None => return Ok(()),
                         Some(Inbound::Malformed(e)) => return Err(Fatal(format!("malformed message: {e}"))),
                         Some(Inbound::Message(m)) => {
                             self.last_heard = Instant::now();
-                            self.handle_message(m).await?
+                            self.handle_message(m, None).await?
+                        }
+                        Some(Inbound::Counted(m, bytes)) => {
+                            self.last_heard = Instant::now();
+                            self.handle_message(m, Some(bytes)).await?
                         }
                     },
                     Some(done) = self.completions_rx.recv() => self.handle_completion(done).await?,
-                    permit = self.in_flight.clone().acquire_owned(), if self.parked.is_some() => {
+                    permit = self.in_flight.clone().acquire_owned(), if !self.held.is_empty() => {
                         let permit = permit.map_err(|_| Fatal("connection closing".into()))?;
-                        if let Some(msg) = self.parked.take() {
-                            self.start(msg, permit);
+                        if let Some(Held { msg, identity, session_id, .. }) = self.held.pop_front() {
+                            self.start(msg, permit, identity, session_id);
+                        }
+                        if self.held.is_empty() {
+                            // While calls were held, the client's answers may have waited unread (`INBOUND_BYTES`):
+                            // its silence counts from now, not from what was read before.
+                            self.last_heard = Instant::now();
                         }
                     }
                     Some(()) = doorbell.recv() => self.undelivered = true,
@@ -217,8 +274,8 @@ impl SyncWorker {
                         self.deliver(permit)?
                     }
                     _ = ping.tick() => {
-                        // While a message is parked the client's answers wait unread behind it: not silence.
-                        if self.parked.is_none() && self.last_heard.elapsed() >= SILENCE_LIMIT {
+                        // While calls are held the client's answers may wait unread behind them: not silence.
+                        if self.held.is_empty() && self.last_heard.elapsed() >= SILENCE_LIMIT {
                             return Err(Fatal("connection closed: the client has been silent too long".into()));
                         }
                         self.send(ServerMessage::Ping).await?
@@ -287,9 +344,14 @@ impl SyncWorker {
         ServerMessage::Transition { start_version: start, end_version: end, modifications }
     }
 
-    async fn handle_message(&mut self, msg: ClientMessage) -> Result<(), Fatal> {
+    /// Handle a message from the client. `bytes`, its share of the read budget, is given back when this returns,
+    /// unless the message is a call held for a slot.
+    async fn handle_message(&mut self, msg: ClientMessage, bytes: Option<InboundBytes>) -> Result<(), Fatal> {
         match msg {
             ClientMessage::Connect { session_id, connection_count, features, .. } => {
+                if session_id.len() > MAX_SESSION_ID_BYTES {
+                    return Err(Fatal(format!("sessionId may be at most {MAX_SESSION_ID_BYTES} bytes")));
+                }
                 tracing::debug!(%session_id, connection_count, ?features, "sync client connected");
                 self.session_id = Some(session_id);
                 self.diffs = features.iter().any(|f| f == "diffs");
@@ -309,7 +371,8 @@ impl SyncWorker {
                 let mut bytes = 0;
                 for m in modifications {
                     match &m {
-                        QuerySetModification::Add { query_id, args, .. } => {
+                        QuerySetModification::Add { query_id, args, udf_path } => {
+                            check_path(udf_path)?;
                             if self.live.contains_key(query_id) {
                                 return Err(Fatal(format!("duplicate queryId {query_id}")));
                             }
@@ -327,10 +390,7 @@ impl SyncWorker {
                             }
                             self.live.insert(*query_id, size);
                             self.live_args_bytes += size;
-                            bytes += ENTRY_BYTES + size;
-                            if let QuerySetModification::Add { udf_path, .. } = &m {
-                                bytes += udf_path.len();
-                            }
+                            bytes += ENTRY_BYTES + size + udf_path.len();
                             forwarded.push(m);
                         }
                         QuerySetModification::Remove { query_id } => {
@@ -374,12 +434,18 @@ impl SyncWorker {
                 self.conn.authenticate(self.identity_version, identity).await?;
             }
             msg @ (ClientMessage::Mutation { .. } | ClientMessage::Action { .. }) => {
+                if let ClientMessage::Mutation { udf_path, .. } | ClientMessage::Action { udf_path, .. } = &msg {
+                    check_path(udf_path)?;
+                }
                 if self.rate_limited(&msg) {
                     return Ok(());
                 }
-                match self.in_flight.clone().try_acquire_owned() {
-                    Ok(permit) => self.start(msg, permit),
-                    Err(_) => self.parked = Some(msg),
+                // Behind calls already held, it waits its turn even if a slot is free (they start in order).
+                let permit = if self.held.is_empty() { self.in_flight.clone().try_acquire_owned().ok() } else { None };
+                let (identity, session_id) = (self.identity.clone(), self.session_id.clone());
+                match permit {
+                    Some(permit) => self.start(msg, permit, identity, session_id),
+                    None => self.held.push_back(Held { msg, identity, session_id, _bytes: bytes }),
                 }
             }
             ClientMessage::Pong => {}
@@ -408,15 +474,22 @@ impl SyncWorker {
         true
     }
 
-    /// Run a mutation or action off the worker task (so a slow one doesn't hold up query updates for this socket),
-    /// holding `permit` (one of [`MAX_IN_FLIGHT`]) until it ends.
-    fn start(&self, msg: ClientMessage, permit: tokio::sync::OwnedSemaphorePermit) {
-        let (app, identity, tx) = (self.app.clone(), self.identity.clone(), self.completions_tx.clone());
+    /// Run a mutation or action off the worker task (so a slow one doesn't hold up query updates for this socket), as
+    /// `identity` with the socket's `session_id` when it arrived, holding `permit` (one of [`MAX_IN_FLIGHT`]) until it
+    /// ends.
+    fn start(
+        &self,
+        msg: ClientMessage,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        identity: Identity,
+        session_id: Option<String>,
+    ) {
+        let (app, tx) = (self.app.clone(), self.completions_tx.clone());
         match msg {
             ClientMessage::Mutation { request_id, udf_path, args } => {
                 // A client resending after a reconnect reuses (sessionId, requestId): the runtime then replays the
                 // recorded response instead of running the mutation twice.
-                let key = self.session_id.clone().map(|session_id| IdempotencyKey { session_id, request_id });
+                let key = session_id.map(|session_id| IdempotencyKey { session_id, request_id });
                 tokio::spawn(async move {
                     let _permit = permit;
                     let run = app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await;
@@ -457,6 +530,14 @@ impl SyncWorker {
         }
         Ok(())
     }
+}
+
+/// [`MAX_UDF_PATH_BYTES`].
+fn check_path(path: &str) -> Result<(), Fatal> {
+    if path.len() > MAX_UDF_PATH_BYTES {
+        return Err(Fatal(format!("a function path may be at most {MAX_UDF_PATH_BYTES} bytes")));
+    }
+    Ok(())
 }
 
 /// The tokio instant at which `at` (wall clock) is reached.

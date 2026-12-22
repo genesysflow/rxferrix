@@ -1,6 +1,6 @@
 //! HTTP endpoints under `/api/auth/*` (see docs/PROTOCOL.md, "Auth endpoints") and bearer token parsing for the HTTP
 //! function API. The admin setup page (`/_/setup#token=…`) is part of the dashboard SPA; builds without the
-//! `dashboard` feature get a minimal stand-alone page ([`setup_page_routes`]).
+//! `dashboard` feature get a minimal stand-alone page (`setup_page_routes`).
 //!
 //! Bodies are JSON with camelCase keys. Success responses are the JSON object itself; errors use the same shape as
 //! the function API: `{ "status": "error", "errorMessage", "errorData": { "code", "data" } }`. Every response
@@ -114,7 +114,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> AuthResult<T> {
 }
 
 /// The caller's IP address and user agent, as RxFerrix records them on sessions: taken from the first trusted proxy
-/// header present ([`client_ip`]: the `trustedProxy` setting, or the last `X-Forwarded-For` entry with
+/// header present (`client_ip`: the `trustedProxy` setting, or the last `X-Forwarded-For` entry with
 /// `AuthConfig::trust_proxy` / `--trust-proxy`), else the peer address. An axum extractor for the app's own routes
 /// (`RxFerrix::app_routes`), so an allowlist or a rate limit sees the same address RxFerrix does:
 ///
@@ -243,6 +243,8 @@ struct EmailBody {
 struct Credentials {
     email: String,
     password: String,
+    /// A device token of an earlier sign-in to the account (`AuthTokens::device_token`).
+    device_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -286,7 +288,7 @@ async fn sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> Respons
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
         let b: Credentials = parse(&body)?;
-        app.auth().sign_in(&app, &b.email, b.password, caller.client()).await
+        app.auth().sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
     }
     .await;
     reply(result)
@@ -335,11 +337,20 @@ async fn verify_email_request(State(app): State<App>, caller: Caller, body: Byte
     reply(result)
 }
 
-async fn verify_email_confirm(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn verify_email_confirm(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body {
+        #[serde(flatten)]
+        proof: CodeBody,
+        /// The account's password, when the request isn't signed in as the account (see
+        /// `AuthService::confirm_email_verification`).
+        password: Option<String>,
+    }
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: CodeBody = parse(&body)?;
-        app.auth().confirm_email_verification(&app, b.proof()?).await?;
+        let b: Body = parse(&body)?;
+        app.auth().confirm_email_verification(&app, b.proof.proof()?, b.password, bearer_token(&headers)).await?;
         Ok(json!({}))
     }
     .await;
@@ -417,7 +428,7 @@ async fn admin_sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> R
     let result = async {
         app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
         let b: Credentials = parse(&body)?;
-        app.auth().admin_sign_in(&app, &b.email, b.password, caller.client()).await
+        app.auth().admin_sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
     }
     .await;
     reply(result)
@@ -542,6 +553,9 @@ fn callback_url(app: &App, headers: &HeaderMap, provider: &str) -> String {
 #[derive(Deserialize)]
 struct StartQuery {
     redirect_to: Option<String>,
+    /// A random value the app's page keeps, returned with the tokens (`super::oauth`, "Which browser gets the
+    /// tokens").
+    client_state: Option<String>,
 }
 
 async fn oauth_start(
@@ -559,8 +573,16 @@ async fn oauth_start(
         let redirect = auth
             .resolve_redirect(q.redirect_to.as_deref())?
             .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
+        let client_state = q.client_state.filter(|s| !s.is_empty());
+        if client_state.as_deref().is_some_and(|s| !super::oauth::valid_client_state(s)) {
+            return Err(AuthFailure::new(
+                400,
+                "invalid_request",
+                "client_state must be 16 to 128 base64url characters",
+            ));
+        }
         let callback = callback_url(&app, &headers, &provider_id);
-        let (url, sealed) = auth.oauth.start(&provider, redirect, &callback).await?;
+        let (url, sealed) = auth.oauth.start(&provider, redirect, client_state, &callback).await?;
         let https = callback.starts_with("https://");
         // A provider that posts the callback cross-site needs `SameSite=None` (https only); see `super::oauth`.
         let same_site = if provider.kind.form_post() && https { "None" } else { "Lax" };
@@ -709,8 +731,14 @@ async fn oauth_complete(
     .await;
     match result {
         // The account has two-factor authentication: the app gets the second-factor token to finish with a code.
+        // The page's `client_state` comes back with what signs it in, so it can tell its own sign-in from a URL
+        // someone else made (`super::oauth`).
         Ok(SignInOutcome::MfaRequired { mfa_token, .. }) => {
-            redirect(&with_fragment(&pending.redirect_to, &[("rxferrix_mfa_token", mfa_token.as_str())]))
+            let mut pairs = vec![("rxferrix_mfa_token", mfa_token.as_str())];
+            if let Some(s) = pending.client_state.as_deref() {
+                pairs.push(("rxferrix_state", s));
+            }
+            redirect(&with_fragment(&pending.redirect_to, &pairs))
         }
         Ok(SignInOutcome::Tokens(tokens)) => {
             let expires_in = tokens.expires_in.to_string();
@@ -721,6 +749,9 @@ async fn oauth_complete(
             ];
             if let Some(u) = tokens.user_id.as_deref() {
                 pairs.push(("rxferrix_user_id", u));
+            }
+            if let Some(s) = pending.client_state.as_deref() {
+                pairs.push(("rxferrix_state", s));
             }
             redirect(&with_fragment(&pending.redirect_to, &pairs))
         }
@@ -802,7 +833,8 @@ mod tests {
     }
 
     fn proxy(names: &[&'static str], leftmost: bool) -> ProxyHeaders {
-        ProxyHeaders { headers: names.iter().map(|n| HeaderName::from_static(n)).collect(), leftmost, from: Vec::new() }
+        let headers = names.iter().map(|n| HeaderName::from_static(n)).collect();
+        ProxyHeaders { headers, leftmost, from: Vec::new(), default_from: false }
     }
 
     #[test]

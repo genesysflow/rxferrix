@@ -631,6 +631,37 @@ impl<'a> ScanPlan<'a> {
     }
 }
 
+/// Records `range` of `index_id` as read if dropped while armed: when user code running mid-scan (a `.filter()`
+/// closure) panics, the unwind skips the scan's own `db.record` after its loop, and the query would fail with a read
+/// set missing the rows it looked at. `catch_panics` turns the panic into an ordinary error, the subscription keeps
+/// that (incomplete) read set, and fixing the offending document would never rerun the query (PROTOCOL.md,
+/// guarantee 5). Recording the whole range is always safe (a superset); a scan that returns normally disarms the
+/// guard and records its own, possibly narrower, range. Also runs if the scan's future is dropped mid-await.
+pub(super) struct RecordOnUnwind<'a> {
+    db: &'a QueryDb,
+    index_id: crate::db::catalog::IndexId,
+    range: Option<&'a KeyRange>,
+}
+
+impl<'a> RecordOnUnwind<'a> {
+    pub(super) fn new(db: &'a QueryDb, index_id: crate::db::catalog::IndexId, range: &'a KeyRange) -> Self {
+        RecordOnUnwind { db, index_id, range: Some(range) }
+    }
+
+    /// The scan returned: it records what it read itself.
+    pub(super) fn disarm(mut self) {
+        self.range = None;
+    }
+}
+
+impl Drop for RecordOnUnwind<'_> {
+    fn drop(&mut self) {
+        if let Some(range) = self.range.take() {
+            self.db.record(self.index_id, range.clone());
+        }
+    }
+}
+
 /// Decodes a stored row (`Doc<T>` for the typed API, JSON for the untyped one).
 pub(super) type Decode<D> = fn(&TableInfo, &str) -> anyhow::Result<D>;
 
@@ -652,6 +683,7 @@ async fn scan<D: Send>(
     // With a filter and a limit, how many rows it takes is unknown: start with a few (each row fetched is copied out
     // of SQLite), and double up to `SCAN_BATCH`.
     let mut filtered_batch = limit.map_or(SCAN_BATCH, |n| n.saturating_mul(2).clamp(8, SCAN_BATCH));
+    let guard = RecordOnUnwind::new(db, index.id, &range);
     let result: anyhow::Result<()> = async {
         loop {
             let batch_size = match (limit, &filter) {
@@ -685,6 +717,7 @@ async fn scan<D: Send>(
         }
     }
     .await;
+    guard.disarm();
 
     // Read-set narrowing: when the scan stopped because the limit was reached, only the part up to the last
     // scanned key was read. Writes beyond it cannot change the result (they would sort after the n-th row), so

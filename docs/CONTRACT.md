@@ -4,6 +4,8 @@ Use this page to look up exact Rust signatures, macro output, system functions, 
 
 The public API describes what an app can call. The internal sections define the interface between `crates/rxferrix` and `crates/rxferrix-macros`; macro expansions may refer only to the listed public or `::rxferrix::__private` paths. Signature blocks describe the interface and sometimes omit implementation details; they are not complete app files.
 
+**Stability.** The [version policy](/operations/upgrading#version-policy) (breaking changes only in minor versions) covers the Rust API that `cargo doc` shows: the macros, the crate root's re-exports, the `prelude`, and the public items of the modules `auth`, `bytes`, `env`, `error`, `guard`, `id`, `log`, `migrations`, `olap`, `ops`, `precision`, `scheduler`, `schema`, `settings`, `shape`, `storage`, `testing`, `time` and `workflow`. CI checks it with `cargo-semver-checks` against the latest release (every feature but `olap`, whose API it doesn't see). Items marked `#[doc(hidden)]` are not covered and can change in any release, a patch included: `__private` (§2), the internal modules (`db`, `keys`, `writelog`, `runtime`, `exec_log`, `sync`, `server`, `codegen`, `audit`) and the internal submodules of the modules above (import their types from the parent module or the crate root instead). They are public only for the macros' output, the framework's own tests and the CLI. Methods that return their types (`App::db()`, `App::subscriptions()`) are escape hatches with the same status. Enums and structs marked `#[non_exhaustive]` can gain variants and fields in any release: match them with a `_` arm, and build those structs with their constructors and builder methods.
+
 ## Find a topic
 
 | You need | Section |
@@ -34,7 +36,7 @@ carry the *JSON* name (`created_by` → `"createdBy"`).
 ```rust
 use rxferrix::prelude::*;
 // prelude = Id, Doc, Field, Index, Order, QueryCtx, MutationCtx, ActionCtx, Result, Error, UserError, OrUserError,
-//           bail_user!, ensure_user!, Bytes, patch!, Patch,
+//           bail_user!, ensure_user!, Bytes, I64String, U64String, patch!, Patch,
 //           PaginationOpts, PaginationResult, SearchIndex, VectorIndex, VectorFilter, VectorSearchOpts, Aggregate, DocChange,
 //           table, object, query, mutation, action, internal_query, internal_mutation, internal_action, migration,
 //           workflow, WorkflowCtx, json!, RxFerrix
@@ -241,7 +243,7 @@ impl Bytes {
     pub fn from_json(v: &serde_json::Value) -> Option<Bytes>; // only an object whose single key is "$bytes"
 }
 ```
-**Bytes in indexes.** The key encoding ([Design](DESIGN.md#storage), `rxferrix::keys`) recognizes the tagged form and gives it its own
+**Bytes in indexes.** The key encoding ([Design](DESIGN.md#storage), the internal `keys` module) recognizes the tagged form and gives it its own
 type tag between strings and arrays, `Undefined < Null < Int64 < Float64 < Bool < String < Bytes < Array < Object`
 (`< Timestamp`, only in the date and time fields of §1.2),
 with an order-preserving body (bytes compare byte-wise; a prefix sorts first), so `Bytes` fields work in `#[index]`,
@@ -249,7 +251,26 @@ with an order-preserving body (bytes compare byte-wise; a prefix sorts first), s
 `$bytes` is not canonical base64, stays an Object. Adding the tag renumbered Array and Object, so the key encoding
 has a version in `_meta` (`key_encoding`, now 4, see §1.2; absent = 1): opening a database written with v1
 rebuilds every index (ordinary, search and vector) before anything else. Pagination cursors from before such an
-upgrade then fail with `paginate: cursor does not belong to this query` (the version is part of their fingerprint).
+upgrade then fail with `paginate: cursor does not belong to this query`, code `invalid_cursor` (the version is part
+of their fingerprint).
+
+**64-bit integers as strings** (`rxferrix::precision`; `I64String` and `U64String` are in the prelude). A JSON number
+is a double in a TypeScript client, exact as an integer only up to 2^53 − 1 (`Number.MAX_SAFE_INTEGER`): `i64` /
+`u64` values past it arrive rounded.
+
+```rust
+/// JSON: the integer as a string (`"-9007199254740993"`); TS: `string`; shape `Text`. Deserializes only from such a
+/// string (`str::parse`; a JSON number is an error). In an index it sorts as text ("10" before "9"); changing a
+/// stored `i64` field to it changes the stored form (a migration).
+pub struct I64String(pub i64);   // Copy, Eq, Ord, Hash, Default; Debug/Display as the integer; FromStr; From/Into i64
+pub struct U64String(pub u64);   // the same for u64
+pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+```
+In `--dev`, a function called by a client (not `ctx.run_*`, jobs or `_system/` functions) whose result holds an
+integer past `MAX_SAFE_INTEGER` in magnitude logs a warning (`tracing`, and a `[WARN]` log line, so the client's
+console and the dashboard's logs show it): `` `<path>` returned the integer <n> at `<json path>`, beyond 2^53 - 1
+(Number.MAX_SAFE_INTEGER): a JavaScript client reads it rounded. … ``, at most once a minute per function (per
+app).
 
 **Lengths of time** (`rxferrix::time`; `TimeSpan` and `TimeUnits` are in the prelude). Timestamps stay `f64`
 milliseconds since the epoch (`ctx.now()`, `_creationTime`, stored fields); a `TimeSpan` moves one:
@@ -463,7 +484,7 @@ impl<T> PaginationResult<T> {
                                                                                  // results in page order
 }
 // e.g. `page.try_map(|m| view(ctx, &names, m)).await` turns a PaginationResult<Doc<Message>> into PaginationResult<MessageView>.
-pub const rxferrix::db::pagination::MAX_PAGE_SCAN: usize = 10_000;
+const MAX_PAGE_SCAN: usize = 10_000;   // the most index entries one page scans (internal: `db::pagination`)
 
 #[query]
 pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOpts)
@@ -483,6 +504,10 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
   A cursor that is not valid base64 or not in this format fails with
   `paginate: malformed cursor` (or `endCursor`); one returned for another index, range (e.g. different `eq` args),
   order, or before the index's fields changed fails with `paginate: cursor does not belong to this query`. The filter is not part of the fingerprint.
+  Both are `UserError`s with the code `invalid_cursor`, so the client
+  gets the code outside `--dev` too. Their usual cause is a deploy that changed a paginated query's index, range or
+  order (or upgraded the key encoding) while clients still hold cursors from before it: clients treat
+  `invalid_cursor` as "reset this paginated query" and load it again from the first page.
 - **Without `end_cursor`**: the page holds the first `num_items` matching documents after `cursor`.
   `continue_cursor` points just past the last *scanned* document (a document rejected by `filter` can be the last
   one scanned). When the range is exhausted, `continue_cursor` is the end-of-range cursor and `is_done = true`; a
@@ -579,6 +604,7 @@ with just the layer. An app that installs its own subscriber should add `rxferri
 before opening the `App`.
 
 **Runtime options.**
+<!-- snippet: skip (the struct's fields and defaults, not code) -->
 ```rust
 pub struct AppOptions {
     pub dev: bool,                    // real error messages and logLines to clients
@@ -597,6 +623,8 @@ pub struct AppOptions {
     pub determinism_check: Option<Duration>, // None; Some(10s) in `--dev` and TestApp: see below
     pub olap: rxferrix::olap::OlapOptions, // the analytics copy (§1.11): enabled = false
     pub guard: Option<rxferrix::Guard>, // None; `RxFerrix::guard`: see below
+    pub max_sockets: usize,           // default 10_000 (`--max-sockets`): open WebSockets; past it an upgrade gets 503. 0: no limit
+    pub max_sockets_per_ip: Option<usize>, // `--max-sockets-per-ip`: the same per client IP (as the trusted proxy settings resolve it; IPv6: per /64). None: 1_000 (`DEFAULT_MAX_SOCKETS_PER_IP`) for clients whose IP a trusted proxy header gave, no limit for others. Some(0): no limit
 }
 impl Default for AppOptions { /* the defaults above, dev = false */ }
 ```
@@ -625,7 +653,7 @@ impl Default for AppOptions { /* the defaults above, dev = false */ }
   `HashMap` iteration order): subscribers get updates for nothing and cached results are wrong. Runs that read the
   time (`ctx.now()`, signed URLs) and timeouts are not compared. The rerun is not an execution (no log entry, no
   metrics, its log lines dropped; stdout still prints them) and isn't counted in the run's duration.
-- **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`rxferrix::db::WARN_WRITE`) is
+- **Slow mutations.** A mutation that holds the database writer for 100 ms or more (`WARN_WRITE` in the internal `db` module) is
   logged as a warning, at most once a minute per path (sooner for one that held it at least twice as long as the
   last one reported): every other write waited for it.
 - **Mutation timeout.** A mutation still running after `mutation_timeout` is dropped and rolled back, and fails with
@@ -669,9 +697,9 @@ impl App {
 **Execution log** (`<dir>/aux.db`, table `_logs`; `aux.db` also holds the scheduler's job history, §1.7). Every execution is recorded: queries (including subscription
 reruns: one entry per shared rerun, however many sockets it served, with the identity it ran as), mutations,
 actions, and nested `ctx.run_*` calls. Duplicate mutations answered from the dedup table and
-calls to unknown functions are not recorded. Writes go through a bounded channel (8192 entries) to a background
-thread that inserts in batches. When the channel is full, entries are dropped and counted rather than slowing the
-function down.
+calls to unknown functions are not recorded. Writes go through a bounded channel (8192 entries, and about 64 MiB of
+entries in all) to a background thread that inserts in batches. When the channel is full, entries are dropped and
+counted rather than slowing the function down.
 
 ```rust
 impl App {
@@ -679,9 +707,10 @@ impl App {
     pub fn dir(&self) -> &Path;               // the data directory
     pub fn metrics(&self) -> &Metrics;        // .sockets(), .subscriptions(), .shared_queries(): open WebSockets, live
                                               // (socket, queryId) subscriptions, distinct shared queries
-    pub fn subscription_stats(&self) -> SubscriptionStats; // rxferrix::sync::subscriptions: { connections, shared_queries,
+    pub fn subscription_stats(&self) -> SubscriptionStats; // rxferrix::SubscriptionStats: { connections, shared_queries,
                                               // subscriptions, index_ranges, rounds, reruns, last_round_reruns }
-    pub fn subscriptions(&self) -> &SubscriptionManager;   // the shared subscription manager (started on first use)
+    pub fn subscriptions(&self) -> &SubscriptionManager;   // the shared subscription manager (started on first use;
+                                              // internal, outside the semver contract)
     pub fn started_at(&self) -> f64;          // ms since the epoch
 }
 
@@ -804,7 +833,7 @@ pub struct WriterHolder {                  // one function's mutations in the wi
 
 #### Reruns
 
-`app.subscriptions().reruns()` (`rxferrix::sync::subscriptions::Reruns`) keeps, in memory, the last 5000 subscription
+`app.subscriptions().reruns()` (`Reruns`, in the internal `sync` module: the dashboard reads it) keeps, in memory, the last 5000 subscription
 query reruns and the commit that caused each: when a commit writes into a current query's read set, the query is
 credited to that commit (the first one, if several land in one generation), and recorded once a run brings it up to
 date (`runs` counts the runs that took: commits that invalidate it again while it runs are not credited). A query
@@ -872,12 +901,16 @@ command line or in `_settings`; never used outside `--dev`; it can forward to `D
 log lines; `Email { to, subject, body, html: Option<String> }`, built with `Email::new(to, subject, text).html(..)`,
 an HTML version is sent as `multipart/alternative`; apps send their own email through the same mailer with
 `ActionCtx::send_email`), `rate_limits(Option<RateLimits>)` (`credential_*` per client IP and, for password
-sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
+sign-ins and for confirmations of the current password by a signed-in account (changing it, starting a second-factor
+setup, confirming an email address with the password), per account, except that a password sign-in with a valid `deviceToken` of the account (returned by an
+earlier sign-in, `AuthTokens::device_token`; `AuthService::sign_in_from` / `admin_sign_in_from`) is counted per
+device instead, until the account's password changes (tokens given before stop counting); `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
-requests from them; an invalid entry fails the start),
+requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
+§4.1.4),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
-`impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
+`impersonation(bool)` (`POST /api/admin/impersonate` and `run_function`'s `asUser`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
 session, method, client }`, `SignInMethod::{Password, SignUp, PasswordReset, MagicLink, OAuth(provider)}`; not for
 `sign_in_as`, impersonation, admins, refreshes or external JWTs; with two-factor authentication it runs once the code
@@ -933,7 +966,8 @@ administrators enroll an authenticator app (TOTP, RFC 6238) through `/api/auth/m
 (`mfa_setup` → `mfa_confirm` with the first code, which returns 8 recovery codes; `mfa_status`, `mfa_disable`,
 `mfa_regenerate_recovery_codes`; accounts with a password confirm it to start a setup). Once a factor is confirmed,
 every sign-in method answers `MfaRequired` until a TOTP or recovery code is presented. Codes are checked in constant
-time, a TOTP code works once, 5 wrong codes lock the factor for 5 minutes (`mfa_locked`, 429). The secret is sealed
+time, a TOTP code works once, 5 wrong codes in a row lock the factor for 5 minutes and 30 in a week lock it until the
+week is over (`mfa_locked`, 429); a lock refuses TOTP codes only, recovery codes still work. The secret is sealed
 with the settings key (`secretbox`) and the owner's id as associated data; recovery codes are keyed hashes. An
 impersonation session can't change a factor. The dashboard's Account page manages the administrator's own factor
 (audited `mfa_enable` / `mfa_disable`), its Users page shows `mfaEnabled` and resets a user's factor
@@ -1013,7 +1047,7 @@ refresh token, sliding `expires_at`, user agent, ip, `last_used_at`, and `impers
 impersonation sessions, whose expiry is fixed), `_used_refresh_tokens` (rotated refresh token hashes, for reuse
 detection; deleted with their session), `_verification_codes` (keyed hashes of a 6-digit code and a link token, purpose,
 expiry, attempts (per code, and per email and purpose over the last hour and the last week), and for sign-in codes the `redirectTo` app URL, for the sign-up check), `_admins` (email, argon2id hash), `_mfa_factors` (`MfaFactor`: `user` or `admin`, `kind: "totp"`,
-`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`; at most one
+`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`, `longFailures`, `longFailuresSince`; at most one
 per owner, deleted with the user). The auth code reads and writes them directly through `QueryDb` /
 `MutationDb` (not through registered functions), so hashes never appear in function args or the execution log.
 
@@ -1024,6 +1058,10 @@ as `systemApi.auth.me` / `systemApi.auth.updateProfile`. The admin-only dashboar
 
 ### 1.6 File storage
 
+<!-- snippet: before
+#[table(name = "notes")]
+pub struct Note { pub file: Id<StoredFile> }
+-->
 ```rust
 use rxferrix::storage::{StorageConfig, StoredFile};
 
@@ -1050,6 +1088,7 @@ fn main() -> rxferrix::Result<()> {
 
 **The `_storage` table** (`rxferrix::storage::StoredFile`, defined with `#[table]`; TS `Id<"_storage">`, declared in
 `SystemDataModel` so app tables may reference it):
+<!-- snippet: skip (rxferrix's own `_storage` table, shown for its fields) -->
 ```rust
 #[table(name = "_storage")]
 #[index(by_sha256 = [sha256])]
@@ -1155,7 +1194,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   dimensions passed `thumbnail_max_source_pixels` (decompression-bomb guard; the decoder also runs with matching
   `image::Limits`); EXIF orientation applied; `contain` never upscales, `cover` fills exactly; PNG output when the
   image has alpha, else JPEG (quality 85). Each variant is cached at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>` and has
-  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. At most min(cores, 4) thumbnails are generated at once, on blocking
+  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. A file keeps at most `thumbnail_max_variants` (16) cached variants: caching
+  another deletes the oldest (by last write) first, so asking for every size of a public image can't fill the store;
+  an evicted size is generated again when asked for. At most min(cores, 4) thumbnails are generated at once, on blocking
   threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail requests get 501
   `thumbnails_unavailable`.
 - **Configuration.**
@@ -1178,6 +1219,7 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
       pub thumbnail_max_source_pixels: u64,     // 40_000_000
       pub thumbnail_max_source_bytes: u64,      // 32 MiB
       pub thumbnail_rate_limit: Option<(u32, u32)>, // (burst, per minute) per client IP, for variants not yet cached; Some((100, 120))
+      pub thumbnail_max_variants: Option<usize>, // Some(16): cached variants per file, the oldest deleted to make room; None: no cap
   }
   // StorageConfig::local(dir), ::s3(bucket, prefix), ::object_store(store, prefix), ::parse(location), plus builder
   // setters (`.private(true)`, `.thumbnail_sizes(&[(64, 64), (256, 256)])`, ...).
@@ -1191,6 +1233,21 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   `file_url(id)`, `signed_url(id, expires_s)`, `config()`, `sweep(&app)`.
 ### 1.7 Scheduler and crons
 
+<!-- snippet: before
+#[table(name = "messages")]
+pub struct Message { pub body: String }
+#[internal_mutation]
+pub async fn moderate(ctx: &MutationCtx, id: Id<Message>) -> Result<()> { Ok(()) }
+pub async fn fetch_page(page: u32) -> Result<String> { Ok(String::new()) }
+#[internal_mutation]
+pub async fn save_page(ctx: &MutationCtx, page: String) -> Result<()> { Ok(()) }
+#[internal_mutation]
+pub async fn cleanup(ctx: &MutationCtx) -> Result<()> { Ok(()) }
+#[internal_action]
+pub async fn report(ctx: &ActionCtx) -> Result<()> { Ok(()) }
+#[internal_action]
+pub async fn sync_feeds(ctx: &ActionCtx) -> Result<()> { Ok(()) }
+-->
 ```rust
 use std::time::Duration;
 use rxferrix::scheduler::ScheduledJob;   // the `_scheduled_jobs` table type
@@ -1249,7 +1306,8 @@ impl ActionCtx {
   running)"` is appended for a running action); a finished job is left alone (no error either way), also once it has
   left `_scheduled_jobs` (the history, then the retention): ids aren't reused, so a job id that no longer exists
   belongs to a job that finished, and an app that saved the id can still cancel by it (`alreadyFinished` from
-  `cancel_job`).
+  `cancel_job`). The workflow engine's own jobs (`_system/workflow:advance`, `step_done`, `wake`) of a running
+  workflow are refused with `workflow_job` (§1.7.1).
 - Scheduled functions run with **no identity** (`ctx.auth` is anonymous). The execution log names their caller
   `scheduler` (filter `identity=scheduler`), including the functions they call.
 
@@ -1303,7 +1361,8 @@ the same methods on `SchedulerOptions`; `CronSpec::cron` / `CronSpec::cron_tz` /
 in the given IANA zone (`chrono-tz`); an interval runs first `every` after it is first declared (or changed), then
 on schedule across restarts (an unchanged `_crons` row keeps its next run). `App::open` fails on an invalid
 expression (or one with 5 fields), an unknown zone, a zone on an interval, a duplicate or empty name, a name starting
-with `_` (reserved for system crons), a zero interval, or args that don't serialize.
+with `_` (reserved for system crons), a zero interval, or args that don't serialize or are over the 1 MiB of JSON a
+job takes (``cron `<name>`: args are too large to schedule``).
 - **`Schedule`** (`rxferrix::Schedule`): each entry is one `CronSpec`, the same `_crons` row as the string form. The row
   compares expressions as text, so replacing `0 00 9 * * *` with `daily_at("09:00")` (`0 0 9 * * *`) is a schedule change:
   `next_run` is recomputed, and a run that fell due while the app was down is not made up.
@@ -1351,6 +1410,11 @@ with `_` (reserved for system crons), a zero interval, or args that don't serial
   time.
 - **No pile-up:** while the job of the cron's previous run is still `pending` or `inProgress`, a due run is skipped
   (logged as a warning); its next run still advances.
+- **A run that can't be enqueued** doesn't hold back the other crons or the jobs: it is logged, recorded as the cron's
+  `lastJob` (a `failed` job without args whose `error` says why), and skipped to the cron's next run.
+- **Jobs whose function changed kind** (after a deploy): a job stored as a mutation whose function is now an action
+  is filed as an action job and waits for a slot of its pool like any other (the dispatcher never waits for a slot);
+  one stored as an action that is now a mutation runs as a mutation.
 - **Run now:** `_system/scheduler:run_cron_now { name, force? }` (admin, §4.1.2) enqueues a job due immediately and
   makes it the cron's `lastRun` / `lastJob` (`nextRun` unchanged); the no-pile-up rule applies unless `force`.
 
@@ -1449,6 +1513,7 @@ impl ScheduleWith<'_> {
 Durable functions made of steps. A `#[workflow]` body awaits **steps**; each step's
 outcome is journaled, so a workflow survives restarts, can sleep for days, and wait for events:
 
+<!-- snippet: skip (uses functions and a `User` table of the app's own) -->
 ```rust
 #[workflow]
 pub async fn onboard(step: &WorkflowCtx, user: Id<User>) -> Result<String> {
@@ -1505,7 +1570,10 @@ impl Workflows {
   body that returns `Err`, panics, or waits on anything that isn't a step fails the workflow. At most 10 000 steps.
   The engine itself runs as mutation jobs (`_system/workflow:advance`, `step_done`, `wake`); if one fails (e.g. query
   steps that together outlast the mutation timeout), the workflow fails with "the workflow engine's `<path>` job
-  failed: `<error>`" rather than staying `running`.
+  failed: `<error>`" rather than staying `running`. Those jobs can't be canceled directly while their workflow runs
+  (`ctx.scheduler.cancel`, `_system/scheduler:cancel`, the dashboard's `cancel_job`): that would leave it `running`
+  forever with its `on_complete` never run, so it is refused with the `UserError` `workflow_job`, data
+  `{ workflowId }`; cancel the workflow instead. Once the workflow has finished they cancel like any job.
 - **Events.** `send_event(id, name, value)` completes the oldest step waiting for `name`, or is kept on the workflow
   (`events`) for the next `wait_for_event(name)`; each event is taken once. `not_found` for an unknown workflow,
   `finished` for a finished one.
@@ -1685,7 +1753,8 @@ client behaviour as §1.2.1, so `usePaginatedQuery` works unchanged).
   `[2][fingerprint: 8 bytes][0][score: f64 bits BE][rowid: i64 BE]` or `[2][fingerprint][1]`, the fingerprint being a
   blake3 hash of the index id, the FTS5 match expression (the normalized terms: whitespace and punctuation don't
   matter) and the `eq` filters. A cursor of another search (text, filters, index) or of index pagination fails with
-  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`.
+  `paginate: cursor does not belong to this query`; garbage with `paginate: malformed cursor`. Both are coded
+  `invalid_cursor`, as in §1.2.1.
 - **Without `end_cursor`**: the first `numItems` matches after `cursor` (clamped to 1024) passing `.filter(..)`,
   examining at most 1024 matches; `continueCursor` is just past the last examined match. `isDone` is exact (one more
   match is looked up), so a page ending at the last match is done (`continueCursor` = the end) and no trailing empty
@@ -1808,6 +1877,11 @@ graph's catch-up; it can only make a query rerun more often.
 
 ### 1.9 Migrations
 
+<!-- snippet: before
+use rxferrix::auth::User;
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct OldTodo { pub owner: String }
+-->
 ```rust
 use rxferrix::prelude::*;          // migration, DocChange
 use serde_json::Value;
@@ -1951,7 +2025,9 @@ pub struct MigrationReport {   // camelCase JSON
   ```ts
   const optimisticId = `optimistic:${crypto.randomUUID()}` as Id<"messages">;   // once
   const now = Date.now();                                                      // once
-  send.withOptimisticUpdate((store, args) => insertAtTop({ …, item: { _id: optimisticId, _creationTime: now, … } }));
+  const send = useMutation(api.messages.send, {
+    optimisticUpdate: (store, args) => insertAtTop({ …, item: { _id: optimisticId, _creationTime: now, … } }),
+  });
   ```
 - **Scheduled functions run without an identity.** A job from `ctx.scheduler.run_after/run_at` (and a cron) runs as
   the anonymous identity (the execution log shows `scheduler`), whoever scheduled it: `ctx.auth.require_user()`
@@ -1969,7 +2045,7 @@ pub struct MigrationReport {   // camelCase JSON
   commit is still committed (its idempotency record too, so a retry replays its response), and a duplicate request
   waits for the original's commit before replaying. A mutation that recently took over 0.5 ms (tracked per path)
   commits the open group before it starts, so fast mutations are not held back by a slow one queued behind them;
-  the slow one still blocks every write while it runs (`rxferrix::db` module docs, `MAX_BATCH`, `BATCH_AGE`,
+  the slow one still blocks every write while it runs (the internal `db` module's docs, `MAX_BATCH`, `BATCH_AGE`,
   `BATCH_AGE_COMMITS`, `MAX_BATCH_AGE`, `SLOW_WRITE`).
 - **Query cache.** A query's result is reused, not recomputed, while nothing it read has changed: by every subscriber
   of the same query (always), by the next subscriber after the last one left, and by HTTP queries and
@@ -2214,6 +2290,7 @@ impl Env {
 `rxferrix::testing` (`use rxferrix::testing::*;`): `TestApp`, `TestUser` and `AssertUserError`. The app's configuration
 is one function marked `#[rxferrix::app]`, which `main` runs and `#[rxferrix::test]` builds its test apps from:
 
+<!-- snippet: skip (three files of an app, with its `todos` module) -->
 ```rust
 // src/app.rs
 #[rxferrix::app]
@@ -2372,6 +2449,7 @@ Input:
 pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<String> }
 ```
 Output (the `#[index]` attributes are consumed; any other user attributes and doc comments are kept):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 #[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize,
          ::rxferrix::__private::ts_rs::TS, ::core::clone::Clone, ::core::fmt::Debug)]
@@ -2457,6 +2535,7 @@ HNSW parameters optional) add, for
 pub struct Message { pub channel: String, pub body: String, pub embedding: Option<Vec<f32>> }
 ```
 these items to the expansion above (the `TableDef` literal always has both fields, `vec![]` when unused):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 ::rxferrix::TableDef { name: "messages", indexes: vec![],
     search_indexes: vec![
@@ -2495,16 +2574,19 @@ supports, a `language` other than `"english"` with `porter`, a `language` withou
 ### 3.2 `#[query]` / `#[mutation]` / `#[action]` (and the `internal_*` variants)
 
 Input:
+<!-- snippet: skip (the macro's input; BODY stands for the function's body) -->
 ```rust
 /// Lists todos.
 #[query]
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
 ```
 Output:
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Lists todos.                                                  (the user's fn is emitted unchanged)
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
 
+#[doc(hidden)]                                                    // `<list as FunctionRef>::Args` names it
 #[allow(non_camel_case_types)]
 #[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize, ::rxferrix::__private::ts_rs::TS)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
@@ -2584,12 +2666,14 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
 ### 3.3 `#[migration]`
 
 Input:
+<!-- snippet: skip (the macro's input; BODY stands for the function's body) -->
 ```rust
 /// Adds a default priority.
 #[migration(table = Todo, batch = 100)]
 pub async fn add_priority(ctx: &MutationCtx, doc: serde_json::Value) -> Result<Option<serde_json::Value>> { BODY }
 ```
 Output (the fn is emitted unchanged; `#[cfg]`s are copied to every generated item):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Adds a default priority.
 pub async fn add_priority(ctx: &MutationCtx, doc: serde_json::Value) -> Result<Option<serde_json::Value>> { BODY }
@@ -2669,6 +2753,7 @@ Output:
 pub struct MessageView { #[serde(flatten)] pub message: Doc<Message>, pub author_name: String }
 ```
 and, for a type without generics, its shape (§3.1 "Shapes"):
+<!-- snippet: skip (a shape the macro writes (SHAPE_OF stands for the field's shape)) -->
 ```rust
 impl ::rxferrix::shape::HasShape for MessageView {
     fn shape() -> ::rxferrix::shape::Shape {
@@ -2697,13 +2782,20 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
   document's fields (`_id`, `_creationTime` and the table's) at the top level of the object: `Doc<T>` implements
   ts-rs' `inline_flattened`, so the TS type is `{ authorName: string, … } & Doc<"messages">`. Field names must not
   clash with the table's (rename the view's field, e.g. `file` next to the document's `attachment`).
-- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen").
+- Codegen declares the type under its name in `dataModel.ts` (§1.2.1, "Codegen"). Some names are refused there,
+  with "rename the Rust type with `#[ts(rename = "...")]`": the names the generated files declare or import
+  (`DataModel`, `SystemDataModel`, `TableNames`, `Id`, `Doc`, `GenericId`, `api`, `devApi`, `makeFunctionReference`),
+  TypeScript's `Array` and `Record` (the generated code writes vectors as `Array<T>` and the args of a function without
+  parameters as `Record<string, never>`, and a user type of that name would hide the built-in), and TypeScript's
+  predefined types (`string`, `number`, `any`, …). Other built-in names (`Promise`, `Map`, `Set`, `Date`, `Error`, …)
+  are fine: the generated code doesn't use them.
 
 ### 3.5 `#[rxferrix::app]` / `#[rxferrix::test]`
 
 `#[rxferrix::app]` (no arguments) on a non-async, non-generic fn with no parameters keeps it and registers it (the
 fn's `#[cfg]` attributes are copied onto the static; a return type other than `RxFerrix` is a type error there):
 
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 #[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
 #[linkme(crate = ::rxferrix::__private::linkme)]
@@ -2719,6 +2811,7 @@ static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__p
 `#[rxferrix::test]` (no arguments, or `olap`) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with
 exactly one parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
 
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Adds a task.                     // the fn's attributes, kept
 #[ignore]
@@ -2770,15 +2863,15 @@ are called over the normal sync protocol (or the HTTP function API), so every da
 | Path `_system/dashboard:…` | Kind | Args → result |
 |---|---|---|
 | `tables` | query | `{}` → `TableSummary[]`: `{ name, number, system, defined, documents, indexes: [{ name, fields, builtin, usable }], searchIndexes: [{ name, kind: "search" \| "vector", field, filterFields, dimensions, tokenizer: "unicode61" \| "porter" \| "trigram" \| "snowball" \| null, language, removeDiacritics, method: "exact" \| "hnsw" \| null, hnsw: { m, efConstruction, efSearch } \| null }], ts, secretFields, access: "readWrite" \| "limited" \| "readOnly", analytics, columns: [{ name, sqlType }], aggregates: [{ name, groupFields, sumFields }] }`, app tables first. Reruns on any write (it counts every table). |
-| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `index_not_allowed`. |
-| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field, a bad cursor), `index_not_allowed` (an index over a secret field). |
+| `documents` | query | `{ table, index?, filters?: [{ field, op: "eq"\|"gt"\|"gte"\|"lt"\|"lte", value }], order?: "asc"\|"desc", paginationOpts }` → `PaginationResult<object>`. Untyped `query_table(..).with_index(..).paginate(..)`: same cursors and read sets as typed queries, so pages update live (`usePaginatedQuery` works). Filters follow the `with_index` rules. Errors: `unknown_table`, `invalid_query`, `invalid_cursor` (a bad cursor), `index_not_allowed`. |
+| `search_documents` | query | `{ table, index, text, filters?: [{ field, value }], paginationOpts }` → `PaginationResult<object>`, most relevant first: untyped `search_table(table, index).search(<its search field>, text).eq(field, value)….paginate(..)` (§1.8: same matching, cursors and per-filter-value read sets, so pages update live and `usePaginatedQuery` works). For the Data page's search box; `tables` lists each table's `searchIndexes` (`kind: "search"`, `field`, `filterFields`, `tokenizer`, `removeDiacritics`). Errors: `unknown_table`, `invalid_query` (no such search index, a vector index, a field that is not a filter field), `invalid_cursor` (a bad cursor), `index_not_allowed` (an index over a secret field). |
 | `document` | query | `{ id }` → `{ table, document } \| null` (any table; the table number is in the id). `invalid_id`. |
 | `insert_document` | mutation | `{ table, document }` → new id. System fields in `document` are ignored. |
 | `patch_document` | mutation | `{ id, patch }` → `null`. Shallow merge, validated. |
 | `replace_document` | mutation | `{ id, document }` → `null`. System fields are ignored (`_id`, if given, must match). |
 | `delete_documents` | mutation | `{ ids }` → count, in one transaction. |
 | `functions` | query | `{}` → `[{ path, kind, visibility, system, argsTs, outputTs }]`, internal and system functions included. |
-| `run_function` | action | `{ path, args?, asUser? }` → `{ kind, success, value, error: { message, code, data } \| null, logLines, durationMs, ts, identity }`. Runs any function (internal and system included) as the calling admin, or as `asUser` through a real session of that user (5 minutes, `impersonatedBy` = the admin, audited as `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and queries are scoped exactly as for the user. The function and the user must exist (`not_found`). Every run is audited as `run_function` (`details`: path, kind, asUser, sessionId, args with secrets redacted, outcome): a mutation's entry is written in the mutation's own transaction (`outcome: "success"`), a failed mutation gets its own entry (`"error"`), queries and actions are recorded before they run (`"started"`). A failing function is a result with `success: false`, not an error. |
+| `run_function` | action | `{ path, args?, asUser? }` → `{ kind, success, value, error: { message, code, data } \| null, logLines, durationMs, ts, identity }`. Runs any function (internal and system included) as the calling admin, or as `asUser` through a real session of that user (5 minutes, `impersonatedBy` = the admin, audited as `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and queries are scoped exactly as for the user. The function and the user must exist (`not_found`); `asUser` is refused with `impersonation_disabled` under `AuthConfig::impersonation(false)`. Every run is audited as `run_function` (`details`: path, kind, asUser, sessionId, args with secrets redacted, outcome): a mutation's entry is written in the mutation's own transaction (`outcome: "success"`), a failed mutation gets its own entry (`"error"`), queries and actions are recorded before they run (`"started"`). A failing function is a result with `success: false`, not an error. |
 | `users` | query | `{ search?, paginationOpts }` → `PaginationResult<{ _id, _creationTime, email, emailVerified, name, image, providers, hasPassword, mfaEnabled, sessions }>`; newest first, or by email prefix with `search`. |
 | `user_sessions` | query | `{ user }` → `[{ _id, _creationTime, expiresAt, lastUsedAt, userAgent, ip, expired, impersonatedBy }]` (no token hashes; `impersonatedBy` is the admin id of an impersonation session, else null). |
 | `revoke_session` | mutation | `{ session }` → `null`. Deletes the session and its rotated refresh tokens; its sockets get `AuthError` at once (live revocation). |
@@ -2846,7 +2939,7 @@ args, lastRun, nextRun, lastJob }`, indexes `by_name` and `by_next_run`. Names s
 | `cancel_pool` | internal mutation | `{ pool, reason }` → how many were canceled. `ctx.scheduler.cancel_pool` in actions. |
 | `cancel` | internal mutation | `{ id, reason? }` → `"canceled" \| "alreadyFinished"`. `ctx.scheduler.cancel` in actions. |
 | `jobs` | query (admin) | `{ state?, paginationOpts }` → `PaginationResult<Doc<"_scheduled_jobs">>`. With `state`: that state through `by_state_run_at`, pending/in-progress soonest first, finished ones most recent first; without: newest first. Live. Finished jobs are listed until they move to the job history (§1.7; `GET /api/admin/job-history`, §4.2). |
-| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). |
+| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). `workflow_job` (data `{ workflowId }`) for a job of the workflow engine whose workflow is still running: cancel the workflow (§1.7.1). |
 | `run_job_now` | mutation (admin) | `{ id }` → the id of the job that will run: a pending job becomes due now (same id); a finished one is run again as a new job (same path and args, origin `dashboard`). `running` for an action in progress. |
 | `crons` | query (admin) | `{}` → `[{ _id, name, schedule, timezone, system, path, args, lastRun, nextRun, lastJob, lastJobState }]`: the app's crons by name, then the system crons (`system: true`, e.g. `_storage_sweep`). Live. |
 | `run_cron_now` | mutation (admin) | `{ name, force? }` → the id of the job enqueued now (origin `cron:<name>`), which becomes the cron's `lastRun` / `lastJob` (`nextRun` unchanged). `running` while the cron's previous job is pending or in progress, unless `force: true`; `not_found` for an unknown name. Works for system crons. |
@@ -2948,7 +3041,8 @@ type SettingsView = {
                          // | "backups.schedule" | "backups.destination"
   effective: { signups: boolean; accessTokenTtlSecs: number; sessionTtlSecs: number; redirectUrls: string[];
                oauthProviders: string[]; emailConfigured: boolean; corsOrigins: string[] | null /* null: any */;
-               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address */;
+               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address;
+               `proxies` as applied: with headers but no addresses given, loopback and the private ranges */;
                appName: string /* {app_name}: the setting, else the display name of the SMTP sender in use, else "" */ };
 };
 // The verification, password reset and sign-in emails. A template not set: the built-in plain-text email. A template
@@ -2964,7 +3058,9 @@ type EmailTemplate = { subject: string; html: string };
 // taken, or the leftmost with useLeftmostIp. `AuthConfig::trust_proxy` / `--trust-proxy` means
 // `{ headers: ["x-forwarded-for"], useLeftmostIp: false }` and wins over the setting. With `proxies` (IPs or CIDR
 // ranges, normalized to `10.0.0.0/8` form, at most 64), the headers count only on requests whose peer is one of them;
-// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from any peer.
+// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from loopback and the private
+// ranges only (127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7; a request with
+// no peer address too); `0.0.0.0/0` and `::/0` trust any peer, which the server logs as a warning.
 type TrustedProxy = { headers: string[]; useLeftmostIp: boolean; proxies?: string[] };
 // Request rate limits per client IP (as `trustedProxy` resolves it; IPv6 clients by their /64). Off: kept, not applied.
 // Each rule is a token bucket per client: bursts of up to maxRequests, refilled evenly over intervalSecs. A label is
@@ -3016,7 +3112,7 @@ UTF-8 text for a string and of its compact JSON otherwise. The operations entrie
 
 Each entry is written in the same transaction as the write it describes. The table is a system table, so the
 dashboard's generic writes refuse it, and no function edits or deletes entries; the only deletion is retention:
-entries older than `AuthConfig::audit_retention` (90 days) are swept at startup and hourly (`rxferrix::audit::sweep`).
+entries older than `AuthConfig::audit_retention` (90 days) are swept at startup and hourly (`audit::sweep`).
 
 | Path | Kind | Args → result |
 |---|---|---|
@@ -3066,14 +3162,14 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `DELETE /api/admin/restore` | Cancel the staged restore → `{ canceled: true }`; 404 `not_found` if none. Audited (`restore_cancel`). |
 | `POST /api/admin/restore/restart` | 202 `{ restarting: true, exitCode }`, then a graceful shutdown and exit with `--restart-exit-code`, for the supervisor (systemd, Docker) to start the server again, which applies the restore. 400 `restart_unavailable` without `--restart-exit-code`; 409 `no_pending_restore`; 400 `invalid_backup` when the staged restore has an `error`. Audited (`restore_restart`). |
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
-| `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
+| `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. A `_creationTime` must be a finite number of ms since the epoch at most a day past the server's clock (later inserts get creation times after the latest one, so a far-future one would put every later document there). Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
 | `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind` (`query`, `mutation`, `action`), `outcome` (`success`, `userError`, `serverError`), `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
 | `GET /api/admin/logs/trace/{traceId}?span=` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; past 1000, the top-level execution, the execution `span` (optional) and the calls it made are always included. Empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |
 | `GET /api/admin/logs/stream?<LogFilter>` | `text/event-stream`: `event: ready` once, then `event: log` (`data`: a `LogEntry` as JSON) for each new matching entry, `event: lagged` (`data`: how many entries were skipped because the client fell behind), keep-alive comments every 15s, `event: expired` right before the stream ends when the access token expires (reconnect with a fresh token), and `event: revoked` (`data`: `session has ended`) when it ends because the admin's session ended (sign-out, revocation). |
-| `POST /api/admin/impersonate` | Body `{ user, ttlSeconds?, redirectTo? }` → `{ accessToken, refreshToken, expiresIn, userId, sessionId, expiresAt, url }`. Mints a session of `user` (default 15 minutes, 1–3600 s, 400 `invalid_request` otherwise) marked `impersonatedBy` the admin, with a fixed expiry (refreshing never extends it; access tokens never outlive it), audited as `impersonate` in the same transaction. With `redirectTo` (checked against the redirect allowlist, 400 `invalid_redirect`), `url` is that app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, which `handleRedirectCallback()` consumes: open it in a private window. 404 `not_found` for an unknown user (400 `invalid_id` for a malformed one), 403 `impersonation_disabled` with `AuthConfig::impersonation(false)`. |
+| `POST /api/admin/impersonate` | Body `{ user, ttlSeconds?, redirectTo? }` → `{ accessToken, refreshToken, expiresIn, userId, sessionId, expiresAt, url }`. Mints a session of `user` (default 15 minutes, 1–3600 s, 400 `invalid_request` otherwise) marked `impersonatedBy` the admin, with a fixed expiry (refreshing never extends it; access tokens never outlive it), audited as `impersonate` in the same transaction. With `redirectTo` (checked against the redirect allowlist, 400 `invalid_redirect`), `url` is that app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, which `handleRedirectCallback()` consumes: open it in a private window. The session's refresh tokens start with `imp.` and its access tokens carry `imp: true`, which is how the client tells this link, which no page of its started, from tokens someone put in a URL (PROTOCOL.md, "Redirects"). 404 `not_found` for an unknown user (400 `invalid_id` for a malformed one), 403 `impersonation_disabled` with `AuthConfig::impersonation(false)`. |
 | `GET /api/admin/stats?since=<ms>&excludeBackground=<bool>` | `{ since, functions: FunctionStats[], olap: OlapStatus \| null, overview: { now, startedAt, version, dev, ts, commitTime, tables, documents, registeredFunctions, sockets, subscriptions, sharedQueries, droppedLogEntries, files: [{ name, bytes }], commitsPerSecond, queueDepth, runningJobs, subscriptionRounds, queryReruns, cachedQueries, cacheBytes, cacheHits, cacheMisses, metricsEnabled } }`. With `excludeBackground`, `functions` leaves out background work, as for the logs. `subscriptions` counts (socket, queryId) pairs, `sharedQueries` the distinct queries the server actually reruns; `cachedQueries` / `cacheBytes` describe the cache of unwatched query results; `cacheHits` / `cacheMisses` count new subscriptions, HTTP queries and `ctx.run_query` calls answered from a current result (live or unwatched), or not. `olap` is as for `GET /api/admin/olap` (null without `--olap`). `since` defaults to 24 hours ago; `files` are `data.db`, `aux.db` and their WAL files. `commitsPerSecond` is over the last 10 seconds; `queueDepth` / `runningJobs` count pending scheduled jobs and actions in progress; `subscriptionRounds` / `queryReruns` are totals since startup (rate them between polls); all are available without `--metrics` (`metricsEnabled` says whether `/metrics` is served). |
 | `GET /api/admin/stats/timeseries?path=&bucket=&since=&until=&excludeBackground=` | `{ path, bucket, since, until, points: TimePoint[] }`: the executions of `path` (every app function, system ones excluded, without it; background work excluded with `excludeBackground`, as for the logs) that started in `[since, until)`, in buckets of `bucket` (ms, or `30s` / `1m` / `15m` / `1h` / `1d`; default `1m`), oldest first, only buckets with executions. `TimePoint` = `{ t (bucket start), calls, errors, userErrors, serverErrors, p50Us, p95Us, maxUs }` (nearest-rank percentiles). `since` is rounded down to a multiple of `bucket` (the returned `since`); defaults: `until` now, `since` an hour before. At most 1500 buckets, else 400 `invalid_request` (also for a malformed bucket or `until <= since`). From the execution log (`Logs::timeseries`), so only as far back as its retention. For the Functions page's charts. |
 | `GET /api/admin/stats/phases?path=&bucket=&since=&until=&excludeBackground=` | `PhaseSeries` with `{ path, bucket, since, until }` (§1.4, `Logs::phases`): where one function's time went, per bucket (the average execution and the average of its slowest 5%) and over the window (the executions around the median, and the slowest 5%). Parameters as for `timeseries`; `path` is required (400 `invalid_request` without it). For the Functions page's "where the time goes". |
@@ -3088,7 +3184,7 @@ short-lived access token travels only in the `Authorization` header. The stream 
 15 minutes), and immediately (`event: revoked`) when its session ends.
 
 **Impersonation, security.** Impersonation lets an admin act with all of a user's rights, so: it is admin-only and
-can be disabled; every impersonation session is audited at creation (same transaction), carries
+can be disabled (`impersonation(false)` refuses both `POST /api/admin/impersonate` and `run_function`'s `asUser`); every impersonation session is audited at creation (same transaction), carries
 `impersonatedBy` (apps can refuse sensitive operations such as changing credentials or payments when
 `ctx.db.get(ctx.auth.session_id()?)` has it set), shows in the user's session list, is revocable like any session
 (with live revocation), dies with `delete_user`, and has a hard expiry of at most an hour that refreshing can't
@@ -3305,10 +3401,12 @@ is answered by the redirect listener itself (200, not redirected), for health ch
 certificates (`--https`) need the crate's `acme` feature (default); without it, `--https` fails at startup and
 certificate files still work.
 
-**Cargo features** of `rxferrix`: `dashboard`, `s3`, `acme`, `thumbnails` and `mimalloc` are on by default; `olap`,
-`chrono` and `uuid` are off. `mimalloc` makes mimalloc the global allocator of the binary (musl's own, which the
-release binaries would otherwise use, serializes allocations across threads); an app with its own
-`#[global_allocator]` turns it off.
+**Cargo features** of `rxferrix`: `dashboard`, `s3`, `acme` and `thumbnails` are on by default; `olap`, `chrono`,
+`uuid` and `mimalloc` are off. The app chooses the global allocator: apps created by `rxferrix new` declare mimalloc
+in `main.rs` (`#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;`, with a `mimalloc`
+dependency), because musl's own malloc, which the release binaries would otherwise use, serializes allocations across
+threads. The `mimalloc` feature declares the same allocator from inside rxferrix, for an app that doesn't; leave it
+off in an app with its own `#[global_allocator]`.
 `default-features = false` (then `features = [...]` for the ones wanted) leaves out the dependencies of those that
 aren't needed, e.g. about 60 crates for a server behind a TLS-terminating proxy that makes no thumbnails.
 
@@ -3319,10 +3417,11 @@ enclosing one, with their fields). `RUST_LOG` filters every format; function log
 (`rxferrix::log::layer`, §1.4).
 
 ```rust
-// crate::ops (selected)
+// crate::ops (selected). The `rxferrix::ops` API is OpsOptions and the types it holds, and the `backup` and `export`
+// modules; `restore`, `replicate`, `takeover` and the rest are internal (#[doc(hidden)], outside the semver contract).
 pub struct OpsOptions { pub metrics: MetricsOptions /* enabled, token */, pub backup_target: Option<String>,
-                        pub restart: restore::RestartHandle /* --restart-exit-code */,
-                        pub replication: Option<replicate::ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
+                        pub restart: RestartHandle /* --restart-exit-code */,
+                        pub replication: Option<ReplicationOptions> /* --replicate-to */ }   // AppOptions::ops
 backup::create(&app, &BackupSpec { include_aux, include_files, include_secret }, &BackupTarget, scheduled) -> Result<BackupInfo>;
 backup::restore(archive: &Path, dir: &Path, &RestoreOptions { storage_dir, skip_verify }) -> Result<RestoreReport>;
 backup::prepare(archive, staging, skip_verify) -> Result<Manifest>;   // extract + check, no data dir touched
@@ -3330,12 +3429,12 @@ backup::apply_staged(staging, dir, manifest, storage_dir, previous) -> Result<Re
 restore::{stage(dir, archive, label, staged_by) -> Result<PendingRestore>, pending(dir), cancel(dir) -> Result<bool>,
           stage_point_in_time(dir, &BackupTarget, &PointInTime, staged_by) -> Result<PendingRestore>,
           apply_pending(dir, storage_dir) -> Result<Option<RestoreReport>>};   // serve calls apply_pending at startup
-replicate::ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
-                                segment_max_entries, segment_max_bytes,
-                                background /* default true; false = only sync_now/snapshot_now drive it */ };
-                                // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
-                                // startup commits, so the first snapshot includes them.
-app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured
+ReplicationOptions { target, store: Option<BackupTarget>, every, snapshot_every, keep, max_pending_bytes,
+                     segment_max_entries, segment_max_bytes,
+                     background /* default true; false = only sync_now/snapshot_now drive it */ };
+                     // AppOptions::ops.replication. The replicator starts at the end of App::open, after the
+                     // startup commits, so the first snapshot includes them.
+app.replication() -> Option<&Arc<Replicator>>;   // started by App::open when configured (internal)
 Replicator::{sync_now(&app), flush(&app), snapshot_now(&app) -> Result<SnapshotInfo>, status(&app) -> ReplicationStatus, target()};
 replicate::{list_generations(&target) -> Result<Vec<Generation>>, read_segment(&target, generation, from, to),
             plan_restore(&gens, &PointInTime { to_ts, to_time, generation }) -> Result<RestorePlan>,

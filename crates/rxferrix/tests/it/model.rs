@@ -291,6 +291,7 @@ impl Client {
             match m {
                 QuerySetModification::Add { query_id, .. } => self.live.insert(*query_id),
                 QuerySetModification::Remove { query_id } => self.live.remove(query_id),
+                other => panic!("the model doesn't know {other:?}"),
             };
         }
         let base = self.query_set_version;
@@ -360,6 +361,7 @@ impl Client {
                         StateModification::QueryRemoved { query_id } => {
                             assert!(self.results.remove(&query_id).is_some(), "removed a query without results");
                         }
+                        other => panic!("the model doesn't know {other:?}"),
                     }
                 }
                 self.version = end_version;

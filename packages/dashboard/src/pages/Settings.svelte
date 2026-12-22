@@ -427,14 +427,14 @@
               <input
                 id="proxy-addresses"
                 class="mono wide"
-                placeholder="any: the server is reachable only through the proxy"
+                placeholder="loopback and private addresses"
                 bind:value={form.proxyAddresses}
                 aria-invalid={err("proxyAddresses") ? "true" : undefined}
               />
               <div class="faint small">
-                Comma-separated IPs or CIDR ranges, such as <span class="mono">10.0.0.0/8, 127.0.0.1</span>. The headers then
-                count only on requests from these addresses; a client that reaches the server directly is seen at its own
-                address.
+                Comma-separated IPs or CIDR ranges, such as <span class="mono">10.0.0.0/8, 127.0.0.1</span>. The headers
+                count only on requests from these addresses: list the proxy that connects to this server (not a CDN in
+                front of it), if it does so from a public address. Any other client is seen at its own address.
               </div>
               {@render fieldError(err("proxyAddresses"))}
             </div>

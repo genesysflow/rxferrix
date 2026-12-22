@@ -5,7 +5,7 @@ import type {
   OptionalArgs,
   OutputOf,
 } from "./api.js";
-import { normalizeArgs, queryToken, type QueryToken } from "./canonical.js";
+import { canonicalJSON, frozenArgs, normalizeArgs, type QueryToken } from "./canonical.js";
 import { CLIENT_CLOSED, RxFerrixError } from "./errors.js";
 import { MAX_QUERY_ARGS_BYTES, tooLarge, tooMuchWatched } from "./limits.js";
 import { LocalQuerySet } from "./local_query_set.js";
@@ -41,6 +41,12 @@ import { WebSocketManager } from "./web_socket_manager.js";
 export interface RxFerrixClientOptions {
   /** WebSocket implementation to use (defaults to `globalThis.WebSocket`). Needed on Node < 22 or for tests. */
   webSocketConstructor?: typeof WebSocket;
+  /**
+   * When to open the WebSocket. `"lazy"` (the default): on the first subscription, mutation or action, or once there
+   * is an auth token for the server to confirm, so a client created during server-side rendering (or one that is
+   * never used) opens no socket. `"eager"`: right away, in the constructor.
+   */
+  connect?: "lazy" | "eager";
   /** Log every protocol message to `console.debug`. */
   verbose?: boolean;
   /** Log connection diagnostics (reconnects and their reasons) to `console.info`. */
@@ -168,10 +174,10 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 export const MAX_LIVE_QUERIES = 1024;
 
 /**
- * The error for function args that can't be sent: not encodable as JSON (a cycle, a BigInt, ...), or too large for
- * one message. Null if they can.
+ * The client's frozen copy of function args ({@link frozenArgs}), or the error for args that can't be sent: not
+ * encodable as JSON (a cycle, a BigInt, ...), or too large for one message.
  */
-function unsendable(udfPath: string, args: Record<string, unknown>): RxFerrixError | null {
+function encodeArgs(udfPath: string, args: Record<string, unknown>): Record<string, unknown> | RxFerrixError {
   let json: string;
   try {
     json = JSON.stringify(args);
@@ -179,7 +185,7 @@ function unsendable(udfPath: string, args: Record<string, unknown>): RxFerrixErr
     const detail = e instanceof Error ? e.message : String(e);
     return new RxFerrixError(`Arguments can't be serialized as JSON: ${detail}`, { code: "invalid_args", cause: e });
   }
-  return tooLarge(udfPath, json);
+  return tooLarge(udfPath, json) ?? frozenArgs(json);
 }
 
 interface AuthState {
@@ -208,6 +214,10 @@ export class RxFerrixClient {
 
   private readonly logger: Logger;
   private readonly ws: WebSocketManager;
+  /** The WebSocket implementation, if there is one (checked when the socket is first needed). */
+  private readonly webSocketConstructor: typeof WebSocket | undefined;
+  /** The socket has been started ({@link ensureConnected}). */
+  private started = false;
   private readonly localQueries = new LocalQuerySet();
   private readonly remoteQueries = new RemoteQuerySet();
   private readonly requests = new RequestManager();
@@ -225,6 +235,8 @@ export class RxFerrixClient {
   private resyncQuerySetVersion: number | null = null;
   /** A new socket opened and its first query-set flush hasn't gone out yet ({@link flushQuerySet}). */
   private awaitingFirstFlush = false;
+  /** A ModifyQuerySet has been sent (on any socket): see {@link _hasSentQueries}. */
+  private sentQueries = false;
 
   // Auth
   private auth: AuthState | null = null;
@@ -262,11 +274,7 @@ export class RxFerrixClient {
     this.optimistic = new OptimisticQueryResults(this.logger);
 
     const WS = options.webSocketConstructor ?? (globalThis as { WebSocket?: typeof WebSocket }).WebSocket;
-    if (!WS) {
-      throw new Error(
-        "RxFerrixClient: no global WebSocket available; pass `webSocketConstructor` (e.g. from the `ws` package)",
-      );
-    }
+    this.webSocketConstructor = WS;
     this.ws = new WebSocketManager(
       { url: this.syncUrl, sessionId: this.sessionId, webSocketConstructor: WS, logger: this.logger },
       {
@@ -279,6 +287,23 @@ export class RxFerrixClient {
     );
     this.cachedConnectionState = this.computeConnectionState();
     this.removeUnloadListener = this.installUnloadListener(options.unsavedChangesWarning);
+    // `FakeServer` (`@rxferrix/client/testing`) sockets ask for an eager connect: tests open them right away.
+    const connect = options.connect ?? (WS as { rxferrixConnect?: "lazy" | "eager" } | undefined)?.rxferrixConnect;
+    if (connect === "eager") this.ensureConnected();
+  }
+
+  /**
+   * Opens the socket if it isn't yet (connections are lazy: see {@link RxFerrixClientOptions.connect}). Throws when
+   * there is no WebSocket implementation.
+   */
+  private ensureConnected(): void {
+    if (this.started || this.closed) return;
+    if (!this.webSocketConstructor) {
+      throw new Error(
+        "RxFerrixClient: no global WebSocket available; pass `webSocketConstructor` (e.g. from the `ws` package)",
+      );
+    }
+    this.started = true;
     this.ws.start();
   }
 
@@ -291,10 +316,12 @@ export class RxFerrixClient {
    */
   watchQuery<Q extends FunctionReference<"query">>(ref: Q, ...args: OptionalArgs<Q>): QueryWatch<OutputOf<Q>> {
     const udfPath = ref._path;
-    const normalized = normalizeArgs(args[0]);
-    const token = queryToken(udfPath, normalized);
+    const json = canonicalJSON(normalizeArgs(args[0]));
+    const token: QueryToken = udfPath + json;
+    // Copied now, not when subscribing: the caller's object may change in between (a render, then an effect).
+    const copy = frozenArgs(json);
     return {
-      onUpdate: (callback) => this.subscribe(token, udfPath, normalized, callback),
+      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback),
       localQueryResult: () => {
         const state = this.optimistic.get(token) as QueryState<OutputOf<Q>>;
         if (state.status === "error") throw state.error;
@@ -375,6 +402,7 @@ export class RxFerrixClient {
       if (large) throw large;
       if (this.localQueries.argsBytes + cost > MAX_QUERY_ARGS_BYTES) throw tooMuchWatched(udfPath);
     }
+    this.ensureConnected();
     let set = this.listeners.get(token);
     if (!set) {
       set = new Set();
@@ -383,7 +411,7 @@ export class RxFerrixClient {
     // Wrap so the same callback can be registered twice and removed independently.
     const entry = () => callback();
     set.add(entry);
-    const { needsFlush } = this.localQueries.addRef(udfPath, args);
+    const { needsFlush } = this.localQueries.addRef(token, udfPath, args);
     if (needsFlush) this.scheduleFlush();
     let active = true;
     return () => {
@@ -415,6 +443,7 @@ export class RxFerrixClient {
       this.recomputeAndNotify();
     }
     for (const message of messages) this.ws.send(message);
+    if (messages.length > 0) this.sentQueries = true;
     if (canSend && this.awaitingFirstFlush) {
       // The first flush a new socket lets through re-adds every query. Until their results arrive from this socket
       // the view still shows the previous socket's: a mutation that completed there must not settle against them.
@@ -442,12 +471,17 @@ export class RxFerrixClient {
     ...argsAndOptions: ArgsAndOptions<M, MutationOptions<ArgsOf<M>>>
   ): Promise<OutputOf<M>> {
     if (this.closed) return Promise.reject(new RxFerrixError("Client is closed", { code: CLIENT_CLOSED }));
-    const args = normalizeArgs(argsAndOptions[0]);
     const options = argsAndOptions[1] as MutationOptions<ArgsOf<M>> | undefined;
     // Checked before it is queued: a message that can't be encoded, or that the server refuses for its size, would
-    // otherwise be retried on every socket and block every later request behind it.
-    const invalid = unsendable(ref._path, args);
-    if (invalid) return Promise.reject(invalid);
+    // otherwise be retried on every socket and block every later request behind it. The message (and the optimistic
+    // update, on every replay) gets the client's frozen copy, not the caller's object.
+    const args = encodeArgs(ref._path, normalizeArgs(argsAndOptions[0]));
+    if (args instanceof RxFerrixError) return Promise.reject(args);
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const requestId = this.requests.allocateRequestId();
     const message: MutationMessage = { type: "Mutation", requestId, udfPath: ref._path, args };
     const promise = this.requests.trackMutation(message) as Promise<OutputOf<M>>;
@@ -465,11 +499,15 @@ export class RxFerrixClient {
   /** Runs an action. Rejects with a "connection lost" error if the socket drops while it is in flight. */
   action<A extends FunctionReference<"action">>(ref: A, ...args: OptionalArgs<A>): Promise<OutputOf<A>> {
     if (this.closed) return Promise.reject(new RxFerrixError("Client is closed", { code: CLIENT_CLOSED }));
-    const normalized = normalizeArgs(args[0]);
-    const invalid = unsendable(ref._path, normalized);
-    if (invalid) return Promise.reject(invalid);
+    const copy = encodeArgs(ref._path, normalizeArgs(args[0]));
+    if (copy instanceof RxFerrixError) return Promise.reject(copy);
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const requestId = this.requests.allocateRequestId();
-    const message: ActionMessage = { type: "Action", requestId, udfPath: ref._path, args: normalized };
+    const message: ActionMessage = { type: "Action", requestId, udfPath: ref._path, args: copy };
     const promise = this.requests.trackAction(message) as Promise<OutputOf<A>>;
     this.sendUnsentRequests();
     this.notifyConnectionState();
@@ -496,7 +534,9 @@ export class RxFerrixClient {
    * has one), sends it with `Authenticate`, re-sends it on every reconnect, refreshes JWTs shortly before they expire,
    * and retries once with `forceRefresh: true` when the server rejects the token.
    *
-   * `onChange(true)` fires once the server has confirmed the token; `onChange(false)` when auth is lost or cleared.
+   * `onChange(true)` fires each time the server confirms a token (the first one, a refreshed one, the one re-sent on
+   * a new socket, or right away when the server already holds the token this `setAuth` fetched); `onChange(false)`
+   * when auth is lost or cleared.
    */
   setAuth(fetchToken: AuthTokenFetcher, onChange?: (isAuthenticated: boolean) => void): void {
     if (this.closed) return;
@@ -551,13 +591,32 @@ export class RxFerrixClient {
       this.tokenFetchFailures = 0;
       this.awaitingToken = false;
       this.applyToken(token);
+      if (token !== null) this.connectForToken();
       if (token === null) this.setAuthenticated(false, auth.onChange);
+      else if (token === this.serverToken && this.awaitingAuthConfirmation === null && this.isAuthenticated) {
+        // The server already holds (and confirmed) this very token, so no Authenticate goes out and no confirmation
+        // will come: a new `setAuth` (a new `onChange` waiting to hear) is confirmed right away.
+        this.setAuthenticated(true, auth.onChange, true);
+      }
       this.scheduleTokenRefresh(token);
     } finally {
       this.tokenFetchesInFlight--;
       // Whichever fetch finishes last lets sends through again: a superseded fetch (a newer `setAuth` or
       // `clearAuth`) must not leave the socket paused for good.
       if (this.tokenFetchesInFlight === 0 && this.ws.isPaused && !this.closed && !this.awaitingToken) this.ws.resume();
+    }
+  }
+
+  /**
+   * A token waits for the server's confirmation (`RxFerrixAuth` shows `isLoading` until then, and apps gate their
+   * queries on it): it needs the socket, even with nothing subscribed yet. (No token needs none: being anonymous
+   * needs no confirmation, so a client rendered on the server, where there is no stored session, stays offline.)
+   */
+  private connectForToken(): void {
+    try {
+      this.ensureConnected();
+    } catch (e) {
+      this.logger.warn("can't send the auth token", e);
     }
   }
 
@@ -621,11 +680,16 @@ export class RxFerrixClient {
     this.setAuthenticated(false, auth?.onChange);
   }
 
-  private setAuthenticated(value: boolean, onChange: ((v: boolean) => void) | undefined): void {
+  /**
+   * `confirmed`: the server has just confirmed a token sent with `Authenticate`. `onChange(true)` is called then even
+   * when `isAuthenticated` was already true: whoever set the new identity (a sign-in as another user, a second
+   * `setAuth`) waits for that confirmation, and `isAuthenticated` not changing doesn't mean nothing happened.
+   */
+  private setAuthenticated(value: boolean, onChange: ((v: boolean) => void) | undefined, confirmed = false): void {
     const changed = this.isAuthenticated !== value;
     this.isAuthenticated = value;
     if (changed) this.notifyConnectionState();
-    if (onChange && (changed || !value)) {
+    if (onChange && (changed || !value || confirmed)) {
       try {
         onChange(value);
       } catch (e) {
@@ -740,7 +804,7 @@ export class RxFerrixClient {
     if (this.awaitingAuthConfirmation !== null && end.identity >= this.awaitingAuthConfirmation) {
       this.awaitingAuthConfirmation = null;
       if (this.auth) this.auth.retriedAfterAuthError = false;
-      this.setAuthenticated(true, this.auth?.onChange);
+      this.setAuthenticated(true, this.auth?.onChange, true);
     }
 
     const ts = this.observedTs();
@@ -894,6 +958,14 @@ export class RxFerrixClient {
     };
     w.addEventListener("beforeunload", handler);
     return () => w.removeEventListener?.("beforeunload", handler);
+  }
+
+  /**
+   * @internal Whether queries have been sent to the server already: `RxFerrixAuth` warns when it is attached after
+   * that (those queries ran without the stored session).
+   */
+  get _hasSentQueries(): boolean {
+    return this.sentQueries;
   }
 
   /** @internal Exposed for tests and devtools. */

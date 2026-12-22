@@ -13,21 +13,6 @@ repository = "https://github.com/genesysflow/rxferrix"
 homepage = "https://genesysflow.github.io/rxferrix/"
 readme = "README.md"
 
-[workspace.dependencies]
-# Versions checked on crates.io 2026-10-09
-axum = { version = "0.8.9", features = ["ws"] }
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-tungstenite = "0.30.0"
-rusqlite = { version = "0.41.1", features = ["bundled"] }
-linkme = "0.3.37"
-ts-rs = "12.0.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-syn = { version = "3.0.6", features = ["full"] }
-quote = "1"
-proc-macro2 = "1"
-proptest = "1.11.0"
-
 # Password hashing (argon2id) is unbearably slow unoptimized; tests and `serve` in debug builds hash for real.
 [profile.dev.package.argon2]
 opt-level = 3

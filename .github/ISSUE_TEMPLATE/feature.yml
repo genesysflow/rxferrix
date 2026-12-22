@@ -1,0 +1,21 @@
+name: Feature request
+description: Something RxFerrix should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to build, and what gets in the way today. Concrete use cases weigh more than proposed APIs.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: How you imagine it working, if you have an idea. Workarounds you use now are useful too.
+  - type: input
+    id: version
+    attributes:
+      label: RxFerrix version
+      placeholder: "0.23.0"

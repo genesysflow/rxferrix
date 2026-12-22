@@ -18,16 +18,30 @@
 //! - [`cli`]: the `backup`, `restore`, `export` and `import` commands and the operations flags of `serve`.
 
 pub mod backup;
-pub mod cli;
-pub mod csv;
 pub mod export;
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
+#[allow(rustdoc::invalid_html_tags)] // its doc comments are the `--help` texts: `<dir>` is a placeholder
+pub mod cli;
+#[doc(hidden)]
+pub mod csv;
+#[doc(hidden)]
 pub mod http;
+#[doc(hidden)]
 pub mod lock;
+#[doc(hidden)]
 pub mod metrics;
+#[cfg(unix)] // Windows has no such limit on sockets.
+pub(crate) mod open_files;
+#[doc(hidden)]
 pub mod replicate;
+#[doc(hidden)]
 pub mod restore;
+#[doc(hidden)]
 pub mod takeover;
+#[doc(hidden)]
 pub mod tls;
+#[doc(hidden)]
 pub mod web;
 
 use std::time::Duration;
@@ -36,6 +50,8 @@ pub use backup::{BackupInfo, BackupSpec, BackupTarget, ScheduledBackup};
 pub use export::{ExportFormat, ImportMode, ImportReport};
 pub use lock::DirLock;
 pub use metrics::MetricsOptions;
+pub use replicate::ReplicationOptions;
+pub use restore::RestartHandle;
 pub use web::{StaticFiles, WebOptions};
 
 /// Operations settings of an [`App`](crate::App) (`AppOptions::ops`).
@@ -51,7 +67,7 @@ pub struct OpsOptions {
     pub restart: restore::RestartHandle,
     /// Continuous replication and point-in-time restores (`--replicate-to`; [`replicate`]). Turns the change journal
     /// on from the first commit.
-    pub replication: Option<replicate::ReplicationOptions>,
+    pub replication: Option<ReplicationOptions>,
 }
 
 /// `"500ms"`, `"30s"`, `"5m"`, `"6h"`, `"7d"`, or a bare number of seconds.

@@ -1,7 +1,9 @@
 import { createSubscriber } from "svelte/reactivity";
 import {
   canonicalJSON,
+  makeFunctionReference,
   type ArgsOf,
+  type Preloaded,
   type RxFerrixClient,
   type RxFerrixError,
   type FunctionReference,
@@ -58,6 +60,19 @@ export function useQuery<Q extends FunctionReference<"query">>(
   args: ArgsThunk<Q> = () => ({}) as ArgsOf<Q>,
   options: UseQueryOptions = {},
 ): UseQueryResult<OutputOf<Q>> {
+  return useQueryOf(() => ref, args, options);
+}
+
+/**
+ * {@link useQuery} with the function reference read reactively too: the subscription switches when it changes
+ * ({@link usePreloadedQuery} follows preloaded data of another query). `ref` must return the same object while the
+ * function is the same, e.g. a `$derived` of the path: a new object recreates the subscription.
+ */
+function useQueryOf<Q extends FunctionReference<"query">>(
+  ref: () => Q,
+  args: ArgsThunk<Q>,
+  options: UseQueryOptions,
+): UseQueryResult<OutputOf<Q>> {
   const client = options.client ?? getRxFerrixClient();
 
   // A string, so that equal args (even as fresh objects) do not invalidate anything downstream.
@@ -67,7 +82,7 @@ export function useQuery<Q extends FunctionReference<"query">>(
   });
 
   // Creating a watch has no side effects; the subscription only starts when `subscribe()` runs inside an effect.
-  const watch = $derived(argsKey === null ? null : client.watchQuery(ref, JSON.parse(argsKey) as ArgsOf<Q>));
+  const watch = $derived(argsKey === null ? null : client.watchQuery(ref(), JSON.parse(argsKey) as ArgsOf<Q>));
 
   const subscribe = $derived.by(() => {
     const w = watch;
@@ -103,6 +118,51 @@ export function useQuery<Q extends FunctionReference<"query">>(
     },
     get isStale() {
       return current().stale;
+    },
+  };
+}
+
+/** The reactive result of {@link usePreloadedQuery}. */
+export interface UsePreloadedQueryResult<T> {
+  /** The live value once the subscription has one, the preloaded value until then. */
+  readonly data: T;
+  /** The query's error, if its latest result is an error. */
+  readonly error: RxFerrixError | undefined;
+}
+
+/**
+ * Renders a query result fetched ahead of time with `preloadQuery` (e.g. in a SvelteKit `load` function) right away,
+ * during server rendering and in the browser, then keeps it live: once the client's subscription has a result, that
+ * is shown instead.
+ *
+ * ```svelte
+ * <script lang="ts">
+ *   let { data } = $props(); // from +page.server.ts: { tasks: await preloadQuery(http, api.tasks.list, {}) }
+ *   const tasks = usePreloadedQuery(() => data.tasks);
+ * </script>
+ * {#each tasks.data as task (task._id)}<li>{task.text}</li>{/each}
+ * ```
+ *
+ * Pass a function to follow new preloaded data (another page's `load` result): the subscription switches to its query
+ * and args.
+ * The client's cache isn't seeded: other components reading the same query load it as usual.
+ */
+export function usePreloadedQuery<Q extends FunctionReference<"query">>(
+  preloaded: Preloaded<Q> | (() => Preloaded<Q>),
+  options: { client?: RxFerrixClient } = {},
+): UsePreloadedQueryResult<OutputOf<Q>> {
+  const get = typeof preloaded === "function" ? preloaded : () => preloaded;
+  // The path as a string first, so the reference (and the subscription) only changes with the function.
+  const path = $derived(get().path);
+  const ref = $derived(makeFunctionReference<"query">("query", path) as Q);
+  const live = useQueryOf(() => ref, () => get().args, options);
+  return {
+    get data() {
+      const data = live.data;
+      return live.isLoading || live.error !== undefined || data === undefined ? get().value : data;
+    },
+    get error() {
+      return live.error;
     },
   };
 }

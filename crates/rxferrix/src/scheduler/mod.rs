@@ -17,13 +17,23 @@
 //! `ctx.scheduler` uses from actions (`schedule`, `cancel`), and the admin-only functions behind the dashboard's
 //! Scheduler page (`jobs`, `cancel_job`, `run_job_now`, `crons`, `run_cron_now`).
 
+// Internal (`#[doc(hidden)]`, outside the semver contract); what apps use is re-exported below.
+#[doc(hidden)]
 pub mod cancellation;
+#[doc(hidden)]
 pub mod context;
+#[doc(hidden)]
 pub mod cron;
+#[doc(hidden)]
 pub mod history;
+#[doc(hidden)]
 pub mod recurring;
+#[doc(hidden)]
+#[allow(rustdoc::private_intra_doc_links)] // internal docs: they link the private items they describe
 pub mod runner;
+#[doc(hidden)]
 pub mod store;
+#[doc(hidden)]
 pub mod tables;
 
 use std::time::Duration;
@@ -81,6 +91,7 @@ pub struct SchedulerOptions {
 /// the default pool's ([`SchedulerOptions::concurrency`]), nor another pool's. Within a pool, actions start in the
 /// order they are due.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Workpool {
     pub name: String,
     /// Actions of this pool running at the same time. Default 10.
@@ -265,7 +276,7 @@ pub async fn cancel_pool(ctx: &MutationCtx, pool: String, reason: String) -> Res
 #[internal_mutation]
 pub async fn cancel(ctx: &MutationCtx, id: Id<ScheduledJob>, reason: Option<String>) -> Result<CancelOutcome> {
     let reason = reason.unwrap_or_else(|| "Canceled by an action".to_string());
-    store::cancel(&ctx.db, id, ctx.now(), &reason).await
+    store::cancel_requested(&ctx.db, id, ctx.now(), &reason).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -301,7 +312,8 @@ pub async fn jobs(
 pub async fn cancel_job(ctx: &MutationCtx, id: String) -> Result<CancelOutcome> {
     ctx.auth.require_admin()?;
     let who = ctx.auth.identity().log_summary().unwrap_or_else(|| "an admin".to_string());
-    store::cancel(&ctx.db, parse_job_id(&id)?, ctx.now(), &format!("Canceled from the dashboard by {who}")).await
+    let reason = format!("Canceled from the dashboard by {who}");
+    store::cancel_requested(&ctx.db, parse_job_id(&id)?, ctx.now(), &reason).await
 }
 
 /// Run a job now. A pending job becomes due immediately (same id). A finished job (success, failed, canceled) is

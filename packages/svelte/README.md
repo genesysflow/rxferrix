@@ -57,11 +57,12 @@ For query arguments, pass a function: `useQuery(ref, () => ({ channel }))`. Reac
 
 | Binding | Result or purpose |
 | --- | --- |
-| `setupRxFerrix(urlOrClient, options?)` | Put a client in component context. |
+| `setupRxFerrix(urlOrClient, options?)` | Put a client in component context; `{ auth: true }` attaches the built-in auth at once. |
 | `getRxFerrixClient()` | Read that client. |
 | `useQuery(ref, argsThunk?, options?)` | Reactive `data`, `error`, `isLoading`, and `isStale`. |
-| `usePaginatedQuery(ref, argsThunk, options)` | Live pages with `results`, `status`, `error`, and `loadMore`. |
-| `useMutation(ref)` | Callable mutation with `.withOptimisticUpdate(...)`. |
+| `usePreloadedQuery(preloaded, options?)` | Data from `preloadQuery` (server rendering), then live. |
+| `usePaginatedQuery(ref, argsThunk, options)` | Live pages with `results`, `status`, `error`, `isStale`, `loadMore`, and `reset`. |
+| `useMutation(ref, options?)` | Callable mutation; `{ optimisticUpdate }` or `.withOptimisticUpdate(...)`. |
 | `useAction(ref)` | Callable action. |
 | `useConnectionState()` | Reactive connection state under `.current`. |
 | `useAuth()` | Reactive auth state and sign-in/out actions. |

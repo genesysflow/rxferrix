@@ -28,12 +28,12 @@
 //!
 //! The read set covers exactly the scanned span, so a write in a later page never invalidates an earlier one.
 
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 
 use crate::db::catalog::{IndexId, IndexInfo};
-use crate::db::query::{Decode, SCAN_BATCH, ScanPlan};
+use crate::db::query::{Decode, RecordOnUnwind, SCAN_BATCH, ScanPlan};
 use crate::db::readset::KeyRange;
 use crate::db::storage;
 use crate::keys;
@@ -233,10 +233,22 @@ fn encode_cursor(fp: &[u8; FINGERPRINT_LEN], pos: &Position) -> String {
     BASE64URL_NOPAD.encode(&bytes)
 }
 
+/// The [`UserError`](crate::UserError) code of a cursor `paginate` can't use: garbage, or one returned for another
+/// index, range or order. The usual cause is a deploy that changed a paginated query (or upgraded the key encoding)
+/// while clients still hold cursors from before it, so the clients treat this code as "reset this paginated query"
+/// (drop its pages and load it again from the first page). A user error so its code reaches clients outside `--dev`
+/// too, instead of an anonymous "Server Error".
+pub const INVALID_CURSOR: &str = "invalid_cursor";
+
+/// An `invalid_cursor` error with `message` (index and search pagination).
+pub(crate) fn invalid_cursor(message: String) -> anyhow::Error {
+    crate::UserError::new(INVALID_CURSOR, message).into()
+}
+
 /// Decodes and validates a cursor for the query identified by `fp` over `range`. `what` names the argument
 /// (`cursor` / `endCursor`) in errors.
 fn decode_cursor(s: &str, what: &str, fp: &[u8; FINGERPRINT_LEN], range: &KeyRange) -> anyhow::Result<Position> {
-    let malformed = || anyhow!("paginate: malformed {what} {s:?}: not a cursor returned by paginate()");
+    let malformed = || invalid_cursor(format!("paginate: malformed {what} {s:?}: not a cursor returned by paginate()"));
     let bytes = BASE64URL_NOPAD.decode(s.as_bytes()).map_err(|_| malformed())?;
     let [version, rest @ ..] = bytes.as_slice() else { return Err(malformed()) };
     if *version != CURSOR_VERSION || rest.len() < FINGERPRINT_LEN + 1 {
@@ -244,10 +256,10 @@ fn decode_cursor(s: &str, what: &str, fp: &[u8; FINGERPRINT_LEN], range: &KeyRan
     }
     let (got_fp, rest) = rest.split_at(FINGERPRINT_LEN);
     let foreign = || {
-        anyhow!(
+        invalid_cursor(format!(
             "paginate: {what} does not belong to this query: it was returned for a different index, range or order \
-             (did the query's arguments change?)"
-        )
+             (did the query's arguments change, or the query since a deploy?)"
+        ))
     };
     if got_fp != fp {
         return Err(foreign());
@@ -339,6 +351,8 @@ pub(super) async fn paginate<D: Send>(
     let mut last: Option<Vec<u8>> = None;
     let mut scanned = 0usize;
     let mut stopped_early = false;
+    // A panicking filter still leaves the whole span recorded (see `RecordOnUnwind`).
+    let guard = RecordOnUnwind::new(db, index.id, &scan);
     let result: anyhow::Result<()> = async {
         if scan.is_empty() {
             return Ok(());
@@ -380,6 +394,7 @@ pub(super) async fn paginate<D: Send>(
         }
     }
     .await;
+    guard.disarm();
 
     // What was read: the whole span, unless the scan stopped early, in which case only up to the last scanned key.
     // Writes past it cannot change this page (they belong to the next one).

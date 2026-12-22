@@ -2,7 +2,7 @@
 //! so codegen leaves them out of the app's `DataModel` (except `_users`, which app tables may reference).
 //!
 //! Secrets never live in `_users`: password hashes are in `_credentials` / `_admins`, and every token or code is
-//! stored only as a keyed hash (see [`super::tokens::TokenHasher`]). `Doc<User>` is therefore safe to return to
+//! stored only as a keyed hash (see `Keys::hash_token` in `auth::tokens`). `Doc<User>` is therefore safe to return to
 //! clients.
 
 use crate::prelude::*;
@@ -133,6 +133,11 @@ pub struct MfaFactor {
     pub last_used_step: Option<i64>,
     /// Wrong codes in a row; `MAX_MFA_ATTEMPTS` of them lock the factor for a while.
     pub failed_attempts: u32,
-    /// While set and in the future, codes are refused (ms since the epoch).
+    /// While set and in the future, TOTP codes are refused (ms since the epoch); recovery codes still work.
     pub locked_until: Option<f64>,
+    /// Wrong codes since `long_failures_since` (a week's window); `MAX_MFA_FAILURES_LONG` of them lock the factor
+    /// until the window ends.
+    pub long_failures: Option<u32>,
+    /// When the window counted by `long_failures` started.
+    pub long_failures_since: Option<f64>,
 }

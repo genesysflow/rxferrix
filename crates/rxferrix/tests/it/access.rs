@@ -404,7 +404,8 @@ async fn allowed_domains_and_emails_limit_sign_ups_to_proven_addresses() {
         http.post("/api/auth/signin", None, json!({ "email": "ann@team.test", "password": "correct horse" })).await;
     assert_eq!((s, code_of(&b)), (403, "email_not_verified"));
     let link = email_token(&wait_for_email(&mailer, "ann@team.test", 1).await.body, "rxferrix_verify_token");
-    assert_eq!(http.post("/api/auth/verify-email/confirm", None, json!({ "token": link })).await.0, 200);
+    let confirm = json!({ "token": link, "password": "correct horse" });
+    assert_eq!(http.post("/api/auth/verify-email/confirm", None, confirm).await.0, 200);
     http.sign_in("ann@team.test", "correct horse").await;
     assert_eq!(sign_up("guest@example.com").await.0, 200);
 

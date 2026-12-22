@@ -132,3 +132,69 @@ async fn commit_entries_cover_every_index() {
     assert_eq!(entry.writes.len(), table.indexes.len() + 1);
     assert!(entry.writes.contains(&(table.by_id().id, doc.id.as_bytes().to_vec())));
 }
+
+pub mod panicking {
+    use rxferrix::prelude::*;
+
+    use crate::common::items::Item;
+
+    /// Group `group`, filtered by a closure that panics on the item named `boom`.
+    #[query]
+    pub async fn boom_filter(ctx: &QueryCtx, group: i64, take: Option<u32>) -> Result<Vec<Doc<Item>>> {
+        let q = ctx
+            .db
+            .query::<Item>()
+            .with_index(Item::by_group_score, |r| r.eq(Item::group, group))
+            .filter(|d| if d.name == "boom" { panic!("bad document") } else { true });
+        match take {
+            Some(n) => q.take(n as usize).await,
+            None => q.collect().await,
+        }
+    }
+
+    /// The same, one page at a time.
+    #[query]
+    pub async fn boom_page(ctx: &QueryCtx, group: i64, n: u32) -> Result<PaginationResult<Doc<Item>>> {
+        ctx.db
+            .query::<Item>()
+            .with_index(Item::by_group_score, |r| r.eq(Item::group, group))
+            .filter(|d| if d.name == "boom" { panic!("bad document") } else { true })
+            .paginate(PaginationOpts { num_items: n as usize, cursor: None, end_cursor: None })
+            .await
+    }
+
+    #[mutation]
+    pub async fn rename(ctx: &MutationCtx, id: Id<Item>, name: String) -> Result<()> {
+        ctx.db.patch(id, json!({ "name": name })).await
+    }
+}
+
+/// A panic in a `.filter()` closure fails the query like any error, but what it scanned so far is still its read set:
+/// fixing the document it panicked on must rerun it (PROTOCOL.md, guarantee 5), for `collect`, `take` and `paginate`.
+#[tokio::test]
+async fn a_panicking_filter_still_records_what_it_read() {
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<items::insert>((1, 1, "a".to_string())).await.unwrap();
+    let boom = t.mutation::<items::insert>((1, 2, "boom".to_string())).await.unwrap();
+    let boom = boom.iter().find(|d| d.name == "boom").unwrap().id;
+    t.mutation::<items::insert>((1, 3, "c".to_string())).await.unwrap();
+
+    let (_, fix) = t.mutation_ts::<panicking::rename>((boom, "fixed".to_string())).await.unwrap();
+    let (_, unfix) = t.mutation_ts::<panicking::rename>((boom, "boom".to_string())).await.unwrap();
+    let other = t.mutation_ts::<items::insert>((2, 1, "x".to_string())).await.unwrap().1;
+
+    let cases = [
+        (panicking::boom_filter::path(), json!({ "group": 1 })),
+        (panicking::boom_filter::path(), json!({ "group": 1, "take": 2 })),
+        (panicking::boom_page::path(), json!({ "group": 1, "n": 2 })),
+    ];
+    for (path, args) in cases {
+        let run = t.app().run_query(&path, args.clone(), &Identity::default()).await;
+        let err = run.result.expect_err("the filter panics");
+        assert!(format!("{err:#}").contains("panicked"), "{path} {args}: {err:#}");
+        // Renaming `boom` (either way) writes keys the scan read; group 2 is outside it.
+        assert!(run.read_set.overlaps(&commit_at(&t, fix)), "{path} {args}: the fix must rerun it");
+        assert!(run.read_set.overlaps(&commit_at(&t, unfix)), "{path} {args}");
+        assert!(!run.read_set.overlaps(&commit_at(&t, other)), "{path} {args}: only group 1 was read");
+    }
+}

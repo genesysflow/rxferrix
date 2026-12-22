@@ -19,6 +19,8 @@ pub const DEFAULT_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const DEFAULT_MAX_SIGNED_URL_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Default [`StorageConfig::thumbnail_max_dimension`].
 pub const DEFAULT_THUMBNAIL_MAX_DIMENSION: u32 = 1024;
+/// Default [`StorageConfig::thumbnail_max_variants`].
+pub const DEFAULT_THUMBNAIL_MAX_VARIANTS: usize = 16;
 /// Default [`StorageConfig::thumbnail_max_source_pixels`]: 40 megapixels.
 pub const DEFAULT_THUMBNAIL_MAX_SOURCE_PIXELS: u64 = 40_000_000;
 /// Default [`StorageConfig::thumbnail_max_source_bytes`]: 32 MiB.
@@ -26,6 +28,7 @@ pub const DEFAULT_THUMBNAIL_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Where blobs are stored.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum StorageBackend {
     /// A directory on the local filesystem. `None` = `<data dir>/storage`.
     Local(Option<PathBuf>),
@@ -78,6 +81,7 @@ impl StorageBackend {
 
 /// File storage settings (`RxFerrix::new().storage(..)`, `AppOptions::storage`, `--storage`, ...).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StorageConfig {
     pub backend: StorageBackend,
     /// Uploads larger than this are refused with 413. Default 100 MiB (`--max-upload-size`).
@@ -126,6 +130,12 @@ pub struct StorageConfig {
     pub thumbnail_max_source_pixels: u64,
     /// Larger files get no thumbnails (the source is read into memory). Default 32 MiB.
     pub thumbnail_max_source_bytes: u64,
+    /// Cached thumbnail variants kept per file: past it, caching a new variant deletes the oldest ones first. Any
+    /// size up to `thumbnail_max_dimension` is about two million variants of one image, each kept until the file is
+    /// deleted, so without a cap one client could fill the disk or the bucket with a public image's variants (the
+    /// rate limit bounds how fast, not how much). An evicted size is generated again when asked for. `None`: no cap
+    /// (with a `thumbnail_sizes` allowlist, the list bounds the cache). Default 16.
+    pub thumbnail_max_variants: Option<usize>,
     /// Thumbnails *generated* (cache misses) per client IP: burst and refill per minute; cached variants are not
     /// counted. Each new size decodes the source again and is cached for good, so without a size allowlist this is
     /// what keeps an anonymous client from filling the CPU and the cache with variants. `None` disables the
@@ -153,6 +163,7 @@ impl Default for StorageConfig {
             thumbnail_max_source_pixels: DEFAULT_THUMBNAIL_MAX_SOURCE_PIXELS,
             thumbnail_max_source_bytes: DEFAULT_THUMBNAIL_MAX_SOURCE_BYTES,
             thumbnail_rate_limit: Some((100, 120)),
+            thumbnail_max_variants: Some(DEFAULT_THUMBNAIL_MAX_VARIANTS),
         }
     }
 }
@@ -249,6 +260,13 @@ impl StorageConfig {
     /// Serve only these thumbnail sizes (`(width, height)`).
     pub fn thumbnail_sizes(mut self, sizes: &[(u32, u32)]) -> Self {
         self.thumbnail_sizes = Some(sizes.to_vec());
+        self
+    }
+
+    /// Cached thumbnail variants kept per file (the oldest make room); `None` for no cap. See
+    /// [`StorageConfig::thumbnail_max_variants`].
+    pub fn thumbnail_max_variants(mut self, max: Option<usize>) -> Self {
+        self.thumbnail_max_variants = max;
         self
     }
 

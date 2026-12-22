@@ -45,6 +45,7 @@ const MAX_SUBJECT_LEN: usize = 255;
 
 /// A JWS algorithm accepted for external tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JwtAlgorithm {
     /// RSASSA-PKCS1-v1_5 with SHA-256 (RSA keys of 2048 to 8192 bits).
     Rs256,

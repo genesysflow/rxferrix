@@ -17,6 +17,7 @@ pub fn configure() -> RxFerrix {
 }
 ```
 
+<!-- snippet: skip (an app's main.rs: its modules are files of their own) -->
 ```rust
 // src/main.rs
 mod app;
@@ -35,6 +36,7 @@ Apps created with `rxferrix new` start this way. A binary has one `#[rxferrix::a
 
 For the starter app's `tasks` module:
 
+<!-- snippet: skip (uses the starter app's `tasks` module) -->
 ```rust
 // src/tests.rs
 use rxferrix::testing::*;
@@ -142,6 +144,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["net", "rt"] }
 ```
 
+<!-- snippet: skip (uses the app's `rates` module) -->
 ```rust
 #[rxferrix::test]
 async fn reads_the_rate(t: TestApp) -> rxferrix::Result<()> {

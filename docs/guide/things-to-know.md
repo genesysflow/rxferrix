@@ -12,6 +12,12 @@ Actions are not automatically replayed after connection loss. An in-flight actio
 
 Where a repeat would do harm, make the mutation idempotent on a key from your domain. A checkout that turns a hold into a booking can record the booking on the hold and return it when the hold was already converted:
 
+<!-- snippet: before
+#[table(name = "holds")]
+pub struct Hold { pub booking: Option<Id<Booking>> }
+#[table(name = "bookings")]
+pub struct Booking { pub hold: Id<Hold> }
+-->
 ```rust
 // `Hold` has a `booking: Option<Id<Booking>>` field.
 #[mutation]
@@ -70,6 +76,7 @@ One writer serializes all mutations. Avoid external I/O and long CPU work in mut
 
 | Limit | Default |
 | --- | --- |
+| Open WebSockets | 10,000 per server (`--max-sockets`), 1,000 per client IP when it comes from a trusted proxy header (`--max-sockets-per-ip`; IPv6 clients count by their /64); past either, new ones get 503 and clients retry. |
 | Distinct live queries per connection | 1024; the client rejects the next with `too_many_queries`. |
 | Combined live query arguments per socket | 8 MiB. |
 | WebSocket message / ordinary HTTP API body sent by a client | 2 MiB; this bounds arguments, not results. File uploads use a separate limit. |

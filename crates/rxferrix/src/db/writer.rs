@@ -1,0 +1,505 @@
+//! The group-commit writer: the one read-write connection, the lock around it, and the batch of mutations it has
+//! open.
+//!
+//! [`WriterShared`] is the lock and its queue: whoever releases it commits the open [`Batch`] unless another write is
+//! already waiting to continue it (the rule and its bounds are in the [`db`](super) module docs and on
+//! [`MAX_BATCH`], [`BATCH_AGE`] and [`BATCH_AGE_COMMITS`]). [`WriterGuard`] is the lock as one write transaction holds
+//! it, with its savepoint in the batch: dropped without [`WriterGuard::finish`], it undoes only that transaction.
+//! [`Member`]s are the mutations that finished in the batch and wait for it to commit.
+//!
+//! `Database` (in `db`) builds the writer when it opens, and begins each write transaction on it
+//! (`Database::begin_write_as`); [`super::WriteTxn`] (in `txn`) finishes it.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use tokio::sync::OwnedMutexGuard;
+
+use super::{
+    BATCH_AGE, BATCH_AGE_COMMITS, MAX_BATCH, MAX_BATCH_AGE, WARN_WRITE, batch_guard, checkpoint, dedup, journal,
+    storage,
+};
+use crate::writelog::{CommitEntry, WriteLog};
+
+/// The writer connection, and the batch of mutations it has open (group commit).
+pub(crate) struct Writer {
+    pub(super) conn: Connection,
+    pub(super) batch: Option<Batch>,
+    /// The batch `_meta` values (ts, time, last creation time) as last committed through this writer, so a batch
+    /// begins without reading them; `None` when unknown (after
+    /// [`Database::with_writer`](super::Database::with_writer), which may write them).
+    pub(super) committed_meta: Option<(u64, f64, f64)>,
+    /// The mutation responses on record, and the open batch's ([`dedup`]).
+    pub(super) responses: dedup::Index,
+    /// How long the last batch took to commit, for [`BATCH_AGE_COMMITS`].
+    pub(super) last_commit: Duration,
+    /// What the connection's WAL hook nudges ([`checkpoint::install_hook`]); dropped after `conn`.
+    pub(super) checkpoint: Arc<checkpoint::Signal>,
+    /// What the connection's commit and rollback hooks read ([`batch_guard`]): whether `batch` is open, and whether
+    /// its transaction is gone. Dropped after `conn`.
+    pub(super) batch_guard: Arc<batch_guard::BatchGuard>,
+}
+
+impl std::ops::Deref for Writer {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Writer {
+    /// The batch that [`Writer::begin_batch`] began is open from here on: nothing but its commit may commit
+    /// ([`batch_guard`]).
+    pub(super) fn open_batch(&mut self, batch: Batch) {
+        self.batch_guard.opened();
+        self.batch = Some(batch);
+    }
+
+    /// The open batch, which ends here: its `COMMIT` or a `ROLLBACK` follows.
+    fn close_batch(&mut self) -> Option<Batch> {
+        self.batch_guard.closed();
+        self.batch.take()
+    }
+
+    /// SQLite ended the transaction of the batch that is open, or that [`Writer::close_batch`] just closed (it does
+    /// on a full disk, an I/O error, when out of memory): the batch's writes are gone, and none of it can be kept.
+    pub(super) fn batch_lost(&self) -> bool {
+        self.batch_guard.lost() || self.conn.is_autocommit()
+    }
+
+    pub(super) fn begin_batch(&self) -> anyhow::Result<Batch> {
+        // Open only if a previous holder's commit and its rollback both failed; be defensive anyway.
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
+        // The checkpoint thread copied most of the WAL; with no write in progress, this one completes, so the
+        // transaction below starts the WAL over (`checkpoint`, module docs).
+        checkpoint::finish_if_asked(&self.conn, &self.checkpoint);
+        storage::exec_cached(&self.conn, "BEGIN IMMEDIATE")?;
+        let begun = (|| -> anyhow::Result<(u64, f64, f64)> {
+            if let Some(meta) = self.committed_meta {
+                return Ok(meta);
+            }
+            Ok((
+                storage::read_meta_u64(&self.conn, storage::META_TS)?,
+                storage::read_meta_f64(&self.conn, storage::META_TIME)?,
+                storage::read_meta_f64(&self.conn, storage::META_LAST_CREATION_TIME)?,
+            ))
+        })();
+        match begun {
+            Ok((ts, time, last_creation_time)) => {
+                Ok(Batch { begin_ts: ts, ts, time, last_creation_time, started: Instant::now(), members: Vec::new() })
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // A batch nobody committed (only if a release path failed): undo it; its callers already got an error.
+        self.batch_guard.closed();
+        if self.batch.is_some() && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        checkpoint::remove_hook(&self.conn);
+        batch_guard::remove(&self.conn);
+    }
+}
+
+/// An open SQLite transaction holding the mutations that finished in it but aren't committed yet.
+pub(super) struct Batch {
+    /// `_meta.ts` when the batch began.
+    begin_ts: u64,
+    /// The ts, commit time and last creation time after the last mutation in the batch: what the next one continues
+    /// from, and what `_meta` gets at commit.
+    pub(super) ts: u64,
+    pub(super) time: f64,
+    pub(super) last_creation_time: f64,
+    started: Instant,
+    members: Vec<Member>,
+}
+
+/// A mutation waiting for its batch to commit.
+pub(super) struct Member {
+    /// Its write-log entry (None if it wrote nothing), appended once the batch commits.
+    pub(super) entry: Option<CommitEntry>,
+    pub(super) journaled: u64,
+    pub(super) on_commit: Vec<Box<dyn FnOnce() + Send>>,
+    pub(super) done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    /// Set by [`WriterShared::commit_batch`].
+    pub(super) result: Result<(), String>,
+}
+
+/// When a slow write was last reported, and how long it held the writer.
+type Reported = (Instant, Duration);
+
+/// The writer lock, and who is waiting for it. Group commit's rule: a holder releasing the lock commits the open batch
+/// unless another write is already waiting for the lock (and the batch is below [`MAX_BATCH`] and younger than
+/// [`BATCH_AGE`], or than [`BATCH_AGE_COMMITS`] times the last commit);
+/// then that one continues it. A waiter that gives up (its future dropped), or a release that races with one, commits
+/// a batch nobody will continue ([`WriterShared::commit_orphaned`]).
+pub(crate) struct WriterShared {
+    pub(super) lock: Arc<tokio::sync::Mutex<Writer>>,
+    /// Tasks between asking for the lock and getting it.
+    pub(super) waiting: AtomicUsize,
+    /// Per label: a moving average of how long its write transactions hold the lock (µs), and when one was last
+    /// reported for holding it too long ([`WARN_WRITE`]), for how long.
+    pub(super) durations: Mutex<std::collections::HashMap<String, (f64, Option<Reported>)>>,
+    pub(super) write_log: Arc<WriteLog>,
+    pub(super) journal: Arc<journal::Journal>,
+    /// Set by [`Database::seal`](super::Database::seal): no write transaction may begin any more.
+    pub(super) sealed: std::sync::atomic::AtomicBool,
+}
+
+impl WriterShared {
+    /// How long a write transaction labelled `label` is expected to take (zero if never seen).
+    pub(super) fn expected(&self, label: &str) -> Duration {
+        let durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
+        Duration::from_secs_f64(durations.get(label).map_or(0.0, |d| d.0) / 1e6)
+    }
+
+    fn record_duration(&self, label: &str, took: Duration) {
+        let mut durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
+        let micros = took.as_secs_f64() * 1e6;
+        let entry = durations.entry(label.to_string()).or_insert((micros, None));
+        // Weighted towards recent runs, so a function that got slow (or fast) is noticed within a few calls.
+        entry.0 += (micros - entry.0) / 4.0;
+        // Once a minute per label, or sooner for a hold at least twice as long as the one reported.
+        let report = entry.1.is_none_or(|(at, held)| at.elapsed() >= Duration::from_secs(60) || took >= held * 2);
+        if took >= WARN_WRITE && !label.is_empty() && report {
+            entry.1 = Some((Instant::now(), took));
+            tracing::warn!(
+                mutation = label,
+                held_ms = took.as_millis() as u64,
+                "a mutation held the database writer for {} ms: every other write waited for it. Keep mutations short \
+                 (read less, or split the work into several mutations, scheduled or run from an action)",
+                took.as_millis()
+            );
+        }
+    }
+
+    pub(super) async fn lock(self: &Arc<Self>) -> OwnedMutexGuard<Writer> {
+        struct Waiting<'a> {
+            shared: &'a WriterShared,
+            acquired: bool,
+        }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.shared.waiting.fetch_sub(1, Ordering::SeqCst);
+                if !self.acquired {
+                    // Given up: a holder may have left its batch open for us.
+                    self.shared.commit_orphaned();
+                }
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut waiting = Waiting { shared: self, acquired: false };
+        let guard = self.lock.clone().lock_owned().await;
+        waiting.acquired = true;
+        guard
+    }
+
+    /// End a turn at the writer: commit the batch, or leave it open for a waiting write to continue.
+    pub(super) fn release(&self, mut guard: OwnedMutexGuard<Writer>) {
+        let age = (guard.last_commit * BATCH_AGE_COMMITS).clamp(BATCH_AGE, MAX_BATCH_AGE);
+        let young = |b: &Batch| b.members.len() < MAX_BATCH && b.started.elapsed() < age;
+        let continue_batch = guard.batch.as_ref().is_some_and(young) && self.waiting.load(Ordering::SeqCst) > 0;
+        // A batch whose transaction SQLite ended fails here (`commit_batch`), not in the hands of the next write.
+        if !continue_batch || guard.batch_lost() {
+            let finished = self.commit_batch(&mut guard);
+            drop(guard);
+            finish_members(finished);
+            return;
+        }
+        drop(guard);
+        // The waiter may have given up between our check and the release.
+        self.commit_orphaned();
+    }
+
+    /// Commit an open batch if nobody is waiting to continue it and the lock is free.
+    fn commit_orphaned(&self) {
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.lock.clone().try_lock_owned()
+            && guard.batch.is_some()
+        {
+            let finished = self.commit_batch(&mut guard);
+            drop(guard);
+            finish_members(finished);
+        }
+    }
+
+    /// Commit the open batch (if any): `_meta` gets the batch's last ts, then `COMMIT`; the members' write-log entries
+    /// are appended in ts order, still under the lock. The members' recorded responses ([`dedup`]) are written right
+    /// before the `COMMIT`, as one row. On failure the whole batch rolls back and every member gets the error. Returns
+    /// the members, for [`finish_members`] (after releasing the lock).
+    pub(super) fn commit_batch(&self, writer: &mut Writer) -> Vec<Member> {
+        let Some(mut batch) = writer.close_batch() else { return Vec::new() };
+        let started = Instant::now();
+        let committed = (|| -> anyhow::Result<dedup::Written> {
+            // What follows would be written without the batch's writes: a recorded response for a mutation that
+            // wasn't applied.
+            anyhow::ensure!(!writer.batch_lost(), "{LOST}");
+            if batch.ts != batch.begin_ts {
+                storage::write_batch_meta(&writer.conn, batch.ts, batch.time, batch.last_creation_time)?;
+            }
+            let responses = writer.responses.write_pending(&writer.conn)?;
+            storage::exec_cached(&writer.conn, "COMMIT")?;
+            Ok(responses)
+        })();
+        match committed {
+            Ok(responses) => {
+                writer.last_commit = started.elapsed();
+                writer.responses.committed(responses);
+                writer.committed_meta = Some((batch.ts, batch.time, batch.last_creation_time));
+                for member in &mut batch.members {
+                    self.journal.add_pending_bytes(member.journaled);
+                    // Before the entries are published: a subscriber that reruns on them sees the hooks' effects
+                    // (a migrated table strict again). They're cheap and don't take the writer.
+                    if member.result.is_ok() {
+                        for hook in member.on_commit.drain(..) {
+                            hook();
+                        }
+                    }
+                }
+                self.write_log.append_all(batch.members.iter_mut().filter_map(|m| m.entry.take()));
+            }
+            Err(e) => {
+                tracing::error!("commit failed: {e:#}");
+                writer.committed_meta = None;
+                writer.responses.rolled_back();
+                if !writer.conn.is_autocommit()
+                    && let Err(e) = writer.conn.execute_batch("ROLLBACK")
+                {
+                    tracing::error!("rollback after a failed commit failed: {e}");
+                }
+                for member in &mut batch.members {
+                    member.result = Err(format!("commit failed: {e:#}"));
+                    member.on_commit.clear();
+                }
+            }
+        }
+        batch.members
+    }
+}
+
+/// Run committed members' `on_commit` hooks and wake every member's caller.
+pub(super) fn finish_members(members: Vec<Member>) {
+    for member in members {
+        if member.result.is_ok() {
+            for hook in member.on_commit {
+                hook();
+            }
+        }
+        // The caller may be gone (its future dropped while waiting); its writes are committed regardless.
+        let _ = member.done.send(member.result);
+    }
+}
+
+/// The writer lock as held by one write transaction, with its savepoint. Dropped without [`WriterGuard::finish`]
+/// (an error, a panic, the mutation future dropped), it rolls back to the savepoint, undoing only this transaction,
+/// and releases the lock ([`WriterShared::release`]).
+pub(crate) struct WriterGuard {
+    pub(super) guard: Option<OwnedMutexGuard<Writer>>,
+    pub(super) shared: Arc<WriterShared>,
+    pub(super) undo: Undo,
+    /// For [`WriterShared::record_duration`].
+    pub(super) label: String,
+    pub(super) began: Instant,
+}
+
+/// The error of a batch whose transaction SQLite ended ([`Writer::batch_lost`]).
+const LOST: &str = "SQLite ended the transaction (a full disk or an I/O error does that): nothing of it was kept";
+
+/// How a [`WriterGuard`] undoes its transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Undo {
+    /// Finished (or nothing to undo).
+    Nothing,
+    /// `ROLLBACK TO` its savepoint: earlier mutations in the batch stay.
+    Savepoint,
+    /// It began the batch: `ROLLBACK` the SQLite transaction (and close the batch).
+    Transaction,
+}
+
+impl std::ops::Deref for WriterGuard {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.writer().conn
+    }
+}
+
+impl WriterGuard {
+    pub(super) fn writer(&self) -> &Writer {
+        self.guard.as_ref().expect("held until dropped")
+    }
+
+    pub(super) fn writer_mut(&mut self) -> &mut Writer {
+        self.guard.as_mut().expect("held until dropped")
+    }
+
+    /// Undo this transaction's writes (only them: earlier mutations in the batch stay).
+    pub(super) fn rollback_savepoint(&mut self) {
+        match std::mem::replace(&mut self.undo, Undo::Nothing) {
+            Undo::Nothing => {}
+            Undo::Transaction => {
+                let writer = self.writer_mut();
+                writer.close_batch();
+                writer.responses.rolled_back();
+                // (Nothing to roll back if SQLite ended the transaction itself, unless a statement after that left
+                // one open: `batch_guard`.)
+                if !writer.conn.is_autocommit()
+                    && let Err(e) = writer.conn.execute_batch("ROLLBACK")
+                {
+                    tracing::error!("rollback failed: {e}");
+                }
+            }
+            Undo::Savepoint => {
+                let undone = if self.writer().batch_lost() {
+                    Err(anyhow::anyhow!("{LOST}"))
+                } else {
+                    storage::exec_cached(self, "ROLLBACK TO mutation")
+                        .and_then(|()| storage::exec_cached(self, "RELEASE mutation"))
+                };
+                if let Err(e) = undone {
+                    // The batch's transaction is gone or in an unknown state: roll all of it back (its members get
+                    // the error).
+                    tracing::error!("rollback to savepoint failed: {e:#}");
+                    let writer = self.writer_mut();
+                    let batch = writer.close_batch();
+                    if !writer.conn.is_autocommit() {
+                        let _ = writer.conn.execute_batch("ROLLBACK");
+                    }
+                    writer.responses.rolled_back();
+                    if let Some(batch) = batch {
+                        for mut member in batch.members {
+                            member.result = Err(format!("rolled back: {e:#}"));
+                            member.on_commit.clear();
+                            finish_members(vec![member]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep this transaction's writes: release the savepoint into the batch, add the member (and the response to
+    /// record for it, [`dedup`]), and release the lock.
+    pub(super) fn finish(
+        mut self,
+        member: Member,
+        (ts, time, last_creation_time): (u64, f64, f64),
+        response: Option<dedup::Record>,
+    ) -> anyhow::Result<()> {
+        // This transaction's writes are gone with the batch's (dropping `self` fails the batch).
+        anyhow::ensure!(!self.writer().batch_lost(), "{LOST}");
+        if self.undo == Undo::Savepoint {
+            storage::exec_cached(&self, "RELEASE mutation")?;
+        }
+        self.undo = Undo::Nothing;
+        let writer = self.writer_mut();
+        let batch = writer.batch.as_mut().expect("a batch is open");
+        if member.entry.is_some() {
+            batch.ts = ts;
+            batch.time = time;
+            batch.last_creation_time = last_creation_time;
+        }
+        batch.members.push(member);
+        if let Some(response) = response {
+            writer.responses.add(response);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.rollback_savepoint();
+        self.shared.record_duration(&self.label, self.began.elapsed());
+        if let Some(guard) = self.guard.take() {
+            self.shared.release(guard);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::db::{Database, OpenOptions, WARN_DOC_BYTES};
+    use crate::schema::TableDef;
+
+    #[test]
+    fn slow_mutations_are_reported_once_a_minute_unless_slower() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with(dir.path(), &[], &OpenOptions::default()).unwrap();
+        let buf = Buf::default();
+        let make = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || make.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            db.writer.record_duration("app:slow", Duration::from_millis(150));
+            db.writer.record_duration("app:slow", Duration::from_millis(250)); // within the minute: not again
+            db.writer.record_duration("app:slow", Duration::from_millis(300)); // but twice as long as reported is
+            db.writer.record_duration("app:slow", Duration::from_millis(500)); // (not twice 300)
+            db.writer.record_duration("app:fast", Duration::from_millis(5));
+            db.writer.record_duration("", Duration::from_millis(500)); // internal writes have no label
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.matches("held the database writer").count(), 2, "{out}");
+        assert!(out.contains("app:slow") && out.contains("150 ms") && out.contains("300 ms"), "{out}");
+
+        // Large documents: once an hour per table.
+        let def = |name| TableDef {
+            name,
+            indexes: vec![],
+            search_indexes: vec![],
+            vector_indexes: vec![],
+            ts: || "{ }".into(),
+            validate: |_| Ok(()),
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let defs = [def("a"), def("b"), def("_scheduled_jobs")];
+        let db = Database::open_with(dir.path(), &defs, &OpenOptions::default()).unwrap();
+        let (a, b) = (db.catalog().table("a").unwrap(), db.catalog().table("b").unwrap());
+        let jobs = db.catalog().table("_scheduled_jobs").unwrap();
+        let buf = Buf::default();
+        let make = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || make.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            db.catalog().check_doc_len(a, WARN_DOC_BYTES);
+            db.catalog().check_doc_len(a, WARN_DOC_BYTES + 1);
+            db.catalog().check_doc_len(a, 10 * WARN_DOC_BYTES);
+            db.catalog().check_doc_len(b, 2 * WARN_DOC_BYTES);
+            db.catalog().check_doc_len(jobs, 2 * WARN_DOC_BYTES);
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].contains(&format!("a {}-byte document", WARN_DOC_BYTES + 1)), "{out}");
+        assert!(lines[1].contains("`b`") && lines[1].contains("Id<StoredFile>"), "{out}");
+        // A system table filled from the app's calls gets advice about those calls.
+        assert!(lines[2].contains("`_scheduled_jobs`") && lines[2].contains("arguments and results"), "{out}");
+        assert!(!lines[2].contains("Id<StoredFile>"), "{out}");
+    }
+}

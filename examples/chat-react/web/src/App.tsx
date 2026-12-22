@@ -7,18 +7,27 @@ import { errorMessage } from "./lib";
 
 export function App() {
   const { isLoading, isAuthenticated } = useRxFerrixAuth();
-  const { handleRedirectCallback } = useAuthActions();
+  const { handleRedirectCallback, verifyMagicLink } = useAuthActions();
   const [redirectError, setRedirectError] = useState<string | null>(null);
   const [mfaToken, setMfaToken] = useState<string | null>(null);
 
   // Magic links and OAuth return here with `#rxferrix_…` in the URL (or, with two-factor authentication on the
-  // account, a second-factor token: the sign-in screen then asks for the code).
+  // account, a second-factor token: the sign-in screen then asks for the code). A magic link opened while already
+  // signed in isn't redeemed on its own (it would replace this session): ask first.
   useEffect(() => {
-    void handleRedirectCallback().then((result) => {
+    void handleRedirectCallback().then(async (result) => {
       if (result?.type === "error") setRedirectError(errorMessage(result.error));
       if (result?.type === "mfaRequired") setMfaToken(result.mfaToken);
+      const switchAccount = "Sign out and continue with the account this link is for?";
+      if (result?.type === "confirmMagicLink" && window.confirm(switchAccount)) {
+        const r = await verifyMagicLink(result.token).catch((e: unknown) => {
+          setRedirectError(errorMessage(e));
+          return null;
+        });
+        if (r?.mfaRequired) setMfaToken(r.mfaToken);
+      }
     });
-  }, [handleRedirectCallback]);
+  }, [handleRedirectCallback, verifyMagicLink]);
 
   if (isLoading) {
     return (

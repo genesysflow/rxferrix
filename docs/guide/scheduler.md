@@ -8,6 +8,10 @@ Queries cannot be scheduled. Mutations and actions can schedule mutations or act
 
 In a module containing the `add` mutation from [Functions and data](/guide/functions):
 
+<!-- snippet: before
+#[mutation]
+pub async fn add(ctx: &MutationCtx, text: String) -> Result<()> { Ok(()) }
+-->
 ```rust
 use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;
@@ -52,6 +56,8 @@ Cron expressions have six fields: **second, minute, hour, day, month, weekday**.
 
 Missed runs are coalesced into one run on startup. A cron skips a run if its previous job is still running. Administrators can use **Scheduler → Run now**.
 
+A cron's arguments are limited to 1 MiB of JSON, like any job's: larger ones stop the app from starting. A run that can't be enqueued anyway is logged, shows on the dashboard as a failed job of that cron, and is skipped to the next run, without holding back the other crons or jobs.
+
 ## Understand execution and retries
 
 | Job | Behavior |
@@ -91,7 +97,7 @@ Enqueue an action with `ctx.scheduler.pool("emails").enqueue::<send_email>((to,)
 
 ## Cancel and inspect jobs
 
-`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Canceling a finished job does nothing, also after it has been cleaned up (moved to the job history after an hour, deleted after the retention), so an app can keep a job ID and cancel by it whenever it likes. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work.
+`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Canceling a finished job does nothing, also after it has been cleaned up (moved to the job history after an hour, deleted after the retention), so an app can keep a job ID and cancel by it whenever it likes. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work. The workflow engine's own jobs (`_system/workflow:*`) can't be canceled while their workflow runs (error code `workflow_job`): cancel the workflow instead.
 
 The dashboard shows pending and active jobs in `_scheduled_jobs`. Finished jobs move to history in `aux.db` after one hour by default and are retained for seven days. Tune this through `SchedulerOptions`.
 

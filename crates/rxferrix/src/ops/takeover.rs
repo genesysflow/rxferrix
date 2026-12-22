@@ -797,19 +797,27 @@ impl Conn {
                 let mut data = [0u8; 4096];
                 let mut space = nix::cmsg_space!([RawFd; 8]);
                 let mut iov = [std::io::IoSliceMut::new(&mut data)];
-                let msg = nix::sys::socket::recvmsg::<()>(
-                    fd,
-                    &mut iov,
-                    Some(&mut space),
-                    nix::sys::socket::MsgFlags::MSG_CMSG_CLOEXEC,
-                )
-                .map_err(std::io::Error::from)?;
+                // The received descriptors are close-on-exec, like every descriptor this process opens. Apple's
+                // platforms have no MSG_CMSG_CLOEXEC: there each one is marked right after it arrives.
+                #[cfg(not(target_vendor = "apple"))]
+                let flags = nix::sys::socket::MsgFlags::MSG_CMSG_CLOEXEC;
+                #[cfg(target_vendor = "apple")]
+                let flags = nix::sys::socket::MsgFlags::empty();
+                let msg = nix::sys::socket::recvmsg::<()>(fd, &mut iov, Some(&mut space), flags)
+                    .map_err(std::io::Error::from)?;
                 let mut fds = Vec::new();
                 for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
                     if let nix::sys::socket::ControlMessageOwned::ScmRights(received) = cmsg {
-                        // SAFETY: the kernel just installed these descriptors in this process for us; nothing else
-                        // owns them.
-                        fds.extend(received.into_iter().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }));
+                        for fd in received {
+                            #[cfg(target_vendor = "apple")]
+                            // SAFETY: `fd` was just installed in this process by the kernel and is open.
+                            unsafe {
+                                nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC);
+                            }
+                            // SAFETY: the kernel just installed these descriptors in this process for us; nothing
+                            // else owns them.
+                            fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                        }
                     }
                 }
                 let n = msg.bytes;

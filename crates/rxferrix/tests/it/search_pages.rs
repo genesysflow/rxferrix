@@ -316,6 +316,13 @@ async fn pages_walk_every_match_once_in_relevance_order() {
             .contains("does not belong")
     );
     assert!(err(page(&t, "apple", None, PaginationOpts::after("bogus!", 3)).await).contains("malformed"));
+    // Both are user errors coded `invalid_cursor` (clients reset the paginated query on it); a reversed pair is not.
+    let code = |r: rxferrix::Result<PaginationResult<rxferrix::Doc<Msg>>>| {
+        rxferrix::UserError::of(&r.unwrap_err()).map(|e| e.code.clone())
+    };
+    let invalid = Some(rxferrix::db::pagination::INVALID_CURSOR.to_string());
+    assert_eq!(code(page(&t, "pear", None, PaginationOpts::after(&p.continue_cursor, 3)).await), invalid);
+    assert_eq!(code(page(&t, "apple", None, PaginationOpts::after("bogus!", 3)).await), invalid);
     let p2 = page(&t, "apple", None, PaginationOpts::after(&p.continue_cursor, 3)).await.unwrap();
     let reversed = PaginationOpts::after(&p2.continue_cursor, 3).with_end_cursor(&p.continue_cursor);
     assert!(err(page(&t, "apple", None, reversed).await).contains("endCursor is before cursor"));
@@ -616,7 +623,7 @@ async fn dashboard_search_documents() {
     );
     assert_eq!(
         code(call(args("a", Value::Null, json!({ "numItems": 2, "cursor": "bad" })), admin.clone()).await),
-        "invalid_query"
+        "invalid_cursor"
     );
     // Admins only.
     assert_eq!(code(call(args("apple", Value::Null, opts.clone()), Identity::anonymous()).await), "unauthenticated");
@@ -679,7 +686,11 @@ async fn hnsw_recall_against_exact_search() {
 /// never a rolled-back write; tombstones are dropped by a rebuild.
 #[tokio::test]
 async fn hnsw_follows_commits_tombstones_and_rebuilds() {
-    let t = TestApp::new().await.unwrap();
+    // Inserting 8000 vectors in one mutation takes about a second in a debug build, and well past the default 5 s
+    // mutation timeout on a loaded machine (the whole suite running beside other builds): this tests the graph, not
+    // the timeout.
+    let options = AppOptions { mutation_timeout: Duration::from_secs(60), ..Default::default() };
+    let t = TestApp::with_options(options).await.unwrap();
     let mut rng = StdRng::seed_from_u64(5);
     // Enough that the survivors of the deletes below are still above BRUTE_FORCE_MAX (searched in the graph).
     let items: Vec<(String, Vec<f32>)> = (0..8000).map(|i| (format!("k{}", i % 4), random_vector(&mut rng))).collect();

@@ -109,7 +109,7 @@ pub(crate) async fn insert(db: &MutationDb, job: NewJob, now: f64) -> crate::Res
 /// ```ignore
 /// #[internal_mutation]
 /// pub async fn email_sent(ctx: &MutationCtx, work_id: Id<ScheduledJob>, context: Id<User>, result: WorkResult<String>)
-///     -> Result<()> { … }
+///     -> Result<()> { /* … */ }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -175,10 +175,11 @@ pub(crate) async fn schedule_on_complete(
     Ok(())
 }
 
-/// What [`cancel`] did.
+/// What `cancel` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum CancelOutcome {
     /// It was pending, or an action in progress: now it is canceled (a running action is signaled once the cancel
     /// commits, and aborted after `SchedulerOptions::cancel_grace` if it doesn't stop by itself).
@@ -216,6 +217,23 @@ pub(crate) async fn cancel(
         db.txn().on_commit(move || super::cancellation::signal(id, &reason));
     }
     Ok(CancelOutcome::Canceled)
+}
+
+/// [`cancel`] for a job named by an app or an admin (`ctx.scheduler.cancel`, `_system/scheduler:cancel`, the
+/// dashboard's `cancel_job`): the same, except that the workflow engine's jobs of a running workflow are refused with
+/// `workflow_job` (see `workflow::refuse_engine_job_cancel`). The engine cancels its own jobs with [`cancel`].
+pub(crate) async fn cancel_requested(
+    db: &MutationDb,
+    id: Id<ScheduledJob>,
+    now: f64,
+    reason: &str,
+) -> crate::Result<CancelOutcome> {
+    if let Some(job) = db.get(id).await?
+        && matches!(job.state, JobState::Pending | JobState::InProgress)
+    {
+        crate::workflow::refuse_engine_job_cancel(db, &job).await?;
+    }
+    cancel(db, id, now, reason).await
 }
 
 /// Cancel every pending job and running action of workpool `pool`, in the caller's transaction. Returns how many.

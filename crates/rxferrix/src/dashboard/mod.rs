@@ -307,7 +307,7 @@ pub struct SearchFilterValue {
 /// relevant first, optionally restricted to documents whose filter fields equal `filters`. Same matching, cursors and
 /// read sets as `SearchQuery::paginate` (docs/CONTRACT.md §1.8), so a subscribed page updates live and
 /// `usePaginatedQuery` works. Errors: `unknown_table`, `invalid_query` (unknown or vector index, a field that is not a
-/// filter field, a bad cursor), `index_not_allowed` (an index over a secret field).
+/// filter field), `invalid_cursor` (a bad cursor), `index_not_allowed` (an index over a secret field).
 #[query]
 pub async fn search_documents(
     ctx: &QueryCtx,
@@ -557,7 +557,7 @@ pub struct RunResult {
 /// Run any registered function (public, internal or system) by path with JSON `args`. Runs as the calling admin, or
 /// with `as_user` as that user through a real, short-lived session (marked `impersonatedBy`, audited as
 /// `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and shared queries are keyed exactly
-/// as for the user. Every run is audited (`run_function`; for a mutation, in the mutation's own transaction). A
+/// as for the user (refused with `impersonation_disabled` under `AuthConfig::impersonation(false)`). Every run is audited (`run_function`; for a mutation, in the mutation's own transaction). A
 /// failing function still returns normally, with `success: false`, its error, its log lines and its duration.
 #[action]
 pub async fn run_function(
@@ -577,6 +577,10 @@ pub async fn run_function(
     let (identity, impersonation) = match &as_user {
         None => (ctx.auth.identity().clone(), None),
         Some(user) => {
+            // Acting as a user is impersonation, whichever way it is asked for: the app's switch covers it.
+            if !app.auth().config().impersonation {
+                return Err(user_error("impersonation_disabled", "Impersonation is disabled on this server"));
+            }
             let id: Id<User> = parse_id(user, "user")?;
             let purpose = json!({ "purpose": "run_function", "path": path });
             let ttl = std::time::Duration::from_secs(300);

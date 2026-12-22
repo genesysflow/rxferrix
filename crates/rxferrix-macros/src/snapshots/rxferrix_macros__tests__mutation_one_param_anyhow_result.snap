@@ -10,6 +10,7 @@ pub(crate) async fn add(
 ) -> anyhow::Result<Id<Todo>> {
     todo!()
 }
+#[doc(hidden)]
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,

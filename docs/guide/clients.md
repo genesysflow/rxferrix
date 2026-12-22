@@ -206,7 +206,7 @@ client.close();
 
 `watchQuery` follows a query: it subscribes when you register a callback with `onUpdate` and stays subscribed while one is registered. `localQueryState()` never throws. It returns `{ status: "loading" }`, `{ status: "success", value }`, or `{ status: "error", error }`, where `error` is an `RxFerrixError`. `localQueryResult()` returns the value, `undefined` while loading, or throws the error. `query` is for a one-off read: it waits for the first result, unsubscribes, and resolves with the value or rejects with the error.
 
-A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore }`. Pages stay subscribed while a callback is registered.
+A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore, reset }`. Pages stay subscribed while a callback is registered.
 
 The core client uses a WebSocket even for one-shot `query` calls. For one request per call, use `RxFerrixHttpClient` ([below](#server-rendering-and-http)).
 

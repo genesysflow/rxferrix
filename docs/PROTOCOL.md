@@ -212,7 +212,9 @@ Nothing here changes the messages or the guarantees above; it describes how the 
 
 ## Limits
 
-The server bounds per-socket resource use with these limits:
+The server accepts at most 10,000 WebSockets at once (`--max-sockets`), and with `--max-sockets-per-ip` at most that
+many from one client IP: past either, the upgrade is answered with `503` (`Retry-After: 5`) and the client retries as
+after any failed connection. It bounds per-socket resource use with these limits:
 
 - At most 1024 live queries per socket (`MAX_QUERIES`): a `ModifyQuerySet` past it is a `FatalError`. The client
   refuses the 1025th distinct query up front (`too_many_queries`) rather than having every reconnect repeat the error.

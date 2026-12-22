@@ -289,7 +289,18 @@ pub struct AppOptions {
     pub olap: crate::olap::OlapOptions,
     /// Runs before every client call of a public function and can refuse it ([`crate::guard`]).
     pub guard: Option<Guard>,
+    /// The most WebSockets open at once (`/api/sync`); past it, an upgrade is refused with 503 and the client
+    /// retries. Every other limit is per socket: this bounds what all of them hold together. Default:
+    /// [`DEFAULT_MAX_SOCKETS`]. `0`: no limit.
+    pub max_sockets: usize,
+    /// The most WebSockets one client IP may have open at once (the IP as the trusted proxy settings resolve it, like
+    /// the rate limits'), refused like [`AppOptions::max_sockets`]. Default: `0`, no limit: behind a proxy whose
+    /// headers aren't trusted, every client has the proxy's IP.
+    pub max_sockets_per_ip: usize,
 }
+
+/// Default [`AppOptions::max_sockets`].
+pub const DEFAULT_MAX_SOCKETS: usize = 10_000;
 
 /// [`AppOptions::determinism_check`] in `rxferrix serve --dev` and `TestApp`.
 pub const DEV_DETERMINISM_CHECK: Duration = Duration::from_secs(10);
@@ -337,6 +348,8 @@ impl Default for AppOptions {
             determinism_check: None,
             olap: Default::default(),
             guard: None,
+            max_sockets: DEFAULT_MAX_SOCKETS,
+            max_sockets_per_ip: 0,
         }
     }
 }
@@ -409,6 +422,8 @@ struct AppInner {
     olap: OnceLock<Arc<crate::olap::OlapService>>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
+    /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
+    socket_count: crate::server::SocketCount,
     /// The app's background tasks ([`App::spawn`]).
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -622,6 +637,7 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
+                socket_count: Default::default(),
                 tasks: Default::default(),
             }),
         };
@@ -970,6 +986,10 @@ impl App {
     /// The slow lane of reads ([`crate::read_lanes`]).
     pub(crate) fn read_lanes(&self) -> &crate::read_lanes::ReadLanes {
         &self.inner.read_lanes
+    }
+
+    pub(crate) fn socket_count(&self) -> &crate::server::SocketCount {
+        &self.inner.socket_count
     }
 
     pub(crate) async fn call_query(&self, path: &str, args: Value, identity: &Identity, origin: Origin) -> QueryRun {

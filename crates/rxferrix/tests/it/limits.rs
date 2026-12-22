@@ -411,3 +411,37 @@ async fn a_long_function_path_is_refused() {
     }
     crate::shared::assert_manager_empty(t.app()).await;
 }
+
+/// Every other limit is per socket; `max_sockets` bounds them all together, and `max_sockets_per_ip` one client's.
+/// Past either, the upgrade is refused with 503, and a socket that closes makes room again.
+#[tokio::test]
+async fn open_sockets_are_capped() {
+    use tokio_tungstenite::tungstenite::Error;
+
+    async fn status(addr: std::net::SocketAddr) -> Result<impl Sized, u16> {
+        match tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    for (max_sockets, max_sockets_per_ip) in [(2, 0), (0, 2)] {
+        let options = AppOptions { max_sockets, max_sockets_per_ip, ..Default::default() };
+        let t = TestApp::with_options(options).await.unwrap();
+        let addr = t.serve().await.unwrap();
+        let first = status(addr).await.expect("first");
+        let _second = status(addr).await.expect("second");
+        assert_eq!(status(addr).await.err(), Some(503), "{max_sockets}, {max_sockets_per_ip}");
+        drop(first);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match status(addr).await {
+                Ok(_) => break,
+                Err(503) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(status) => panic!("{max_sockets}, {max_sockets_per_ip}: still refused ({status})"),
+            }
+        }
+    }
+}

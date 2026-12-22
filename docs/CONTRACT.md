@@ -597,6 +597,8 @@ pub struct AppOptions {
     pub determinism_check: Option<Duration>, // None; Some(10s) in `--dev` and TestApp: see below
     pub olap: rxferrix::olap::OlapOptions, // the analytics copy (§1.11): enabled = false
     pub guard: Option<rxferrix::Guard>, // None; `RxFerrix::guard`: see below
+    pub max_sockets: usize,           // default 10_000 (`--max-sockets`): open WebSockets; past it an upgrade gets 503. 0: no limit
+    pub max_sockets_per_ip: usize,    // default 0, no limit (`--max-sockets-per-ip`): the same per client IP (as the trusted proxy settings resolve it)
 }
 impl Default for AppOptions { /* the defaults above, dev = false */ }
 ```

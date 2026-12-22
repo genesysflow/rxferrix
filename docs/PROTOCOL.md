@@ -129,7 +129,8 @@ process rather than being refused.
    result and commit ts, or the error) in the same transaction as the mutation's writes, keyed by the socket's
    `Connect.sessionId` and the message's `requestId`, for about 10 minutes. A `Mutation` with a key already recorded
    (on any socket) is not run again: the server answers with the recorded response, so `result`, `ts` and the error
-   are identical to the first answer (`logLines` are empty). Concurrent duplicates wait for the first and then get
+   are identical to the first answer (`logLines` are empty), even from a server version that no longer has the
+   function (a takeover to one that renamed or removed it). Concurrent duplicates wait for the first and then get
    its response. A replayed `ts` may be older than the socket's current version; guarantee 4 still holds. Without a
    `Connect`, mutations are not deduplicated. The key also includes the caller's identity (user, admin or
    anonymous): a response is never replayed to a different identity, which runs its own mutation instead.

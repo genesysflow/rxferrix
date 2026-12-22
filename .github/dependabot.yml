@@ -1,0 +1,46 @@
+# Weekly dependency updates, one pull request per ecosystem for the minor and patch versions (CI tests them together),
+# and one per major version. A version must have been out for a week first: time for a compromised release to be
+# noticed and pulled before it is proposed here.
+#
+# `cargo audit` (audit.yml) reports known vulnerabilities in between; the fix for one is a pull request of its own.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      # DuckDB is pinned to one minor version (its crate breaks in minor releases; see crates/rxferrix/Cargo.toml), and
+      # parquet must use the same Arrow as DuckDB: they move together, in a pull request of their own.
+      duckdb:
+        patterns: ["duckdb", "libduckdb-sys", "parquet", "arrow*"]
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The TypeScript packages, examples, dashboard and docs (Bun workspaces, bun.lock).
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]

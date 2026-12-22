@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/genesysflow/rxferrix/blob/master/SECURITY.md
+    about: Not in a public issue. SECURITY.md says how to report one privately.
+  - name: Documentation
+    url: https://genesysflow.github.io/rxferrix/
+    about: Guides, the Rust API contract and the wire protocol.

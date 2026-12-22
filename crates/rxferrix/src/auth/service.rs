@@ -40,6 +40,11 @@ pub struct AuthTokens {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_id: Option<String>,
+    /// A device token ([`super::tokens::DeviceClaims`]), on sessions a sign-in started: sent back with the next
+    /// password sign-in to the same account, it is counted on a budget of its own rather than the account's, so
+    /// guesses from elsewhere can't keep this client out ([`AuthService::sign_in_from`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
 }
 
 /// A successful user sign-in, as [`super::AuthConfig::on_sign_in`] sees it.
@@ -230,6 +235,16 @@ pub enum Limit {
     /// The same, per administrator account: a budget of its own, so guesses at a user account with the same email
     /// don't lock the administrator out.
     AdminAccount,
+    /// Password sign-ins from a client that shows a device token of the account (a sign-in to it succeeded there
+    /// before), keyed by account and device, with the `Credentials` budget, instead of the account's: guesses from
+    /// any number of addresses spend the account's budget, not this one, so they can't keep the owner's own devices
+    /// out. A device that never signed in still meets the account's budget.
+    Device,
+    /// Confirmations of the current password by a signed-in account (changing the password, starting a second-factor
+    /// setup), keyed by the account's id, with the `Account` budget. Without it, a stolen access token used from many
+    /// addresses would guess the password with no limit but each address's. A budget apart from sign-in's, so that
+    /// a token holder can't spend the owner's sign-in budget either.
+    PasswordConfirm,
 }
 
 /// Auth state of an [`App`]. Get it with `app.auth()`.
@@ -257,6 +272,9 @@ pub struct AuthService {
     /// External JWTs recently verified, and their users.
     external: super::external_cache::ExternalCache,
 }
+
+/// How long a device token ([`AuthTokens::device_token`]) is good for; every sign-in gives a fresh one.
+pub const DEVICE_TOKEN_TTL: Duration = Duration::from_secs(180 * 24 * 3600);
 
 /// The longest an impersonation session may last.
 pub const MAX_IMPERSONATION_TTL: Duration = Duration::from_secs(3600);
@@ -291,6 +309,7 @@ impl AuthService {
         let config_mailer = super::effective::config_mailer(&config)?;
         // Settings are loaded once the database is open (`start`); until then the configuration alone applies.
         let effective = Effective::build(&config, dev, config_mailer.clone(), &StoredSettings::default(), 0)?;
+        effective.proxy.warn_if_open();
         let jwt = JwtVerifier::new(&config.jwt)?;
         let oauth = OAuthFlows::new(keys.oauth_box());
         Ok(AuthService {
@@ -339,6 +358,10 @@ impl AuthService {
         };
         let mut current = self.effective.write().unwrap_or_else(|e| e.into_inner());
         if next.ts >= current.ts {
+            // Warned when it starts (`new`) and whenever a change opens it, not on every reload.
+            if !current.proxy.trusts_any_peer() {
+                next.proxy.warn_if_open();
+            }
             self.path_limits_on.store(next.rate_limits.has_paths(), Ordering::Relaxed);
             self.function_limits_on.store(next.rate_limits.has_functions(), Ordering::Relaxed);
             *current = Arc::new(next);
@@ -438,8 +461,15 @@ impl AuthService {
             }
             Limit::Email => ("email", Rule { burst: limits.email_burst, per_minute: limits.email_per_minute }),
             Limit::Refresh => ("refresh", Rule { burst: limits.refresh_burst, per_minute: limits.refresh_per_minute }),
-            Limit::Account | Limit::AdminAccount => {
-                let name = if group == Limit::Account { "account" } else { "admin_account" };
+            Limit::Device => {
+                ("device", Rule { burst: limits.credential_burst, per_minute: limits.credential_per_minute })
+            }
+            Limit::Account | Limit::AdminAccount | Limit::PasswordConfirm => {
+                let name = match group {
+                    Limit::Account => "account",
+                    Limit::AdminAccount => "admin_account",
+                    _ => "password_confirm",
+                };
                 let rule = Rule {
                     burst: limits.credential_burst.saturating_mul(3),
                     per_minute: limits.credential_per_minute.saturating_mul(2),
@@ -580,6 +610,7 @@ impl AuthService {
         principal: Principal,
         refresh: String,
         session_expires_at: f64,
+        impersonated: bool,
     ) -> AuthTokens {
         let left_s = ((session_expires_at - now_ms()) / 1000.0).ceil().max(1.0) as u64;
         let ttl = self.access_ttl_s().min(left_s);
@@ -587,8 +618,10 @@ impl AuthService {
             Principal::User(u) => (u.to_string(), false, Some(u.to_string()), None),
             Principal::Admin(a) => (a.to_string(), true, None, Some(a.to_string())),
         };
-        let access_token = self.keys.sign(&AccessClaims::new(sub, session.to_string(), adm, now_s(), ttl));
-        AuthTokens { access_token, refresh_token: refresh, expires_in: ttl, user_id, admin_id }
+        let mut claims = AccessClaims::new(sub, session.to_string(), adm, now_s(), ttl);
+        claims.imp = impersonated;
+        let access_token = self.keys.sign(&claims);
+        AuthTokens { access_token, refresh_token: refresh, expires_in: ttl, user_id, admin_id, device_token: None }
     }
 
     /// Start a session. A user sign-in (`method`) then runs the `on_sign_in` hook. `password_hash`: the hash a
@@ -607,11 +640,70 @@ impl AuthService {
             store::create_session(app, &self.keys, principal, client.clone(), now, ttl, password_hash).await?;
         // Deleted, or the password was reset, while this sign-in was being checked: as if the check had failed.
         let Some((session, refresh)) = created else { return Err(AuthFailure::invalid_credentials()) };
-        let tokens = self.issue(session, principal, refresh, now + ttl);
+        let mut tokens = self.issue(session, principal, refresh, now + ttl, false);
+        // A sign-in (not `sign_in_as`, which has no method) proves this client: it gets a device token.
+        if method.is_some() || matches!(principal, Principal::Admin(_)) {
+            tokens.device_token = self.device_token_of(app, principal).await;
+        }
         if let (Some(method), Principal::User(user), Some(hook)) = (method, principal, &self.config.on_sign_in) {
             hook(app.clone(), SignIn { user, session, method, client }).await;
         }
         Ok(tokens)
+    }
+
+    /// What a device token of `email`'s account carries in `acc` (a keyed hash: the token doesn't hold the address).
+    /// It covers the account's password hash too, so a new password (changed, reset, or removed when an unverified
+    /// account is claimed) retires every device token given before: whoever knew the old one and collected tokens
+    /// then (each a budget of its own) can't use them to guess the new one faster than the account's budget allows.
+    /// Users and administrators with the same address are different accounts.
+    fn device_account(&self, admin: bool, email: &str, password_hash: Option<&str>) -> String {
+        let kind = if admin { "admin" } else { "user" };
+        let password = password_hash.map(|h| self.keys.hash_token(&format!("device-password:{h}"))).unwrap_or_default();
+        self.keys.hash_token(&format!("device-account:{kind}:{email}:{password}"))
+    }
+
+    /// A fresh device token for `principal`'s account, if it has an email (password sign-ins are by email).
+    async fn device_token_of(&self, app: &App, principal: Principal) -> Option<String> {
+        let found = store::read(app, |db| async move {
+            Ok(match principal {
+                Principal::User(u) => match db.get(u).await?.and_then(|d| d.value.email) {
+                    Some(email) => Some((email, store::credential_of(&db, u).await?.map(|c| c.value.password_hash))),
+                    None => None,
+                },
+                Principal::Admin(a) => db.get(a).await?.map(|d| (d.value.email, Some(d.value.password_hash))),
+            })
+        })
+        .await;
+        let (email, password_hash) = match found {
+            Ok(found) => found?,
+            Err(e) => {
+                tracing::warn!("auth: no device token for a sign-in: {e:#}");
+                return None;
+            }
+        };
+        let acc = self.device_account(matches!(principal, Principal::Admin(_)), &email, password_hash.as_deref());
+        let claims = super::tokens::DeviceClaims::new(acc, random_token(), now_s(), DEVICE_TOKEN_TTL.as_secs());
+        Some(self.keys.sign_device(&claims))
+    }
+
+    /// Take the budget a password sign-in to `email` is counted on: the device's own, when `device_token` is a valid
+    /// token of that account and its current password (`password_hash`), else the account's (`account`:
+    /// `Limit::Account` or `Limit::AdminAccount`).
+    fn limit_sign_in(
+        &self,
+        account: Limit,
+        email: &str,
+        password_hash: Option<&str>,
+        device_token: Option<&str>,
+    ) -> AuthResult<()> {
+        let acc = self.device_account(account == Limit::AdminAccount, email, password_hash);
+        let device = device_token
+            .and_then(|t| self.keys.verify_device(t, now_s()).ok())
+            .filter(|claims| ct_eq(&claims.acc, &acc));
+        match device {
+            Some(claims) => self.limit(Limit::Device, &format!("{acc}:{}", claims.did)),
+            None => self.limit(account, email),
+        }
     }
 
     /// The second step of a sign-in: a session right away, unless the account has a confirmed second factor, in
@@ -710,7 +802,7 @@ impl AuthService {
             store::create_impersonation_session(app, &self.keys, admin, user, client, now_ms(), ttl_ms, purpose)
                 .await?;
         Ok(created.map(|(session, refresh, expires_at)| {
-            (self.issue(session, Principal::User(user), refresh, expires_at), session, expires_at)
+            (self.issue(session, Principal::User(user), refresh, expires_at, true), session, expires_at)
         }))
     }
 
@@ -777,15 +869,29 @@ impl AuthService {
         password: String,
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
+        self.sign_in_from(app, email, password, None, client).await
+    }
+
+    /// [`Self::sign_in`] from a client that may show a device token of the account ([`AuthTokens::device_token`]):
+    /// with one, the attempt is counted on that device's budget instead of the account's.
+    pub async fn sign_in_from(
+        &self,
+        app: &App,
+        email: &str,
+        password: String,
+        device_token: Option<&str>,
+        client: ClientInfo,
+    ) -> AuthResult<SignInOutcome> {
         self.require_password()?;
         // An invalid email gets the same answer as a wrong password (no enumeration through validation either).
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit(Limit::Account, &email)?;
-        let found = store::password_login(app, email).await?;
+        // The account is looked up first: which budget the attempt takes depends on its password hash.
+        let found = store::password_login(app, email.clone()).await?;
         let (user, stored) = match found {
             Some((u, h)) => (Some(u), Some(h)),
             None => (None, None),
         };
+        self.limit_sign_in(Limit::Account, &email, stored.as_deref(), device_token)?;
         // An imported (bcrypt) hash becomes argon2id once the password is known to be right.
         let rehash = stored.clone().filter(|h| password::needs_rehash(h)).map(|h| (h, password.clone()));
         // The hash the password is checked against: the session only starts if it is still the user's by then.
@@ -831,8 +937,8 @@ impl AuthService {
             store::rotate_refresh_token(app, &self.keys, refresh_token, client, now_ms(), self.session_ttl_ms(), grace)
                 .await?;
         match outcome {
-            RefreshOutcome::Rotated { session, principal, refresh, expires_at } => {
-                Ok(self.issue(session, principal, refresh, expires_at))
+            RefreshOutcome::Rotated { session, principal, refresh, expires_at, impersonated } => {
+                Ok(self.issue(session, principal, refresh, expires_at, impersonated))
             }
             RefreshOutcome::Invalid => Err(AuthFailure::new(401, "invalid_refresh_token", "Invalid refresh token")),
             RefreshOutcome::Expired => Err(AuthFailure::new(401, "session_expired", "The session has expired")),
@@ -966,10 +1072,65 @@ impl AuthService {
         Ok(())
     }
 
-    pub async fn confirm_email_verification(&self, app: &App, proof: CodeProof) -> AuthResult<()> {
+    /// Confirm an email address with the code or link of a verification email, from a client that proves it holds
+    /// the account too: signed in as that user (`access_token`), or with the account's `password`. An account without
+    /// a password (none to prove) needs only the code.
+    ///
+    /// The inbox alone isn't enough. A password sign-up doesn't prove the address, so anyone can create an account
+    /// with someone else's, keep its password and session, and have the verification email (re)sent to them. If the
+    /// inbox's owner clicking the link verified the account, the earlier holder's password and sessions would keep
+    /// working on an account that is now verified, and that later OAuth sign-ins link into: a pre-hijacked account.
+    /// The other ways of proving the inbox (a password reset, a magic link, an OAuth sign-in) take an unverified
+    /// account over from whoever set it up; a verification can't, or the real owner, who signed up on a laptop and
+    /// clicked the link on a phone, would lose their password. So: the same user, or their password, or nothing
+    /// changes, and the code isn't used up (400 `password_required`; 401 `invalid_credentials` for a wrong password,
+    /// spending the account's password confirmation budget). The inbox's owner, who doesn't know an attacker's
+    /// password, resets it instead, which takes the account over.
+    pub async fn confirm_email_verification(
+        &self,
+        app: &App,
+        proof: CodeProof,
+        password: Option<String>,
+        access_token: Option<&str>,
+    ) -> AuthResult<()> {
         self.require_password()?;
+        let now = now_ms();
+        // First check the proof without using it up: a missing or wrong password leaves it for the next try.
+        let row = match &proof {
+            CodeProof::Token(t) => store::peek_token(app, &self.keys, Purpose::VerifyEmail.as_str(), t, now).await?,
+            CodeProof::Code { email, code } => {
+                let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_code())?;
+                let purpose = Purpose::VerifyEmail.as_str();
+                store::check_code(app, &self.keys, purpose, email, code, now, false).await?
+            }
+        };
+        let user = row.and_then(|r| r.user).ok_or_else(AuthFailure::invalid_code)?;
+        let same_user = match access_token {
+            // A token that doesn't authenticate (expired, another user's) is as good as none.
+            Some(token) => self
+                .authenticate(app, token)
+                .await
+                .is_ok_and(|a| a.identity.user_id.as_deref() == Some(user.to_string().as_str())),
+            None => false,
+        };
+        if !same_user && let Some(stored) = store::password_hash_of(app, user).await? {
+            let Some(password) = password.filter(|p| !p.is_empty()) else {
+                return Err(AuthFailure::new(
+                    400,
+                    "password_required",
+                    "Enter the account's password to confirm this email address, or sign in first",
+                ));
+            };
+            self.limit(Limit::PasswordConfirm, &user.to_string())?;
+            if !password::verify(password, Some(stored)).await {
+                return Err(AuthFailure::invalid_credentials());
+            }
+        }
         let row = self.consume(app, Purpose::VerifyEmail, proof).await?;
-        let user = row.user.ok_or_else(AuthFailure::invalid_code)?;
+        // The code that was checked, for the same user (replaced meanwhile: as if it had been wrong).
+        if row.user != Some(user) {
+            return Err(AuthFailure::invalid_code());
+        }
         store::mark_email_verified(app, user).await?;
         Ok(())
     }
@@ -1049,6 +1210,7 @@ impl AuthService {
         };
         let session = identity.session_id.as_deref().and_then(|s| s.parse::<Id<Session>>().ok());
         password::check_password_policy(&new_password)?;
+        self.limit(Limit::PasswordConfirm, &user.to_string())?;
         // Always runs the hash check (against a dummy for users without a password), like sign-in.
         let stored = store::password_hash_of(app, user).await?;
         if !password::verify(current, stored).await {
@@ -1177,10 +1339,22 @@ impl AuthService {
         password: String,
         client: ClientInfo,
     ) -> AuthResult<SignInOutcome> {
+        self.admin_sign_in_from(app, email, password, None, client).await
+    }
+
+    /// [`Self::admin_sign_in`] with a device token, as [`Self::sign_in_from`].
+    pub async fn admin_sign_in_from(
+        &self,
+        app: &App,
+        email: &str,
+        password: String,
+        device_token: Option<&str>,
+        client: ClientInfo,
+    ) -> AuthResult<SignInOutcome> {
         let email = store::normalize_email(email).map_err(|_| AuthFailure::invalid_credentials())?;
-        self.limit(Limit::AdminAccount, &email)?;
-        let admin = store::admin_by_email(app, email).await?;
+        let admin = store::admin_by_email(app, email.clone()).await?;
         let stored = admin.as_ref().map(|a| a.password_hash.clone());
+        self.limit_sign_in(Limit::AdminAccount, &email, stored.as_deref(), device_token)?;
         if !password::verify(password, stored).await {
             return Err(AuthFailure::invalid_credentials());
         }

@@ -384,7 +384,13 @@ async fn trust_proxy_in_the_configuration_locks_the_trusted_headers() {
     let (_t, http, admin) = setup(AuthConfig::password().trust_proxy(true)).await;
     let view = http.ok("action", "_system/settings:get", json!({}), &admin).await;
     assert!(view["locked"].as_array().unwrap().contains(&json!("trustedProxy")));
-    assert_eq!(view["effective"]["trustedProxy"], json!({ "headers": ["x-forwarded-for"], "useLeftmostIp": false }));
+    // No addresses given: the headers count from loopback and private ranges only, and the view says so.
+    let private =
+        ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"];
+    assert_eq!(
+        view["effective"]["trustedProxy"],
+        json!({ "headers": ["x-forwarded-for"], "proxies": private, "useLeftmostIp": false })
+    );
     // A stored setting doesn't override it.
     http.ok(
         "action",

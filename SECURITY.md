@@ -27,7 +27,7 @@ A dashboard administrator is trusted with the app's data and configuration. Some
 - **Backups.** An archive holds `data.db` as it is, password hashes included, and restoring a hand-made archive replaces any table, administrators included. Archives that hold `auth_secret.key` are never made or served over HTTP.
 - **Outgoing connections.** The SMTP server, OAuth and OIDC providers, and S3 backup endpoints set in the dashboard are reached from the server's network, and their error messages are shown to the administrator. The server's own S3 credentials are only sent to the endpoint it was configured with.
 - **Sign-in providers.** An OIDC provider added in the dashboard is trusted for the email addresses it vouches for: it can sign in as any user whose verified email it asserts (two-factor authentication still applies).
-- **Impersonation** issues sessions as a user, marked as such and audited, unless the app turns it off.
+- **Impersonation**: opening the app as a user (`POST /api/admin/impersonate`) and running a function as a user from the dashboard both issue short-lived sessions as that user, marked as such and audited. `AuthConfig::impersonation(false)` turns both off. Administrators can still read and edit every table, and run any function as themselves.
 
 ## What counts
 

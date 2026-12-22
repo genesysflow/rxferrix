@@ -897,12 +897,16 @@ command line or in `_settings`; never used outside `--dev`; it can forward to `D
 log lines; `Email { to, subject, body, html: Option<String> }`, built with `Email::new(to, subject, text).html(..)`,
 an HTML version is sent as `multipart/alternative`; apps send their own email through the same mailer with
 `ActionCtx::send_email`), `rate_limits(Option<RateLimits>)` (`credential_*` per client IP and, for password
-sign-ins, per account; `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
+sign-ins and for confirmations of the current password by a signed-in account (changing it, starting a second-factor
+setup, confirming an email address with the password), per account, except that a password sign-in with a valid `deviceToken` of the account (returned by an
+earlier sign-in, `AuthTokens::device_token`; `AuthService::sign_in_from` / `admin_sign_in_from`) is counted per
+device instead, until the account's password changes (tokens given before stop counting); `email_*` per IP and per address; `refresh_*` per IP, shared by sign-out; `None` disables
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
-requests from them; an invalid entry fails the start),
+requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
+§4.1.4),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
-`impersonation(bool)` (`POST /api/admin/impersonate`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
+`impersonation(bool)` (`POST /api/admin/impersonate` and `run_function`'s `asUser`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
 session, method, client }`, `SignInMethod::{Password, SignUp, PasswordReset, MagicLink, OAuth(provider)}`; not for
 `sign_in_as`, impersonation, admins, refreshes or external JWTs; with two-factor authentication it runs once the code
@@ -958,7 +962,8 @@ administrators enroll an authenticator app (TOTP, RFC 6238) through `/api/auth/m
 (`mfa_setup` → `mfa_confirm` with the first code, which returns 8 recovery codes; `mfa_status`, `mfa_disable`,
 `mfa_regenerate_recovery_codes`; accounts with a password confirm it to start a setup). Once a factor is confirmed,
 every sign-in method answers `MfaRequired` until a TOTP or recovery code is presented. Codes are checked in constant
-time, a TOTP code works once, 5 wrong codes lock the factor for 5 minutes (`mfa_locked`, 429). The secret is sealed
+time, a TOTP code works once, 5 wrong codes in a row lock the factor for 5 minutes and 30 in a week lock it until the
+week is over (`mfa_locked`, 429); a lock refuses TOTP codes only, recovery codes still work. The secret is sealed
 with the settings key (`secretbox`) and the owner's id as associated data; recovery codes are keyed hashes. An
 impersonation session can't change a factor. The dashboard's Account page manages the administrator's own factor
 (audited `mfa_enable` / `mfa_disable`), its Users page shows `mfaEnabled` and resets a user's factor
@@ -1038,7 +1043,7 @@ refresh token, sliding `expires_at`, user agent, ip, `last_used_at`, and `impers
 impersonation sessions, whose expiry is fixed), `_used_refresh_tokens` (rotated refresh token hashes, for reuse
 detection; deleted with their session), `_verification_codes` (keyed hashes of a 6-digit code and a link token, purpose,
 expiry, attempts (per code, and per email and purpose over the last hour and the last week), and for sign-in codes the `redirectTo` app URL, for the sign-up check), `_admins` (email, argon2id hash), `_mfa_factors` (`MfaFactor`: `user` or `admin`, `kind: "totp"`,
-`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`; at most one
+`secretEncrypted`, `confirmed`, `recoveryCodeHashes`, `lastUsedStep`, `failedAttempts`, `lockedUntil`, `longFailures`, `longFailuresSince`; at most one
 per owner, deleted with the user). The auth code reads and writes them directly through `QueryDb` /
 `MutationDb` (not through registered functions), so hashes never appear in function args or the execution log.
 
@@ -1180,7 +1185,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   dimensions passed `thumbnail_max_source_pixels` (decompression-bomb guard; the decoder also runs with matching
   `image::Limits`); EXIF orientation applied; `contain` never upscales, `cover` fills exactly; PNG output when the
   image has alpha, else JPEG (quality 85). Each variant is cached at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>` and has
-  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. At most min(cores, 4) thumbnails are generated at once, on blocking
+  the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. A file keeps at most `thumbnail_max_variants` (16) cached variants: caching
+  another deletes the oldest (by last write) first, so asking for every size of a public image can't fill the store;
+  an evicted size is generated again when asked for. At most min(cores, 4) thumbnails are generated at once, on blocking
   threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail requests get 501
   `thumbnails_unavailable`.
 - **Configuration.**
@@ -1203,6 +1210,7 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
       pub thumbnail_max_source_pixels: u64,     // 40_000_000
       pub thumbnail_max_source_bytes: u64,      // 32 MiB
       pub thumbnail_rate_limit: Option<(u32, u32)>, // (burst, per minute) per client IP, for variants not yet cached; Some((100, 120))
+      pub thumbnail_max_variants: Option<usize>, // Some(16): cached variants per file, the oldest deleted to make room; None: no cap
   }
   // StorageConfig::local(dir), ::s3(bucket, prefix), ::object_store(store, prefix), ::parse(location), plus builder
   // setters (`.private(true)`, `.thumbnail_sizes(&[(64, 64), (256, 256)])`, ...).
@@ -2820,7 +2828,7 @@ are called over the normal sync protocol (or the HTTP function API), so every da
 | `replace_document` | mutation | `{ id, document }` → `null`. System fields are ignored (`_id`, if given, must match). |
 | `delete_documents` | mutation | `{ ids }` → count, in one transaction. |
 | `functions` | query | `{}` → `[{ path, kind, visibility, system, argsTs, outputTs }]`, internal and system functions included. |
-| `run_function` | action | `{ path, args?, asUser? }` → `{ kind, success, value, error: { message, code, data } \| null, logLines, durationMs, ts, identity }`. Runs any function (internal and system included) as the calling admin, or as `asUser` through a real session of that user (5 minutes, `impersonatedBy` = the admin, audited as `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and queries are scoped exactly as for the user. The function and the user must exist (`not_found`). Every run is audited as `run_function` (`details`: path, kind, asUser, sessionId, args with secrets redacted, outcome): a mutation's entry is written in the mutation's own transaction (`outcome: "success"`), a failed mutation gets its own entry (`"error"`), queries and actions are recorded before they run (`"started"`). A failing function is a result with `success: false`, not an error. |
+| `run_function` | action | `{ path, args?, asUser? }` → `{ kind, success, value, error: { message, code, data } \| null, logLines, durationMs, ts, identity }`. Runs any function (internal and system included) as the calling admin, or as `asUser` through a real session of that user (5 minutes, `impersonatedBy` = the admin, audited as `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and queries are scoped exactly as for the user. The function and the user must exist (`not_found`); `asUser` is refused with `impersonation_disabled` under `AuthConfig::impersonation(false)`. Every run is audited as `run_function` (`details`: path, kind, asUser, sessionId, args with secrets redacted, outcome): a mutation's entry is written in the mutation's own transaction (`outcome: "success"`), a failed mutation gets its own entry (`"error"`), queries and actions are recorded before they run (`"started"`). A failing function is a result with `success: false`, not an error. |
 | `users` | query | `{ search?, paginationOpts }` → `PaginationResult<{ _id, _creationTime, email, emailVerified, name, image, providers, hasPassword, mfaEnabled, sessions }>`; newest first, or by email prefix with `search`. |
 | `user_sessions` | query | `{ user }` → `[{ _id, _creationTime, expiresAt, lastUsedAt, userAgent, ip, expired, impersonatedBy }]` (no token hashes; `impersonatedBy` is the admin id of an impersonation session, else null). |
 | `revoke_session` | mutation | `{ session }` → `null`. Deletes the session and its rotated refresh tokens; its sockets get `AuthError` at once (live revocation). |
@@ -2990,7 +2998,8 @@ type SettingsView = {
                          // | "backups.schedule" | "backups.destination"
   effective: { signups: boolean; accessTokenTtlSecs: number; sessionTtlSecs: number; redirectUrls: string[];
                oauthProviders: string[]; emailConfigured: boolean; corsOrigins: string[] | null /* null: any */;
-               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address */;
+               backups: object /* §4.4 */; trustedProxy: TrustedProxy /* lowercase names; none: the peer address;
+               `proxies` as applied: with headers but no addresses given, loopback and the private ranges */;
                appName: string /* {app_name}: the setting, else the display name of the SMTP sender in use, else "" */ };
 };
 // The verification, password reset and sign-in emails. A template not set: the built-in plain-text email. A template
@@ -3006,7 +3015,9 @@ type EmailTemplate = { subject: string; html: string };
 // taken, or the leftmost with useLeftmostIp. `AuthConfig::trust_proxy` / `--trust-proxy` means
 // `{ headers: ["x-forwarded-for"], useLeftmostIp: false }` and wins over the setting. With `proxies` (IPs or CIDR
 // ranges, normalized to `10.0.0.0/8` form, at most 64), the headers count only on requests whose peer is one of them;
-// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from any peer.
+// `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from loopback and the private
+// ranges only (127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7; a request with
+// no peer address too); `0.0.0.0/0` and `::/0` trust any peer, which the server logs as a warning.
 type TrustedProxy = { headers: string[]; useLeftmostIp: boolean; proxies?: string[] };
 // Request rate limits per client IP (as `trustedProxy` resolves it; IPv6 clients by their /64). Off: kept, not applied.
 // Each rule is a token bucket per client: bursts of up to maxRequests, refilled evenly over intervalSecs. A label is
@@ -3115,7 +3126,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |
 | `GET /api/admin/logs/stream?<LogFilter>` | `text/event-stream`: `event: ready` once, then `event: log` (`data`: a `LogEntry` as JSON) for each new matching entry, `event: lagged` (`data`: how many entries were skipped because the client fell behind), keep-alive comments every 15s, `event: expired` right before the stream ends when the access token expires (reconnect with a fresh token), and `event: revoked` (`data`: `session has ended`) when it ends because the admin's session ended (sign-out, revocation). |
-| `POST /api/admin/impersonate` | Body `{ user, ttlSeconds?, redirectTo? }` → `{ accessToken, refreshToken, expiresIn, userId, sessionId, expiresAt, url }`. Mints a session of `user` (default 15 minutes, 1–3600 s, 400 `invalid_request` otherwise) marked `impersonatedBy` the admin, with a fixed expiry (refreshing never extends it; access tokens never outlive it), audited as `impersonate` in the same transaction. With `redirectTo` (checked against the redirect allowlist, 400 `invalid_redirect`), `url` is that app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, which `handleRedirectCallback()` consumes: open it in a private window. 404 `not_found` for an unknown user (400 `invalid_id` for a malformed one), 403 `impersonation_disabled` with `AuthConfig::impersonation(false)`. |
+| `POST /api/admin/impersonate` | Body `{ user, ttlSeconds?, redirectTo? }` → `{ accessToken, refreshToken, expiresIn, userId, sessionId, expiresAt, url }`. Mints a session of `user` (default 15 minutes, 1–3600 s, 400 `invalid_request` otherwise) marked `impersonatedBy` the admin, with a fixed expiry (refreshing never extends it; access tokens never outlive it), audited as `impersonate` in the same transaction. With `redirectTo` (checked against the redirect allowlist, 400 `invalid_redirect`), `url` is that app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, which `handleRedirectCallback()` consumes: open it in a private window. The session's refresh tokens start with `imp.` and its access tokens carry `imp: true`, which is how the client tells this link, which no page of its started, from tokens someone put in a URL (PROTOCOL.md, "Redirects"). 404 `not_found` for an unknown user (400 `invalid_id` for a malformed one), 403 `impersonation_disabled` with `AuthConfig::impersonation(false)`. |
 | `GET /api/admin/stats?since=<ms>&excludeBackground=<bool>` | `{ since, functions: FunctionStats[], olap: OlapStatus \| null, overview: { now, startedAt, version, dev, ts, commitTime, tables, documents, registeredFunctions, sockets, subscriptions, sharedQueries, droppedLogEntries, files: [{ name, bytes }], commitsPerSecond, queueDepth, runningJobs, subscriptionRounds, queryReruns, cachedQueries, cacheBytes, cacheHits, cacheMisses, metricsEnabled } }`. With `excludeBackground`, `functions` leaves out background work, as for the logs. `subscriptions` counts (socket, queryId) pairs, `sharedQueries` the distinct queries the server actually reruns; `cachedQueries` / `cacheBytes` describe the cache of unwatched query results; `cacheHits` / `cacheMisses` count new subscriptions, HTTP queries and `ctx.run_query` calls answered from a current result (live or unwatched), or not. `olap` is as for `GET /api/admin/olap` (null without `--olap`). `since` defaults to 24 hours ago; `files` are `data.db`, `aux.db` and their WAL files. `commitsPerSecond` is over the last 10 seconds; `queueDepth` / `runningJobs` count pending scheduled jobs and actions in progress; `subscriptionRounds` / `queryReruns` are totals since startup (rate them between polls); all are available without `--metrics` (`metricsEnabled` says whether `/metrics` is served). |
 | `GET /api/admin/stats/timeseries?path=&bucket=&since=&until=&excludeBackground=` | `{ path, bucket, since, until, points: TimePoint[] }`: the executions of `path` (every app function, system ones excluded, without it; background work excluded with `excludeBackground`, as for the logs) that started in `[since, until)`, in buckets of `bucket` (ms, or `30s` / `1m` / `15m` / `1h` / `1d`; default `1m`), oldest first, only buckets with executions. `TimePoint` = `{ t (bucket start), calls, errors, userErrors, serverErrors, p50Us, p95Us, maxUs }` (nearest-rank percentiles). `since` is rounded down to a multiple of `bucket` (the returned `since`); defaults: `until` now, `since` an hour before. At most 1500 buckets, else 400 `invalid_request` (also for a malformed bucket or `until <= since`). From the execution log (`Logs::timeseries`), so only as far back as its retention. For the Functions page's charts. |
 | `GET /api/admin/stats/phases?path=&bucket=&since=&until=&excludeBackground=` | `PhaseSeries` with `{ path, bucket, since, until }` (§1.4, `Logs::phases`): where one function's time went, per bucket (the average execution and the average of its slowest 5%) and over the window (the executions around the median, and the slowest 5%). Parameters as for `timeseries`; `path` is required (400 `invalid_request` without it). For the Functions page's "where the time goes". |
@@ -3130,7 +3141,7 @@ short-lived access token travels only in the `Authorization` header. The stream 
 15 minutes), and immediately (`event: revoked`) when its session ends.
 
 **Impersonation, security.** Impersonation lets an admin act with all of a user's rights, so: it is admin-only and
-can be disabled; every impersonation session is audited at creation (same transaction), carries
+can be disabled (`impersonation(false)` refuses both `POST /api/admin/impersonate` and `run_function`'s `asUser`); every impersonation session is audited at creation (same transaction), carries
 `impersonatedBy` (apps can refuse sensitive operations such as changing credentials or payments when
 `ctx.db.get(ctx.auth.session_id()?)` has it set), shows in the user's session list, is revocable like any session
 (with live revocation), dies with `delete_user`, and has a hard expiry of at most an hour that refreshing can't

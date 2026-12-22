@@ -322,30 +322,37 @@ seconds, at least 1) besides the `Retry-After` header. Responses carry `Cache-Co
 that check credentials or send email are rate limited per client IP, IPv6 clients by their /64 (429 `rate_limited`);
 email sending is also limited per address, and password sign-ins per account (users and administrators separately;
 three times the per-address burst and twice its rate), so a guess rate spread over many addresses still meets a budget,
-while one address can't keep an account locked. Sign-out shares the refresh budget. `serve --dev` turns
-these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId? }`.
+while one address can't keep an account locked. A few addresses can empty an account's budget, so a client that
+signed in to the account before sends the `deviceToken` its sign-in returned: a valid one of that account is counted on
+a budget of its own (the per-address size, per device) instead of the account's, so guesses from elsewhere don't keep
+the owner's devices out; a missing, invalid or other account's token is the account's budget, and so is one given before the account's
+password last changed (a change, reset or claim retires them). Confirming the current password while signed in
+(`password/change`, `mfa/totp/setup`) spends a budget of the same size per account, apart from sign-in's. Sign-out shares the refresh budget. `serve --dev` turns
+these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId?, deviceToken? }`; `deviceToken` (on sessions a
+sign-in started, for accounts with an email; valid 180 days, a new one with every sign-in) is opaque, grants nothing
+by itself, and is kept by the client across sign-outs to send with its next password sign-in.
 
 | Endpoint | Body | Response / notes |
 |---|---|---|
 | `GET /api/auth/providers` | | `{ password, magicLink, signups, oauth: ["github", …] }` |
 | `POST /api/auth/signup` | `{ email, password, name? }` | `Tokens`, or `{ verificationRequired: true }`. 400 `email_in_use`, `weak_password` (< 8 chars), `invalid_password` (> 256 chars), `invalid_email`; 403 `signups_disabled`. Sends a verification email when email is configured. |
-| `POST /api/auth/signin` | `{ email, password }` | `Tokens`, or `MfaRequired` (below) when the user has two-factor authentication. 401 `invalid_credentials` for both unknown emails and wrong passwords (same timing); 403 `email_not_verified` when verification is required. |
+| `POST /api/auth/signin` | `{ email, password, deviceToken? }` | `Tokens`, or `MfaRequired` (below) when the user has two-factor authentication. 401 `invalid_credentials` for both unknown emails and wrong passwords (same timing); 403 `email_not_verified` when verification is required. |
 | `POST /api/auth/refresh` | `{ refreshToken }` | `Tokens` (new refresh token; the same one again for a token rotated within the grace window). 401 `invalid_refresh_token`, `stale_refresh_token`, `refresh_token_reused` (session revoked), `session_expired`. |
 | `POST /api/auth/signout` | `{ refreshToken? }` and/or `Authorization: Bearer` | `{}` always. Deletes the session (an unknown token is looked up without a write). Rate limited with refreshes. |
 | `POST /api/auth/verify-email/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account (no enumeration). Emails unverified users. 503 `email_not_configured` when no email is configured (outside `--dev`, which logs emails), 400 `invalid_redirect`, 404 `not_enabled` without password sign-in. |
-| `POST /api/auth/verify-email/confirm` | `{ token }` or `{ email, code }` | `{}`. 400 `invalid_code`. |
+| `POST /api/auth/verify-email/confirm` | `{ token }` or `{ email, code }`, plus `password?`; `Authorization: Bearer` optional | `{}`. Besides the code, the request proves it comes from the account's holder: a bearer token of that user, or the account's `password` (an account without a password needs neither). 400 `invalid_code`; 400 `password_required` (neither proof; checked after the code, which stays usable); 401 `invalid_credentials` (wrong password, counted on the account's password confirmation budget). A password sign-up doesn't prove the address: without this, someone who signed up with another person's address would keep their password and sessions once that person clicked the link. The address's owner takes such an account over with a password reset. |
 | `POST /api/auth/reset/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account (no enumeration). 503 `email_not_configured`, 400 `invalid_redirect`, and 404 `not_enabled` as for `verify-email/request`. |
 | `POST /api/auth/reset/confirm` | `{ token }` or `{ email, code }`, plus `password` | `Tokens` or `MfaRequired`. Ends all other sessions of the user and marks the email verified. With `MfaRequired`, none of that happens (the password included) until `POST /api/auth/mfa/verify` accepts a code: the inbox alone doesn't change the password. |
 | `POST /api/auth/password/change` | `{ currentPassword, newPassword }`, with the user's `Authorization: Bearer` access token | `{}`. Ends the user's other sessions; this one stays. `invalid_current_password` (400), `weak_password` (400), `unauthenticated` / `invalid_token` (401), `forbidden` (403, admin tokens). A user without a password sets one through a reset. |
 | `POST /api/auth/magic/request` | `{ email, redirectTo? }` | `{}` whether or not the address has an account. Sends a link and a 6-digit code (15 minutes). 503 `email_not_configured` when no email is configured, 400 `invalid_email`, `invalid_redirect`; 404 `not_enabled` without magic-link sign-in. |
 | `POST /api/auth/magic/verify` | `{ token }` or `{ email, code }` | `Tokens` or `MfaRequired`. Creates the user (email verified) on first sign-in when sign-ups are allowed. |
-| `GET /api/auth/oauth/{provider}?redirect_to=<app url>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). |
-| `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
+| `GET /api/auth/oauth/{provider}?redirect_to=<app url>&client_state=<random>` | | 302 to the provider (PKCE S256 + `state`, plus `nonce` and `response_mode=form_post` for Apple; sets the HttpOnly cookie `rxferrix_oauth_state`, which holds the flow sealed with a key of the server's (state, PKCE verifier, app URL, `client_state`, expiry), `SameSite=Lax` (plus `Secure` over https), or `SameSite=None; Secure` for Apple behind an https public URL). `client_state` (optional, 16-128 base64url characters, else 400 `invalid_request`) is a random value the app's page keeps and gets back with the tokens: the TS client's `oauthUrl()` sends one and `handleRedirectCallback()` accepts OAuth tokens only with it, so a URL carrying someone else's tokens can't sign the page into their account (login CSRF). |
+| `GET /api/auth/oauth/{provider}/callback` | (from the provider) | 302 to the app URL with `#rxferrix_access_token=…&rxferrix_refresh_token=…&rxferrix_expires_in=…&rxferrix_user_id=…`, `#rxferrix_mfa_token=…` (the user has two-factor authentication: finish with `POST /api/auth/mfa/verify`), each with `&rxferrix_state=<client_state>` when the start had one, or `#rxferrix_error=<code>&rxferrix_error_description=…`. A `state` that names no pending flow of the provider gets a plain-text 400 (there is no app URL to return to). The cookie is checked before the flow is consumed: a callback replayed without it (`state_mismatch`) doesn't use up the flow of the browser that started it. |
 | `POST /api/auth/oauth/{provider}/callback` | form `code, state, user?` (from Apple) | Apple only (`response_mode=form_post`; 405 for other providers): as the `GET`, answered with 303. `user` (the name) comes on the first sign-in only. |
-| `POST /api/auth/admin/signin` | `{ email, password }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
+| `POST /api/auth/admin/signin` | `{ email, password, deviceToken? }` | `Tokens` with `adminId` (`adm` claim), or `MfaRequired` when the administrator has two-factor authentication. |
 | `GET /api/auth/admin/setup` | | `{ needsSetup }` |
 | `POST /api/auth/admin/setup` | `{ token, email, password }` | `Tokens`. Creates the first admin with the one-time setup token that `serve` prints as `/_/setup#token=…` when no admin exists (401 `invalid_setup_token`, 400 `setup_done`). The link opens the dashboard's setup page. |
-| `POST /api/auth/mfa/verify` | `{ mfaToken, code }` | `Tokens`: the second step of a sign-in. `code` is a TOTP code from the authenticator app, or a recovery code (case, spaces and dashes are ignored). 400 `invalid_mfa_code` (wrong, or a TOTP code already used), 429 `mfa_locked` with `Retry-After` (5 wrong codes in a row lock the factor for 5 minutes), 401 `invalid_mfa_token` (expired after 5 minutes, malformed, or the factor was removed meanwhile: sign in again). |
+| `POST /api/auth/mfa/verify` | `{ mfaToken, code }` | `Tokens`: the second step of a sign-in. `code` is a TOTP code from the authenticator app, or a recovery code (case, spaces and dashes are ignored). 400 `invalid_mfa_code` (wrong, or a TOTP code already used), 429 `mfa_locked` with `Retry-After` (5 wrong codes in a row lock the factor for 5 minutes, 30 in a week until that week is over; a lock refuses TOTP codes only, a recovery code is still accepted), 401 `invalid_mfa_token` (expired after 5 minutes, malformed, or the factor was removed meanwhile: sign in again). |
 | `GET /api/auth/mfa` | `Authorization: Bearer` (user or admin) | `{ enabled, pending, recoveryCodesLeft, methods: ["totp"] }`. |
 | `POST /api/auth/mfa/totp/setup` | `{ password? }`, with `Authorization: Bearer` | `{ secret (base32), uri (otpauth://), qrSvg (<svg>) }`: starts (or restarts) an unconfirmed TOTP enrollment. Accounts with a password must give it: 400 `password_required` / `invalid_current_password`; 400 `mfa_already_enabled`; 403 `email_not_verified` for a user whose email isn't verified. |
 | `POST /api/auth/mfa/totp/confirm` | `{ code }`, with `Authorization: Bearer` | `{ recoveryCodes: [8 × "xxxxx-xxxxx"] }`: the authenticator's first code confirms the factor; from then on sign-ins need a code. The recovery codes are shown only here. 400 `invalid_mfa_code`, `mfa_not_pending`. |
@@ -389,7 +396,14 @@ port as an entry, and, when the entry has a path, that path or one below it. In 
 loopback URL is allowed too. A URL that doesn't match is refused (400 `invalid_redirect`), never replaced. Without
 `redirectTo` the first allowlist entry is used. Email links point at the app with the token in the fragment:
 `<app url>#rxferrix_verify_token=…`, `#rxferrix_reset_token=…`, `#rxferrix_magic_token=…`; the TS client's
-`handleRedirectCallback()` consumes them (and the OAuth fragment) and removes them from the address bar.
+`handleRedirectCallback()` consumes them (and the OAuth fragment) and removes them from the address bar. Any URL can
+carry such a fragment, so it acts only on what belongs to this browser: OAuth tokens and second-factor tokens with the
+`rxferrix_state` its own `oauthUrl()` sent (else `state_mismatch`); a magic link (meant to work on another device)
+only when this browser isn't signed in, otherwise it returns the token for the app to confirm (`confirmMagicLink`);
+a verification link with this browser's session of the account, else it asks for the password. An impersonation link
+(`POST /api/admin/impersonate`) has no `rxferrix_state`; it is recognized by marks only the server gives: its refresh
+token starts with `imp.` (no other refresh token can: `.` is not in their base64url alphabet; kept on rotation) and its
+access token has the claim `imp: true`.
 
 ## Admin endpoints
 
@@ -494,7 +508,7 @@ scales up; `cover` fills exactly `W×H` (scaled, center cropped). `W` and `H` go
 allows only a list of sizes (`StorageConfig::thumbnail_sizes`). The response is a PNG when the image has
 transparency, otherwise a JPEG, with `Content-Type` accordingly, `ETag: "<sha256>.t1.<W>x<H>.<fit>"` (one per
 variant; `If-None-Match` → 304), `Content-Disposition: inline`, `Accept-Ranges: none` (ranges are ignored), and the
-same caching and security headers. Generated once, then cached on the server; deleting the file deletes them.
+same caching and security headers. Generated once, then cached on the server (at most 16 variants per file by default, `StorageConfig::thumbnail_max_variants`: the oldest make room, and are generated again when asked for); deleting the file deletes them.
 - **400** `invalid_thumbnail`: a malformed `thumb` or `fit`, or a size that isn't allowed (the message lists them).
 - **415** `unsupported_image`: not one of the four types (by content type, then by the bytes).
 - **422** `image_too_large`: more than 40 megapixels (refused from the image header, before decoding: decompression

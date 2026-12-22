@@ -26,7 +26,7 @@ System tables are generally read-only. Selected user profile fields are editable
 
 **Functions** lists registered functions and signatures. Select one, supply JSON arguments, and run it. Use `{}` for a function with no arguments and camelCase argument keys.
 
-You can run as a user through a short-lived, audited impersonation session. The admin runner is trusted server tooling and bypasses app-wide guards; use client calls or `TestApp::as_user` to test the guard itself.
+You can run as a user through a short-lived, audited impersonation session, unless the app turns impersonation off (`AuthConfig::impersonation(false)`, which refuses it with `impersonation_disabled`). The admin runner is trusted server tooling and bypasses app-wide guards; use client calls or `TestApp::as_user` to test the guard itself.
 
 **Logs** shows live executions, errors, arguments, and captured function logs. Expand an entry for details, or filter by function, kind, or outcome. **Hide background jobs** excludes scheduler/workflow activity across overview charts, function activity, and logs.
 

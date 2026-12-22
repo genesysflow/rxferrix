@@ -100,7 +100,7 @@ HTTPS enables one-year HSTS by default. `--no-hsts` disables it for setups such 
 
 ## Configure client IPs and request limits
 
-Behind a proxy, configure **Settings → IP proxy headers**, or use `--trust-proxy` for the last `X-Forwarded-For` entry. Restrict trusted source addresses with `--trust-proxy-from IP_OR_CIDR`, or ensure the server can only be reached through a proxy that overwrites the header.
+Behind a proxy, configure **Settings → IP proxy headers**, or use `--trust-proxy` for the last `X-Forwarded-For` entry. The headers count only on requests from the proxy's addresses: by default loopback and the private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), which covers a proxy on the same host, in Docker Compose or Kubernetes, and most cloud load balancers. A proxy that connects from a public address, such as a CDN reaching the server directly, must be listed with `--trust-proxy-from IP_OR_CIDR`; `--trust-proxy-from 0.0.0.0/0,::/0` trusts any address, and the server logs a warning, since whoever reaches it directly then picks the address that rate limits count.
 
 The dashboard shows the resolved client IP. Check it before setting per-IP limits; otherwise all users may share the proxy's limit.
 

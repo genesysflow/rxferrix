@@ -77,7 +77,7 @@ The URL serves the file through `/api/storage/<id>` and becomes `None` when the 
 
 A public file URL is a capability: anyone who has it can read the file. Checking auth in the query controls who receives the URL, not who can use a leaked URL.
 
-Serving supports ETags, byte ranges, and safe content headers. For an image thumbnail, append `?thumb=200x200`, optionally with `&fit=cover`. JPEG, PNG, WebP, and GIF inputs are supported; generated thumbnails are cached.
+Serving supports ETags, byte ranges, and safe content headers. For an image thumbnail, append `?thumb=200x200`, optionally with `&fit=cover`. JPEG, PNG, WebP, and GIF inputs are supported; generated thumbnails are cached, up to 16 sizes per file by default (`StorageConfig::thumbnail_max_variants`; the oldest make room). Any size up to 1024×1024 is served unless `StorageConfig::thumbnail_sizes(&[(64, 64), (256, 256)])` limits them to the ones your app uses, which also stops clients from making the server generate others.
 
 ## Serve private files
 

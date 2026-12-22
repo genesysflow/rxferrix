@@ -674,7 +674,13 @@ pub(crate) async fn rotate_refresh_token(
             }
             let (expires_at, impersonated) = (session.expires_at, session.impersonated_by.is_some());
             db.replace(s.id, session).await?;
-            return Ok(RefreshOutcome::Rotated { session: s.id, principal, refresh: new_refresh, expires_at, impersonated });
+            return Ok(RefreshOutcome::Rotated {
+                session: s.id,
+                principal,
+                refresh: new_refresh,
+                expires_at,
+                impersonated,
+            });
         }
         let used = db
             .query::<UsedRefreshToken>()

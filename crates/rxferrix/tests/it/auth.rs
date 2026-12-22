@@ -798,7 +798,13 @@ async fn oauth_flow(http: &Http, mock: &Mock, profile: Value, redirect_to: &str,
 }
 
 /// [`oauth_flow`] with the start's query given (`redirect_to`, `client_state`).
-async fn oauth_flow_with(http: &Http, mock: &Mock, profile: Value, query: &[(&str, &str)], send_cookie: bool) -> url::Url {
+async fn oauth_flow_with(
+    http: &Http,
+    mock: &Mock,
+    profile: Value,
+    query: &[(&str, &str)],
+    send_cookie: bool,
+) -> url::Url {
     let start = http.client.get(format!("{}/api/auth/oauth/mock", http.base)).query(query).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let cookie = start.headers()["set-cookie"].to_str().unwrap().to_string();
@@ -1498,7 +1504,9 @@ async fn verifying_an_address_does_not_verify_someone_elses_account() {
     assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
     // Signed in as someone else is no better.
     let other = http.sign_up("other@example.com", "other pass").await;
-    let (s, b) = http.post_with("/api/auth/verify-email/confirm", Some(&token(&other, "accessToken")), json!({ "token": vt })).await;
+    let (s, b) = http
+        .post_with("/api/auth/verify-email/confirm", Some(&token(&other, "accessToken")), json!({ "token": vt }))
+        .await;
     assert_eq!((s, code_of(&b)), (400, "password_required"), "{b}");
     let (s, b) = http.post("/api/auth/verify-email/confirm", json!({ "token": vt, "password": "a guess" })).await;
     assert_eq!((s, code_of(&b)), (401, "invalid_credentials"), "{b}");
@@ -1531,9 +1539,14 @@ async fn oauth_returns_the_client_state_and_impersonation_tokens_are_marked() {
     let http = Http::new(t.serve().await.unwrap());
     let profile = json!({ "sub": "u-cs", "email": "cs@example.com", "email_verified": true });
     let state = "Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0";
-    let landed =
-        oauth_flow_with(&http, &mock, profile.clone(), &[("redirect_to", "http://app.test/"), ("client_state", state)], true)
-            .await;
+    let landed = oauth_flow_with(
+        &http,
+        &mock,
+        profile.clone(),
+        &[("redirect_to", "http://app.test/"), ("client_state", state)],
+        true,
+    )
+    .await;
     let f = fragment(&landed);
     assert_eq!(f["rxferrix_state"], state);
     assert!(f.contains_key("rxferrix_access_token"));

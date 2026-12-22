@@ -575,7 +575,11 @@ async fn oauth_start(
             .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
         let client_state = q.client_state.filter(|s| !s.is_empty());
         if client_state.as_deref().is_some_and(|s| !super::oauth::valid_client_state(s)) {
-            return Err(AuthFailure::new(400, "invalid_request", "client_state must be 16 to 128 base64url characters"));
+            return Err(AuthFailure::new(
+                400,
+                "invalid_request",
+                "client_state must be 16 to 128 base64url characters",
+            ));
         }
         let callback = callback_url(&app, &headers, &provider_id);
         let (url, sealed) = auth.oauth.start(&provider, redirect, client_state, &callback).await?;

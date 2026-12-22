@@ -117,7 +117,11 @@ impl Keys {
         // hashes whatever a client presents) is never a successor.
         let key = blake3::derive_key("rxferrix auth v1 refresh token successor", &self.hash);
         let next = BASE64URL_NOPAD.encode(blake3::keyed_hash(&key, current.as_bytes()).as_bytes());
-        if current.starts_with(IMPERSONATION_REFRESH_PREFIX) { format!("{IMPERSONATION_REFRESH_PREFIX}{next}") } else { next }
+        if current.starts_with(IMPERSONATION_REFRESH_PREFIX) {
+            format!("{IMPERSONATION_REFRESH_PREFIX}{next}")
+        } else {
+            next
+        }
     }
 
     /// Sign access token claims.

@@ -1,8 +1,11 @@
 # A RxFerrix app behind Traefik with Docker Compose, deployable with no downtime (deploy/docker/deploy.sh).
 #
-#   docker build -t todo-server .                 # from the repository root (or your app's image)
+#   export IMAGE=todo-server:latest               # your app's image (required)
+#   docker build -t "$IMAGE" .                    # from the repository root, or pull your app's image
 #   docker compose -f deploy/docker/compose.yaml up -d
-#   deploy/docker/deploy.sh                       # after building a new image: roll it out
+#   deploy/docker/deploy.sh                       # after building or pulling a new image under that tag: roll it out
+#
+# IMAGE can also go in a `.env` file next to this one (Compose reads it), with PUBLIC_URL and HTTP_PORT.
 #
 # How a rollout works: deploy.sh starts a second `app` container on the same volume. The image runs with
 # RXFERRIX_TAKEOVER=auto, so it takes over from the running container: it copies the database, opens the copy with the
@@ -16,7 +19,7 @@
 
 services:
   app:
-    image: ${IMAGE:-todo-server:latest}
+    image: ${IMAGE:?set IMAGE to your app's image, e.g. IMAGE=todo-server:latest}
     command: ["serve", "--http", "0.0.0.0:8090", "--dir", "/data", "--public-url", "${PUBLIC_URL:-http://localhost}"]
     volumes:
       - data:/data

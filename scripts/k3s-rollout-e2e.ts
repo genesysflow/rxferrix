@@ -123,7 +123,7 @@ spec:
   }
   await until("Traefik's CRDs", 60_000, async () => (await kubectl(["get", "crd", "middlewares.traefik.io"])).code === 0);
 
-  const manifest = (await Bun.file(MANIFEST).text()).replace("image: todo-server:latest", "image: todo-server:v1");
+  const manifest = (await Bun.file(MANIFEST).text()).replace("image: rxferrix-app", "image: todo-server:v1");
   const applied = await kubectl(["apply", "-f", "-"], manifest);
   if (applied.code !== 0) throw new Error(`kubectl apply failed: ${applied.out}`);
   await until("the first pod", 180_000, async () => (await kubectl(["rollout", "status", "deployment/rxferrix", "--timeout=5s"])).code === 0);

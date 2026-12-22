@@ -1,8 +1,13 @@
 # A RxFerrix app on Kubernetes (written for k3s: local-path storage, Traefik ingress), rolled out with no downtime.
 #
-#   kubectl apply -f deploy/k8s/rxferrix.yaml
-#   kubectl set image deployment/rxferrix app=ghcr.io/you/todo-server:v2      # or edit the image here and apply again
+#   $EDITOR deploy/k8s/kustomization.yaml          # your app's image (or `kustomize edit set image rxferrix-app=...`)
+#   kubectl apply -k deploy/k8s
+#   kubectl set image deployment/rxferrix app=ghcr.io/you/my-app:v2   # a new version (or change the tag and apply again)
 #   kubectl rollout status deployment/rxferrix
+#
+# The image is a parameter: `rxferrix-app` below is a placeholder that kustomization.yaml's `images` replaces (with the
+# repository's todo-server example by default). Applying this file alone (`kubectl apply -f`) leaves the placeholder,
+# which no registry has: replace it here then.
 #
 # How a rollout works: the Deployment starts the new pod next to the running one (maxSurge 1, maxUnavailable 0) on the
 # same volume. The image runs with RXFERRIX_TAKEOVER=auto, so the new pod takes over from the old one: it copies the
@@ -71,7 +76,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: app
-          image: todo-server:latest
+          image: rxferrix-app # the app's image: set in kustomization.yaml
           args: ["serve", "--http", "0.0.0.0:8090", "--dir", "/data", "--public-url", "https://app.example.com"]
           env:
             # Set in the image already; repeated so the manifest says what it relies on.

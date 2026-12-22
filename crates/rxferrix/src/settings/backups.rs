@@ -33,6 +33,7 @@ pub const MAX_KEEP: u32 = 1000;
 /// Where backups go.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
+#[non_exhaustive]
 pub enum BackupDestination {
     /// `<data dir>/backups`.
     Default,

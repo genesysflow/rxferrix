@@ -13,6 +13,7 @@ use crate::scheduler::{OnComplete, ScheduledJob};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum WorkflowState {
     Running,
     Success,
@@ -72,6 +73,7 @@ pub struct Workflow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum StepKind {
     Query,
     Mutation,
@@ -97,6 +99,7 @@ impl StepKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum StepState {
     Running,
     Success,

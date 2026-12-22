@@ -300,6 +300,7 @@ impl DeviceClaims {
 
 /// Why an access token was rejected. The messages are safe to show to clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenError {
     Malformed,
     BadSignature,

@@ -60,6 +60,7 @@ pub const DEFAULT_BATCH_SIZE: usize = 500;
 /// The file format of exported tables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ExportFormat {
     #[default]
     Jsonl,
@@ -85,6 +86,7 @@ impl ExportFormat {
 /// How [`import_path`] treats documents that exist already.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ImportMode {
     /// Fail if a document with the same id exists.
     #[default]
@@ -613,6 +615,7 @@ pub struct TableImport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ImportReport {
     pub tables: Vec<TableImport>,
     /// Blobs written to file storage (from an export's `files/`).

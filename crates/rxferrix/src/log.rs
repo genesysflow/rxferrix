@@ -405,6 +405,7 @@ where
 
 /// How the server's own log lines are written (`--log-format`, `RXFERRIX_LOG_FORMAT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[non_exhaustive]
 pub enum LogFormat {
     /// One JSON object per line: `timestamp` (RFC 3339, UTC), `level`, `target`, `fields` (`message` and the
     /// event's key-values), `span` (the innermost span, with its fields) and `spans` (every enclosing span, outermost

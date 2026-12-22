@@ -91,6 +91,7 @@ pub struct SchedulerOptions {
 /// the default pool's ([`SchedulerOptions::concurrency`]), nor another pool's. Within a pool, actions start in the
 /// order they are due.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Workpool {
     pub name: String,
     /// Actions of this pool running at the same time. Default 10.

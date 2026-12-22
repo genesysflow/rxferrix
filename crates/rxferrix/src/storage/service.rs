@@ -133,6 +133,7 @@ impl fmt::Display for SignatureProblem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct SweepStats {
     /// Blobs looked at.
     #[ts(type = "number")]

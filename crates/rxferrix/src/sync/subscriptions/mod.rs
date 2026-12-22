@@ -374,6 +374,7 @@ impl Drop for Connection {
 
 /// Counters of the subscription manager (`App::subscription_stats`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubscriptionStats {
     /// Connections registered with the manager.
     pub connections: u64,

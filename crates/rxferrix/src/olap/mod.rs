@@ -267,6 +267,7 @@ pub struct OlapColumn {
 
 /// The file format of an export ([`OlapService::export`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OlapExportFormat {
     /// RFC 4180 CSV with a header row: strings as is, `null` empty, anything else as JSON.
     Csv,
@@ -332,6 +333,7 @@ impl OlapValue {
 
 /// A query parameter (`?` in the SQL, in order).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum OlapValue {
     Null,
     Bool(bool),

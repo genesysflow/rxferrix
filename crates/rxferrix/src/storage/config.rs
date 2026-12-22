@@ -28,6 +28,7 @@ pub const DEFAULT_THUMBNAIL_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Where blobs are stored.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum StorageBackend {
     /// A directory on the local filesystem. `None` = `<data dir>/storage`.
     Local(Option<PathBuf>),
@@ -80,6 +81,7 @@ impl StorageBackend {
 
 /// File storage settings (`RxFerrix::new().storage(..)`, `AppOptions::storage`, `--storage`, ...).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StorageConfig {
     pub backend: StorageBackend,
     /// Uploads larger than this are refused with 413. Default 100 MiB (`--max-upload-size`).

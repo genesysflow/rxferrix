@@ -171,6 +171,7 @@ impl Mailer for MemoryMailer {
 
 /// What an email with a one-time code is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Purpose {
     VerifyEmail,
     ResetPassword,

@@ -179,6 +179,7 @@ pub(crate) async fn schedule_on_complete(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum CancelOutcome {
     /// It was pending, or an action in progress: now it is canceled (a running action is signaled once the cancel
     /// commits, and aborted after `SchedulerOptions::cancel_grace` if it doesn't stop by itself).

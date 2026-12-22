@@ -430,6 +430,7 @@ pub async fn steps(ctx: &QueryCtx, id: String) -> Result<Vec<Doc<WorkflowStep>>>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum CancelWorkflowOutcome {
     Canceled,
     AlreadyFinished,

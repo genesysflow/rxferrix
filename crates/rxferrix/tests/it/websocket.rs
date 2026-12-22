@@ -608,3 +608,27 @@ async fn log_lines_reach_clients_only_in_dev() {
         assert!(logged.iter().all(|e| e.log_lines == vec!["[WARN] about to fail".to_string()]));
     }
 }
+
+/// A subscribed query whose `.filter()` panics on one document fails, and fixing that document reruns it: the panic
+/// unwinds past the scan's own read-set recording, which records the scanned range anyway (`db::query::RecordOnUnwind`).
+#[tokio::test]
+async fn a_query_whose_filter_panicked_reruns_once_the_document_is_fixed() {
+    use crate::readsets::panicking;
+    let t = TestApp::new().await.unwrap();
+    t.mutation::<items::insert>((1, 1, "a".to_string())).await.unwrap();
+    let inserted = t.mutation::<items::insert>((1, 2, "boom".to_string())).await.unwrap();
+    let boom = inserted.iter().find(|d| d.name == "boom").unwrap().id;
+    let addr = t.serve().await.unwrap();
+    let mut a = Ws::connect(addr).await;
+    let first = a.subscribe(0, 1, &panicking::boom_filter::path(), json!({ "group": 1 })).await;
+    assert_eq!(first["modifications"][0]["type"], "QueryFailed", "{first}");
+
+    let mut b = Ws::connect(addr).await;
+    b.mutate(0, &panicking::rename::path(), json!({ "id": boom, "name": "fixed" }), &mut Vec::new()).await;
+    let update = a.recv_type("Transition").await;
+    let mods = update["modifications"].as_array().unwrap();
+    assert_eq!(mods.len(), 1, "{update}");
+    assert_eq!(mods[0]["type"], "QueryUpdated", "{update}");
+    let names: Vec<&str> = mods[0]["value"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a", "fixed"]);
+}

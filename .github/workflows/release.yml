@@ -1,41 +1,54 @@
-# Gates, the static musl release binary and the Docker image.
+# Gates, the static musl release binaries and the Docker image.
 #
-#   msrv    the published crates build with the oldest Rust they claim to (`rust-version` in Cargo.toml).
-#   gates   every check of README "Development": rustfmt, Rust tests and clippy (no warnings; also the library without
-#           its default features), the macro tests, the TS type check of generated code, the TS packages, the
-#           committed dashboard build, and the end-to-end tests (dashboard, todo example, chat example) in Chromium.
+# The checks themselves are `scripts/ci.sh` steps (CONTRIBUTING.md, "Development"), so each one runs the same way
+# locally: `scripts/ci.sh ci` is the gates job without its browser suites.
+#
+#   changes      which files a pull request changes: the expensive builds below (release, docker) run on pull requests
+#                only when what they build from changed (the Dockerfile, scripts/, Cargo.lock, the toolchain, this
+#                workflow); on master, tags and manual runs, always.
+#   msrv         the published crates build with the oldest Rust they claim to (`rust-version` in Cargo.toml).
+#   gates        rustfmt, Rust tests (cargo-nextest: a test that hangs is killed after 5 minutes, see
+#                .config/nextest.toml; then the doctests) and clippy (no warnings; also the library without its
+#                default features), the macro tests, the TS type check of generated code, the TS packages, apps from
+#                `rxferrix new`, the committed dashboard build, and the end-to-end tests (dashboard, todo example, chat
+#                example) in Chromium. On a v* tag, also that CHANGELOG.md has the version's section (the release notes).
+#   macos        the library's unit tests, and a backend-only app from `rxferrix new` builds and passes its tests.
+#   windows      `cargo check` of the workspace: Windows isn't supported for deployments, but it must compile.
 #   olap         clippy and the tests with the `olap` feature, and the `chrono` and `uuid` ones (DuckDB, built from
 #                source: a job of its own, with its own cache and disk; DuckDB is compiled once on a cold cache, and
 #                not at all with the cache warm).
-#   release      scripts/release.sh: x86_64-unknown-linux-musl todo-server with the web app embedded (an artifact;
-#                attached to the GitHub release for v* tags).
-#   release-olap the same with `olap` (todo-server-olap), smoke-tested with `serve --olap`: on master, v* tags and
-#                manual runs, not pull requests. It runs on master to save its cache there: a cache saved on a tag
+#   release      scripts/release.sh for x86_64 and aarch64 musl: todo-server with the web app embedded (artifacts;
+#                attached to the GitHub release for v* tags, whose notes are the version's CHANGELOG.md section).
+#   release-olap the same with `olap` (todo-server-olap, x86_64), smoke-tested with `serve --olap`: on master, v* tags
+#                and manual runs, not pull requests. It runs on master to save its cache there: a cache saved on a tag
 #                can't be read from the next tag, so a tags-only job compiled DuckDB's C++ cold every release
 #                (~20 minutes, ~12 of them DuckDB).
-#   docker       the Dockerfile (FROM scratch), smoke-tested, alongside the gates; docker-push pushes it to ghcr.io
-#                for v* tags once both passed (from the layer cache).
+#   docker       the Dockerfile (FROM scratch), smoke-tested on amd64; on master and tags also built for arm64 (cross-
+#                compiled: no emulation). docker-push pushes both to ghcr.io for v* tags once the gates passed.
 #   publish-crates, publish-npm
 #                for v* tags once the gates and olap passed (the crates also wait for msrv): the crates to
-#                crates.io, the @rxferrix packages to npm (with provenance), at the tag's version (`scripts/version.ts` must print it). Trusted publishing: no
-#                token is stored; each crate and package names this workflow as its trusted publisher (README,
-#                "Releasing"). A version already published is skipped, so a failed run can be rerun.
+#                crates.io, the @rxferrix packages to npm (with provenance), at the tag's version (`scripts/version.ts`
+#                must print it). Trusted publishing: no token is stored; each crate and package names this workflow as
+#                its trusted publisher (CONTRIBUTING.md, "Releasing"). A version already published is skipped, so a
+#                failed run can be rerun.
 #
-# A new push to a pull request cancels the run it supersedes; pushes to master and tags are never canceled. The gates',
-# olap and release-olap caches are saved from master only (pull requests and tags restore them; GitHub lets a ref read
-# the default branch's caches, not another tag's), and even when a run fails, so an expensive
-# build (DuckDB) isn't thrown away with a failing test. A canceled run must never save one: its key would then match
-# exactly, so rust-cache would keep restoring that near-empty cache instead of saving a complete one (it happened:
-# DuckDB was rebuilt on every run).
+# A new push to a pull request cancels the run it supersedes; pushes to master and tags are never canceled.
 #
-# Clippy runs with `--profile test`, after or before `cargo test`, so both share the build scripts' output: with the
+# Caches (the repository's Actions cache holds 10 GB; past that, GitHub evicts the oldest): every Rust cache is saved
+# from master only (pull requests and tags restore them; GitHub lets a ref read the default branch's caches, not
+# another tag's), and even when a run fails, so an expensive build (DuckDB) isn't thrown away with a failing test. A
+# canceled run must never save one: its key would then match exactly, so rust-cache would keep restoring that
+# near-empty cache instead of saving a complete one (it happened: DuckDB was rebuilt on every run). The Docker layer
+# cache is saved from master (every layer, `mode=max`), and from tags the final layers only, for that tag's docker-push.
+#
+# Clippy runs with `--profile test`, after or before the tests, so both share the build scripts' output: with the
 # dev profile, every build script (DuckDB's C++, SQLite, aws-lc) would run twice. The build-override debug settings
 # below keep their dependencies identical as well: by default, cargo strips the debug info of build-only
-# dependencies, except those `cargo test` also builds for the target, and `cargo clippy` builds none of them.
+# dependencies, except those the tests also build for the target, and `cargo clippy` builds none of them.
 #
 # SQLite build flags: `.cargo/config.toml` sets LIBSQLITE3_FLAGS for every cargo build in the repository (the release
 # script and the Docker build included). Nothing here may set LIBSQLITE3_FLAGS: an environment variable would replace
-# them (the "sqlite flags" step checks).
+# them (`scripts/ci.sh consistency` checks).
 name: release
 
 on:
@@ -59,14 +72,46 @@ env:
   # line tables keep backtraces' file:line.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  # Build scripts and their dependencies the same way in `cargo test` and `cargo clippy --profile test` (see above).
+  # Build scripts and their dependencies the same way in the tests and `cargo clippy --profile test` (see above).
   CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: line-tables-only
 
 jobs:
+  # Whether the expensive builds run: on pull requests only when their inputs changed. It runs on every event (a job
+  # skipped here would skip everything that needs it, docker-push and the release attachments included).
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      heavy: ${{ steps.filter.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: the files the pull request changes
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "heavy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the pull request merged into its base: the diff against the base is what it changes.
+          git fetch --quiet --depth=1 origin "$BASE"
+          changed="$(git diff --name-only "$BASE" HEAD)"
+          echo "$changed"
+          if grep -qE '^(Dockerfile|\.dockerignore|scripts/|Cargo\.lock|mise\.toml|\.bun-version|\.cargo/|\.github/workflows/release\.yml)' <<< "$changed"; then
+            echo "heavy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "heavy=false" >> "$GITHUB_OUTPUT"
+            echo "release and docker skipped: nothing they build from changed"
+          fi
+
   gates:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # About 10 minutes with a warm cache; a cold one compiles everything twice (the macro tests have their own target).
+    timeout-minutes: 45
     steps:
       - name: free disk space, in the background (the room is needed later)
         run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
@@ -83,6 +128,11 @@ jobs:
         with:
           bun-version-file: .bun-version
 
+      - name: cargo-nextest (a prebuilt binary)
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-nextest
+
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           cache-on-failure: true
@@ -98,92 +148,52 @@ jobs:
         with:
           chrome-version: stable
 
-      - name: sqlite flags
-        run: |
-          test -z "${LIBSQLITE3_FLAGS:-}" || { echo "LIBSQLITE3_FLAGS must come from .cargo/config.toml"; exit 1; }
-          grep -q 'LIBSQLITE3_FLAGS' .cargo/config.toml
+      - name: one Rust, one Bun and one version everywhere; the SQLite flags
+        run: scripts/ci.sh consistency
 
-      - name: one Rust and one Bun everywhere (mise.toml and .bun-version, the Dockerfile's defaults)
-        run: |
-          rust="$(sed -n 's/^rust = { version = "\([0-9.]*\)".*/\1/p' mise.toml)"
-          test -n "$rust" || { echo "no rust version in mise.toml"; exit 1; }
-          grep -qx "ARG RUST_VERSION=$rust" Dockerfile || { echo "Dockerfile's RUST_VERSION is not mise.toml's $rust"; exit 1; }
-          grep -qx "ARG BUN_VERSION=$(cat .bun-version)" Dockerfile || { echo "Dockerfile's BUN_VERSION is not .bun-version's"; exit 1; }
+      - name: the release notes (CHANGELOG.md has the tag's section)
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > /dev/null
 
       - name: cargo fmt
-        run: cargo fmt --all --check
+        run: scripts/ci.sh fmt
 
       - name: JS packages
-        run: |
-          bun install --frozen-lockfile
-          bun run build
+        run: scripts/ci.sh js
 
-      - name: the crates and packages share one version
-        run: bun scripts/version.ts
-
-      - name: cargo test
-        run: cargo test --workspace
+      - name: Rust tests (nextest), doctests
+        run: scripts/ci.sh test
 
       - name: cargo clippy
-        run: cargo clippy --profile test --workspace --all-targets -- -D warnings
-
-      # The library alone, every optional feature off (s3, dashboard, acme, thumbnails): it must still build.
-      - name: cargo clippy --no-default-features
-        run: cargo clippy -p rxferrix --no-default-features --lib -- -D warnings
+        run: scripts/ci.sh clippy
 
       - name: macro tests
-        run: CARGO_TARGET_DIR=target/macros cargo test -p rxferrix-macros
+        run: scripts/ci.sh macros
 
-      - name: generated TS type-checks
-        run: cargo test -p rxferrix --test it codegen_typechecks_with_tsc -- --ignored
-
-      - name: TS type check and tests
-        run: bun run typecheck && bun run test
+      - name: generated TS type-checks; TS packages; the dashboard build is current
+        run: scripts/ci.sh ts
 
       - name: apps created by `rxferrix new` build and typecheck
-        run: cargo test -p rxferrix-cli --test new -- --ignored
-
-      - name: dashboard build is current
-        run: bun run build:dashboard && bun run check:dashboard && git diff --exit-code -- crates/rxferrix/dashboard-dist
+        run: scripts/ci.sh new
 
       - name: build the example servers
-        run: cargo build -p todo-server -p chat-server && df -h /
+        run: scripts/ci.sh examples
 
       - name: dashboard e2e
         env:
           CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
-        working-directory: packages/dashboard
-        run: bun e2e/dashboard.ts ../../target/debug/todo-server
+        run: scripts/ci.sh e2e-dashboard
 
       - name: todo e2e (two tabs, reconnect)
         env:
           CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
-          RXFERRIX_URL: http://127.0.0.1:8092
-          VITE_PORT: "5175"
-        working-directory: examples/todo/web
-        run: |
-          data="$(mktemp -d)"
-          ../../../target/debug/todo-server serve --dev --dir "$data/a" --http 127.0.0.1:8092 > "$data/server.log" 2>&1 &
-          server=$!
-          bunx vite --strictPort > "$data/vite.log" 2>&1 &
-          vite=$!
-          for _ in $(seq 1 100); do
-            curl -fsS http://127.0.0.1:8092/api/health > /dev/null && curl -fsS http://localhost:5175/ > /dev/null && break
-            sleep 0.3
-          done
-          bun e2e/two-tabs.ts http://localhost:5175
-          kill "$server"; wait "$server" || true
-          APP_URL=http://localhost:5175 bun e2e/reconnect.ts ../../../target/debug/todo-server "$data/b"
-          kill "$vite" || true
+        run: scripts/ci.sh e2e-todo
 
       - name: chat e2e
         env:
           CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
-          BACKEND_PORT: "8099"
-          VITE_PORT: "5182"
           SCREENSHOTS: ${{ runner.temp }}/e2e-shots
-        working-directory: examples/chat-react/web
-        run: mkdir -p "$SCREENSHOTS" && bun e2e/chat.ts
+        run: scripts/ci.sh e2e-chat
 
       - name: e2e screenshots
         if: failure()
@@ -219,10 +229,72 @@ jobs:
       - name: cargo check with it
         run: cargo check --locked -p rxferrix -p rxferrix-macros -p rxferrix-cli --all-targets
 
+  # Development on macOS (Apple silicon runners).
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rust (mise.toml)
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+        with:
+          install: true
+          cache: true
+
+      - name: cargo-nextest (a prebuilt binary)
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-nextest
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: macos
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: the library's unit tests
+        run: scripts/ci.sh lib-tests
+
+      - name: an app from `rxferrix new` builds and passes its tests
+        run: scripts/ci.sh new-plain
+
+  # Windows isn't supported for deployments (no `serve --takeover`, no file modes), but the workspace must compile.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc's prebuilt assembly objects for x86-64 Windows, instead of assembling them with NASM, which the runner
+      # doesn't have.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The Rust of mise.toml, installed with rustup (the runner has it).
+      - name: Rust (mise.toml)
+        run: |
+          rust="$(sed -n 's/^rust = { version = "\([0-9.]*\)".*/\1/p' mise.toml)"
+          test -n "$rust" || { echo "no rust version in mise.toml"; exit 1; }
+          rustup toolchain install "$rust" --profile minimal
+          rustup default "$rust"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          key: windows
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: cargo check
+        run: cargo check --locked --workspace --all-targets
+
   olap:
     runs-on: ubuntu-24.04
     # DuckDB's C++ is compiled once on a cold cache (by clippy; the tests reuse it): ~25 minutes; a few with the cache.
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: free disk space, in the background (the room is needed later)
         run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
@@ -235,20 +307,32 @@ jobs:
           install: true
           cache: true
 
+      - name: cargo-nextest (a prebuilt binary)
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-nextest
+
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           key: olap
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: cargo clippy --features olap,chrono,uuid
-        run: cargo clippy --profile test -p rxferrix -p todo-server --features rxferrix/olap,rxferrix/chrono,rxferrix/uuid,todo-server/olap --all-targets -- -D warnings
-
-      - name: cargo test --features olap,chrono,uuid
-        run: cargo test -p rxferrix --features olap,chrono,uuid --lib --test it && df -h /
+      - name: cargo clippy and tests with olap,chrono,uuid
+        run: scripts/ci.sh ci-olap
 
   release:
-    needs: gates
+    needs: [changes, gates]
+    if: needs.changes.outputs.heavy == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            # The asset name of the x86_64 binary since the first release.
+            asset: todo-server
+          - target: aarch64-unknown-linux-musl
+            asset: todo-server-aarch64-linux-musl
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -271,31 +355,39 @@ jobs:
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
-          key: musl
+          key: musl-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: scripts/release.sh
+        env:
+          TARGET: ${{ matrix.target }}
         run: scripts/release.sh
 
       - name: check the binary
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          file dist/todo-server | tee /dev/stderr | grep -q 'statically linked'
-          dist/todo-server --help > /dev/null
+          info="$(file dist/todo-server)"
+          echo "$info"
+          grep -q 'statically linked' <<< "$info"
+          case "$TARGET" in
+            x86_64-*) dist/todo-server --help > /dev/null ;;
+            aarch64-*) grep -q 'ARM aarch64' <<< "$info" ;; # not run: the runner is x86-64
+          esac
+          mv dist/todo-server "dist/${{ matrix.asset }}"
           ls -l dist/
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: todo-server-x86_64-linux-musl
-          path: dist/todo-server
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
-
 
       - name: attach to the GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/todo-server --clobber
+        run: scripts/github-release.sh "$GITHUB_REF_NAME" "dist/${{ matrix.asset }}"
 
   release-olap:
     needs: olap
@@ -329,12 +421,12 @@ jobs:
       - name: scripts/release.sh with olap, smoke-tested
         run: |
           FEATURES=olap OUT=dist-olap scripts/release.sh
-          file dist-olap/todo-server | grep -q 'statically linked'
+          grep -q 'statically linked' <<< "$(file dist-olap/todo-server)"
           data="$(mktemp -d)"
           dist-olap/todo-server serve --olap --dir "$data" --http 127.0.0.1:18091 > "$data/log" 2>&1 &
           server=$!
           for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18091/api/health > /dev/null && break; sleep 0.3; done
-          curl -fsS http://127.0.0.1:18091/api/health | grep -q ok
+          grep -q ok <<< "$(curl -fsS http://127.0.0.1:18091/api/health)"
           sleep 1
           kill "$server"; wait "$server" || true
           grep -q 'analytics copy opened' "$data/log" || { cat "$data/log"; exit 1; }
@@ -351,9 +443,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/todo-server-olap --clobber
+        run: scripts/github-release.sh "$GITHUB_REF_NAME" dist/todo-server-olap
 
   publish-crates:
     needs: [gates, olap, msrv]
@@ -376,9 +466,8 @@ jobs:
         with:
           bun-version-file: .bun-version
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          key: publish
+      # No Rust cache: this job runs for tags only, and a cache saved on a tag can't be read from the next one, so each
+      # release stored one that nothing ever restored.
 
       - name: the tag is the version
         run: test "v$(bun scripts/version.ts)" = "$GITHUB_REF_NAME"
@@ -450,6 +539,8 @@ jobs:
           done
 
   docker:
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -459,23 +550,38 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: build
+      # Both platforms, so arm64 is known to build before a release, and docker-push finds both in the cache. Saved
+      # from master with every layer; from a tag with the final layers only, in a scope of their own, for its
+      # docker-push (a tag's cache is no use to anything after that).
+      - name: build for amd64 and arm64
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
+          cache-from: |
+            type=gha
+            type=gha,scope=release
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max' || startsWith(github.ref, 'refs/tags/v') && 'type=gha,mode=min,scope=release' || '' }}
+
+      # Pull requests build amd64 only, and save no cache: their layers would push master's out of the 10 GB.
+      - name: build for amd64, for the smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
           load: true
           tags: todo-server:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: smoke test
         run: |
           docker image inspect todo-server:ci --format '{{.Config.User}} {{.Config.Entrypoint}}'
-          docker run --rm todo-server:ci functions | grep -q 'todos:'
+          grep -q 'todos:' <<< "$(docker run --rm todo-server:ci functions)"
           docker volume create rxferrix-ci
           docker run -d --name rxferrix-ci -p 18090:8090 -v rxferrix-ci:/data todo-server:ci
           for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18090/api/health && break; sleep 0.3; done
-          curl -fsS http://127.0.0.1:18090/api/health | grep -q ok
+          grep -q ok <<< "$(curl -fsS http://127.0.0.1:18090/api/health)"
           docker logs rxferrix-ci 2>&1 | head -5
           docker rm -f rxferrix-ci
 
@@ -483,7 +589,9 @@ jobs:
     needs: [gates, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # From the cache the docker job saved, in a few minutes. A cold build (the cache evicted) compiles both platforms
+    # with fat LTO.
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
@@ -508,11 +616,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: push (the docker job's layers, from the cache)
+      - name: push amd64 and arm64 (the docker job's layers, from the cache)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=release
+            type=gha

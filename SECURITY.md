@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release. RxFerrix is pre-1.0: there are no maintenance branches for older minor versions, so the fix for a problem in 0.11 is the next release.
+Security fixes go into the latest minor version, released as a patch of it (0.11.0 → 0.11.1), so taking the fix doesn't mean taking the breaking changes of a new minor version (see [Upgrading](docs/operations/upgrading.md#version-policy)). RxFerrix is pre-1.0: older minor versions get no fixes.
 
 ## Reporting a vulnerability
 

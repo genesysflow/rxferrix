@@ -1,7 +1,7 @@
 #!/bin/sh
 # Roll out a new image of the `app` service with no downtime (see compose.yaml):
 #
-#   IMAGE=todo-server:latest deploy/docker/deploy.sh      # the image tag compose.yaml uses (rebuilt or pulled)
+#   IMAGE=todo-server:latest deploy/docker/deploy.sh      # the image compose.yaml runs (required; rebuilt or pulled)
 #
 # 1. Starts a second `app` container next to the running one (same volume). It takes over (RXFERRIX_TAKEOVER=auto).
 # 2. Waits until it is healthy, i.e. serving. If it exits or restarts while the old one still serves, this version

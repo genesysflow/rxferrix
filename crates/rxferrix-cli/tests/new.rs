@@ -85,6 +85,15 @@ fn codegen_through_serve_dev(app: &Path) {
     assert!(api.contains("tasks"), "the generated API has the template's functions:\n{api}");
 }
 
+/// The app's `build.rs` makes cargo rebuild the binary once `web/dist` changed (it embeds it), and only then.
+fn rebuilt_for_the_web_app(app: &Path, name: &str) {
+    let build = || ok("cargo build", cargo(app).args(["build", "-v"]).output().unwrap());
+    let log = build();
+    assert!(log.contains(&format!("Compiling {name}")), "a new web/dist didn't rebuild {name}:\n{log}");
+    let log = build();
+    assert!(log.contains(&format!("Fresh {name}")), "{name} was rebuilt with nothing changed:\n{log}");
+}
+
 fn bun(web: &Path, args: &[&str]) {
     let output = command("bun", web).args(args).output().expect("failed to run bun (is it installed?)");
     ok(&format!("bun {}", args.join(" ")), output);
@@ -110,5 +119,6 @@ fn new_apps_build_and_typecheck() {
         bun(&web_dir, &["run", "typecheck"]);
         bun(&web_dir, &["run", "build"]);
         assert!(web_dir.join("dist/index.html").is_file(), "{web}: vite build wrote dist/index.html");
+        rebuilt_for_the_web_app(&app, &format!("{web}-app"));
     }
 }

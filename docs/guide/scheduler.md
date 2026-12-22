@@ -8,6 +8,10 @@ Queries cannot be scheduled. Mutations and actions can schedule mutations or act
 
 In a module containing the `add` mutation from [Functions and data](/guide/functions):
 
+<!-- snippet: before
+#[mutation]
+pub async fn add(ctx: &MutationCtx, text: String) -> Result<()> { Ok(()) }
+-->
 ```rust
 use rxferrix::prelude::*;
 use rxferrix::scheduler::ScheduledJob;

@@ -89,8 +89,9 @@ rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-l
 duckdb = { version = "~1.20001.0", features = ["bundled", "json", "bundled-icu"], optional = true }
 # Parquet exports of analytics queries, written from DuckDB's Arrow batches (same Arrow major version as duckdb's).
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"], optional = true }
-# The global allocator (feature `mimalloc`). musl's own malloc, which the release binaries (`scripts/release.sh`) would
-# otherwise use, takes one lock for every allocation across threads.
+# The global allocator (feature `mimalloc`, off by default: an app declares its allocator in its own `main.rs`, as
+# `rxferrix new` generates). musl's own malloc, which the release binaries (`scripts/release.sh`) would otherwise use,
+# takes one lock for every allocation across threads.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 # Verifying imported bcrypt password hashes (`auth::password`).
 bcrypt = "0.19.3"
@@ -98,7 +99,7 @@ bcrypt = "0.19.3"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 
 [features]
-default = ["dashboard", "s3", "acme", "thumbnails", "mimalloc"]
+default = ["dashboard", "s3", "acme", "thumbnails"]
 # S3-compatible file storage (AWS, R2, MinIO): `--storage s3://bucket/prefix`.
 s3 = ["object_store/aws"]
 # The admin dashboard SPA, embedded from `dashboard-dist/` and served at `/_/`. Its admin-only system functions and
@@ -117,10 +118,18 @@ acme = ["dep:rustls-acme"]
 # Image thumbnails (`GET /api/storage/{id}?thumb=WxH`). Without it, thumbnail requests get a 501
 # (`thumbnails_unavailable`).
 thumbnails = ["dep:image"]
-# mimalloc as the process's global allocator, for any binary that links rxferrix. Measured with `bench_network`
-# (2026-10-30), musl's malloc made HTTP calls 2.5-4.7x slower than glibc's. Turn it off (`default-features = false`) to
-# use another allocator: a program can only have one `#[global_allocator]`.
+# mimalloc as the process's global allocator, for any binary that links rxferrix. Off by default: a library choosing
+# the allocator left apps that wanted another one to turn every default feature off. Apps declare it in `main.rs`
+# instead (`#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;`, which `rxferrix new`
+# generates); this feature does the same for an app that doesn't. Measured with `bench_network` (2026-10-30), musl's
+# malloc made HTTP calls 2.5-4.7x slower than glibc's. A program can only have one `#[global_allocator]`: don't turn
+# this on in an app that declares its own.
 mimalloc = ["dep:mimalloc"]
+
+# docs.rs: the default features plus `chrono` and `uuid`. Not `olap`: it compiles DuckDB's C++ from source, which takes
+# longer than docs.rs gives a build (and `all-features` would include it). `mimalloc` adds no API.
+[package.metadata.docs.rs]
+features = ["chrono", "uuid"]
 
 # Zero-downtime takeover (`serve --takeover`): the listening sockets are passed to the new process over a Unix socket.
 [target.'cfg(unix)'.dependencies]

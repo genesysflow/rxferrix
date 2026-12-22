@@ -13,3 +13,33 @@
   --vp-c-brand-2: #f97316;
   --vp-c-brand-3: #ea580c;
 }
+
+/* The "docs follow master" line above every page (theme/index.ts). VitePress moves the navigation bar, sidebar and
+   content down by --vp-layout-top-height. */
+:root {
+  --vp-layout-top-height: 32px;
+}
+
+.release-banner {
+  position: fixed;
+  top: 0;
+  z-index: var(--vp-z-index-layout-top);
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--vp-layout-top-height);
+  padding: 0 16px;
+  overflow: hidden;
+  line-height: var(--vp-layout-top-height);
+  font-size: 13px;
+  text-align: center;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--vp-c-text-2);
+  background: var(--vp-c-bg-soft);
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.release-banner a {
+  color: var(--vp-c-brand-1);
+  font-weight: 500;
+}

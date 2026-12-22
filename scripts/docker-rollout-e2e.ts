@@ -14,7 +14,7 @@
 import { join } from "node:path";
 
 const DIR = join(import.meta.dir, "../deploy/docker");
-const env = { ...process.env, COMPOSE_PROJECT_NAME: "rxferrix-e2e", HTTP_PORT: "18080" };
+const env = { ...process.env, COMPOSE_PROJECT_NAME: "rxferrix-e2e", HTTP_PORT: "18080", IMAGE: process.env.IMAGE ?? "todo-server:latest" };
 const BASE = "http://127.0.0.1:18080";
 const failures: string[] = [];
 

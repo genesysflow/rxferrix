@@ -8,6 +8,14 @@ A workflow journals each step's result. After a restart, it replays the body and
 
 This example assumes internal functions `email_of`, `send_welcome`, and `save_answer`, and a registered `emails` workpool:
 
+<!-- snippet: before
+#[internal_query]
+pub async fn email_of(ctx: &QueryCtx, user: Id<User>) -> Result<String> { Ok(String::new()) }
+#[internal_action]
+pub async fn send_welcome(ctx: &ActionCtx, email: String) -> Result<()> { Ok(()) }
+#[internal_mutation]
+pub async fn save_answer(ctx: &MutationCtx, user: Id<User>, answer: String) -> Result<()> { Ok(()) }
+-->
 ```rust
 use std::time::Duration;
 use rxferrix::auth::User;

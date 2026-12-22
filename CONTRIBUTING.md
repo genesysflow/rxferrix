@@ -38,16 +38,25 @@ cargo test --workspace                        # Rust tests: unit, property, reac
 bun run typecheck && bun run test             # TypeScript packages, dashboard included
 ```
 
-Run additional suites as needed for the area you change. From the repository root:
+CI runs its checks through [`scripts/ci.sh`](scripts/ci.sh), and so can you. Each step runs exactly what CI runs:
 
 ```sh
-cargo test -p rxferrix --test it codegen_typechecks_with_tsc -- --ignored
-cargo test -p rxferrix-cli --test new -- --ignored
-cargo test -p rxferrix --features olap --lib --test it
-bun run check:dashboard
+scripts/ci.sh ci              # the gates job without its browser suites: everything below
+scripts/ci.sh ci-olap         # clippy and tests with `olap,chrono,uuid` (builds DuckDB: minutes on a clean build)
+CHROMIUM=$(which chromium) scripts/ci.sh e2e   # the browser suites (dashboard, todo, chat)
+scripts/ci.sh                 # every step, one at a time: fmt, test, clippy, macros, ts, new, ...
 ```
 
-The first two check generated TypeScript and complete generated apps. The analytics suite builds DuckDB and can take several minutes on a clean build. The release workflow runs these alongside the ordinary checks and browser suites.
+`scripts/ci.sh test` runs the tests with [cargo-nextest](https://nexte.st) when it is installed (`cargo install
+cargo-nextest`), as CI does: each test runs in its own process, and one that hangs is killed after five minutes
+([`.config/nextest.toml`](.config/nextest.toml)). It then runs the doctests, which nextest doesn't. Without nextest
+it falls back to `cargo test`. The `ts` step type-checks generated TypeScript, and `new` builds complete apps from
+`rxferrix new`.
+
+Slower checks run every night ([`nightly.yml`](.github/workflows/nightly.yml)): the rollout tests below, each feature
+of `rxferrix` on its own (`cargo hack check --each-feature -p rxferrix`), coverage, and the documentation's Rust
+snippets (`bun scripts/check-doc-snippets.ts`; `--list` shows which blocks it checks, and the script's header
+explains how to mark a block to skip or give it context).
 
 For the dashboard browser suite, build `todo-server`, then run `bun e2e/dashboard.ts` inside `packages/dashboard`. For todo browser suites, follow their server requirements and run from the example web directory:
 
@@ -88,6 +97,9 @@ The documentation site lives in `docs/` (VitePress): `bun run docs:dev` serves i
 - The crates' minimum Rust version is `rust-version` in the root `Cargo.toml`. CI's `msrv` job builds the published crates with exactly that version; raise it there when the code starts to need a newer one. With it declared, `cargo update` prefers dependency versions that still build with that Rust, so a dependency's fix that needs a newer one is held back until the minimum is raised.
 - CI and the Docker image build with the Rust in `mise.toml` and the Bun in `.bun-version`; the `Dockerfile` repeats both as defaults, and CI fails when they differ. Change them together.
 - A pull request that changes behaviour adds a line to `Unreleased` in [CHANGELOG.md](CHANGELOG.md). Report security problems as [SECURITY.md](SECURITY.md) describes.
+- CI runs on Linux, plus the library's unit tests on macOS and `cargo check` on Windows. Code for Unix only (file
+  modes, `serve --takeover`) goes behind `#[cfg(unix)]` with a fallback that compiles elsewhere.
+- Participation in the project follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Releasing
 
@@ -99,7 +111,15 @@ git commit -am "Version 0.10.0" && git tag v0.10.0 && git push origin master v0.
 ```
 
 Once the tag's CI run passes its gates, it publishes the crates to crates.io and the packages to npm (with
-provenance), creates the GitHub release with the static binaries, and pushes the Docker image. A version with a
+provenance), creates the GitHub release with the static binaries (x86_64 and aarch64), and pushes the Docker image
+(amd64 and arm64). The release's notes are the version's section of CHANGELOG.md
+(`scripts/release-notes.sh 0.10.0` prints them), followed by GitHub's list of merged pull requests; the gates fail on
+a tag whose version has no section.
+
+Versions follow the policy in [Upgrading](docs/operations/upgrading.md#version-policy): breaking changes only in
+minor versions, batched; a security fix also as a patch of the latest minor version (branch from its tag, fix,
+`bun scripts/version.ts 0.10.1`, tag). A version after which earlier ones can't read the data directory goes into
+that page's "One-way versions" table. A version with a
 suffix (`0.10.0-rc.1`) goes to npm under the `next` tag. A version already published is skipped, so a run that
 failed halfway can be rerun.
 

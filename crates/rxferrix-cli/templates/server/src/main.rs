@@ -12,6 +12,11 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
+/// The global allocator. The release binaries are built for musl, whose own malloc serializes the allocations of every
+/// thread behind one lock: measured with RxFerrix's `bench_network`, HTTP calls ran 2.5-4.7x slower on it.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> rxferrix::Result<()> {
     app::configure().run()
 }

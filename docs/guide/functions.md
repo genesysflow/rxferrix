@@ -192,6 +192,10 @@ pub struct Rate {
 
 Queries and mutations share logic through ordinary Rust functions; a direct call creates no transaction of its own. A helper that only reads takes `&QueryDb`, the type of a query's `ctx.db`. A mutation's `ctx.db` (a `MutationDb`) passes as one too, so the same helper serves both. A helper that writes takes `&MutationDb`. Both are in the prelude:
 
+<!-- snippet: before
+#[table(name = "owned_tasks")]
+pub struct Task { pub text: String, pub owner: Id<User> }
+-->
 ```rust
 use rxferrix::auth::User;
 
@@ -220,6 +224,7 @@ A helper runs in its caller's transaction and checks nothing on its own: put acc
 
 `#[validate(..)]` on an argument checks it before the function runs, and `trim` tidies it first:
 
+<!-- snippet: skip (the body is left out) -->
 ```rust
 #[mutation]
 pub async fn create_channel(

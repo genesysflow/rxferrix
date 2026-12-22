@@ -1,15 +1,17 @@
 # The documentation site (docs/, VitePress), published to GitHub Pages: https://genesysflow.github.io/rxferrix/
 #
 # Builds on every push and pull request that touches the docs (a broken page or a dead link fails the build) and
-# deploys from master. Pages must be set to "GitHub Actions" as the source (Settings → Pages).
+# deploys from master. The site describes master, which may be ahead of the latest release: a line above every page
+# says so and names the latest release, the workspace version in Cargo.toml (so a release, which changes it, rebuilds
+# the site). Pages must be set to "GitHub Actions" as the source (Settings → Pages).
 name: docs
 
 on:
   push:
     branches: [master]
-    paths: ["docs/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "Cargo.toml", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["docs/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "Cargo.toml", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:

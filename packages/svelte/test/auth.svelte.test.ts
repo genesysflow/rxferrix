@@ -5,6 +5,7 @@ import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import { useAuth, type AuthProviders } from "../src/lib/index.js";
 import AuthView from "./AuthView.svelte";
 import Root from "./Root.svelte";
+import TodoList from "./TodoList.svelte";
 
 let server: FakeServer;
 let client: RxFerrixClient;
@@ -82,5 +83,34 @@ describe("useAuth / useCurrentUser", () => {
     expect(await useAuth({ client: other }).providers()).toEqual(providers);
     expect(fetch.mock.calls.map((c) => String(c[0]))).toContain("http://localhost:3211/api/auth/providers");
     other.close();
+  });
+
+  it("setupRxFerrix attaches auth at startup with the `auth` option, before any query goes out", async () => {
+    const storage = new MemoryAuthStorage();
+    const session = { accessToken: "stored.token.x", refreshToken: "r0", expiresAt: Date.now() + 600_000, userId: "u1" };
+    storage.setItem("rxferrix.auth:http://localhost:3212", JSON.stringify(session));
+    const fresh = new RxFerrixClient("http://localhost:3212", {
+      webSocketConstructor: server.WebSocket,
+      unsavedChangesWarning: false,
+    });
+    const fetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    mounted = mount(Root, {
+      target,
+      props: {
+        client: fresh,
+        child: TodoList,
+        options: { auth: { storage, fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false } },
+      },
+    });
+    server.open();
+    await settle();
+    expect(server.drain().map((m) => (m.type === "Authenticate" ? `Authenticate ${m.token}` : m.type))).toEqual([
+      "Connect",
+      "Authenticate stored.token.x",
+      "ModifyQuerySet",
+    ]);
+    unmount(mounted);
+    mounted = null;
+    fresh.close();
   });
 });

@@ -26,7 +26,7 @@ function isObject(v: Json): v is Record<string, Json> {
 
 /** Sets `key` as a plain own property: `out[key] = value` would set the prototype for `"__proto__"` (a key data can
  * have, e.g. in a map keyed by user input). */
-function setOwn(out: Record<string, Json>, key: string, value: Json): void {
+export function setOwn(out: Record<string, Json>, key: string, value: Json): void {
   Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
 }
 

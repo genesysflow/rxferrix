@@ -49,9 +49,16 @@ export class FakeServer {
   readonly sockets: FakeSocket[] = [];
   readonly WebSocket: typeof WebSocket;
 
-  constructor() {
+  /**
+   * `connect`: how a client created with this server's `WebSocket` connects, unless its own `connect` option says
+   * otherwise. `"eager"` by default, so that `server.open()` can follow `new RxFerrixClient(...)` right away; pass
+   * `"lazy"` to test the default of real clients (no socket before the first subscription or request).
+   */
+  constructor(options: { connect?: "lazy" | "eager" } = {}) {
     const sockets = this.sockets;
     class BoundFakeSocket extends FakeSocket {
+      /** Read by `RxFerrixClient`. */
+      static readonly rxferrixConnect = options.connect ?? "eager";
       constructor(url: string) {
         super(url);
         sockets.push(this);

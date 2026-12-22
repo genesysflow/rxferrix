@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import {
   canonicalJSON,
   type RxFerrixError,
@@ -12,13 +12,23 @@ import {
 import { useRxFerrix } from "./context.js";
 
 export interface UsePaginatedQueryResult<Item> {
-  /** The items of every loaded page, in order. */
+  /** The items of every loaded page, in order (with `keepPreviousData`, the previous args' while `isStale`). */
   results: Item[];
+  /**
+   * With `keepPreviousData`: `results` are the previous args' (or those from before a reset), shown while the first
+   * page loads (`status` is `"LoadingFirstPage"`).
+   */
+  isStale: boolean;
   status: PaginationStatus;
   /** True while the first page or a further page is loading. */
   isLoading: boolean;
   /** Loads `numItems` more items; a no-op unless `status` is `"CanLoadMore"`. */
   loadMore: (numItems: number) => void;
+  /**
+   * Drops the loaded pages and starts over from the first one. Done automatically when the server answers a page with
+   * `invalid_cursor` (its cursors no longer belong to the query).
+   */
+  reset: () => void;
 }
 
 /** The result of {@link usePaginatedQueryWithStatus}: {@link UsePaginatedQueryResult} plus the error. */
@@ -30,6 +40,11 @@ export interface UsePaginatedQueryWithStatusResult<Item> extends UsePaginatedQue
 export interface UsePaginatedQueryOptions {
   /** The size of the first page. */
   initialNumItems: number;
+  /**
+   * While the first page loads for new args, keep showing the results the list had (with `isStale` true) instead of
+   * an empty list: a filtered list doesn't flash empty between filters. Skipping or an error shows nothing previous.
+   */
+  keepPreviousData?: boolean;
 }
 
 const SKIPPED: PaginatedQueryResult<never> = Object.freeze({
@@ -38,6 +53,7 @@ const SKIPPED: PaginatedQueryResult<never> = Object.freeze({
   isLoading: true,
   error: undefined,
   loadMore: () => false,
+  reset: () => {},
 });
 
 const noopUnsubscribe = () => {};
@@ -104,16 +120,30 @@ export function usePaginatedQueryWithStatus<Q extends PaginatedQueryReference>(
   );
   const current = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  // With keepPreviousData: the last results with something to show, kept in state (updated during render, so that
+  // a render that is never committed doesn't leave its results behind).
+  const keep = options.keepPreviousData === true;
+  const [last, setLast] = useState<PaginatedQueryResult<PaginatedQueryItem<Q>> | null>(null);
+  const settled = query !== null && current.status !== "LoadingFirstPage" && current.error === undefined;
+  if (keep && settled && last !== current) setLast(current);
+  else if (keep && query === null && last !== null) setLast(null);
+  const stale =
+    keep && query !== null && current.status === "LoadingFirstPage" && current.error === undefined && last !== null
+      ? last
+      : null;
+
   return useMemo(
     () => ({
-      results: current.results,
+      results: stale ? stale.results : current.results,
+      isStale: stale !== null,
       status: current.status,
       isLoading: current.isLoading,
       error: current.error,
       loadMore: (numItems: number) => {
         current.loadMore(numItems);
       },
+      reset: () => current.reset(),
     }),
-    [current],
+    [current, stale],
   );
 }

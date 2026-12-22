@@ -32,12 +32,25 @@ function createMutation<M extends FunctionReference<"mutation">>(
   return mutate;
 }
 
-/** Returns a function that runs the mutation. Call during component init (or pass `client`). */
+export interface UseMutationOptions<M extends FunctionReference<"mutation">> {
+  /** Use this client instead of the one from context. */
+  client?: RxFerrixClient;
+  /** Applied to local query results until the mutation's effect is visible from the server (or it fails). */
+  optimisticUpdate?: OptimisticUpdate<ArgsOf<M>>;
+}
+
+/**
+ * Returns a function that runs the mutation. Call during component init (or pass `client`).
+ *
+ * ```ts
+ * const add = useMutation(api.todos.add, { optimisticUpdate: (store, args) => { ... } });
+ * ```
+ */
 export function useMutation<M extends FunctionReference<"mutation">>(
   ref: M,
-  options: { client?: RxFerrixClient } = {},
+  options: UseMutationOptions<M> = {},
 ): Mutation<M> {
-  return createMutation(options.client ?? getRxFerrixClient(), ref);
+  return createMutation(options.client ?? getRxFerrixClient(), ref, options.optimisticUpdate);
 }
 
 /** Returns a function that runs the action. Call during component init (or pass `client`). */

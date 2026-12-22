@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RxFerrixClient, MemoryAuthStorage, getAuth } from "@rxferrix/client";
+import { RxFerrixClient, MemoryAuthStorage, getAuth, makeFunctionReference } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import { useEffect, useState } from "react";
 import {
   RxFerrixProvider,
+  useQuery,
   useAuthActions,
   useCurrentUser,
   useRxFerrixAuth,
@@ -121,5 +122,35 @@ describe("auth hooks", () => {
     const t: AuthTokens = tokens;
     void proof;
     void t;
+  });
+
+  it("attach auth at startup with the provider's `auth` prop, before any query goes out", async () => {
+    const storage = new MemoryAuthStorage();
+    const session = { accessToken: "stored.token.x", refreshToken: "r0", expiresAt: Date.now() + 600_000, userId: "u1" };
+    storage.setItem("rxferrix.auth:http://localhost:3212", JSON.stringify(session));
+    const fresh = new RxFerrixClient("http://localhost:3212", {
+      webSocketConstructor: server.WebSocket,
+      unsavedChangesWarning: false,
+    });
+    const count = makeFunctionReference<"query", Record<string, never>, number>("query", "todos:count");
+    // No auth hook anywhere in the tree: without the prop, this query would go out anonymously.
+    function Count() {
+      return <p>{useQuery(count) ?? "…"}</p>;
+    }
+    const fetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    render(
+      <RxFerrixProvider client={fresh} auth={{ storage, fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false }}>
+        <Count />
+      </RxFerrixProvider>,
+    );
+    server.open();
+    await settle();
+    expect(server.drain().map((m) => (m.type === "Authenticate" ? `Authenticate ${m.token}` : m.type))).toEqual([
+      "Connect",
+      "Authenticate stored.token.x",
+      "ModifyQuerySet",
+    ]);
+    expect(getAuth(fresh).state()).toMatchObject({ isLoading: true, userId: "u1" });
+    fresh.close();
   });
 });

@@ -1,6 +1,6 @@
-import { Component, StrictMode, useState, type ReactNode } from "react";
+import { Component, StrictMode, Suspense, startTransition, useState, type ReactNode } from "react";
 import { act, cleanup, render, screen, fireEvent } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { RxFerrixClient, makeFunctionReference, type Id } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import {
@@ -11,7 +11,12 @@ import {
   useQuery,
   useQueryKeepingPrevious,
   useQueryWithStatus,
+  useQueries,
+  useSuspenseQuery,
+  usePreloadedQuery,
+  type Preloaded,
 } from "../src/index.js";
+import { renderToString } from "react-dom/server";
 
 type Todo = { _id: Id<"todos">; text: string };
 const api = {
@@ -242,6 +247,34 @@ describe("useMutation", () => {
     await expect(resultPromise).resolves.toBe("2");
   });
 
+  it("takes the optimistic update as an option: one stable function that runs the latest update", async () => {
+    const mutationFns = new Set<unknown>();
+    let add: ((args: { text: string }) => Promise<Id<"todos">>) | null = null;
+    function App({ suffix }: { suffix: string }) {
+      // An inline update closing over a prop: the returned function stays the same, the update is the latest.
+      const m = useMutation(api.todos.add, {
+        optimisticUpdate: (store, args) => {
+          const cur = store.getQuery(api.todos.list, { done: null });
+          if (cur) store.setQuery(api.todos.list, { done: null }, [...cur, { _id: "tmp" as Id<"todos">, text: args.text + suffix }]);
+        },
+      });
+      mutationFns.add(m);
+      add = m;
+      return <TodoList />;
+    }
+    const { rerender } = renderWithClient(<App suffix="-1" />);
+    await settle();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [{ _id: "1", text: "old" }] }]));
+    rerender(
+      <RxFerrixProvider client={client}>
+        <App suffix="-2" />
+      </RxFerrixProvider>,
+    );
+    expect(mutationFns.size).toBe(1);
+    act(() => void add!({ text: "new" }).catch(() => {}));
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["old", "new-2"]);
+  });
+
   it("rolls back the optimistic update on failure", async () => {
     let p: Promise<unknown> | null = null;
     function App() {
@@ -318,5 +351,231 @@ describe("useQueryKeepingPrevious", () => {
     );
     expect(screen.getByText("B")).toBeTruthy();
   });
+
+  it("never shows the value of a render that wasn't committed as the previous one", async () => {
+    const never = new Promise<never>(() => {});
+    function Suspender({ on }: { on: boolean }) {
+      if (on) throw never;
+      return null;
+    }
+    let setId!: (id: string) => void;
+    let setSuspended!: (on: boolean) => void;
+    function App() {
+      const [id, setIdState] = useState("a");
+      const [suspended, setSuspendedState] = useState(false);
+      setId = setIdState;
+      setSuspended = setSuspendedState;
+      return (
+        <>
+          <Item id={id} />
+          <Suspense fallback={<p>fallback</p>}>
+            <Suspender on={suspended} />
+          </Suspense>
+        </>
+      );
+    }
+    renderWithClient(<App />);
+    await settle();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]));
+    expect(screen.getByText("A")).toBeTruthy();
+    // "b" is loaded already (another component watches it).
+    const stop = client.watchQuery(api.todos.get, { id: "b" }).onUpdate(() => {});
+    await settle();
+    act(() => server.transition({ querySet: 2, ts: 2 }, [{ type: "QueryUpdated", queryId: 1, value: { _id: "b", text: "B" } }]));
+
+    // A transition renders Item with "b" (loaded), but a sibling suspends: that render is never committed.
+    act(() =>
+      startTransition(() => {
+        setId("b");
+        setSuspended(true);
+      }),
+    );
+    expect(screen.getByText("A")).toBeTruthy();
+    // An urgent switch to "c" (not loaded): the previous value is the committed "A", not the discarded "B".
+    act(() => setId("c"));
+    expect(screen.getByText("A (stale)")).toBeTruthy();
+    stop();
+  });
 });
 
+describe("useSuspenseQuery", () => {
+  function Todo({ id }: { id: string }) {
+    const todo = useSuspenseQuery(api.todos.get, { id });
+    return <p>{`todo: ${todo?.text ?? "null"}`}</p>;
+  }
+
+  it("suspends until the result arrives, holding the subscription meanwhile (StrictMode)", async () => {
+    renderWithClient(
+      <Suspense fallback={<p>fallback</p>}>
+        <Todo id="a" />
+      </Suspense>,
+      true,
+    );
+    expect(screen.getByText("fallback")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      { type: "ModifyQuerySet", baseVersion: 0, newVersion: 1, modifications: [{ type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    await act(async () => {
+      server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]);
+      await flushMicrotasks();
+    });
+    expect(screen.getByText("todo: A")).toBeTruthy();
+    await settle();
+    // The subscription was never dropped and re-added on the way.
+    expect(server.drain()).toEqual([]);
+    act(() => server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A2" } }]));
+    expect(screen.getByText("todo: A2")).toBeTruthy();
+  });
+
+  it("throws a query error to the error boundary", async () => {
+    class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+      override state = { error: null as Error | null };
+      static getDerivedStateFromError(error: Error) {
+        return { error };
+      }
+      override render() {
+        return this.state.error ? <p>{`boundary: ${this.state.error.message}`}</p> : this.props.children;
+      }
+    }
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    renderWithClient(
+      <Boundary>
+        <Suspense fallback={<p>fallback</p>}>
+          <Todo id="x" />
+        </Suspense>
+      </Boundary>,
+    );
+    await settle();
+    await act(async () => {
+      server.transition({ querySet: 1, ts: 1 }, [
+        { type: "QueryFailed", queryId: 0, errorMessage: "nope", errorData: null, logLines: [] },
+      ]);
+      await flushMicrotasks();
+    });
+    expect(screen.getByText("boundary: nope")).toBeTruthy();
+  });
+});
+
+describe("useQueries", () => {
+  it("subscribes to a changing set of queries with one stable result object", async () => {
+    const results: unknown[] = [];
+    function Todos({ ids }: { ids: string[] }) {
+      const r = useQueries(Object.fromEntries(ids.map((id) => [id, { query: api.todos.get, args: { id } }])));
+      results.push(r);
+      return <p>{ids.map((id) => `${id}=${r[id]!.isLoading ? "…" : r[id]!.data?.text}`).join(" ")}</p>;
+    }
+    const { rerender } = renderWithClient(<Todos ids={["a", "b"]} />);
+    await settle();
+    expect(server.drain()).toEqual([
+      {
+        type: "ModifyQuerySet",
+        baseVersion: 0,
+        newVersion: 1,
+        modifications: [
+          { type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } },
+          { type: "Add", queryId: 1, udfPath: "todos:get", args: { id: "b" } },
+        ],
+      },
+    ]);
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]));
+    expect(screen.getByText("a=A b=…")).toBeTruthy();
+    const before = results.at(-1) as Record<string, unknown>;
+    rerender(
+      <RxFerrixProvider client={client}>
+        <Todos ids={["a", "b"]} />
+      </RxFerrixProvider>,
+    );
+    expect(results.at(-1)).toBe(before); // same queries, no change: same object
+    act(() => server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 1, value: { _id: "b", text: "B" } }]));
+    const after = results.at(-1) as Record<string, unknown>;
+    expect(after.a).toBe(before.a); // the unchanged entry is reused
+
+    rerender(
+      <RxFerrixProvider client={client}>
+        <Todos ids={["b", "c"]} />
+      </RxFerrixProvider>,
+    );
+    expect(screen.getByText("b=B c=…")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      {
+        type: "ModifyQuerySet",
+        baseVersion: 1,
+        newVersion: 2,
+        modifications: [
+          { type: "Remove", queryId: 0 },
+          { type: "Add", queryId: 2, udfPath: "todos:get", args: { id: "c" } },
+        ],
+      },
+    ]);
+  });
+
+  it("checks each entry's args against its query, and skips", () => {
+    const _check = () => {
+      const r = useQueries({ one: { query: api.todos.get, args: { id: "a" } }, all: { query: api.todos.list, args: "skip" } });
+      expectTypeOf(r.one.data).toEqualTypeOf<Todo | null | undefined>();
+      // @ts-expect-error `id` must be a string
+      useQueries({ one: { query: api.todos.get, args: { id: 1 } } });
+    };
+    void _check;
+  });
+});
+
+describe("usePreloadedQuery", () => {
+  const preloaded: Preloaded<typeof api.todos.get> = { path: "todos:get", args: { id: "a" }, value: { _id: "a" as Id<"todos">, text: "preloaded" } };
+  function Todo({ data }: { data: Preloaded<typeof api.todos.get> }) {
+    const todo = usePreloadedQuery(data);
+    return <p>{`todo: ${todo?.text ?? "null"}`}</p>;
+  }
+
+  it("renders on the server from the preloaded value, without a socket", () => {
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      // What a server render creates: a client that never connects (and there is no WebSocket to connect with).
+      const ssrClient = new RxFerrixClient("http://localhost:3210", { unsavedChangesWarning: false });
+      const html = renderToString(
+        <RxFerrixProvider client={ssrClient}>
+          <Todo data={preloaded} />
+        </RxFerrixProvider>,
+      );
+      expect(html).toContain("todo: preloaded");
+      ssrClient.close();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows the preloaded value at once, then goes live", async () => {
+    renderWithClient(<Todo data={JSON.parse(JSON.stringify(preloaded)) as typeof preloaded} />, true);
+    expect(screen.getByText("todo: preloaded")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      { type: "ModifyQuerySet", baseVersion: 0, newVersion: 1, modifications: [{ type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]));
+    expect(screen.getByText("todo: live")).toBeTruthy();
+  });
+});
+
+describe("lazy connection", () => {
+  it("opens the socket when a component first subscribes", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    expect(lazy.sockets).toHaveLength(0);
+    render(
+      <RxFerrixProvider client={c}>
+        <TodoList />
+      </RxFerrixProvider>,
+    );
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    expect(lazy.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "todos:list", args: { done: null } }] },
+    ]);
+    cleanup();
+    c.close();
+  });
+});

@@ -3,6 +3,11 @@ export {
   useQuery,
   useQueryWithStatus,
   useQueryKeepingPrevious,
+  useSuspenseQuery,
+  useQueries,
+  usePreloadedQuery,
+  type QuerySpec,
+  type UseQueriesResult,
   type UseQueryResult,
   type UseQueryKeepingPreviousResult,
 } from "./use_query.js";
@@ -19,10 +24,16 @@ export {
   useConnectionState,
   type ReactMutation,
   type ReactAction,
+  type UseMutationOptions,
 } from "./use_mutation.js";
 export { useRxFerrixAuth, useAuthActions, useCurrentUser, type AuthActions } from "./use_auth.js";
 export {
   RxFerrixClient,
+  RxFerrixHttpClient,
+  preloadQuery,
+  type Preloaded,
+  type RxFerrixHttpClientOptions,
+  type RxFerrixClientOptions,
   RxFerrixError,
   RxFerrixAuth,
   getAuth,

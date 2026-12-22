@@ -14,7 +14,7 @@
  * Only the last page is unpinned; it grows up to its `numItems` when documents are added after it.
  */
 import type { ArgsOf, FunctionReference, OutputOf } from "./api.js";
-import { jsonEqual, normalizeArgs } from "./canonical.js";
+import { canonicalJSON, frozenArgs, jsonEqual, normalizeArgs } from "./canonical.js";
 import type { RxFerrixClient, QueryWatch } from "./client.js";
 import type { RxFerrixError } from "./errors.js";
 import type { OptimisticLocalStore } from "./optimistic_updates.js";
@@ -67,6 +67,11 @@ export interface PaginatedQueryResult<Item> {
    * (status `"CanLoadMore"`).
    */
   loadMore(numItems: number): boolean;
+  /**
+   * Drops every loaded page and starts over from the first one (status `"LoadingFirstPage"`). Done automatically
+   * when the server answers a page with `invalid_cursor` (its cursors no longer belong to the query).
+   */
+  reset(): void;
 }
 
 export interface PaginatedQueryOptions {
@@ -89,11 +94,34 @@ interface PageSub<Item> {
   unsubscribe: (() => void) | null;
 }
 
+/** A pinned page being split in two ({@link SPLIT_FACTOR}). */
+interface Split<Item> {
+  /** `{ numItems: size, cursor: <the page's start> }`: its `continueCursor` is where the first half ends. */
+  readonly probe: PageSub<Item>;
+  /** The two pinned halves, once the probe has a result. They replace the page together, once both have results. */
+  halves: [PageSub<Item>, PageSub<Item>] | null;
+}
+
 interface Page<Item> {
   current: PageSub<Item>;
   /** The pinned replacement of `current`, until it has a result. */
   pending: PageSub<Item> | null;
+  /** The `numItems` the page was loaded with: what a split cuts its first half to. */
+  readonly size: number;
+  split: Split<Item> | null;
+  /** After a split that couldn't be placed: no new one before the page has more items than this. */
+  splitAfter: number;
 }
+
+/**
+ * A pinned page holding more than this many times its `size` is split in two. Pinned pages grow without bound as
+ * items are inserted into their span (page 0 of a newest-first list gets every new item), and each update of a page
+ * re-runs (and resends) the whole of it.
+ */
+const SPLIT_FACTOR = 2;
+
+/** The error code the server answers a page with when its cursors no longer belong to the query. */
+const INVALID_CURSOR = "invalid_cursor";
 
 function validateNumItems(numItems: number, what: string): void {
   if (!Number.isInteger(numItems) || numItems < 1) {
@@ -103,12 +131,16 @@ function validateNumItems(numItems: number, what: string): void {
 
 /** @internal Created by {@link RxFerrixClient.paginatedQuery}. */
 export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
-  private readonly pages: Page<Item>[] = [];
+  private pages: Page<Item>[] = [];
   private readonly listeners = new Set<() => void>();
   private readonly args: Record<string, unknown>;
+  private readonly initialNumItems: number;
   private snapshot: PaginatedQueryResult<Item> | null = null;
   /** The page states `snapshot` was built from. */
   private snapshotStates: QueryState[] = [];
+  /** Per page of `snapshot`: the subscription shown and its items (null when not loaded). */
+  private snapshotSubs: PageSub<Item>[] = [];
+  private snapshotItems: (Item[] | null)[] = [];
 
   constructor(
     private readonly client: RxFerrixClient,
@@ -118,18 +150,17 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
   ) {
     validateNumItems(options?.initialNumItems, "initialNumItems");
     const { paginationOpts: _ignored, ...rest } = normalizeArgs(args);
-    this.args = rest;
-    this.pages.push({ current: this.makeSub({ numItems: options.initialNumItems, cursor: null }), pending: null });
+    // A deep copy: later pages are subscribed with these args long after the caller may have changed its object.
+    this.args = frozenArgs(canonicalJSON(rest));
+    this.initialNumItems = options.initialNumItems;
+    this.pages.push(this.firstPage());
   }
 
   subscribe(callback: () => void): () => void {
     const entry = () => callback();
     this.listeners.add(entry);
     if (this.listeners.size === 1) {
-      for (const page of this.pages) {
-        this.activate(page.current);
-        if (page.pending) this.activate(page.pending);
-      }
+      for (const page of this.pages) for (const sub of subsOf(page)) this.activate(sub);
     }
     let active = true;
     return () => {
@@ -137,48 +168,68 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
       active = false;
       this.listeners.delete(entry);
       if (this.listeners.size === 0) {
-        for (const page of this.pages) {
-          this.deactivate(page.current);
-          if (page.pending) this.deactivate(page.pending);
-        }
+        for (const page of this.pages) for (const sub of subsOf(page)) this.deactivate(sub);
       }
     };
   }
 
   getCurrent(): PaginatedQueryResult<Item> {
-    const states = this.pages.map((p) => this.displayed(p));
+    const subs = this.pages.map((p) => this.displayedSub(p));
+    const states = subs.map((sub) => sub.watch.localQueryState());
     if (this.snapshot && states.length === this.snapshotStates.length && states.every((s, i) => s === this.snapshotStates[i])) {
       return this.snapshot;
     }
-    let results: Item[] = [];
     let loading = false;
     let error: RxFerrixError | undefined;
-    for (const state of states) {
-      if (state.status === "success") results = results.concat(state.value.page);
-      else if (state.status === "loading") loading = true;
+    const items: (Item[] | null)[] = states.map((state) => {
+      if (state.status === "success") return state.value.page;
+      if (state.status === "loading") loading = true;
       else error ??= state.error;
-    }
+      return null;
+    });
     const last = states[states.length - 1];
     let status: PaginationStatus;
     if (loading || error !== undefined) {
-      status = results.length === 0 && states[0]?.status !== "success" ? "LoadingFirstPage" : "LoadingMore";
+      const loadedAny = items.some((it) => it !== null && it.length > 0);
+      status = !loadedAny && states[0]?.status !== "success" ? "LoadingFirstPage" : "LoadingMore";
     } else if (last?.status === "success" && last.value.isDone) {
       status = "Exhausted";
     } else {
       status = "CanLoadMore";
     }
-    this.snapshotStates = states;
+    // Whether the items are the ones shown already. Compared by identity: a page whose subscription is unchanged has
+    // a new items array only when its items changed (the client hands out a new state only for a new value, and
+    // result diffs reuse unchanged arrays and objects). Only when a loaded page's subscription was swapped (for its
+    // pinned copy, or for the two halves of a split) are the items compared deeply, to keep that swap invisible.
     const previous = this.snapshot;
+    let sameItems = false;
+    let results: Item[] | null = null;
+    if (previous) {
+      sameItems = sameArrays(this.snapshotItems, items);
+      if (!sameItems) {
+        const shown = new Set(this.snapshotSubs);
+        if (subs.some((sub, i) => items[i] !== null && !shown.has(sub))) {
+          results = concat(items);
+          sameItems = jsonEqual(previous.results, results);
+        }
+      }
+    }
+    this.snapshotStates = states;
+    this.snapshotSubs = subs;
+    this.snapshotItems = items;
     // E.g. a page swapped for its pinned copy: new state objects, same items. Keep the snapshot (no re-render).
-    if (previous && previous.status === status && previous.error === error && jsonEqual(previous.results, results)) {
+    if (previous && sameItems && previous.status === status && previous.error === error) {
       return previous;
     }
+    if (sameItems && previous) results = previous.results;
+    results ??= concat(items);
     this.snapshot = {
       results,
       status,
       isLoading: error === undefined && (status === "LoadingFirstPage" || status === "LoadingMore"),
       error,
       loadMore: (numItems: number) => this.loadMore(numItems),
+      reset: () => this.reset(),
     };
     return this.snapshot;
   }
@@ -197,20 +248,37 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
       last.pending = this.makeSub({ ...shown.opts, endCursor: cursor });
       if (this.listeners.size > 0) this.activate(last.pending);
     }
-    const next: Page<Item> = { current: this.makeSub({ numItems, cursor }), pending: null };
+    const next = this.newPage(this.makeSub({ numItems, cursor }), numItems);
     this.pages.push(next);
     if (this.listeners.size > 0) this.activate(next.current);
     this.notify();
     return true;
   }
 
-  /** The state a page shows: its pinned replacement once that has a result, otherwise the current subscription. */
+  /** Drops every page and starts over from the first one. */
+  private reset(): void {
+    for (const page of this.pages) for (const sub of subsOf(page)) this.deactivate(sub);
+    this.pages = [this.firstPage()];
+    if (this.listeners.size > 0) this.activate(this.pages[0]!.current);
+    this.notify();
+  }
+
+  private firstPage(): Page<Item> {
+    return this.newPage(this.makeSub({ numItems: this.initialNumItems, cursor: null }), this.initialNumItems);
+  }
+
+  private newPage(current: PageSub<Item>, size: number): Page<Item> {
+    return { current, pending: null, size, split: null, splitAfter: 0 };
+  }
+
+  /** The subscription a page shows: its pinned replacement once that has a result, otherwise the current one. */
+  private displayedSub(page: Page<Item>): PageSub<Item> {
+    if (page.pending && page.pending.watch.localQueryState().status !== "loading") return page.pending;
+    return page.current;
+  }
+
   private displayed(page: Page<Item>): QueryState<PaginationResult<Item>> {
-    if (page.pending) {
-      const pending = page.pending.watch.localQueryState();
-      if (pending.status !== "loading") return pending;
-    }
-    return page.current.watch.localQueryState();
+    return this.displayedSub(page).watch.localQueryState();
   }
 
   private makeSub(opts: PaginationOpts): PageSub<Item> {
@@ -229,15 +297,106 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
   }
 
   private onPageUpdate(): void {
-    // Complete the swaps whose pinned page has a result. Done here (not in getCurrent) to keep reads side-effect free.
-    for (const page of this.pages) {
+    // Done here (not in getCurrent) to keep reads side-effect free.
+    if (this.hasInvalidCursor()) {
+      // The pinned cursors no longer belong to the query (its index changed, a new deploy): the pages can't be
+      // repaired one by one, so the list starts over instead of showing an error.
+      this.reset();
+      return;
+    }
+    for (let i = 0; i < this.pages.length; i++) {
+      const page = this.pages[i]!;
+      // Complete the swaps whose pinned page has a result.
       if (page.pending && page.pending.watch.localQueryState().status !== "loading") {
         this.deactivate(page.current);
         page.current = page.pending;
         page.pending = null;
       }
+      if (this.advanceSplit(page, i)) i++;
     }
     this.notify();
+  }
+
+  /**
+   * Whether a page failed with `invalid_cursor` on a subscription that has a cursor to blame. (The first page's
+   * unpinned subscription has none: starting over would fail the same way, so that one shows as an error.) A split
+   * in progress is not looked at: its failure only abandons the split.
+   */
+  private hasInvalidCursor(): boolean {
+    for (const page of this.pages) {
+      for (const sub of [page.current, page.pending]) {
+        if (!sub || (sub.opts.cursor == null && sub.opts.endCursor == null)) continue;
+        const state = sub.watch.localQueryState();
+        if (state.status === "error" && state.error.code === INVALID_CURSOR) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Starts, advances or completes the split of the pinned page at `index`. Returns true when the page was replaced
+   * by its two halves (now at `index` and `index + 1`).
+   *
+   * The server's pages end at cursors it hands out, and only a page's end cursor is known: to cut a page, the client
+   * asks for its first `size` items with an unpinned probe from the page's start, whose `continueCursor` is the cut.
+   * Both halves are then subscribed pinned (`[start, cut)` and `[cut, end)`) and replace the page in the same update
+   * once both have results: every result the client shows is from one consistent snapshot, so together they hold
+   * exactly the page's items. The page stays on screen meanwhile.
+   */
+  private advanceSplit(page: Page<Item>, index: number): boolean {
+    const split = page.split;
+    if (!split) {
+      const state = page.current.watch.localQueryState();
+      if (
+        page.pending === null &&
+        page.current.opts.endCursor != null &&
+        state.status === "success" &&
+        state.value.page.length > Math.max(SPLIT_FACTOR * page.size, page.splitAfter)
+      ) {
+        page.split = { probe: this.makeSub({ numItems: page.size, cursor: page.current.opts.cursor }), halves: null };
+        if (this.listeners.size > 0) this.activate(page.split.probe);
+      }
+      return false;
+    }
+    if (!split.halves) {
+      const probe = split.probe.watch.localQueryState();
+      if (probe.status === "loading") return false;
+      // No cut inside the page: the probe failed, or ran to the page's end (or the query's) before `size` matches.
+      if (probe.status === "error" || probe.value.isDone || probe.value.continueCursor === page.current.opts.endCursor) {
+        this.abandonSplit(page);
+        return false;
+      }
+      const { cursor, endCursor } = page.current.opts;
+      const cut = probe.value.continueCursor;
+      split.halves = [
+        this.makeSub({ numItems: page.size, cursor, endCursor: cut }),
+        this.makeSub({ numItems: page.size, cursor: cut, endCursor }),
+      ];
+      if (this.listeners.size > 0) for (const half of split.halves) this.activate(half);
+    }
+    const [first, second] = split.halves;
+    const a = first.watch.localQueryState();
+    const b = second.watch.localQueryState();
+    if (a.status === "error" || b.status === "error") {
+      // E.g. the items before the cut were deleted meanwhile and the cut lies past the page's end.
+      this.abandonSplit(page);
+      return false;
+    }
+    if (a.status === "loading" || b.status === "loading") return false;
+    this.deactivate(page.current);
+    this.deactivate(split.probe);
+    this.pages.splice(index, 1, this.newPage(first, page.size), this.newPage(second, page.size));
+    return true;
+  }
+
+  private abandonSplit(page: Page<Item>): void {
+    const split = page.split;
+    if (!split) return;
+    this.deactivate(split.probe);
+    for (const half of split.halves ?? []) this.deactivate(half);
+    page.split = null;
+    const state = page.current.watch.localQueryState();
+    page.splitAfter = SPLIT_FACTOR * (state.status === "success" ? state.value.page.length : 0);
   }
 
   private notify(): void {
@@ -245,6 +404,29 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
     if (this.getCurrent() === before) return;
     for (const listener of [...this.listeners]) listener();
   }
+}
+
+/** Every subscription of a page (shown or in the making). */
+function subsOf<Item>(page: Page<Item>): PageSub<Item>[] {
+  const subs = [page.current];
+  if (page.pending) subs.push(page.pending);
+  if (page.split) subs.push(page.split.probe, ...(page.split.halves ?? []));
+  return subs;
+}
+
+function isLoaded<Item>(items: Item[] | null): items is Item[] {
+  return items !== null;
+}
+
+/** Whether the loaded, non-empty pages of `a` and `b` are the same arrays in the same order (by identity). */
+function sameArrays<Item>(a: (Item[] | null)[], b: (Item[] | null)[]): boolean {
+  const x = a.filter((items): items is Item[] => items !== null && items.length > 0);
+  const y = b.filter((items): items is Item[] => items !== null && items.length > 0);
+  return x.length === y.length && x.every((items, i) => items === y[i]);
+}
+
+function concat<Item>(pages: (Item[] | null)[]): Item[] {
+  return ([] as Item[]).concat(...pages.filter(isLoaded));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -278,9 +460,11 @@ export function getAllPages<Q extends PaginatedQueryReference>(
  * whose args match `argsToMatch`). Typical for "newest first" lists:
  *
  * ```ts
- * const send = useMutation(api.messages.send).withOptimisticUpdate((store, args) => {
- *   insertAtTop({ paginatedQuery: api.messages.list, argsToMatch: { channel: args.channel }, localQueryStore: store,
- *     item: { _id: "optimistic" as Id<"messages">, _creationTime: Date.now(), ...args } });
+ * const send = useMutation(api.messages.send, {
+ *   optimisticUpdate: (store, args) => {
+ *     insertAtTop({ paginatedQuery: api.messages.list, argsToMatch: { channel: args.channel }, localQueryStore: store,
+ *       item: { _id: "optimistic" as Id<"messages">, _creationTime: Date.now(), ...args } });
+ *   },
  * });
  * ```
  */

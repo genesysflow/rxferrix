@@ -635,6 +635,72 @@ describe("RxFerrixAuth", () => {
     auth.dispose();
   });
 
+  it("leaves isLoading after signing in as an admin while already signed in", async () => {
+    const session = stored("a", Date.now() + 600_000);
+    storage.setItem(KEY, session);
+    const admin = { ...tokens("admin"), userId: undefined, adminId: "admin1" };
+    const { fetch } = mockFetch({ "/api/auth/admin/signin": () => ({ status: 200, body: admin }) });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true, isAdmin: false });
+
+    await auth.signInAsAdmin({ email: "a@b.co", password: "pw" });
+    await settle();
+    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 1, token: admin.accessToken }]);
+    expect(auth.state()).toMatchObject({ isLoading: true, isAdmin: true });
+    server.transition({ identity: 2, ts: 1 });
+    expect(auth.state()).toEqual({ isLoading: false, isAuthenticated: true, userId: null, isAdmin: true });
+  });
+
+  it("warns when auth with a stored session is attached after queries went out anonymously", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/attached after queries were sent/));
+  });
+
+  it("doesn't warn when auth is attached first", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { fetch } = mockFetch({});
+    getAuth(client, { storage, fetch, syncTabs: false });
+    client.watchQuery(systemApi.auth.me).onUpdate(() => {});
+    await openAndDrain();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("connects a lazy client for a stored session, so isLoading ends even with no query", async () => {
+    // An app that renders its queries only once signed in must not wait forever for a socket nothing opens.
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    lazy.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true });
+    c.close();
+  });
+
+  it("opens no socket for a lazy client without a stored session", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient(URL_BASE, { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    const { fetch } = mockFetch({});
+    const auth = new RxFerrixAuth(c, { storage, fetch, syncTabs: false });
+    await settle();
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    expect(lazy.sockets).toHaveLength(0);
+    c.close();
+  });
+
   it("getAuth returns one instance per client, and systemApi points at the built-in functions", () => {
     const { fetch } = mockFetch({});
     const a = getAuth(client, { storage, fetch, syncTabs: false });

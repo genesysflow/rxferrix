@@ -35,7 +35,7 @@
   "scripts": {
     "build": "rm -rf dist && svelte-package -i src/lib -o dist",
     "typecheck": "tsc --noEmit && svelte-check --tsconfig ./tsconfig.json --threshold error",
-    "test": "vitest run",
+    "test": "vitest run && vitest run -c vitest.ssr.config.ts",
     "prepublishOnly": "bun run build"
   },
   "dependencies": {

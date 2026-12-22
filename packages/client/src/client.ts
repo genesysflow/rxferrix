@@ -496,7 +496,9 @@ export class RxFerrixClient {
    * has one), sends it with `Authenticate`, re-sends it on every reconnect, refreshes JWTs shortly before they expire,
    * and retries once with `forceRefresh: true` when the server rejects the token.
    *
-   * `onChange(true)` fires once the server has confirmed the token; `onChange(false)` when auth is lost or cleared.
+   * `onChange(true)` fires each time the server confirms a token (the first one, a refreshed one, the one re-sent on
+   * a new socket, or right away when the server already holds the token this `setAuth` fetched); `onChange(false)`
+   * when auth is lost or cleared.
    */
   setAuth(fetchToken: AuthTokenFetcher, onChange?: (isAuthenticated: boolean) => void): void {
     if (this.closed) return;
@@ -552,6 +554,11 @@ export class RxFerrixClient {
       this.awaitingToken = false;
       this.applyToken(token);
       if (token === null) this.setAuthenticated(false, auth.onChange);
+      else if (token === this.serverToken && this.awaitingAuthConfirmation === null && this.isAuthenticated) {
+        // The server already holds (and confirmed) this very token, so no Authenticate goes out and no confirmation
+        // will come: a new `setAuth` (a new `onChange` waiting to hear) is confirmed right away.
+        this.setAuthenticated(true, auth.onChange, true);
+      }
       this.scheduleTokenRefresh(token);
     } finally {
       this.tokenFetchesInFlight--;
@@ -621,11 +628,16 @@ export class RxFerrixClient {
     this.setAuthenticated(false, auth?.onChange);
   }
 
-  private setAuthenticated(value: boolean, onChange: ((v: boolean) => void) | undefined): void {
+  /**
+   * `confirmed`: the server has just confirmed a token sent with `Authenticate`. `onChange(true)` is called then even
+   * when `isAuthenticated` was already true: whoever set the new identity (a sign-in as another user, a second
+   * `setAuth`) waits for that confirmation, and `isAuthenticated` not changing doesn't mean nothing happened.
+   */
+  private setAuthenticated(value: boolean, onChange: ((v: boolean) => void) | undefined, confirmed = false): void {
     const changed = this.isAuthenticated !== value;
     this.isAuthenticated = value;
     if (changed) this.notifyConnectionState();
-    if (onChange && (changed || !value)) {
+    if (onChange && (changed || !value || confirmed)) {
       try {
         onChange(value);
       } catch (e) {
@@ -740,7 +752,7 @@ export class RxFerrixClient {
     if (this.awaitingAuthConfirmation !== null && end.identity >= this.awaitingAuthConfirmation) {
       this.awaitingAuthConfirmation = null;
       if (this.auth) this.auth.retriedAfterAuthError = false;
-      this.setAuthenticated(true, this.auth?.onChange);
+      this.setAuthenticated(true, this.auth?.onChange, true);
     }
 
     const ts = this.observedTs();

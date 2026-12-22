@@ -532,6 +532,24 @@ describe("RxFerrixAuth", () => {
     auth.dispose();
   });
 
+  it("leaves isLoading after signing in as an admin while already signed in", async () => {
+    const session = stored("a", Date.now() + 600_000);
+    storage.setItem(KEY, session);
+    const admin = { ...tokens("admin"), userId: undefined, adminId: "admin1" };
+    const { fetch } = mockFetch({ "/api/auth/admin/signin": () => ({ status: 200, body: admin }) });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+    expect(auth.state()).toMatchObject({ isLoading: false, isAuthenticated: true, isAdmin: false });
+
+    await auth.signInAsAdmin({ email: "a@b.co", password: "pw" });
+    await settle();
+    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 1, token: admin.accessToken }]);
+    expect(auth.state()).toMatchObject({ isLoading: true, isAdmin: true });
+    server.transition({ identity: 2, ts: 1 });
+    expect(auth.state()).toEqual({ isLoading: false, isAuthenticated: true, userId: null, isAdmin: true });
+  });
+
   it("getAuth returns one instance per client, and systemApi points at the built-in functions", () => {
     const { fetch } = mockFetch({});
     const a = getAuth(client, { storage, fetch, syncTabs: false });

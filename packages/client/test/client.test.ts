@@ -1091,6 +1091,38 @@ describe("auth", () => {
     await expect(p).resolves.toBe("t1");
   });
 
+  it("confirms a new identity set while already authenticated (another user's token)", async () => {
+    const first = vi.fn();
+    client.setAuth(async () => "tok-a", first);
+    await flushMicrotasks();
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+    expect(first).toHaveBeenLastCalledWith(true);
+
+    // E.g. signInAsAdmin or a password reset while signed in: the identity changes, `isAuthenticated` doesn't.
+    const second = vi.fn();
+    client.setAuth(async () => "tok-b", second);
+    await flushMicrotasks();
+    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 1, token: "tok-b" }]);
+    expect(second).not.toHaveBeenCalled();
+    server.transition({ identity: 2, ts: 1 });
+    expect(second).toHaveBeenCalledWith(true);
+    expect(client.connectionState().isAuthenticated).toBe(true);
+  });
+
+  it("confirms at once a new setAuth whose token the server already holds", async () => {
+    client.setAuth(async () => "tok", vi.fn());
+    await flushMicrotasks();
+    await openAndDrain();
+    server.transition({ identity: 1, ts: 1 });
+
+    const onChange = vi.fn();
+    client.setAuth(async () => "tok", onChange);
+    await flushMicrotasks();
+    expect(server.drain()).toEqual([]); // nothing to send: no confirmation will come from the server
+    expect(onChange).toHaveBeenCalledWith(true);
+  });
+
   it("refreshes a token that is already within the expiry leeway after a short delay, not in a loop", async () => {
     const b64 = (o: unknown) => btoa(JSON.stringify(o)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
     const getToken = vi.fn(async () => {

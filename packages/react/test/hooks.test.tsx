@@ -13,7 +13,10 @@ import {
   useQueryWithStatus,
   useQueries,
   useSuspenseQuery,
+  usePreloadedQuery,
+  type Preloaded,
 } from "../src/index.js";
+import { renderToString } from "react-dom/server";
 
 type Todo = { _id: Id<"todos">; text: string };
 const api = {
@@ -516,5 +519,41 @@ describe("useQueries", () => {
       useQueries({ one: { query: api.todos.get, args: { id: 1 } } });
     };
     void _check;
+  });
+});
+
+describe("usePreloadedQuery", () => {
+  const preloaded: Preloaded<typeof api.todos.get> = { path: "todos:get", args: { id: "a" }, value: { _id: "a" as Id<"todos">, text: "preloaded" } };
+  function Todo({ data }: { data: Preloaded<typeof api.todos.get> }) {
+    const todo = usePreloadedQuery(data);
+    return <p>{`todo: ${todo?.text ?? "null"}`}</p>;
+  }
+
+  it("renders on the server from the preloaded value, without a socket", () => {
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      // What a server render creates: a client that never connects (and there is no WebSocket to connect with).
+      const ssrClient = new RxFerrixClient("http://localhost:3210", { unsavedChangesWarning: false });
+      const html = renderToString(
+        <RxFerrixProvider client={ssrClient}>
+          <Todo data={preloaded} />
+        </RxFerrixProvider>,
+      );
+      expect(html).toContain("todo: preloaded");
+      ssrClient.close();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows the preloaded value at once, then goes live", async () => {
+    renderWithClient(<Todo data={JSON.parse(JSON.stringify(preloaded)) as typeof preloaded} />, true);
+    expect(screen.getByText("todo: preloaded")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      { type: "ModifyQuerySet", baseVersion: 0, newVersion: 1, modifications: [{ type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]));
+    expect(screen.getByText("todo: live")).toBeTruthy();
   });
 });

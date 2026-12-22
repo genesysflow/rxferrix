@@ -8,6 +8,7 @@ import KeepView from "./KeepView.svelte";
 import QueryView from "./QueryView.svelte";
 import Root from "./Root.svelte";
 import TodoList from "./TodoList.svelte";
+import PreloadedView from "./PreloadedView.svelte";
 
 let server: FakeServer;
 let client: RxFerrixClient;
@@ -289,3 +290,23 @@ describe("useQuery with keepPreviousData", () => {
   });
 });
 
+describe("usePreloadedQuery", () => {
+  it("shows the preloaded value at once, then goes live, and follows new preloaded data", async () => {
+    const props = $state({ data: { path: "todos:get", args: { id: "a" }, value: { _id: "a", text: "preloaded" } } });
+    mounted = mount(Root, { target, props: { client, child: PreloadedView, props } });
+    flushSync();
+    expect(text()).toBe("todo: preloaded");
+    await settle();
+    expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual([
+      { type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } },
+    ]);
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "live" } }]);
+    flushSync();
+    expect(text()).toBe("todo: live");
+
+    // Another page's load result: the new preloaded value, until its args' live result arrives.
+    props.data = { path: "todos:get", args: { id: "b" }, value: { _id: "b", text: "preloaded b" } };
+    await settle();
+    expect(text()).toBe("todo: preloaded b");
+  });
+});

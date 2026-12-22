@@ -1,7 +1,9 @@
 import { createSubscriber } from "svelte/reactivity";
 import {
   canonicalJSON,
+  makeFunctionReference,
   type ArgsOf,
+  type Preloaded,
   type RxFerrixClient,
   type RxFerrixError,
   type FunctionReference,
@@ -103,6 +105,48 @@ export function useQuery<Q extends FunctionReference<"query">>(
     },
     get isStale() {
       return current().stale;
+    },
+  };
+}
+
+/** The reactive result of {@link usePreloadedQuery}. */
+export interface UsePreloadedQueryResult<T> {
+  /** The live value once the subscription has one, the preloaded value until then. */
+  readonly data: T;
+  /** The query's error, if its latest result is an error. */
+  readonly error: RxFerrixError | undefined;
+}
+
+/**
+ * Renders a query result fetched ahead of time with `preloadQuery` (e.g. in a SvelteKit `load` function) right away,
+ * during server rendering and in the browser, then keeps it live: once the client's subscription has a result, that
+ * is shown instead.
+ *
+ * ```svelte
+ * <script lang="ts">
+ *   let { data } = $props(); // from +page.server.ts: { tasks: await preloadQuery(http, api.tasks.list, {}) }
+ *   const tasks = usePreloadedQuery(() => data.tasks);
+ * </script>
+ * {#each tasks.data as task (task._id)}<li>{task.text}</li>{/each}
+ * ```
+ *
+ * Pass a function to follow new preloaded data (another page's `load` result): the subscription switches to its args.
+ * The client's cache isn't seeded: other components reading the same query load it as usual.
+ */
+export function usePreloadedQuery<Q extends FunctionReference<"query">>(
+  preloaded: Preloaded<Q> | (() => Preloaded<Q>),
+  options: { client?: RxFerrixClient } = {},
+): UsePreloadedQueryResult<OutputOf<Q>> {
+  const get = typeof preloaded === "function" ? preloaded : () => preloaded;
+  const ref = makeFunctionReference<"query">("query", get().path) as Q;
+  const live = useQuery(ref, () => get().args, options);
+  return {
+    get data() {
+      const data = live.data;
+      return live.isLoading || live.error !== undefined || data === undefined ? get().value : data;
+    },
+    get error() {
+      return live.error;
     },
   };
 }

@@ -75,7 +75,7 @@ Install `@rxferrix/svelte`. Call `setupRxFerrix` during component initialization
 </script>
 ```
 
-A URL creates a client that closes when the component is destroyed. Passing an existing client leaves its lifetime to you. This browser setup uses `window`; a server-rendered application needs to manage client creation for its own lifecycle.
+A URL creates a client that closes when the component is destroyed. Passing an existing client leaves its lifetime to you. The client connects lazily, so creating it during server rendering opens no socket; with SvelteKit, pass the backend URL from your configuration instead of `window.location.origin` (which only exists in the browser), and see [Server rendering](#server-rendering-and-http) for data in the server-rendered HTML.
 
 In a component using the client:
 
@@ -208,7 +208,61 @@ client.close();
 
 A paginated query has a different shape. `client.paginatedQuery(api.tasks.page, {}, { initialNumItems: 20 })` returns an object with `subscribe(callback)`, which returns the unsubscribe function, and `getCurrent()`, which returns `{ results, status, isLoading, error, loadMore }`. Pages stay subscribed while a callback is registered.
 
-The core client uses a WebSocket even for one-shot `query` calls. For direct HTTP requests, use the [HTTP API reference](/PROTOCOL#http-api-non-realtime).
+The core client uses a WebSocket even for one-shot `query` calls. For one request per call, use `RxFerrixHttpClient` ([below](#server-rendering-and-http)).
+
+## Server rendering and HTTP
+
+`RxFerrixHttpClient` calls functions with the [HTTP API](/PROTOCOL#http-api-non-realtime) (`POST /api/query`, `/api/mutation`, `/api/action`): no WebSocket, no subscriptions, the same typed references. Use it in server code (a SvelteKit `load`, a Next.js server component, a loader), edge functions, webhooks and scripts:
+
+```ts
+import { RxFerrixHttpClient } from "@rxferrix/client";
+
+const http = new RxFerrixHttpClient("http://127.0.0.1:8090", { auth: accessToken });
+const tasks = await http.query(api.tasks.list, { done: false });
+await http.mutation(api.tasks.add, { text: "Buy milk" });
+```
+
+Calls are anonymous unless you pass `auth`: an access token, or a function returning one for each request (`() => auth.getAccessToken()`, or a token read from the request's cookies). `setAuth` changes it later. Results are not live, there are no optimistic updates, and HTTP mutations are not deduplicated: retrying after a lost answer may run a mutation twice. Failures reject with an `RxFerrixError` carrying the server's `code` and `data`, `invalid_token` for a token the server refuses, `http_error` (with `data.status`) for an answer that isn't the API's, or `network_error`.
+
+To render data on the server and keep it live in the browser, fetch it with `preloadQuery` and render it with `usePreloadedQuery`. `preloadQuery(http, ref, args)` returns `{ path, args, value }`, plain JSON that can travel as page data or component props. `usePreloadedQuery` shows `value` at once, during the server render and the hydration, subscribes to the query with the same arguments, and shows the live result once it arrives. In React:
+
+```tsx
+// A Next.js server component
+import { preloadQuery } from "@rxferrix/react";
+
+const tasks = await preloadQuery(http, api.tasks.list, {});
+return <TaskList preloaded={tasks} />;
+
+// TaskList.tsx ("use client")
+import { usePreloadedQuery, type Preloaded } from "@rxferrix/react";
+
+export function TaskList({ preloaded }: { preloaded: Preloaded<typeof api.tasks.list> }) {
+  const tasks = usePreloadedQuery(preloaded);
+  return <ul>{tasks.map((task) => <li key={task._id}>{task.text}</li>)}</ul>;
+}
+```
+
+In SvelteKit, preload in `+page.server.ts` and pass a function to `usePreloadedQuery`, so it follows the data of the next page:
+
+```ts
+// +page.server.ts
+export const load = async () => ({ tasks: await preloadQuery(http, api.tasks.list, {}) });
+```
+
+```svelte
+<script lang="ts">
+  import { usePreloadedQuery } from "@rxferrix/svelte";
+
+  let { data } = $props();
+  const tasks = usePreloadedQuery(() => data.tasks);
+</script>
+
+{#each tasks.data as task (task._id)}
+  <li>{task.text}</li>
+{/each}
+```
+
+The preloaded value is only a starting point for that one hook: it isn't put into the client's cache, so other components reading the same query load it as usual. A preload runs as whoever the HTTP client is authenticated as. To preload a signed-in user's data, the server needs their access token, which the built-in auth keeps in the browser's `localStorage`; without one, preload only public data and let the browser load the rest.
 
 ### Sign in from a script
 

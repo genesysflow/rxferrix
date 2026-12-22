@@ -1,7 +1,9 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import {
   canonicalJSON,
+  makeFunctionReference,
   type ArgsOf,
+  type Preloaded,
   type RxFerrixClient,
   type RxFerrixError,
   type FunctionReference,
@@ -259,3 +261,27 @@ export function useQueryKeepingPrevious<Q extends FunctionReference<"query">>(
   );
 }
 
+/**
+ * Renders a query result fetched ahead of time with `preloadQuery` (in a server component, a loader, ...) right away,
+ * on the server and in the browser, then keeps it live: once the client's subscription has a result, that is shown
+ * instead. The query is subscribed with the preloaded args. Throws a query error to the error boundary.
+ *
+ * ```tsx
+ * // A Next.js server component
+ * const tasks = await preloadQuery(http, api.tasks.list, {});
+ * return <TaskList preloaded={tasks} />;
+ *
+ * // "use client"
+ * function TaskList({ preloaded }: { preloaded: Preloaded<typeof api.tasks.list> }) {
+ *   const tasks = usePreloadedQuery(preloaded);
+ * ```
+ *
+ * The client's cache isn't seeded: other components reading the same query load it as usual.
+ */
+export function usePreloadedQuery<Q extends FunctionReference<"query">>(preloaded: Preloaded<Q>): OutputOf<Q> {
+  const path = preloaded.path;
+  const ref = useMemo(() => makeFunctionReference<"query">("query", path), [path]);
+  const { state } = useQueryState(ref, preloaded.args);
+  if (state.status === "error") throw state.error;
+  return state.status === "success" ? (state.value as OutputOf<Q>) : preloaded.value;
+}

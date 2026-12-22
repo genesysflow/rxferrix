@@ -5,6 +5,7 @@ export {
   useQueryKeepingPrevious,
   useSuspenseQuery,
   useQueries,
+  usePreloadedQuery,
   type QuerySpec,
   type UseQueriesResult,
   type UseQueryResult,
@@ -28,6 +29,11 @@ export {
 export { useRxFerrixAuth, useAuthActions, useCurrentUser, type AuthActions } from "./use_auth.js";
 export {
   RxFerrixClient,
+  RxFerrixHttpClient,
+  preloadQuery,
+  type Preloaded,
+  type RxFerrixHttpClientOptions,
+  type RxFerrixClientOptions,
   RxFerrixError,
   RxFerrixAuth,
   getAuth,

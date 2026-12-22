@@ -717,7 +717,12 @@ fn parse_line(
     };
     let creation_time = match fields.remove(CREATION_TIME_FIELD) {
         None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => Some(n.as_f64().context("bad `_creationTime`")?),
+        // Checked here too, with every other line, so that nothing is written (`crate::db::WriteState::put_imported`).
+        Some(Value::Number(n)) => {
+            let t = n.as_f64().context("bad `_creationTime`")?;
+            crate::db::check_imported_creation_time(t)?;
+            Some(t)
+        }
         Some(other) => bail!("`_creationTime` must be a number, not {other}"),
     };
     let mut fields = Value::Object(fields);

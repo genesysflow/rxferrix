@@ -91,7 +91,7 @@ Enqueue an action with `ctx.scheduler.pool("emails").enqueue::<send_email>((to,)
 
 ## Cancel and inspect jobs
 
-`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Canceling a finished job does nothing, also after it has been cleaned up (moved to the job history after an hour, deleted after the retention), so an app can keep a job ID and cancel by it whenever it likes. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work.
+`ctx.scheduler.cancel(id).await?` cancels a pending job and signals a running action. Canceling a finished job does nothing, also after it has been cleaned up (moved to the job history after an hour, deleted after the retention), so an app can keep a job ID and cancel by it whenever it likes. Actions can check `ctx.is_canceled()` or await `ctx.canceled()`. After the default five-second grace period, a still-running action is aborted at an await point. `cancel_pool(name)` cancels a pool's queued and running work. The workflow engine's own jobs (`_system/workflow:*`) can't be canceled while their workflow runs (error code `workflow_job`): cancel the workflow instead.
 
 The dashboard shows pending and active jobs in `_scheduled_jobs`. Finished jobs move to history in `aux.db` after one hour by default and are retained for seven days. Tune this through `SchedulerOptions`.
 

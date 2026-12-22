@@ -1254,7 +1254,8 @@ impl ActionCtx {
   running)"` is appended for a running action); a finished job is left alone (no error either way), also once it has
   left `_scheduled_jobs` (the history, then the retention): ids aren't reused, so a job id that no longer exists
   belongs to a job that finished, and an app that saved the id can still cancel by it (`alreadyFinished` from
-  `cancel_job`).
+  `cancel_job`). The workflow engine's own jobs (`_system/workflow:advance`, `step_done`, `wake`) of a running
+  workflow are refused with `workflow_job` (§1.7.1).
 - Scheduled functions run with **no identity** (`ctx.auth` is anonymous). The execution log names their caller
   `scheduler` (filter `identity=scheduler`), including the functions they call.
 
@@ -1510,7 +1511,10 @@ impl Workflows {
   body that returns `Err`, panics, or waits on anything that isn't a step fails the workflow. At most 10 000 steps.
   The engine itself runs as mutation jobs (`_system/workflow:advance`, `step_done`, `wake`); if one fails (e.g. query
   steps that together outlast the mutation timeout), the workflow fails with "the workflow engine's `<path>` job
-  failed: `<error>`" rather than staying `running`.
+  failed: `<error>`" rather than staying `running`. Those jobs can't be canceled directly while their workflow runs
+  (`ctx.scheduler.cancel`, `_system/scheduler:cancel`, the dashboard's `cancel_job`): that would leave it `running`
+  forever with its `on_complete` never run, so it is refused with the `UserError` `workflow_job`, data
+  `{ workflowId }`; cancel the workflow instead. Once the workflow has finished they cancel like any job.
 - **Events.** `send_event(id, name, value)` completes the oldest step waiting for `name`, or is kept on the workflow
   (`events`) for the next `wait_for_event(name)`; each event is taken once. `not_found` for an unknown workflow,
   `finished` for a finished one.
@@ -2852,7 +2856,7 @@ args, lastRun, nextRun, lastJob }`, indexes `by_name` and `by_next_run`. Names s
 | `cancel_pool` | internal mutation | `{ pool, reason }` → how many were canceled. `ctx.scheduler.cancel_pool` in actions. |
 | `cancel` | internal mutation | `{ id, reason? }` → `"canceled" \| "alreadyFinished"`. `ctx.scheduler.cancel` in actions. |
 | `jobs` | query (admin) | `{ state?, paginationOpts }` → `PaginationResult<Doc<"_scheduled_jobs">>`. With `state`: that state through `by_state_run_at`, pending/in-progress soonest first, finished ones most recent first; without: newest first. Live. Finished jobs are listed until they move to the job history (§1.7; `GET /api/admin/job-history`, §4.2). |
-| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). |
+| `cancel_job` | mutation (admin) | `{ id }` → `"canceled" \| "alreadyFinished"`. Pending jobs and **actions in progress** (signaled, then aborted after `cancel_grace`; §1.7); `error` = `"Canceled from the dashboard by admin:<id>"` (+ `" (while running)"`, then how the action ended). `workflow_job` (data `{ workflowId }`) for a job of the workflow engine whose workflow is still running: cancel the workflow (§1.7.1). |
 | `run_job_now` | mutation (admin) | `{ id }` → the id of the job that will run: a pending job becomes due now (same id); a finished one is run again as a new job (same path and args, origin `dashboard`). `running` for an action in progress. |
 | `crons` | query (admin) | `{}` → `[{ _id, name, schedule, timezone, system, path, args, lastRun, nextRun, lastJob, lastJobState }]`: the app's crons by name, then the system crons (`system: true`, e.g. `_storage_sweep`). Live. |
 | `run_cron_now` | mutation (admin) | `{ name, force? }` → the id of the job enqueued now (origin `cron:<name>`), which becomes the cron's `lastRun` / `lastJob` (`nextRun` unchanged). `running` while the cron's previous job is pending or in progress, unless `force: true`; `not_found` for an unknown name. Works for system crons. |

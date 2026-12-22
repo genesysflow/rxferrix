@@ -138,6 +138,8 @@ impl Scheduler {
     /// committed). Canceling a finished job does nothing, also once it has been cleaned up (the id of a job that no
     /// longer exists). Inside a mutation, the cancel commits (or rolls back) with it, and a running action is signaled
     /// only after the commit. The job's `error` records who canceled it (`Canceled by <this function's path>`).
+    /// A job of the workflow engine (`_system/workflow:*`) whose workflow is running is refused with the `UserError`
+    /// `workflow_job`: cancel the workflow (`ctx.workflows.cancel`) instead.
     pub async fn cancel(&self, id: Id<ScheduledJob>) -> crate::Result<()> {
         self.cancel_with_reason(id, &format!("Canceled by {}", self.origin)).await
     }
@@ -146,7 +148,7 @@ impl Scheduler {
     pub async fn cancel_with_reason(&self, id: Id<ScheduledJob>, reason: &str) -> crate::Result<()> {
         match &self.target {
             Target::Mutation(txn) => {
-                store::cancel(&MutationDb::new(txn.clone()), id, txn.now(), reason).await?;
+                store::cancel_requested(&MutationDb::new(txn.clone()), id, txn.now(), reason).await?;
                 Ok(())
             }
             Target::Action { app, identity } => {

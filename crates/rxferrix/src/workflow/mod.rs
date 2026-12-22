@@ -288,31 +288,70 @@ pub async fn wake(ctx: &MutationCtx, step: Id<WorkflowStep>) -> Result<()> {
     engine::step_done(ctx, step, WorkResult::Success { return_value: Value::Null }).await
 }
 
+/// Is `path` one of the workflow engine's own jobs (`advance`, `step_done`, `wake`)?
+pub(crate) fn is_engine_job(path: &str) -> bool {
+    path == advance::path() || path == step_done::path() || path == wake::path()
+}
+
+/// The workflow an engine job (`path`, `args`) advances, if it is one and the workflow can still be found.
+async fn workflow_of_engine_job(db: &MutationDb, path: &str, args: &Value) -> crate::Result<Option<Doc<Workflow>>> {
+    let workflow = if path == advance::path() {
+        serde_json::from_value::<Id<Workflow>>(args["workflow"].clone()).ok()
+    } else {
+        let step_key = if path == step_done::path() {
+            "context"
+        } else if path == wake::path() {
+            "step"
+        } else {
+            return Ok(None);
+        };
+        match serde_json::from_value::<Id<WorkflowStep>>(args[step_key].clone()) {
+            Ok(step) => db.get(step).await?.map(|s| s.workflow),
+            Err(_) => None,
+        }
+    };
+    match workflow {
+        Some(wf) => db.get(wf).await,
+        None => Ok(None),
+    }
+}
+
+/// Refuse to cancel `job` if it is one of the engine's jobs for a running workflow, with the `UserError`
+/// `workflow_job` (data `{ workflowId }`). Those jobs have no `on_complete` (the engine chains them itself) and only a
+/// *failure* of one ends its workflow ([`engine_job_failed`]): canceled, its workflow would stay `running` forever
+/// and its own `on_complete` would never run (docs/CONTRACT.md §1.7.1). Canceling the workflow is what the caller
+/// means: it cancels these jobs itself (`engine::finish`, which doesn't come through here), and its `on_complete`
+/// hears about it. A job of a finished (or deleted) workflow is harmless (it does nothing when it runs), so it cancels
+/// like any other.
+///
+/// Refused rather than turned into a cancel of the workflow: canceling a `step_done` job would drop the outcome of a
+/// step that already ran, and silently canceling the whole workflow is more than the caller asked for.
+pub(crate) async fn refuse_engine_job_cancel(db: &MutationDb, job: &ScheduledJob) -> crate::Result<()> {
+    if !is_engine_job(&job.path) {
+        return Ok(());
+    }
+    let Some(wf) = workflow_of_engine_job(db, &job.path, &job.args).await? else { return Ok(()) };
+    if wf.state.is_finished() {
+        return Ok(());
+    }
+    let message = format!(
+        "This job is part of workflow {}'s engine (`{}`): canceling it would leave the workflow running forever. \
+         Cancel the workflow instead.",
+        wf.id, job.path
+    );
+    Err(UserError::new("workflow_job", message).with_data(serde_json::json!({ "workflowId": wf.id })).into())
+}
+
 /// A job of the workflow engine (`advance`, `step_done`, `wake`: mutations, which are never retried) failed, e.g. on
 /// the mutation timeout. Nothing would advance its workflow again, so it ends as failed with that error instead of
 /// staying `running`. The scheduler calls this after recording the job's failure; other jobs are ignored.
 pub(crate) async fn engine_job_failed(app: &App, path: &str, args: &Value, error: &str) -> crate::Result<()> {
-    let step_key = if path == step_done::path() {
-        "context"
-    } else if path == wake::path() {
-        "step"
-    } else if path != advance::path() {
+    if !is_engine_job(path) {
         return Ok(());
-    } else {
-        ""
-    };
+    }
     let (path, args, error) = (path.to_string(), args.clone(), error.to_string());
     store::write(app, |db| async move {
-        let workflow = if step_key.is_empty() {
-            serde_json::from_value::<Id<Workflow>>(args["workflow"].clone()).ok()
-        } else {
-            match serde_json::from_value::<Id<WorkflowStep>>(args[step_key].clone()) {
-                Ok(step) => db.get(step).await?.map(|s| s.workflow),
-                Err(_) => None,
-            }
-        };
-        let Some(wf) = workflow else { return Ok(()) };
-        let Some(wf) = db.get(wf).await? else { return Ok(()) };
+        let Some(wf) = workflow_of_engine_job(&db, &path, &args).await? else { return Ok(()) };
         if wf.state.is_finished() {
             return Ok(());
         }

@@ -150,4 +150,26 @@ describe("usePaginatedQuery", () => {
     await settle();
     expect(server.sentOfType("ModifyQuerySet").at(-1)?.modifications).toEqual([{ type: "Remove", queryId: 3 }]);
   });
+
+  it("keeps the previous args' results, marked stale, with keepPreviousData", async () => {
+    const seen: string[] = [];
+    const filter = $state({ channel: "a" });
+    const stop = $effect.root(() => {
+      const q = usePaginatedQuery(api.messages.list, () => ({ channel: filter.channel }), {
+        initialNumItems: 1,
+        client,
+        keepPreviousData: true,
+      });
+      $effect(() => {
+        seen.push(`${q.status} ${q.results.map((r) => r._id).join(",")}${q.isStale ? " stale" : ""}`);
+      });
+    });
+    await settle();
+    deliver({ querySet: 1, ts: 1 }, [update(0, page(["a1"], "c1"))]);
+    filter.channel = "b";
+    await settle();
+    deliver({ querySet: 2, ts: 2 }, [update(1, page(["b1"], "c1"))]);
+    expect(seen).toEqual(["LoadingFirstPage ", "CanLoadMore a1", "LoadingFirstPage a1 stale", "CanLoadMore b1"]);
+    stop();
+  });
 });

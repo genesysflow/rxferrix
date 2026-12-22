@@ -166,6 +166,27 @@ describe("usePaginatedQuery", () => {
     ]);
   });
 
+  it("keeps the previous args' results, marked stale, with keepPreviousData", async () => {
+    function List({ channel }: { channel: string }) {
+      const r = usePaginatedQuery(api.messages.list, { channel }, { initialNumItems: 2, keepPreviousData: true });
+      return <p data-testid="status">{`${r.status} ${r.results.map((m) => m._id).join(",")}${r.isStale ? " stale" : ""}`}</p>;
+    }
+    const tree = (channel: string) => (
+      <RxFerrixProvider client={client}>
+        <List channel={channel} />
+      </RxFerrixProvider>
+    );
+    const { rerender } = render(tree("a"));
+    await settle();
+    act(() => server.transition({ querySet: 1, ts: 1 }, [update(0, page(["a1"], "c1"))]));
+    expect(status()).toBe("CanLoadMore a1");
+    rerender(tree("b"));
+    expect(status()).toBe("LoadingFirstPage a1 stale");
+    await settle();
+    act(() => server.transition({ querySet: 2, ts: 2 }, [update(1, page(["b1"], "c1"))]));
+    expect(status()).toBe("CanLoadMore b1");
+  });
+
   it("starts over when the args change, and subscribes to nothing when skipped", async () => {
     const { rerender } = renderMessages(null);
     await settle();

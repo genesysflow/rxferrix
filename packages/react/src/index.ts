@@ -3,6 +3,10 @@ export {
   useQuery,
   useQueryWithStatus,
   useQueryKeepingPrevious,
+  useSuspenseQuery,
+  useQueries,
+  type QuerySpec,
+  type UseQueriesResult,
   type UseQueryResult,
   type UseQueryKeepingPreviousResult,
 } from "./use_query.js";

@@ -1,6 +1,6 @@
 import { Component, StrictMode, Suspense, startTransition, useState, type ReactNode } from "react";
 import { act, cleanup, render, screen, fireEvent } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { RxFerrixClient, makeFunctionReference, type Id } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import {
@@ -11,6 +11,8 @@ import {
   useQuery,
   useQueryKeepingPrevious,
   useQueryWithStatus,
+  useQueries,
+  useSuspenseQuery,
 } from "../src/index.js";
 
 type Todo = { _id: Id<"todos">; text: string };
@@ -390,5 +392,129 @@ describe("useQueryKeepingPrevious", () => {
     act(() => setId("c"));
     expect(screen.getByText("A (stale)")).toBeTruthy();
     stop();
+  });
+});
+
+describe("useSuspenseQuery", () => {
+  function Todo({ id }: { id: string }) {
+    const todo = useSuspenseQuery(api.todos.get, { id });
+    return <p>{`todo: ${todo?.text ?? "null"}`}</p>;
+  }
+
+  it("suspends until the result arrives, holding the subscription meanwhile (StrictMode)", async () => {
+    renderWithClient(
+      <Suspense fallback={<p>fallback</p>}>
+        <Todo id="a" />
+      </Suspense>,
+      true,
+    );
+    expect(screen.getByText("fallback")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      { type: "ModifyQuerySet", baseVersion: 0, newVersion: 1, modifications: [{ type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    await act(async () => {
+      server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]);
+      await flushMicrotasks();
+    });
+    expect(screen.getByText("todo: A")).toBeTruthy();
+    await settle();
+    // The subscription was never dropped and re-added on the way.
+    expect(server.drain()).toEqual([]);
+    act(() => server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A2" } }]));
+    expect(screen.getByText("todo: A2")).toBeTruthy();
+  });
+
+  it("throws a query error to the error boundary", async () => {
+    class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+      override state = { error: null as Error | null };
+      static getDerivedStateFromError(error: Error) {
+        return { error };
+      }
+      override render() {
+        return this.state.error ? <p>{`boundary: ${this.state.error.message}`}</p> : this.props.children;
+      }
+    }
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    renderWithClient(
+      <Boundary>
+        <Suspense fallback={<p>fallback</p>}>
+          <Todo id="x" />
+        </Suspense>
+      </Boundary>,
+    );
+    await settle();
+    await act(async () => {
+      server.transition({ querySet: 1, ts: 1 }, [
+        { type: "QueryFailed", queryId: 0, errorMessage: "nope", errorData: null, logLines: [] },
+      ]);
+      await flushMicrotasks();
+    });
+    expect(screen.getByText("boundary: nope")).toBeTruthy();
+  });
+});
+
+describe("useQueries", () => {
+  it("subscribes to a changing set of queries with one stable result object", async () => {
+    const results: unknown[] = [];
+    function Todos({ ids }: { ids: string[] }) {
+      const r = useQueries(Object.fromEntries(ids.map((id) => [id, { query: api.todos.get, args: { id } }])));
+      results.push(r);
+      return <p>{ids.map((id) => `${id}=${r[id]!.isLoading ? "…" : r[id]!.data?.text}`).join(" ")}</p>;
+    }
+    const { rerender } = renderWithClient(<Todos ids={["a", "b"]} />);
+    await settle();
+    expect(server.drain()).toEqual([
+      {
+        type: "ModifyQuerySet",
+        baseVersion: 0,
+        newVersion: 1,
+        modifications: [
+          { type: "Add", queryId: 0, udfPath: "todos:get", args: { id: "a" } },
+          { type: "Add", queryId: 1, udfPath: "todos:get", args: { id: "b" } },
+        ],
+      },
+    ]);
+    act(() => server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: { _id: "a", text: "A" } }]));
+    expect(screen.getByText("a=A b=…")).toBeTruthy();
+    const before = results.at(-1) as Record<string, unknown>;
+    rerender(
+      <RxFerrixProvider client={client}>
+        <Todos ids={["a", "b"]} />
+      </RxFerrixProvider>,
+    );
+    expect(results.at(-1)).toBe(before); // same queries, no change: same object
+    act(() => server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 1, value: { _id: "b", text: "B" } }]));
+    const after = results.at(-1) as Record<string, unknown>;
+    expect(after.a).toBe(before.a); // the unchanged entry is reused
+
+    rerender(
+      <RxFerrixProvider client={client}>
+        <Todos ids={["b", "c"]} />
+      </RxFerrixProvider>,
+    );
+    expect(screen.getByText("b=B c=…")).toBeTruthy();
+    await settle();
+    expect(server.drain()).toEqual([
+      {
+        type: "ModifyQuerySet",
+        baseVersion: 1,
+        newVersion: 2,
+        modifications: [
+          { type: "Remove", queryId: 0 },
+          { type: "Add", queryId: 2, udfPath: "todos:get", args: { id: "c" } },
+        ],
+      },
+    ]);
+  });
+
+  it("checks each entry's args against its query, and skips", () => {
+    const _check = () => {
+      const r = useQueries({ one: { query: api.todos.get, args: { id: "a" } }, all: { query: api.todos.list, args: "skip" } });
+      expectTypeOf(r.one.data).toEqualTypeOf<Todo | null | undefined>();
+      // @ts-expect-error `id` must be a string
+      useQueries({ one: { query: api.todos.get, args: { id: 1 } } });
+    };
+    void _check;
   });
 });

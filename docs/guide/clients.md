@@ -40,6 +40,28 @@ Use one of these hooks for a given view. `useQuery` returns `undefined` while lo
 
 Arguments are compared by value, so a fresh inline object does not resubscribe. Pass `"skip"` as the arguments when required inputs are unavailable. Changing arguments normally shows loading until the new result arrives. `useQueryKeepingPrevious` retains the previous result and marks it with `isStale` while the next result loads.
 
+`useSuspenseQuery` suspends for the nearest `<Suspense>` boundary until the first result arrives, so its value is never `undefined`; errors go to the error boundary. It holds the subscription while the component is suspended, and later updates re-render without suspending. New arguments suspend again; wrap the change in `startTransition` to keep the old value on screen meanwhile. It runs in the browser only: for server rendering, see [Server rendering](#server-rendering-and-http).
+
+```tsx
+function TaskList() {
+  const tasks = useSuspenseQuery(api.tasks.list, {});
+  return <ul>{tasks.map((task) => <li key={task._id}>{task.text}</li>)}</ul>;
+}
+
+<Suspense fallback={<p>Loading…</p>}>
+  <TaskList />
+</Suspense>
+```
+
+`useQueries` subscribes to a set of queries that changes between renders, such as one query per item of a list, where calling a hook in a loop would break the rules of hooks. It takes an object of `{ query, args }` entries (`args` may be `"skip"`) and returns `{ data, error, isLoading }` per key. The returned object and each entry stay the same while their results don't change.
+
+```tsx
+const users = useQueries(
+  Object.fromEntries(ids.map((id) => [id, { query: api.users.get, args: { id } }])),
+);
+const first = users[ids[0]]?.data;
+```
+
 ## Set up Svelte 5
 
 Install `@rxferrix/svelte`. Call `setupRxFerrix` during component initialization, usually in the root component:
@@ -132,7 +154,7 @@ const { results, status, loadMore } = usePaginatedQuery(
 </button>
 ```
 
-Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryWithStatus` for inline page errors. Svelte's hook returns a reactive object with `results`, `status`, `error`, and `loadMore`; pass its arguments as a function and read its fields directly.
+Import `usePaginatedQuery` from your binding. React also has `usePaginatedQueryWithStatus` for inline page errors. Svelte's hook returns a reactive object with `results`, `status`, `error`, `loadMore`, and `reset`; pass its arguments as a function and read its fields directly. With `keepPreviousData: true` in the options, changing the arguments keeps the previous list in `results`, with `isStale` true, while the new first page loads.
 
 Loaded pages remain live. Once a page has a successor, it is pinned to the cursor where the successor starts, so items inserted into its span make it grow instead of pushing items into the next page. A pinned page that grows past twice its size (page 0 of a newest-first list gets every new item) is split in two: the client asks for its first items to find a cut, subscribes both halves, and swaps them in together once both have results, without a visible change.
 

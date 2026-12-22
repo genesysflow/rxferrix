@@ -13,8 +13,13 @@ import { getRxFerrixClient } from "./context.js";
 
 /** The reactive result of {@link usePaginatedQuery}. Read its fields in templates, `$derived` or `$effect`. */
 export interface UsePaginatedQueryResult<Item> {
-  /** The items of every loaded page, in order. */
+  /** The items of every loaded page, in order (with `keepPreviousData`, the previous args' while `isStale`). */
   readonly results: Item[];
+  /**
+   * With `keepPreviousData`: `results` are the previous args' (or those from before a reset), shown while the first
+   * page loads (`status` is `"LoadingFirstPage"`).
+   */
+  readonly isStale: boolean;
   readonly status: PaginationStatus;
   /** True while the first page or a further page is loading. */
   readonly isLoading: boolean;
@@ -34,6 +39,11 @@ export interface UsePaginatedQueryOptions {
   initialNumItems: number;
   /** Use this client instead of the one from context. */
   client?: RxFerrixClient;
+  /**
+   * While the first page loads for new args, keep showing the results the list had (with `isStale` true) instead of
+   * an empty list: a filtered list doesn't flash empty between filters. Skipping or an error shows nothing previous.
+   */
+  keepPreviousData?: boolean;
 }
 
 const SKIPPED: PaginatedQueryResult<never> = Object.freeze({
@@ -94,9 +104,25 @@ export function usePaginatedQuery<Q extends PaginatedQueryReference>(
     return q ? q.getCurrent() : SKIPPED;
   };
 
+  // The last results with something to show, for `keepPreviousData` (plain state: reading it tracks nothing).
+  let previous: PaginatedQueryResult<PaginatedQueryItem<Q>> | null = null;
+  const shown = (): { results: PaginatedQueryItem<Q>[]; stale: boolean } => {
+    const c = current();
+    if (!options.keepPreviousData) return { results: c.results, stale: false };
+    if (query === null) previous = null;
+    else if (c.status !== "LoadingFirstPage" && c.error === undefined) previous = c;
+    else if (c.status === "LoadingFirstPage" && c.error === undefined && previous) {
+      return { results: previous.results, stale: true };
+    }
+    return { results: c.results, stale: false };
+  };
+
   return {
     get results() {
-      return current().results;
+      return shown().results;
+    },
+    get isStale() {
+      return shown().stale;
     },
     get status() {
       return current().status;

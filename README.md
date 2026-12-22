@@ -117,6 +117,7 @@ Query failures go to a React error boundary; [status hooks](docs/guide/clients.m
 | Search, count, or report on data | [Search](docs/guide/search.md), [aggregates](docs/guide/aggregates.md), [analytics](docs/guide/analytics.md) |
 | Change a stored schema | [Migrations](docs/guide/migrations.md) |
 | Run an app in production | [Deploying](docs/operations/deploying.md), [backups](docs/operations/backups.md) |
+| Upgrade to a new RxFerrix version | [Upgrading](docs/operations/upgrading.md): supported jumps, one-way versions, going back |
 
 A deployment uses one active server process and a data directory on local disk. Frontend assets can be embedded in the binary. RxFerrix does not distribute the live database across multiple active servers, and client reconnects do not provide persistent offline storage. Read [behavior and limits](docs/guide/things-to-know.md) before designing around these guarantees.
 

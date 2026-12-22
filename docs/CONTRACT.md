@@ -579,6 +579,7 @@ with just the layer. An app that installs its own subscriber should add `rxferri
 before opening the `App`.
 
 **Runtime options.**
+<!-- snippet: skip (the struct's fields and defaults, not code) -->
 ```rust
 pub struct AppOptions {
     pub dev: bool,                    // real error messages and logLines to clients
@@ -1024,6 +1025,10 @@ as `systemApi.auth.me` / `systemApi.auth.updateProfile`. The admin-only dashboar
 
 ### 1.6 File storage
 
+<!-- snippet: before
+#[table(name = "notes")]
+pub struct Note { pub file: Id<StoredFile> }
+-->
 ```rust
 use rxferrix::storage::{StorageConfig, StoredFile};
 
@@ -1050,6 +1055,7 @@ fn main() -> rxferrix::Result<()> {
 
 **The `_storage` table** (`rxferrix::storage::StoredFile`, defined with `#[table]`; TS `Id<"_storage">`, declared in
 `SystemDataModel` so app tables may reference it):
+<!-- snippet: skip (rxferrix's own `_storage` table, shown for its fields) -->
 ```rust
 #[table(name = "_storage")]
 #[index(by_sha256 = [sha256])]
@@ -1191,6 +1197,21 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   `file_url(id)`, `signed_url(id, expires_s)`, `config()`, `sweep(&app)`.
 ### 1.7 Scheduler and crons
 
+<!-- snippet: before
+#[table(name = "messages")]
+pub struct Message { pub body: String }
+#[internal_mutation]
+pub async fn moderate(ctx: &MutationCtx, id: Id<Message>) -> Result<()> { Ok(()) }
+pub async fn fetch_page(page: u32) -> Result<String> { Ok(String::new()) }
+#[internal_mutation]
+pub async fn save_page(ctx: &MutationCtx, page: String) -> Result<()> { Ok(()) }
+#[internal_mutation]
+pub async fn cleanup(ctx: &MutationCtx) -> Result<()> { Ok(()) }
+#[internal_action]
+pub async fn report(ctx: &ActionCtx) -> Result<()> { Ok(()) }
+#[internal_action]
+pub async fn sync_feeds(ctx: &ActionCtx) -> Result<()> { Ok(()) }
+-->
 ```rust
 use std::time::Duration;
 use rxferrix::scheduler::ScheduledJob;   // the `_scheduled_jobs` table type
@@ -1449,6 +1470,7 @@ impl ScheduleWith<'_> {
 Durable functions made of steps. A `#[workflow]` body awaits **steps**; each step's
 outcome is journaled, so a workflow survives restarts, can sleep for days, and wait for events:
 
+<!-- snippet: skip (uses functions and a `User` table of the app's own) -->
 ```rust
 #[workflow]
 pub async fn onboard(step: &WorkflowCtx, user: Id<User>) -> Result<String> {
@@ -1808,6 +1830,11 @@ graph's catch-up; it can only make a query rerun more often.
 
 ### 1.9 Migrations
 
+<!-- snippet: before
+use rxferrix::auth::User;
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct OldTodo { pub owner: String }
+-->
 ```rust
 use rxferrix::prelude::*;          // migration, DocChange
 use serde_json::Value;
@@ -2214,6 +2241,7 @@ impl Env {
 `rxferrix::testing` (`use rxferrix::testing::*;`): `TestApp`, `TestUser` and `AssertUserError`. The app's configuration
 is one function marked `#[rxferrix::app]`, which `main` runs and `#[rxferrix::test]` builds its test apps from:
 
+<!-- snippet: skip (three files of an app, with its `todos` module) -->
 ```rust
 // src/app.rs
 #[rxferrix::app]
@@ -2372,6 +2400,7 @@ Input:
 pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<String> }
 ```
 Output (the `#[index]` attributes are consumed; any other user attributes and doc comments are kept):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 #[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize,
          ::rxferrix::__private::ts_rs::TS, ::core::clone::Clone, ::core::fmt::Debug)]
@@ -2457,6 +2486,7 @@ HNSW parameters optional) add, for
 pub struct Message { pub channel: String, pub body: String, pub embedding: Option<Vec<f32>> }
 ```
 these items to the expansion above (the `TableDef` literal always has both fields, `vec![]` when unused):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 ::rxferrix::TableDef { name: "messages", indexes: vec![],
     search_indexes: vec![
@@ -2495,12 +2525,14 @@ supports, a `language` other than `"english"` with `porter`, a `language` withou
 ### 3.2 `#[query]` / `#[mutation]` / `#[action]` (and the `internal_*` variants)
 
 Input:
+<!-- snippet: skip (the macro's input; BODY stands for the function's body) -->
 ```rust
 /// Lists todos.
 #[query]
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
 ```
 Output:
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Lists todos.                                                  (the user's fn is emitted unchanged)
 pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<Doc<Todo>>> { BODY }
@@ -2584,12 +2616,14 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
 ### 3.3 `#[migration]`
 
 Input:
+<!-- snippet: skip (the macro's input; BODY stands for the function's body) -->
 ```rust
 /// Adds a default priority.
 #[migration(table = Todo, batch = 100)]
 pub async fn add_priority(ctx: &MutationCtx, doc: serde_json::Value) -> Result<Option<serde_json::Value>> { BODY }
 ```
 Output (the fn is emitted unchanged; `#[cfg]`s are copied to every generated item):
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Adds a default priority.
 pub async fn add_priority(ctx: &MutationCtx, doc: serde_json::Value) -> Result<Option<serde_json::Value>> { BODY }
@@ -2669,6 +2703,7 @@ Output:
 pub struct MessageView { #[serde(flatten)] pub message: Doc<Message>, pub author_name: String }
 ```
 and, for a type without generics, its shape (§3.1 "Shapes"):
+<!-- snippet: skip (a shape the macro writes (SHAPE_OF stands for the field's shape)) -->
 ```rust
 impl ::rxferrix::shape::HasShape for MessageView {
     fn shape() -> ::rxferrix::shape::Shape {
@@ -2704,6 +2739,7 @@ struct of several fields or a unit struct: `Shape::Json`; a newtype or `transpar
 `#[rxferrix::app]` (no arguments) on a non-async, non-generic fn with no parameters keeps it and registers it (the
 fn's `#[cfg]` attributes are copied onto the static; a return type other than `RxFerrix` is a type error there):
 
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 #[::rxferrix::__private::linkme::distributed_slice(::rxferrix::__private::APPS)]
 #[linkme(crate = ::rxferrix::__private::linkme)]
@@ -2719,6 +2755,7 @@ static __RXFERRIX_APP_CONFIGURE: ::rxferrix::__private::AppDef = ::rxferrix::__p
 `#[rxferrix::test]` (no arguments, or `olap`) on `async fn name(<pattern>: <Type>) [-> R]`, non-generic, with
 exactly one parameter. A `<Type>` other than `TestApp` is a type error at `run_test`:
 
+<!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
 /// Adds a task.                     // the fn's attributes, kept
 #[ignore]

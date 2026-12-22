@@ -12,6 +12,12 @@ Actions are not automatically replayed after connection loss. An in-flight actio
 
 Where a repeat would do harm, make the mutation idempotent on a key from your domain. A checkout that turns a hold into a booking can record the booking on the hold and return it when the hold was already converted:
 
+<!-- snippet: before
+#[table(name = "holds")]
+pub struct Hold { pub booking: Option<Id<Booking>> }
+#[table(name = "bookings")]
+pub struct Booking { pub hold: Id<Hold> }
+-->
 ```rust
 // `Hold` has a `booking: Option<Id<Booking>>` field.
 #[mutation]

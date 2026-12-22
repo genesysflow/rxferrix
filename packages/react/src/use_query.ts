@@ -267,7 +267,7 @@ export function useQueryKeepingPrevious<Q extends FunctionReference<"query">>(
  * instead. The query is subscribed with the preloaded args. Throws a query error to the error boundary.
  *
  * ```tsx
- * // A Next.js server component
+ * // A Next.js server component (importing from "@rxferrix/client")
  * const tasks = await preloadQuery(http, api.tasks.list, {});
  * return <TaskList preloaded={tasks} />;
  *

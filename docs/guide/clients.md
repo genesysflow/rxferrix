@@ -226,9 +226,11 @@ Calls are anonymous unless you pass `auth`: an access token, or a function retur
 
 To render data on the server and keep it live in the browser, fetch it with `preloadQuery` and render it with `usePreloadedQuery`. `preloadQuery(http, ref, args)` returns `{ path, args, value }`, plain JSON that can travel as page data or component props. `usePreloadedQuery` shows `value` at once, during the server render and the hydration, subscribes to the query with the same arguments, and shows the live result once it arrives. In React:
 
+Server code imports from `@rxferrix/client`: `@rxferrix/react` and `@rxferrix/svelte` are for components (React's context, for one, can't load in a Next.js server component).
+
 ```tsx
 // A Next.js server component
-import { preloadQuery } from "@rxferrix/react";
+import { preloadQuery } from "@rxferrix/client";
 
 const tasks = await preloadQuery(http, api.tasks.list, {});
 return <TaskList preloaded={tasks} />;
@@ -246,6 +248,8 @@ In SvelteKit, preload in `+page.server.ts` and pass a function to `usePreloadedQ
 
 ```ts
 // +page.server.ts
+import { preloadQuery } from "@rxferrix/client";
+
 export const load = async () => ({ tasks: await preloadQuery(http, api.tasks.list, {}) });
 ```
 

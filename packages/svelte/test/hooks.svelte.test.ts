@@ -310,3 +310,24 @@ describe("usePreloadedQuery", () => {
     expect(text()).toBe("todo: preloaded b");
   });
 });
+
+describe("lazy connection", () => {
+  it("opens the socket when a component first subscribes", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    const props = $state({ id: "a" as string | null });
+    expect(lazy.sockets).toHaveLength(0);
+    mounted = mount(Root, { target, props: { client: c, child: QueryView, props } });
+    flushSync();
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    expect(lazy.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "todos:get", args: { id: "a" } }] },
+    ]);
+    unmount(mounted);
+    mounted = null;
+    c.close();
+  });
+});

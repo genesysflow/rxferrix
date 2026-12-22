@@ -557,3 +557,25 @@ describe("usePreloadedQuery", () => {
     expect(screen.getByText("todo: live")).toBeTruthy();
   });
 });
+
+describe("lazy connection", () => {
+  it("opens the socket when a component first subscribes", async () => {
+    const lazy = new FakeServer({ connect: "lazy" });
+    const c = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: lazy.WebSocket, unsavedChangesWarning: false });
+    expect(lazy.sockets).toHaveLength(0);
+    render(
+      <RxFerrixProvider client={c}>
+        <TodoList />
+      </RxFerrixProvider>,
+    );
+    expect(lazy.sockets).toHaveLength(1);
+    lazy.open();
+    await settle();
+    expect(lazy.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "todos:list", args: { done: null } }] },
+    ]);
+    cleanup();
+    c.close();
+  });
+});

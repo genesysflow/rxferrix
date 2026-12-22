@@ -469,13 +469,13 @@ async fn open_sockets_are_capped() {
             Err(e) => panic!("{e}"),
         }
     }
-    for (max_sockets, max_sockets_per_ip) in [(2, 0), (0, 2)] {
+    for (max_sockets, max_sockets_per_ip) in [(2, Some(0)), (0, Some(2))] {
         let options = AppOptions { max_sockets, max_sockets_per_ip, ..Default::default() };
         let t = TestApp::with_options(options).await.unwrap();
         let addr = t.serve().await.unwrap();
         let first = status(addr).await.expect("first");
         let _second = status(addr).await.expect("second");
-        assert_eq!(status(addr).await.err(), Some(503), "{max_sockets}, {max_sockets_per_ip}");
+        assert_eq!(status(addr).await.err(), Some(503), "{max_sockets}, {max_sockets_per_ip:?}");
         drop(first);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -484,10 +484,35 @@ async fn open_sockets_are_capped() {
                 Err(503) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(status) => panic!("{max_sockets}, {max_sockets_per_ip}: still refused ({status})"),
+                Err(status) => panic!("{max_sockets}, {max_sockets_per_ip:?}: still refused ({status})"),
             }
         }
     }
+}
+
+/// The per-IP limit counts IPv6 clients by their /64, as the rate limits do: one subscriber usually has a whole one, and
+/// would otherwise get the limit anew with every address in it.
+#[tokio::test]
+async fn an_ipv6_client_has_one_socket_limit_for_its_whole_64() {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+    let auth = rxferrix::auth::AuthConfig::default().trust_proxy(true);
+    let t =
+        TestApp::with_options(AppOptions { max_sockets_per_ip: Some(2), auth, ..Default::default() }).await.unwrap();
+    let addr = t.serve().await.unwrap();
+    let connect = async |client: &str| {
+        let mut request = format!("ws://{addr}/api/sync").into_client_request().unwrap();
+        request.headers_mut().insert("x-forwarded-for", client.parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let _first = connect("2001:db8:0:1::1").await.expect("first");
+    let _second = connect("2001:db8:0:1::2").await.expect("second, from another address of the /64");
+    assert_eq!(connect("2001:db8:0:1:ffff::3").await.err(), Some(503), "a third address of the /64");
+    let _other = connect("2001:db8:0:2::1").await.expect("another /64");
 }
 
 /// Actions that wait until the test lets them finish, for the tests below (their own permits: tests run in parallel).

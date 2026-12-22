@@ -624,7 +624,7 @@ pub struct AppOptions {
     pub olap: rxferrix::olap::OlapOptions, // the analytics copy (§1.11): enabled = false
     pub guard: Option<rxferrix::Guard>, // None; `RxFerrix::guard`: see below
     pub max_sockets: usize,           // default 10_000 (`--max-sockets`): open WebSockets; past it an upgrade gets 503. 0: no limit
-    pub max_sockets_per_ip: usize,    // default 0, no limit (`--max-sockets-per-ip`): the same per client IP (as the trusted proxy settings resolve it)
+    pub max_sockets_per_ip: Option<usize>, // `--max-sockets-per-ip`: the same per client IP (as the trusted proxy settings resolve it; IPv6: per /64). None: 1_000 (`DEFAULT_MAX_SOCKETS_PER_IP`) for clients whose IP a trusted proxy header gave, no limit for others. Some(0): no limit
 }
 impl Default for AppOptions { /* the defaults above, dev = false */ }
 ```

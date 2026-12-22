@@ -68,6 +68,12 @@ pub(crate) struct ProxyHeaders {
 pub(crate) const DEFAULT_PROXY_RANGES: &[&str] =
     &["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"];
 
+/// Whether `ip` is in [`DEFAULT_PROXY_RANGES`].
+pub(crate) fn in_default_proxy_ranges(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    DEFAULT_PROXY_RANGES.iter().any(|r| r.parse::<ipnet::IpNet>().is_ok_and(|net| net.contains(&ip)))
+}
+
 impl ProxyHeaders {
     /// Whether a request from `peer` may carry the client IP in the headers. A request without a peer address (a
     /// router served without connection info, by the app itself) is trusted under the default ranges, as before

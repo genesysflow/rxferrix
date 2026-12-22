@@ -293,14 +293,19 @@ pub struct AppOptions {
     /// retries. Every other limit is per socket: this bounds what all of them hold together. Default:
     /// [`DEFAULT_MAX_SOCKETS`]. `0`: no limit.
     pub max_sockets: usize,
-    /// The most WebSockets one client IP may have open at once (the IP as the trusted proxy settings resolve it, like
-    /// the rate limits'), refused like [`AppOptions::max_sockets`]. Default: `0`, no limit: behind a proxy whose
-    /// headers aren't trusted, every client has the proxy's IP.
-    pub max_sockets_per_ip: usize,
+    /// The most WebSockets one client IP may have open at once (the IP as the trusted proxy settings resolve it, and
+    /// an IPv6 one by its /64, like the rate limits'), refused like [`AppOptions::max_sockets`]. `Some(0)`: no limit.
+    /// Default (`None`): [`DEFAULT_MAX_SOCKETS_PER_IP`] for clients whose IP comes from a trusted proxy header, and no
+    /// limit for the others: without one, the address may be a proxy's, which all of its clients share.
+    pub max_sockets_per_ip: Option<usize>,
 }
 
 /// Default [`AppOptions::max_sockets`].
 pub const DEFAULT_MAX_SOCKETS: usize = 10_000;
+
+/// Default [`AppOptions::max_sockets_per_ip`], for clients whose IP comes from a trusted proxy header: a tenth of
+/// [`DEFAULT_MAX_SOCKETS`], and room for an office behind one address.
+pub const DEFAULT_MAX_SOCKETS_PER_IP: usize = 1_000;
 
 /// [`AppOptions::determinism_check`] in `rxferrix serve --dev` and `TestApp`.
 pub const DEV_DETERMINISM_CHECK: Duration = Duration::from_secs(10);
@@ -349,7 +354,7 @@ impl Default for AppOptions {
             olap: Default::default(),
             guard: None,
             max_sockets: DEFAULT_MAX_SOCKETS,
-            max_sockets_per_ip: 0,
+            max_sockets_per_ip: None,
         }
     }
 }

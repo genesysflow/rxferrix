@@ -76,7 +76,7 @@ One writer serializes all mutations. Avoid external I/O and long CPU work in mut
 
 | Limit | Default |
 | --- | --- |
-| Open WebSockets | 10,000 per server (`--max-sockets`), none per IP unless `--max-sockets-per-ip` is set; past it, new ones get 503 and clients retry. |
+| Open WebSockets | 10,000 per server (`--max-sockets`), 1,000 per client IP when it comes from a trusted proxy header (`--max-sockets-per-ip`; IPv6 clients count by their /64); past either, new ones get 503 and clients retry. |
 | Distinct live queries per connection | 1024; the client rejects the next with `too_many_queries`. |
 | Combined live query arguments per socket | 8 MiB. |
 | WebSocket message / ordinary HTTP API body sent by a client | 2 MiB; this bounds arguments, not results. File uploads use a separate limit. |

@@ -117,6 +117,8 @@ Behind a proxy, configure **Settings → IP proxy headers**, or use `--trust-pro
 
 The dashboard shows the resolved client IP. Check it before setting per-IP limits; otherwise all users may share the proxy's limit.
 
+With a CDN in front of your own proxy (Cloudflare, then nginx on the same host), trust the CDN's header (`CF-Connecting-IP`) and leave **Proxy addresses** to the proxy that connects to RxFerrix, not the CDN. Then let only the CDN's address ranges reach that proxy, with a firewall or a tunnel: whoever reaches it directly can send the header with any address, a new one per request, and RxFerrix can't tell, since every request comes from your proxy.
+
 **Settings → Rate limiting** supports rules by path prefix or function pattern, optionally for guests or signed-in users. Exceeding a rule produces `rate_limited` with retry information. Admin/system traffic and health/metrics endpoints are excluded; auth endpoints also have built-in limits. The [settings reference](/CONTRACT#_4-1-4-settings-settings-system-settings) describes exact exemptions.
 
 ## Use systemd or containers
@@ -159,7 +161,7 @@ SQLite uses WAL with `synchronous = FULL` by default: a write is acknowledged on
 
 Writes use one connection; `--writer-cache-size` defaults to 32 MB. Read concurrency defaults to about 1.5 connections per available core and can be changed with `--readers`. Queries averaging at least 5 ms share a limited slow lane so they cannot consume all read slots. Measure your workload before changing these settings.
 
-At most 10,000 WebSockets can be open at once (`--max-sockets`, `RXFERRIX_MAX_SOCKETS`; `0` for no limit); past that, new ones are refused with 503 and clients retry with backoff. `--max-sockets-per-ip` caps one client IP's as well. It is off by default: behind a reverse proxy, set `--trust-proxy` first, or every client counts as the proxy's IP. The process needs a file descriptor per socket, so raise `LimitNOFILE` (or `ulimit -n`) above the cap.
+At most 10,000 WebSockets can be open at once (`--max-sockets`, `RXFERRIX_MAX_SOCKETS`; `0` for no limit); past that, new ones are refused with 503 and clients retry with backoff. `--max-sockets-per-ip` caps one client IP's as well (IPv6 clients count by their /64). Its default is 1,000 for clients whose IP comes from a trusted proxy header, and no limit for others, since an address without one may be a proxy's; `0` turns it off. **Without it, one client can take every place**: behind a reverse proxy, trust its client IP header ([see above](#configure-client-ips-and-request-limits)); without a proxy, set the flag. Refused connections are logged as a warning, at most once a minute. The process needs a file descriptor per socket, so raise `LimitNOFILE` (or `ulimit -n`) above the cap.
 
 Enable [logs and metrics](/operations/monitoring), then use [takeover](/operations/zero-downtime) for compatible updates and [migrations](/guide/migrations) for stored data changes.
 

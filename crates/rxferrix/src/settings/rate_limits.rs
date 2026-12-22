@@ -299,8 +299,20 @@ pub(crate) fn check_function(
 
 /// The client IP of an HTTP request, as the trusted proxy headers in effect resolve it.
 pub(crate) fn request_ip(app: &App, parts: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> Option<IpAddr> {
+    request_client(app, parts, headers).0
+}
+
+/// [`request_ip`], and whether a trusted proxy header gave it (else it is the peer's: the client, or a proxy whose
+/// headers aren't trusted).
+pub(crate) fn request_client(
+    app: &App,
+    parts: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
+) -> (Option<IpAddr>, bool) {
     let peer = parts.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    crate::auth::http::client_ip(&app.auth().current().proxy, headers, peer).0
+    let current = app.auth().current();
+    let (ip, header) = crate::auth::http::client_ip(&current.proxy, headers, peer);
+    (ip, header.is_some())
 }
 
 /// Middleware: count the request against the path rules (see the module docs).

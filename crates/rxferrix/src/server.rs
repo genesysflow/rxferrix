@@ -182,23 +182,19 @@ impl SocketCount {
             SocketLimit::PerIp(max, ip) => tracing::warn!(
                 refused,
                 "refusing WebSockets: {ip} has {max} open, the most --max-sockets-per-ip allows \
-                 (AppOptions::max_sockets_per_ip). If that is a proxy's address, trust its client IP header"
+                 (AppOptions::max_sockets_per_ip). If that is a proxy's address, not a client's, fix the \
+                 trusted client IP headers"
             ),
         }
     }
 }
 
-/// The per-IP limit for a client at `ip`: [`crate::AppOptions::max_sockets_per_ip`] if set, for every client. If not,
-/// the default only counts addresses known to be a client's: those a trusted proxy header gave, and of them not the
-/// private ones (another proxy's, on the way). Any other address may be a proxy's, shared by all of its clients.
-fn socket_limit_per_ip(set: Option<usize>, ip: std::net::IpAddr, from_header: bool) -> Option<usize> {
-    let limit = match set {
-        Some(limit) => limit,
-        None if from_header && !crate::auth::effective::in_default_proxy_ranges(ip) => {
-            crate::runtime::DEFAULT_MAX_SOCKETS_PER_IP
-        }
-        None => 0,
-    };
+/// The per-IP limit for a client: [`crate::AppOptions::max_sockets_per_ip`] if set, for every client. If not, the
+/// default counts the addresses a trusted proxy header gave; a peer's address may be a proxy's, shared by all of its
+/// clients.
+fn socket_limit_per_ip(set: Option<usize>, from_header: bool) -> Option<usize> {
+    let default = if from_header { crate::runtime::DEFAULT_MAX_SOCKETS_PER_IP } else { 0 };
+    let limit = set.unwrap_or(default);
     (limit > 0).then_some(limit)
 }
 
@@ -236,8 +232,7 @@ impl SocketSlot {
         if options.max_sockets > 0 && open >= options.max_sockets {
             return Err(SocketLimit::Total(options.max_sockets));
         }
-        let per_ip_limit =
-            ip.and_then(|ip| Some((ip, socket_limit_per_ip(options.max_sockets_per_ip, ip, from_header)?)));
+        let per_ip_limit = ip.and_then(|ip| Some((ip, socket_limit_per_ip(options.max_sockets_per_ip, from_header)?)));
         if let Some((ip, limit)) = per_ip_limit {
             let ip = rate_limits::client_key(ip);
             let mut per_ip = count.per_ip.lock().unwrap_or_else(|e| e.into_inner());
@@ -543,11 +538,14 @@ mod tests {
         open.push(SocketSlot::take(app, ip("198.51.100.8"), true).unwrap());
         open.remove(0);
         open.push(SocketSlot::take(app, ip("198.51.100.7"), true).unwrap());
-        // A peer address may be a proxy's whose headers aren't trusted, a private one in a header another proxy's.
-        for (address, from_header) in [("203.0.113.1", false), ("10.0.0.5", true)] {
-            for _ in 0..=DEFAULT_MAX_SOCKETS_PER_IP {
-                open.push(SocketSlot::take(app, ip(address), from_header).unwrap());
-            }
+        // A private address in the header is a client's like any other (a LAN, a VPN).
+        for _ in 0..DEFAULT_MAX_SOCKETS_PER_IP {
+            open.push(SocketSlot::take(app, ip("10.0.0.5"), true).unwrap());
+        }
+        assert!(SocketSlot::take(app, ip("10.0.0.5"), true).is_err());
+        // A peer's address may be a proxy's whose headers aren't trusted.
+        for _ in 0..=DEFAULT_MAX_SOCKETS_PER_IP {
+            open.push(SocketSlot::take(app, ip("203.0.113.1"), false).unwrap());
         }
         assert!(open.len() < DEFAULT_MAX_SOCKETS);
         // Every place, and every address, is given back.
@@ -558,10 +556,9 @@ mod tests {
 
     #[test]
     fn a_set_socket_limit_per_ip_counts_every_client() {
-        let peer = ip("203.0.113.1").unwrap();
         for from_header in [true, false] {
-            assert_eq!(socket_limit_per_ip(Some(5), peer, from_header), Some(5));
-            assert_eq!(socket_limit_per_ip(Some(0), peer, from_header), None, "0: no limit");
+            assert_eq!(socket_limit_per_ip(Some(5), from_header), Some(5));
+            assert_eq!(socket_limit_per_ip(Some(0), from_header), None, "0: no limit");
         }
     }
 

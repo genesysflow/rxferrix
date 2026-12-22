@@ -4,8 +4,9 @@
 # locally: `scripts/ci.sh ci` is the gates job without its browser suites.
 #
 #   changes      which files a pull request changes: the expensive builds below (release, docker) run on pull requests
-#                only when what they build from changed (the Dockerfile, scripts/, Cargo.lock, the toolchain, this
-#                workflow); on master, tags and manual runs, always.
+#                only when what they build from changed (the crates, the client packages, the todo example, manifests and
+#                lockfiles, the Dockerfile, scripts/, the toolchain, this workflow: not for docs or the chat example
+#                alone); on master, tags and manual runs, always.
 #   msrv         the published crates build with the oldest Rust they claim to (`rust-version` in Cargo.toml).
 #   gates        rustfmt, Rust tests (cargo-nextest: a test that hangs is killed after 5 minutes, see
 #                .config/nextest.toml; then the doctests) and clippy (no warnings; also the library without its
@@ -108,7 +109,8 @@ jobs:
           git fetch --quiet --depth=1 origin "$BASE"
           changed="$(git diff --name-only "$BASE" HEAD)"
           echo "$changed"
-          if grep -qE '^(Dockerfile|\.dockerignore|scripts/|Cargo\.lock|mise\.toml|\.bun-version|\.cargo/|\.github/workflows/release\.yml)' <<< "$changed"; then
+          # What scripts/release.sh and the Dockerfile build todo-server from: nothing else compiles for musl here.
+          if grep -qE '^(Dockerfile|\.dockerignore|scripts/|crates/|packages/|examples/todo/|(.*/)?Cargo\.(toml|lock)|(.*/)?package\.json|bun\.lock|tsconfig[^/]*\.json|mise\.toml|\.bun-version|\.cargo/|\.github/workflows/release\.yml)' <<< "$changed"; then
             echo "heavy=true" >> "$GITHUB_OUTPUT"
           else
             echo "heavy=false" >> "$GITHUB_OUTPUT"

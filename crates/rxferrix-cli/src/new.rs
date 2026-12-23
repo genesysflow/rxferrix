@@ -365,7 +365,7 @@ fn package_json(name: &str, web: Web, packed: Option<&Packed>) -> String {
                 ("@types/react", "^19.3.4"),
                 ("@types/react-dom", "^19.3.0"),
                 ("@vitejs/plugin-react", "^6.3.1"),
-                ("typescript", "^6.0.3"),
+                ("typescript", "^7.0.2"),
                 ("vite", "^8.4.4"),
             ],
         ),
@@ -522,17 +522,16 @@ mod tests {
 
     #[test]
     fn web_dependency_versions_match_the_examples() {
-        let mut known = std::collections::BTreeMap::new();
-        for example in ["todo", "chat-react"] {
+        // Each against the example with its framework: the two may differ (in TypeScript's version, for one).
+        for (web, example) in [(Web::React, "chat-react"), (Web::Svelte, "todo")] {
             let path = repo_root().join(format!("examples/{example}/web/package.json"));
             let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let mut known = std::collections::BTreeMap::new();
             for section in ["dependencies", "devDependencies"] {
                 for (k, v) in json[section].as_object().unwrap() {
                     known.insert(k.clone(), v.as_str().unwrap().to_string());
                 }
             }
-        }
-        for web in [Web::React, Web::Svelte] {
             let files = render("app", web, &Source::Published, None).unwrap();
             let package: serde_json::Value = serde_json::from_str(file(&files, "web/package.json")).unwrap();
             for section in ["dependencies", "devDependencies"] {

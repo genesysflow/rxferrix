@@ -158,7 +158,7 @@ enum Param {
     /// From the client's arguments: the args struct field of this name.
     Arg(syn::Ident),
     /// Filled from the context with `FromCtx`.
-    Injected(syn::Type),
+    Injected(Box<syn::Type>),
 }
 
 /// The name given by `#[serde(rename = "..")]` or `#[serde(rename(deserialize = ".."))]`, if any.
@@ -279,7 +279,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     if let Some(c) = &sig.constness {
         errors.error(c, format_args!("#[{macro_name}] functions cannot be `const`"));
     }
-    if let Some(u) = &sig.unsafety {
+    if let syn::Safety::Unsafe(u) = &sig.safety {
         errors.error(u, format_args!("#[{macro_name}] functions cannot be `unsafe`"));
     }
     if let Some(abi) = &sig.abi {
@@ -356,7 +356,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             for a in pt.attrs.iter().filter(|a| !is_lint_attr(a)) {
                 errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes except lints");
             }
-            params.push(Param::Injected((*pt.ty).clone()));
+            params.push(Param::Injected(pt.ty.clone()));
             continue;
         }
         let ident = match &*pt.pat {

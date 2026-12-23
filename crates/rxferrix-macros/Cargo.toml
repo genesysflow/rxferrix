@@ -15,7 +15,7 @@ categories = ["web-programming"]
 proc-macro = true
 
 [dependencies]
-syn = { version = "2.0.119", features = ["full", "visit", "extra-traits"] }
+syn = { version = "3.0.6", features = ["full", "visit", "extra-traits"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
 heck = "0.5.0"
@@ -26,7 +26,7 @@ regex-syntax = "0.8.11"
 
 [dev-dependencies]
 insta = "1.49.0"
-prettyplease = "0.2.37"
+prettyplease = "0.3.0"
 trybuild = "1.0.122"
 futures = "0.3.34"
 serde_json = "1.0.151"

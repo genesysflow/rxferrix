@@ -37,8 +37,9 @@ impl Manager {
     /// last sent), put its update at that ts in its mailbox, and resume the commands it deferred. Returns whether it
     /// did.
     ///
-    /// Called for every subscriber of each query that finishes, so a connection whose queries finish one by one is
-    /// checked once per query. Each check starts at the subscription that failed the previous one ([`Conn::blocker`])
+    /// Called for the subscribers of each query that finishes, except those known to be blocked on another one
+    /// ([`Conn::blocked_on`]): a connection whose queries finish one by one is otherwise checked once per query. Each
+    /// check starts at the subscription that failed the previous one ([`Conn::blocker`])
     /// and goes round from there: until it is valid, a check costs one lookup, and the subscriptions it passes once it
     /// is aren't passed again before the end (finished queries stay valid at the frontier until the next generation).
     /// Checking from the first subscription every time instead cost a connection with k queries invalidated together
@@ -46,6 +47,7 @@ impl Manager {
     pub(super) fn try_flush(&mut self, c: ConnId, candidates: &[u64]) -> bool {
         let Some(conn) = self.conns.get_mut(&c) else { return false };
         let queries = &self.queries;
+        conn.blocked_on = None;
         let mut valid = None;
         for &ts in candidates {
             if ts < conn.sent.2 {
@@ -58,7 +60,12 @@ impl Manager {
                 .chain(conn.subs.range(..from))
                 .find(|(_, sub)| !queries.get(&sub.shared).is_some_and(|q| q.at(ts).is_some()));
             match blocked {
-                Some((&qid, _)) => conn.blocker = qid,
+                Some((&qid, sub)) => {
+                    conn.blocker = qid;
+                    if ts == self.ts {
+                        conn.blocked_on = Some((sub.shared, ts));
+                    }
+                }
                 None => {
                     valid = Some(ts);
                     break;

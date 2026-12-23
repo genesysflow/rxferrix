@@ -4,6 +4,27 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Added
+
+- **Apps from `rxferrix new` have instructions for coding agents**: an `AGENTS.md` (included by a `CLAUDE.md`) with the app's layout, commands and the rules of queries, access checks, indexes and migrations, and a skill that upgrades RxFerrix by the changelog. For an app created before, copy `AGENTS.md`, `CLAUDE.md` and `.agents/` from a new one.
+- **The `rxferrix` crate contains its documentation**, and **`rxferrix docs`** prints where: the guides, references and changelog of the version the app builds with, as Markdown.
+
+### Changed
+
+- **Debug builds of apps from `rxferrix new` are smaller**: the template's `Cargo.toml` keeps only line tables for the app and no debug info for dependencies. For the starter app, `target/` takes 1.8 GB instead of 3.6 GB, the binary 110 MB instead of 425 MB, and a rebuild after an edit about 0.8 s instead of 1 s. For an app created before, copy `[profile.dev]` and `[profile.dev.package."*"]` from a new one.
+
+### Performance
+
+- **Live updates reach clients about three times sooner when many of them watch the same many queries.** When a query finished, the subscription manager checked every connection watching it for whether all of its queries were up to date, though most were known to wait for another one. With 1,000 sockets on the same 50 queries and 50 commits/s (`bench_ws_fanout`), those checks kept its one task busy for most of a core: latency from commit to client went from p50 24 to 7.8 ms and p99 43 to 13 ms, and sockets get an update for every commit (before, about one in ten was merged into the next). With 10 queries per socket little changes.
+- **Writes are 15-44% faster in static musl binaries** (the release binaries and the `Dockerfile` of `rxferrix new`). SQLite now allocates from the app's `#[global_allocator]`, mimalloc in generated apps, instead of musl's `malloc`. Medians on tmpfs (`bench_writes`): one-insert mutations from 64 writers 47.6k to 58.6k/s, 10-insert ones 7.2k to 10.2k/s; where commits wait for the disk, the gain is smaller. Reads, and glibc builds, are as fast as before. Memory use grows by 10-25 MiB with a large page cache. It applies to every use of SQLite in the process, an app's own connections included.
+- **Reading documents takes less time.** `Doc<T>` is deserialized straight into the table's struct instead of through a buffer of the whole document (what serde's `flatten` does): decoding takes about 35% less time for a document of six fields and 60% less for one with a list of 20 structs (`bench_decode`). A query that reads 100 small documents runs about 8% faster, a filtered scan takes about 10% less time. Stored documents decode as before.
+
+### Fixed
+
+- **Table fields that are maps with integer keys** (`BTreeMap<u32, T>`), **or `u128` / `i128`** with values that fit 64 bits, can be stored. Every insert was refused ("invalid type: string "1", expected u32", "u128 is not supported"). Version 0.24 can't read documents with such fields.
+
+## 0.24.0 - 2026-12-22
+
 ### Security
 
 - **Email verification no longer verifies an account for whoever created it.** Confirming a verification code or link takes the account's session or its password, so someone who signed up with your address can't have it verified when you click the link, and keep their password and sessions.
@@ -15,6 +36,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Cached thumbnail variants are capped per file** (`thumbnail_max_variants`, default 16, the oldest making room): with any size allowed, one image could fill the disk with variants.
 - **Limits on what a WebSocket client sends:** `Connect.sessionId` is capped at 128 bytes (it went into every mutation's idempotency record) and function paths at 256 bytes, longer ones are a `FatalError`; messages read from a socket but not yet used are bounded by a 4 MiB budget taken before parsing (they could hold gigabytes of parsed JSON per socket); the execution log's queue is bounded by 64 MiB as well as by entries.
 - **An imported `_creationTime` of `f64::MAX` made every later insert fail, permanently.** Imports refuse a non-finite one or one more than a day past the clock.
+- **lettre 0.11.26**, for RUSTSEC-2026-0665 to -0669. RUSTSEC-2026-0666 applied: a plain-text email body with very many lines, such as text a user typed into a contact form, kept a CPU core busy for seconds. (#150)
 
 ### Added
 

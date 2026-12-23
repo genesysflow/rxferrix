@@ -20,6 +20,8 @@ RxFerrix is at 0.x: a new minor version (0.23 → 0.24) may change the Rust API,
 
 4. Update the Rust crate and the `@rxferrix/*` packages together, to the same version (see [Client and server versions](#client-and-server-versions)).
 
+If you work with a coding agent, ask it to upgrade RxFerrix: apps from `rxferrix new` contain a skill (`.agents/skills/upgrading-rxferrix`) that goes through the changelog of each version in between. Take the backup and run `check` yourself.
+
 ## Supported version jumps
 
 - **Any patch release** (0.24.0 → 0.24.1) is a drop-in replacement: no API or data format changes. Going back to an earlier patch release of the same minor works too.

@@ -4,6 +4,15 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Added
+
+- **Apps from `rxferrix new` have instructions for coding agents**: an `AGENTS.md` (included by a `CLAUDE.md`) with the app's layout, commands and the rules of queries, access checks, indexes and migrations, and a skill that upgrades RxFerrix by the changelog. For an app created before, copy `AGENTS.md`, `CLAUDE.md` and `.agents/` from a new one.
+- **The `rxferrix` crate contains its documentation**, and **`rxferrix docs`** prints where: the guides, references and changelog of the version the app builds with, as Markdown.
+
+### Changed
+
+- **Debug builds of apps from `rxferrix new` are smaller**: the template's `Cargo.toml` keeps only line tables for the app and no debug info for dependencies. For the starter app, `target/` takes 1.8 GB instead of 3.6 GB, the binary 110 MB instead of 425 MB, and a rebuild after an edit about 0.8 s instead of 1 s. For an app created before, copy `[profile.dev]` and `[profile.dev.package."*"]` from a new one.
+
 ### Performance
 
 - **Live updates reach clients about three times sooner when many of them watch the same many queries.** When a query finished, the subscription manager checked every connection watching it for whether all of its queries were up to date, though most were known to wait for another one. With 1,000 sockets on the same 50 queries and 50 commits/s (`bench_ws_fanout`), those checks kept its one task busy for most of a core: latency from commit to client went from p50 24 to 7.8 ms and p99 43 to 13 ms, and sockets get an update for every commit (before, about one in ten was merged into the next). With 10 queries per socket little changes.

@@ -3,8 +3,8 @@
 //! database is decoded here.
 //!
 //! Instead, the struct reads the document itself, through [`Fields`], which takes `_id` and `_creationTime` out of the
-//! keys as they pass by. Which documents are accepted, and what they decode to, is as with `flatten` (the tests compare
-//! the two), except where buffering lost something: a map with integer keys, for one, decodes here.
+//! keys as they pass by. What serde writes decodes as with `flatten` (the tests compare the two), and so do types its
+//! buffer can't hold: maps with integer keys, and 128-bit integers.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -389,16 +389,17 @@ mod tests {
         }
     }
 
-    /// The buffer of `flatten` turned these into "invalid type: string "1", expected u32".
+    /// With `flatten`: "invalid type: string "1", expected u32" and "u128 is not supported".
     #[test]
-    fn maps_with_integer_keys_decode() {
+    fn integer_keys_and_128_bit_integers_decode() {
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         struct Scores {
             by_round: BTreeMap<u32, i64>,
+            total: u128,
         }
-        let [json, ..] = with_system_fields(r#""by_round":{"1":10,"2":20}"#);
+        let [json, ..] = with_system_fields(r#""by_round":{"1":10,"2":20},"total":30"#);
         assert!(serde_json::from_str::<Derived<Scores>>(&json).is_err());
-        let expected = Scores { by_round: BTreeMap::from([(1, 10), (2, 20)]) };
+        let expected = Scores { by_round: BTreeMap::from([(1, 10), (2, 20)]), total: 30 };
         assert_eq!(serde_json::from_str::<Doc<Scores>>(&json).unwrap().value, expected);
         let value = json!(serde_json::from_str::<Value>(&json).unwrap());
         assert_eq!(Doc::<Scores>::deserialize(&value).unwrap().value, expected);

@@ -23,6 +23,7 @@
 //! for the duration of synchronous SQLite calls, never across an `.await`.
 
 pub mod aggregate;
+mod allocator;
 mod batch_guard;
 pub mod catalog;
 pub mod checkpoint;
@@ -199,7 +200,7 @@ impl Database {
     ) -> anyhow::Result<Database> {
         crate::ops::backup::create_private_dir_all(dir)
             .with_context(|| format!("creating data dir {}", dir.display()))?;
-        configure_sqlite();
+        check_sqlite_build();
         search::vector::register_extension();
         let path = dir.join("data.db");
         crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -588,22 +589,17 @@ impl Database {
     }
 }
 
-/// Process-wide SQLite settings for parallel readers, applied once before the first connection.
+/// Warns once if this build of SQLite keeps reader connections from running in parallel.
 ///
 /// Two global mutexes in SQLite serialize reader connections that run on different threads: the memory statistics
 /// (`SQLITE_CONFIG_MEMSTATUS`, taken on every allocation) and, when SQLite is built with
-/// `SQLITE_ENABLE_MEMORY_MANAGEMENT` (rusqlite's bundled build defined it up to libsqlite3-sys 0.38), the page cache that all connections then
-/// share. With both, N readers ran no faster than one. Memory statistics are turned off here (if SQLite is not
-/// initialized yet; the workspace also builds it with `SQLITE_DEFAULT_MEMSTATUS=0`); the shared page cache can only
-/// be avoided at build time, so its presence is logged (see `.cargo/config.toml`, which `rxferrix new` gives every app).
-fn configure_sqlite() {
+/// `SQLITE_ENABLE_MEMORY_MANAGEMENT` (rusqlite's bundled build defined it up to libsqlite3-sys 0.38), the page cache
+/// that all connections then share. With both, N readers ran no faster than one. [`allocator`] turns the statistics off
+/// (the workspace also builds SQLite with `SQLITE_DEFAULT_MEMSTATUS=0`); the shared page cache can only be avoided at
+/// build time, so its presence is logged (see `.cargo/config.toml`, which `rxferrix new` gives every app).
+fn check_sqlite_build() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // SAFETY: called before this process opens any connection (unless the embedding app did; then SQLite is
-        // initialized and this returns SQLITE_MISUSE, which is harmless). The variadic argument is the C int it expects.
-        unsafe {
-            rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0 as std::ffi::c_int);
-        }
         // SAFETY: a NUL-terminated string literal.
         let shared_cache = unsafe { rusqlite::ffi::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) };
         if shared_cache != 0 {

@@ -40,6 +40,27 @@ Only `.rs` files and `Cargo.toml` changes trigger rebuilds. Tests, benches, and 
 | `--release` | Build with optimizations. |
 | `-- SERVE_ARGS` | Pass further options to `serve --dev`. |
 
+## Read the documentation offline
+
+```sh
+rxferrix docs
+```
+
+This prints the directory with the documentation of the RxFerrix version your app builds with. The `rxferrix` crate contains these pages as Markdown, so they match your `Cargo.lock` rather than the newest release. Start with the `README.md` there. Versions up to 0.24.0 don't contain them.
+
+The `AGENTS.md` of a generated app sends coding agents to the same directory.
+
+## Share compiled dependencies between apps
+
+Each app compiles RxFerrix and its dependencies into its own `target/` directory. If you have several apps, or several Git worktrees of one, they can share that work. Add this to each app's `.cargo/config.toml` (or once to `~/.cargo/config.toml`, for every Cargo project):
+
+```toml
+[build]
+build-dir = "{cargo-cache-home}/build/rxferrix"
+```
+
+An app built after another one with the same versions and features then compiles only its own code. The finished binary still goes to the app's `target/`. In return, a plain `cargo clean` in one app deletes the shared directory for all of them (`cargo clean --workspace` removes only that app's part), and builds that run at the same time may wait for each other.
+
 ## Run your app
 
 From the directory containing your app's `Cargo.toml`:

@@ -203,6 +203,11 @@ fn decode_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
     match serde_json::from_str(json) {
         Ok(doc) => Ok(doc),
         Err(e) => {
+            // Writes are checked from a JSON value, which takes a little more than the text does: 1e39 in an `f32`
+            // field is infinity there and an error here. What could be written must stay readable.
+            if let Ok(doc) = serde_json::from_str::<Value>(json).and_then(serde_json::from_value) {
+                return Ok(doc);
+            }
             // Not migrated yet: an `#[migration(on_read)]` of the table brings it to the new shape in memory.
             if let Some(transformed) = crate::migrations::transform_on_read(T::NAME, json) {
                 let value = transformed.with_context(|| format!("document does not match table `{}`", T::NAME))?;

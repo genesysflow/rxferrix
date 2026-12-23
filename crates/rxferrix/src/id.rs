@@ -186,8 +186,18 @@ impl<T> Serialize for Id<T> {
 
 impl<'de, T> Deserialize<'de> for Id<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        /// Parses the string where it is: a `Cow` would copy it, once per document read.
+        struct IdVisitor<T>(PhantomData<T>);
+        impl<T> serde::de::Visitor<'_> for IdVisitor<T> {
+            type Value = Id<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Id<T>, E> {
+                s.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(IdVisitor(PhantomData))
     }
 }
 

@@ -129,6 +129,7 @@ use crate::sync::protocol::{QueryId, QuerySetModification, QueryValue, StateModi
 use crate::writelog::WriteLog;
 
 mod cache;
+mod id_map;
 mod mailbox;
 mod manager;
 mod reruns;
@@ -136,6 +137,7 @@ mod reruns;
 mod tests;
 
 pub use cache::{CacheHit, QueryCache};
+use id_map::IdMap;
 pub use mailbox::{Mailbox, Update};
 use manager::Manager;
 pub use reruns::{CommitReruns, QueryHistory, Rerun, Reruns};

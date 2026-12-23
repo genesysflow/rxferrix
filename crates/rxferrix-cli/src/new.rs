@@ -243,6 +243,13 @@ pub fn render(
         ("Dockerfile", fill(include_str!("../templates/Dockerfile"))),
         (".dockerignore", include_str!("../templates/dockerignore").to_string()),
         ("src/tests.rs", include_str!("../templates/server/src/tests.rs").to_string()),
+        ("AGENTS.md", fill(&agents_md(web))),
+        // Claude Code reads this file instead; it includes AGENTS.md.
+        ("CLAUDE.md", include_str!("../templates/agents/CLAUDE.md").to_string()),
+        (
+            ".agents/skills/upgrading-rxferrix/SKILL.md",
+            include_str!("../templates/agents/upgrading-rxferrix/SKILL.md").to_string(),
+        ),
     ];
     let mut readme = fill(include_str!("../templates/README.md"));
     if web == Web::None {
@@ -303,6 +310,38 @@ pub fn render(
         files.push(("web/package.json", package_json(name, web, packed)));
     }
     Ok(files.into_iter().map(|(path, contents)| (PathBuf::from(path), contents)).collect())
+}
+
+/// `AGENTS.md`, the instructions for coding agents, with `{{name}}` still to fill. It has the rules an agent gets wrong
+/// without them and points to the documentation in the `rxferrix` crate (`rxferrix docs`) for the rest: that follows
+/// the version the app builds with, where a copy in the app would grow old.
+fn agents_md(web: Web) -> String {
+    let (app, query) = match web {
+        Web::React => ("App.tsx", "`useQuery(api.tasks.list, args)`"),
+        Web::Svelte => {
+            ("App.svelte", "`useQuery(api.tasks.list, () => args)` (a function, so that Svelte tracks `args`)")
+        }
+        Web::None => ("", ""),
+    };
+    let (blurb, layout, commands, rules) = match web {
+        Web::None => ("", String::new(), "", String::new()),
+        Web::React | Web::Svelte => (
+            ", and a web app in `web/`",
+            format!(
+                "- `web/src/{app}`: the web app. `web/src/rxferrix/` is generated from the Rust code.\n\
+                 - `web/dist/`: the built web app, which the binary embeds.\n"
+            ),
+            "cd web && bun install      # once\n\
+             cd web && bun run typecheck && bun run build\n\
+             cd web && bun run dev      # serves http://localhost:5173 (needs the backend running); doesn't return\n",
+            include_str!("../templates/agents/web_rules.md").replace("{{binding_query}}", query),
+        ),
+    };
+    include_str!("../templates/agents/AGENTS.md")
+        .replace("{{web_blurb}}", blurb)
+        .replace("{{web_layout}}", &layout)
+        .replace("{{web_commands}}", commands)
+        .replace("{{web_rules}}", &rules)
 }
 
 /// The versions match `examples/*/web/package.json` (a test checks).
@@ -408,7 +447,7 @@ mod tests {
         let ours = std::fs::read_to_string(repo_root().join(".cargo/config.toml")).unwrap();
         let flags = sqlite_flags(CARGO_CONFIG);
         assert_eq!(flags, sqlite_flags(&ours));
-        // The startup warning (`configure_sqlite`) quotes them for apps that lack this file.
+        // The startup warning (`check_sqlite_build`) quotes them for apps that lack this file.
         let db = std::fs::read_to_string(repo_root().join("crates/rxferrix/src/db/mod.rs")).unwrap();
         assert!(db.contains(&format!("LIBSQLITE3_FLAGS=\\\"{}\\\"", flags.replace('"', "\\\""))), "warning text");
     }
@@ -423,6 +462,32 @@ mod tests {
             // Every placeholder was filled.
             for (path, contents) in &files {
                 assert!(!contents.contains("{{"), "{} has an unfilled placeholder", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn agents_get_the_instructions_for_the_app_they_are_in() {
+        for web in [Web::React, Web::Svelte, Web::None] {
+            let files = render("my-app", web, &Source::Published, None).unwrap();
+            let agents = file(&files, "AGENTS.md");
+            assert!(agents.starts_with("# my-app\n"), "{web:?}");
+            assert_eq!(agents.contains("bun run"), web != Web::None, "{web:?}");
+            assert_eq!(agents.contains("() => args"), web == Web::Svelte, "{web:?}");
+            assert!(!agents.contains("\n\n\n"), "{web:?}: a part left out leaves no gap");
+            assert_eq!(file(&files, "CLAUDE.md").trim(), "@AGENTS.md");
+            // The files it sends agents to exist.
+            for path in agents.split('`').filter(|s| s.starts_with("src/") && s.ends_with(".rs")) {
+                file(&files, path);
+            }
+            assert!(agents.contains(".agents/skills/upgrading-rxferrix/SKILL.md"));
+            assert!(
+                file(&files, ".agents/skills/upgrading-rxferrix/SKILL.md")
+                    .starts_with("---\nname: upgrading-rxferrix\n")
+            );
+            // And the documentation pages (crates/rxferrix/docs links to these).
+            for page in agents.split('`').filter(|s| s.starts_with("guide/") && s.ends_with(".md")) {
+                assert!(repo_root().join("docs").join(page).is_file(), "{page}");
             }
         }
     }

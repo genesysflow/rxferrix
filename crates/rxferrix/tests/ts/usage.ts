@@ -57,6 +57,7 @@ export async function check(client: RxFerrixClient, taskId: Id<"tasks">, noteId:
       | "bench_unindexed_posts"
       | "blobs"
       | "dash_items"
+      | "decoded_scores"
       | "dx_notes"
       | "float_readings"
       | "items"

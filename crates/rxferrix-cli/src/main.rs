@@ -5,9 +5,11 @@
 //! cargo install --path crates/rxferrix-cli
 //! rxferrix new my-app --web react      # or svelte, or none
 //! cd my-app && rxferrix dev            # `cargo run -- serve --dev`, rebuilt and restarted when Rust code changes
+//! rxferrix docs                        # where the documentation of the app's RxFerrix version is
 //! ```
 
 mod dev;
+mod docs;
 mod new;
 
 use std::path::PathBuf;
@@ -30,6 +32,9 @@ enum Command {
     /// Run the app in the current directory with `serve --dev`, and rebuild and restart it when its Rust code changes.
     /// The running server keeps serving while the new version compiles, and after a failed build.
     Dev(DevArgs),
+    /// Print the directory with the documentation (Markdown) of the RxFerrix version that the app in the current
+    /// directory builds with. Start with its README.md.
+    Docs,
 }
 
 #[derive(clap::Args, Debug)]
@@ -94,6 +99,7 @@ fn main() -> ExitCode {
             release: args.release,
             serve_args: args.serve_args,
         }),
+        Command::Docs => docs::run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

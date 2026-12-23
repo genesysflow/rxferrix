@@ -12,6 +12,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Changed
 
 - **Debug builds of apps from `rxferrix new` are smaller**: the template's `Cargo.toml` keeps only line tables for the app and no debug info for dependencies. For the starter app, `target/` takes 1.8 GB instead of 3.6 GB, the binary 110 MB instead of 425 MB, and a rebuild after an edit about 0.8 s instead of 1 s. For an app created before, copy `[profile.dev]` and `[profile.dev.package."*"]` from a new one.
+- **Dependencies.** rusqlite 0.44 (SQLite 3.55.0). (#156)
 
 ### Performance
 

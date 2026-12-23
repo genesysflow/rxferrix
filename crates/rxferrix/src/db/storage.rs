@@ -217,13 +217,12 @@ fn upgrade_documents_layout(conn: &mut Connection) -> anyhow::Result<()> {
             anyhow::ensure!(table <= MAX_TABLE_NUMBER, "table number {table} is too large");
             let n = placed.entry(table).or_default();
             *n += 1;
-            let column = |i| row.get_ref(i).map(rusqlite::types::ToSqlOutput::Borrowed);
             write.execute(params![
                 (i64::from(table) << RID_TABLE_SHIFT) + *n,
-                column(0)?,
+                row.get_ref(0)?,
                 table,
-                column(2)?,
-                column(3)?
+                row.get_ref(2)?,
+                row.get_ref(3)?
             ])?;
         }
     }

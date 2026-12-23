@@ -305,7 +305,7 @@ fn watch_list(metadata: &Value, package: Option<&str>) -> Vec<WatchDir> {
     dirs
 }
 
-fn array(value: &Value) -> impl Iterator<Item = &Value> {
+pub fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 

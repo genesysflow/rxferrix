@@ -15,5 +15,7 @@ async fn adds_and_completes_tasks(t: TestApp) -> rxferrix::Result<()> {
 
 #[rxferrix::test]
 async fn a_task_needs_text(t: TestApp) {
-    t.mutation::<tasks::add>("  ".to_string()).await.assert_user_error("empty_text");
+    t.mutation::<tasks::add>("  ".to_string())
+        .await
+        .assert_user_error("empty_text");
 }

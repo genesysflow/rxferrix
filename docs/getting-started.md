@@ -29,6 +29,7 @@ The default frontend is React. Choose `--web svelte` for Svelte 5 or `--web none
 | `src/tests.rs` | Tests run by `cargo test`, each with a fresh app. See [Testing](/guide/testing). |
 | `web/src/` | The frontend and client setup. |
 | `web/src/rxferrix/` | Generated function references and data types. |
+| `AGENTS.md`, `CLAUDE.md`, `.agents/skills/` | Instructions for coding agents: the app's layout, commands and rules, and how to upgrade RxFerrix. Add your own, or delete them if you don't use one. |
 | `.cargo/config.toml` | SQLite build flags and, for a web app, the codegen output directory. |
 | `fx_data/` | Local database and server state, created when the backend starts. |
 
@@ -99,6 +100,8 @@ The generated `Dockerfile` builds the same app into a container image (a static 
 See [Deploying](/operations/deploying) for persistent storage, public URLs, TLS, and updates.
 
 ## Continue building
+
+To read the documentation of your app's exact version offline, run [`rxferrix docs`](/reference/cli#read-the-documentation-offline).
 
 Read [Core concepts](/guide/concepts), then [Functions and data](/guide/functions) and [Clients](/guide/clients). The [todo](https://github.com/genesysflow/rxferrix/tree/master/examples/todo) and [chat](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) examples show complete apps you can run and inspect.
 

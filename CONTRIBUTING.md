@@ -22,7 +22,7 @@ The [todo](examples/todo/README.md) and [chat](examples/chat-react/README.md) RE
 |---|---|
 | `crates/rxferrix` | The runtime: storage, query engine, reactivity, server, CLI, codegen, test helpers. |
 | `crates/rxferrix-macros` | The `#[table]`, `#[query]`, `#[mutation]`, `#[action]`, `#[migration]`, … macros. |
-| `crates/rxferrix-cli` | The `rxferrix` command (`rxferrix new`). |
+| `crates/rxferrix-cli` | The `rxferrix` command (`new`, `dev`, `docs`) and the templates of new apps. |
 | `packages/client` | `@rxferrix/client`: the TypeScript client (sync, optimistic updates, reconnects). |
 | `packages/react`, `packages/svelte` | `@rxferrix/react` and `@rxferrix/svelte` bindings. |
 | `packages/dashboard` | The admin dashboard (Svelte), embedded in the binary at `/_/`. |
@@ -93,11 +93,16 @@ The documentation site lives in `docs/` (VitePress): `bun run docs:dev` serves i
 `bun run docs:build` builds it. A push to `master` that changes `docs/` publishes it to GitHub Pages
 ([`.github/workflows/docs.yml`](.github/workflows/docs.yml)).
 
+The `rxferrix` crate contains the documentation too, for `rxferrix docs`: `crates/rxferrix/docs` holds symbolic links to
+`docs/` and the changelog, which Cargo packages as files, and an index of its own (`README.md`). List a new page in that
+index; a new directory or top-level page of `docs/` also needs a link (`cargo test -p rxferrix-cli` fails until then).
+On Windows, a checkout without symbolic links has no such directory; released crates do.
+
 ## Toolchain versions
 
 - The crates' minimum Rust version is `rust-version` in the root `Cargo.toml`. CI's `msrv` job builds the published crates with exactly that version; raise it there when the code starts to need a newer one. With it declared, `cargo update` prefers dependency versions that still build with that Rust, so a dependency's fix that needs a newer one is held back until the minimum is raised.
 - CI and the Docker image build with the Rust in `mise.toml` and the Bun in `.bun-version`; the `Dockerfile` repeats both as defaults, and CI fails when they differ. Change them together.
-- A pull request that changes behaviour adds a line to `Unreleased` in [CHANGELOG.md](CHANGELOG.md). Report security problems as [SECURITY.md](SECURITY.md) describes.
+- A pull request that changes behaviour adds a line to `Unreleased` in [CHANGELOG.md](CHANGELOG.md). Under **Changed: check these when upgrading**, name what to search an app for (the function, option or error code) and what to put in its place: people and coding agents upgrade by it. Report security problems as [SECURITY.md](SECURITY.md) describes.
 - CI runs on Linux, plus the library's unit tests on macOS and `cargo check` on Windows. Code for Unix only (file
   modes, `serve --takeover`) goes behind `#[cfg(unix)]` with a fallback that compiles elsewhere.
 - Participation in the project follows the [code of conduct](CODE_OF_CONDUCT.md).

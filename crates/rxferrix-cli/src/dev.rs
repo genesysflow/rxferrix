@@ -226,7 +226,8 @@ fn stop_server(server: Option<Child>) {
     let _ = child.wait();
 }
 
-fn metadata() -> Result<Value, String> {
+/// What `cargo metadata` prints for the app in the current directory.
+pub fn metadata() -> Result<Value, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--format-version", "1"])
         .stderr(Stdio::inherit())

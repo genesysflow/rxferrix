@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::Id;
 
+mod doc;
+
 /// Name of the built-in point-lookup index present on every table.
 pub const BY_ID: &str = "by_id";
 /// Name of the built-in index on `_creationTime` present on every table.
@@ -525,7 +527,7 @@ pub enum Order {
 }
 
 /// A stored document: the system fields plus the user's struct, flattened.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Doc<T> {
     #[serde(rename = "_id")]
     pub id: Id<T>,

@@ -124,6 +124,16 @@ Release builds on one machine, from development (dates are when they were taken)
 - **Fan-out (2026-10-10):** 100 clients watching the same 10 queries cost one execution per commit instead of 100,
   with about 0.23 ms from commit to client. Serializing each result once cut the server's CPU for 100 subscribers by
   10x; diffs cut a new post at the top of a 20-post list from 5.5 KB to about 250 bytes.
+- **Fan-out over WebSockets (2026-12-23, `bench_ws_fanout`):** 1,000 sockets on the same 50 queries, 50 commits/s. Not
+  checking a connection while a query it is known to wait for hasn't finished took updates from p50 24 to 7.8 ms and
+  p99 43 to 13 ms: the subscription manager is one task, and had spent most of a core on those checks.
+- **SQLite's allocator (2026-12-23, `bench_writes` on tmpfs, musl):** SQLite allocating from mimalloc instead of musl's
+  `malloc` took one-insert mutations from 47.6k to 58.6k/s with 64 writers and 10-insert ones from 7.2k to 10.2k/s.
+  glibc builds (65.8k and 11.3k/s) and parallel reads didn't change.
+- **Decoding documents (2026-12-23, `bench_decode`):** a hand-written `Deserialize` for `Doc<T>`, without the buffer
+  of serde's `flatten`: 532 → 345 ns for a document of six fields, 3.0 → 1.2 µs for one with a list of 20 structs. In
+  whole queries, +8% for one that reads 100 small documents (`bench_parallel_reads`, one at a time, pinned to fast
+  cores on a busy machine).
 - **Parallel reads:** 8 readers ran no faster than 1 until SQLite's global page-cache and memory-statistics mutexes
   were turned off at build time (see [Deploying](/operations/deploying#preserve-the-sqlite-build-configuration)); with them
   off, about 70k queries/s on 8 readers.

@@ -348,10 +348,8 @@ impl Manager {
             return;
         }
         let s = run.ts;
-        let mut subscribers: BTreeMap<ConnId, Vec<QueryId>> = BTreeMap::new();
-        for &(c, qid) in &q.subscribers {
-            subscribers.entry(c).or_default().push(qid);
-        }
+        // As of now (`settle_key` may move some to other queries), in order: those of one connection are neighbours.
+        let subscribers: Vec<(ConnId, QueryId)> = q.subscribers.iter().copied().collect();
         if run.timed_out {
             let attempt = self.retries.get(&id).map_or(0, |&(_, n)| n + 1);
             let wait = (RETRY_FIRST * 2u32.saturating_pow(attempt.min(16))).min(RETRY_MAX);
@@ -374,15 +372,30 @@ impl Manager {
         self.settle_key(id, &mut split);
         self.sync_published(id);
         self.launch(split);
-        for (c, qids) in subscribers {
-            if self.try_flush(c, &[self.ts, s]) || !stale {
+        let at_frontier = s == self.ts;
+        let candidates = if at_frontier { &[self.ts][..] } else { &[self.ts, s] };
+        for subs in subscribers.chunk_by(|a, b| a.0 == b.0) {
+            let c = subs[0].0;
+            // Most checks of a connection with many queries invalidated together would fail: the query that failed the
+            // last one hasn't finished. With 1,000 connections on the same 50 queries (`bench_ws_fanout`), making them
+            // took the manager's task most of a core at 50 commits/s.
+            if at_frontier
+                && !stale
+                && self
+                    .conns
+                    .get(&c)
+                    .is_some_and(|conn| conn.blocked_on.is_some_and(|(blocker, ts)| blocker != id && ts == self.ts))
+            {
+                continue;
+            }
+            if self.try_flush(c, candidates) || !stale {
                 continue;
             }
             // Not every query of `c` is valid at one ts, and this one is stale already: count, to notice misalignment.
             let Some(conn) = self.conns.get_mut(&c) else { continue };
             let updates = conn.updates;
-            for qid in qids {
-                let Some(sub) = conn.subs.get_mut(&qid) else { continue };
+            for (_, qid) in subs {
+                let Some(sub) = conn.subs.get_mut(qid) else { continue };
                 if sub.runs.0 != updates {
                     sub.runs = (updates, 0);
                 }
@@ -652,5 +665,68 @@ mod tests {
             matches!(changed.get(&qid), Some(StateModification::QueryUpdated { .. })),
             "the subscriber sent the timeout gets the result again: {changed:?}"
         );
+    }
+
+    /// Queries invalidated together finish one by one, in any order: a connection watching all of them gets one
+    /// update, when the last finishes, and one watching some of them when those have. In between, the manager knows
+    /// which query a connection waits for, and doesn't check it when another finishes.
+    #[tokio::test]
+    async fn a_connection_is_updated_once_when_the_last_of_its_queries_finishes() {
+        let t = crate::testing::TestApp::new().await.unwrap();
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let (_commands, rx) = mpsc::channel(1);
+            let (cache, reruns) = (Arc::new(QueryCache::new(false)), Arc::new(Reruns::default()));
+            let mut m = Manager::new(t.app(), Arc::new(Metrics::default()), rx, cache, reruns);
+            m.ts = 10;
+            // Connection 1 watches queries 0, 1 and 2 (query 1 twice), connection 2 only query 1.
+            let watched: [(ConnId, &[(QueryId, SharedId)]); 2] =
+                [(1, &[(5, 0), (6, 1), (7, 2), (8, 1)]), (2, &[(5, 1)])];
+            for id in 0..3 {
+                let key = QueryKey { path: format!("q:{id}").into(), args: "{}".into(), scope: Scope::Any };
+                m.create(key, json!({}), Identity::default());
+                let q = m.queries.get_mut(&id).unwrap();
+                // Valid through 9: a commit at 10 wrote into its read set.
+                q.versions.push_back(Version { ts: 5, through: 9, result: ok(1) });
+                (q.in_flight, q.job) = (Some(10), Some(id));
+                m.in_flight.insert(id, 10);
+            }
+            let mut mailboxes = Vec::new();
+            for (c, subs) in watched {
+                let (mailbox, _doorbell) = Mailbox::new();
+                let mut conn = Conn::new(mailbox.clone());
+                conn.sent = (0, 0, 5);
+                for &(qid, id) in subs {
+                    conn.subs.insert(qid, Sub { shared: id, sent: Some((5, ok(1).hash)), runs: (0, 0) });
+                    m.queries.get_mut(&id).unwrap().subscribers.insert((c, qid));
+                    m.subscriptions += 1;
+                }
+                m.conns.insert(c, conn);
+                mailboxes.push(mailbox);
+            }
+
+            let mut finished = Vec::new();
+            for id in order {
+                m.in_flight.remove(&id);
+                m.finish_run(id, run(10, ok(2)), Instant::now(), Instant::now());
+                finished.push(id);
+                for ((c, subs), mailbox) in watched.iter().zip(&mailboxes) {
+                    let done = subs.iter().all(|(_, id)| finished.contains(id));
+                    let last = done && subs.iter().any(|&(_, watched)| watched == id);
+                    let update = mailbox.take_one().0;
+                    assert_eq!(update.is_some(), last, "order {order:?}, after {finished:?}, connection {c}");
+                    if let Some(update) = update {
+                        assert_eq!((update.ts, update.changed.len()), (10, subs.len()));
+                    }
+                    let blocked_on = m.conns[c].blocked_on;
+                    if done {
+                        assert_eq!(blocked_on, None);
+                    } else if let Some((blocker, _)) = blocked_on {
+                        assert!(!finished.contains(&blocker), "still blocked on {blocker}, which finished");
+                    }
+                }
+                #[cfg(debug_assertions)]
+                m.check_invariants();
+            }
+        }
     }
 }

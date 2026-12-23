@@ -157,7 +157,7 @@ pub struct Id<T> { /* raw: [u8; 16], PhantomData<fn() -> T> */ }
 impl<T> Id<T> { pub fn table_number(&self) -> u32; pub fn as_str(&self) -> String; pub fn as_bytes(&self) -> &[u8; 16]; }
 
 /// A stored document: system fields + the user's struct, flattened.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]   // + Deserialize when T is: accepts what a derived one would, without its buffer
 pub struct Doc<T> {
     #[serde(rename = "_id")] pub id: Id<T>,
     #[serde(rename = "_creationTime")] pub creation_time: f64,   // ms since unix epoch
@@ -3405,8 +3405,8 @@ certificate files still work.
 `uuid` and `mimalloc` are off. The app chooses the global allocator: apps created by `rxferrix new` declare mimalloc
 in `main.rs` (`#[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;`, with a `mimalloc`
 dependency), because musl's own malloc, which the release binaries would otherwise use, serializes allocations across
-threads. The `mimalloc` feature declares the same allocator from inside rxferrix, for an app that doesn't; leave it
-off in an app with its own `#[global_allocator]`.
+threads. SQLite allocates from the app's global allocator too. The `mimalloc` feature declares the same allocator from
+inside rxferrix, for an app that doesn't; leave it off in an app with its own `#[global_allocator]`.
 `default-features = false` (then `features = [...]` for the ones wanted) leaves out the dependencies of those that
 aren't needed, e.g. about 60 crates for a server behind a TLS-terminating proxy that makes no thumbnails.
 

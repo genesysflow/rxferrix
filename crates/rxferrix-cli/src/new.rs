@@ -408,7 +408,7 @@ mod tests {
         let ours = std::fs::read_to_string(repo_root().join(".cargo/config.toml")).unwrap();
         let flags = sqlite_flags(CARGO_CONFIG);
         assert_eq!(flags, sqlite_flags(&ours));
-        // The startup warning (`configure_sqlite`) quotes them for apps that lack this file.
+        // The startup warning (`check_sqlite_build`) quotes them for apps that lack this file.
         let db = std::fs::read_to_string(repo_root().join("crates/rxferrix/src/db/mod.rs")).unwrap();
         assert!(db.contains(&format!("LIBSQLITE3_FLAGS=\\\"{}\\\"", flags.replace('"', "\\\""))), "warning text");
     }

@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.25.0 - 2026-12-23
+
 ### Added
 
 - **Apps from `rxferrix new` have instructions for coding agents**: an `AGENTS.md` (included by a `CLAUDE.md`) with the app's layout, commands and the rules of queries, access checks, indexes and migrations, and a skill that upgrades RxFerrix by the changelog. For an app created before, copy `AGENTS.md`, `CLAUDE.md` and `.agents/` from a new one.
@@ -12,7 +14,12 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Changed
 
 - **Debug builds of apps from `rxferrix new` are smaller**: the template's `Cargo.toml` keeps only line tables for the app and no debug info for dependencies. For the starter app, `target/` takes 1.8 GB instead of 3.6 GB, the binary 110 MB instead of 425 MB, and a rebuild after an edit about 0.8 s instead of 1 s. For an app created before, copy `[profile.dev]` and `[profile.dev.package."*"]` from a new one.
-- **Dependencies.** rusqlite 0.44 (SQLite 3.55.0). (#156)
+- **`rxferrix new --web react` uses TypeScript 7.** Svelte apps stay on 6 until Svelte's tools support 7. (#152)
+
+### Changed: check these when upgrading
+
+- **An app that depends on `rusqlite` itself** (or on another crate that uses `libsqlite3-sys`) needs a version with the same `libsqlite3-sys` as RxFerrix, 0.41: set `rusqlite = "0.44"` in its `Cargo.toml`. A build links one SQLite only, so with rusqlite 0.41 Cargo reports a conflict over `links = "sqlite3"`. rusqlite 0.44 has no `ToSqlOutput`. Other apps need to change nothing. (#156)
+- **Dependencies.** rusqlite 0.44 (SQLite 3.55.0), axum-server 0.9.2, tokio 1.54.2, rustls 0.23.49, zstd 0.14.5. (#155, #156, #159)
 
 ### Performance
 

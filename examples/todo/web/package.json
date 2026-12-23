@@ -16,7 +16,7 @@
     "playwright-core": "^1.64.0",
     "svelte": "^5.57.2",
     "svelte-check": "^4.7.6",
-    "typescript": "^7.0.2",
+    "typescript": "^6.0.3",
     "vite": "^8.3.4"
   }
 }

@@ -326,7 +326,7 @@ fn package_json(name: &str, web: Web, packed: Option<&Packed>) -> String {
                 ("@types/react", "^19.3.0"),
                 ("@types/react-dom", "^19.3.0"),
                 ("@vitejs/plugin-react", "^6.1.2"),
-                ("typescript", "^6.0.3"),
+                ("typescript", "^7.0.2"),
                 ("vite", "^8.3.4"),
             ],
         ),

@@ -192,7 +192,7 @@ pub fn expand_migration(attr: TokenStream, item: TokenStream) -> syn::Result<Tok
     if let Some(c) = &sig.constness {
         errors.error(c, "#[migration] functions cannot be `const`");
     }
-    if let Some(u) = &sig.unsafety {
+    if let syn::Safety::Unsafe(u) = &sig.safety {
         errors.error(u, "#[migration] functions cannot be `unsafe`");
     }
     if let Some(abi) = &sig.abi {

@@ -459,6 +459,39 @@ where
     }
 }
 
+/// The TLS handshake of `--https`: answers Let's Encrypt's validation connections (TLS-ALPN-01) with the challenge
+/// certificate and closes them, and serves every other connection.
+#[cfg(feature = "acme")]
+#[derive(Clone)]
+struct AcmeAcceptor {
+    challenge: Arc<ServerConfig>,
+    serve: Arc<ServerConfig>,
+}
+
+/// How long a client may take for the TLS handshake (what `axum_server` allows with certificate files).
+#[cfg(feature = "acme")]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "acme")]
+impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S> for AcmeAcceptor {
+    type Stream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Service = S;
+    type Future = futures::future::BoxFuture<'static, std::io::Result<(Self::Stream, S)>>;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let Self { challenge, serve } = self.clone();
+        let handshake = async move {
+            let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
+            if rustls_acme::is_tls_alpn_challenge(&hello.client_hello()) {
+                hello.into_stream(challenge).await?;
+                return Err(std::io::Error::other("a TLS-ALPN-01 validation connection"));
+            }
+            Ok((hello.into_stream(serve).await?, service))
+        };
+        Box::pin(async move { tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await? })
+    }
+}
+
 fn std_listener(addr: SocketAddr) -> crate::Result<std::net::TcpListener> {
     let listener = std::net::TcpListener::bind(addr).with_context(|| format!("listening on {addr}"))?;
     listener.set_nonblocking(true)?;
@@ -622,7 +655,8 @@ pub async fn start_with(router: Router, listen: &Listen, mut inherited: Inherite
         Listen::Acme { https, redirect, public_port, acme } => {
             acme.prepare()?;
             let mut state = acme.config().state();
-            let acceptor = state.axum_acceptor(state.default_rustls_config());
+            let acceptor =
+                AcmeAcceptor { challenge: state.challenge_rustls_config(), serve: state.default_rustls_config() };
             tokio::spawn(async move {
                 while let Some(event) = state.next().await {
                     match event {
@@ -756,6 +790,65 @@ mod tests {
         assert!(!stream.nodelay().unwrap());
         let (stream, ()) = NoDelay(DefaultAcceptor::new()).accept(stream, ()).await.unwrap();
         assert!(stream.nodelay().unwrap(), "TCP_NODELAY before the inner (TLS) acceptor");
+    }
+
+    /// The handshake of a client offering `alpn`: the certificate it got, and what the server made of the connection.
+    #[cfg(feature = "acme")]
+    async fn acme_handshake(
+        alpn: &[&[u8]],
+    ) -> (CertificateDer<'static>, std::io::Result<()>, [CertificateDer<'static>; 2]) {
+        use axum_server::accept::Accept;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        let mut server = |alpn: &[&[u8]]| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap().self_signed(&key).unwrap();
+            roots.add(cert.der().clone()).unwrap();
+            let mut config = ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+                .unwrap();
+            config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+            (Arc::new(config), cert.der().clone())
+        };
+        let (challenge, challenge_cert) = server(&[b"acme-tls/1"]);
+        let (serve, serve_cert) = server(&[]);
+        let mut client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+
+        let (stream, accepted) = accepted().await;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let (client, server) = tokio::join!(
+            connector.connect("example.com".try_into().unwrap(), stream),
+            NoDelay(AcmeAcceptor { challenge, serve }).accept(accepted, ())
+        );
+        let got = client.unwrap().get_ref().1.peer_certificates().unwrap()[0].clone().into_owned();
+        (got, server.map(|_| ()), [challenge_cert, serve_cert])
+    }
+
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn acme_validation_connections_get_the_challenge_certificate_and_are_not_served() {
+        let (got, served, [challenge, _]) = acme_handshake(&[b"acme-tls/1"]).await;
+        assert_eq!(got, challenge);
+        assert!(served.unwrap_err().to_string().contains("TLS-ALPN-01"));
+    }
+
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn other_connections_are_served_with_the_domain_certificate() {
+        // No ALPN, what browsers offer, and a list that only names the challenge protocol among others.
+        for alpn in [&[][..], &[b"h2" as &[u8], b"http/1.1"][..], &[b"acme-tls/1" as &[u8], b"h2"][..]] {
+            let (got, served, [_, serve]) = acme_handshake(alpn).await;
+            assert_eq!(got, serve);
+            served.unwrap();
+        }
     }
 
     #[cfg(not(feature = "acme"))]

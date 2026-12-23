@@ -12,11 +12,11 @@
     "@rxferrix/svelte": "workspace:*"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
-    "playwright-core": "^1.64.0",
-    "svelte": "^5.57.2",
-    "svelte-check": "^4.7.6",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "playwright-core": "^1.66.0",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
     "typescript": "^6.0.3",
-    "vite": "^8.3.4"
+    "vite": "^8.4.4"
   }
 }

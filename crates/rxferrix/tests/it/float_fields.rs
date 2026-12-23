@@ -192,3 +192,33 @@ async fn imported_whole_numbers_are_stored_as_floats() {
     // A list bound, as an untyped filter would give it: compared as the field stores it.
     assert_eq!(t.query::<raw_samples_are>((json!([1, 2.5]),)).await.unwrap(), 1);
 }
+
+pub mod scores {
+    use std::collections::BTreeMap;
+
+    use rxferrix::prelude::*;
+
+    #[table(name = "int_keyed_scores")]
+    pub struct Score {
+        pub by_round: BTreeMap<u32, i64>,
+    }
+
+    /// Writes, patches and reads back one document.
+    #[internal_mutation]
+    pub async fn round_trip(ctx: &MutationCtx) -> Result<Vec<i64>> {
+        let id = ctx.db.insert(Score { by_round: BTreeMap::from([(1, 10), (12, 20)]) }).await?;
+        let mut score = ctx.db.get(id).await?.expect("inserted");
+        score.by_round.insert(2, 15);
+        ctx.db.replace(id, score.value).await?;
+        let score = ctx.db.get(id).await?.expect("replaced");
+        Ok(score.value.by_round.into_iter().flat_map(|(round, points)| [round.into(), points]).collect())
+    }
+}
+
+/// The keys are strings in the stored JSON; reading a document through serde's `flatten` refused them.
+#[tokio::test]
+async fn a_map_with_integer_keys_can_be_stored() {
+    let t = TestApp::new().await.unwrap();
+    let scores = t.mutation::<scores::round_trip>(()).await.unwrap();
+    assert_eq!(scores, [1, 10, 2, 15, 12, 20]);
+}

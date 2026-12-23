@@ -157,7 +157,7 @@ pub struct Id<T> { /* raw: [u8; 16], PhantomData<fn() -> T> */ }
 impl<T> Id<T> { pub fn table_number(&self) -> u32; pub fn as_str(&self) -> String; pub fn as_bytes(&self) -> &[u8; 16]; }
 
 /// A stored document: system fields + the user's struct, flattened.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]   // + Deserialize when T is: accepts what a derived one would, without its buffer
 pub struct Doc<T> {
     #[serde(rename = "_id")] pub id: Id<T>,
     #[serde(rename = "_creationTime")] pub creation_time: f64,   // ms since unix epoch

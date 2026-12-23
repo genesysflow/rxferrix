@@ -127,6 +127,9 @@ Release builds on one machine, from development (dates are when they were taken)
 - **Fan-out over WebSockets (2026-12-23, `bench_ws_fanout`):** 1,000 sockets on the same 50 queries, 50 commits/s. Not
   checking a connection while a query it is known to wait for hasn't finished took updates from p50 24 to 7.8 ms and
   p99 43 to 13 ms: the subscription manager is one task, and had spent most of a core on those checks.
+- **SQLite's allocator (2026-12-23, `bench_writes` on tmpfs, musl):** SQLite allocating from mimalloc instead of musl's
+  `malloc` took one-insert mutations from 47.6k to 58.6k/s with 64 writers and 10-insert ones from 7.2k to 10.2k/s.
+  glibc builds (65.8k and 11.3k/s) and parallel reads didn't change.
 - **Parallel reads:** 8 readers ran no faster than 1 until SQLite's global page-cache and memory-statistics mutexes
   were turned off at build time (see [Deploying](/operations/deploying#preserve-the-sqlite-build-configuration)); with them
   off, about 70k queries/s on 8 readers.

@@ -23,6 +23,7 @@
 //! for the duration of synchronous SQLite calls, never across an `.await`.
 
 pub mod aggregate;
+mod allocator;
 mod batch_guard;
 pub mod catalog;
 pub mod checkpoint;
@@ -596,6 +597,8 @@ impl Database {
 /// share. With both, N readers ran no faster than one. Memory statistics are turned off here (if SQLite is not
 /// initialized yet; the workspace also builds it with `SQLITE_DEFAULT_MEMSTATUS=0`); the shared page cache can only
 /// be avoided at build time, so its presence is logged (see `.cargo/config.toml`, which `rxferrix new` gives every app).
+///
+/// SQLite's allocations also go to Rust's global allocator ([`allocator`]).
 fn configure_sqlite() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -603,6 +606,9 @@ fn configure_sqlite() {
         // initialized and this returns SQLITE_MISUSE, which is harmless). The variadic argument is the C int it expects.
         unsafe {
             rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0 as std::ffi::c_int);
+        }
+        if !allocator::install() {
+            tracing::debug!("SQLite was initialized before the first database was opened: it keeps its own allocator");
         }
         // SAFETY: a NUL-terminated string literal.
         let shared_cache = unsafe { rusqlite::ffi::sqlite3_compileoption_used(c"ENABLE_MEMORY_MANAGEMENT".as_ptr()) };

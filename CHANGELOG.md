@@ -7,6 +7,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Performance
 
 - **Live updates reach clients about three times sooner when many of them watch the same many queries.** When a query finished, the subscription manager checked every connection watching it for whether all of its queries were up to date, though most were known to wait for another one. With 1,000 sockets on the same 50 queries and 50 commits/s (`bench_ws_fanout`), those checks kept its one task busy for most of a core: latency from commit to client went from p50 24 to 7.8 ms and p99 43 to 13 ms, and sockets get an update for every commit (before, about one in ten was merged into the next). With 10 queries per socket little changes.
+- **Writes are 15-44% faster in static musl binaries** (the release binaries and the `Dockerfile` of `rxferrix new`). SQLite now allocates from the app's `#[global_allocator]`, mimalloc in generated apps, instead of musl's `malloc`. Medians on tmpfs (`bench_writes`): one-insert mutations from 64 writers 47.6k to 58.6k/s, 10-insert ones 7.2k to 10.2k/s; where commits wait for the disk, the gain is smaller. Reads, and glibc builds, are as fast as before. Memory use grows by 10-25 MiB with a large page cache. An app that opens a SQLite connection of its own before RxFerrix starts keeps SQLite's allocator.
 
 ## 0.24.0 - 2026-12-22
 

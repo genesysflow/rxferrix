@@ -22,6 +22,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Fixed
 
 - **Table fields that are maps with integer keys** (`BTreeMap<u32, T>`), **or `u128` / `i128`** with values that fit 64 bits, can be stored. Every insert was refused ("invalid type: string "1", expected u32", "u128 is not supported"). Version 0.24 can't read documents with such fields.
+- **`serve --https` gives a client 10 seconds for the TLS handshake**, as with certificate files. There was no limit: a client that connected and sent nothing kept its connection open. (#159)
 
 ## 0.24.0 - 2026-12-22
 

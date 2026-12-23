@@ -10,17 +10,24 @@ rxferrix = {{rxferrix_dep}}
 # across threads.
 mimalloc = { version = "0.1.52", default-features = false }
 
+# Debug builds without the debugger's data: half the size on disk, a binary a quarter as large, faster to link.
+# Backtraces keep the file and line of this app's own frames. To step through code in a debugger, set `debug = true`
+# in `[profile.dev]` (and remove the next section to step into dependencies too).
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # Password hashing (argon2id) is unbearably slow unoptimized; debug builds hash for real.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
-# With analytics (`rxferrix = { ..., features = ["olap"] }`): DuckDB optimized and without debug info runs queries
-# at release speed in debug builds and halves the debug binary (1.5 GB to 0.75 GB for the todo example).
+# With analytics (`rxferrix = { ..., features = ["olap"] }`): an optimized DuckDB runs queries at release speed in
+# debug builds.
 # [profile.dev.package.libduckdb-sys]
 # opt-level = 3
-# debug = false
 
 # Its own workspace, also when created inside another one.
 [workspace]

@@ -23,7 +23,7 @@ cargo run -- functions
 cargo run -- --help
 ```
 
-`rxferrix` creates projects. Commands such as `serve`, `functions`, `codegen`, and `backup` belong to this app's binary.
+`rxferrix` creates and runs projects, and `rxferrix docs` prints where the documentation of this app's RxFerrix version is. Commands such as `serve`, `functions`, `codegen`, and `backup` belong to this app's binary.
 
 ## Build a release
 

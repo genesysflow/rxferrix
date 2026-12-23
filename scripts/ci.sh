@@ -25,7 +25,7 @@
 #   examples     build the example servers (the browser suites run them)
 #   e2e-dashboard, e2e-todo, e2e-chat
 #                one browser suite each (`e2e` runs `examples` and the three)
-#   lib-tests    the library's unit tests only
+#   lib-tests    the library's unit tests, and that SQLite uses the global allocator (set up differently per platform)
 #   new-plain    a backend-only app from `rxferrix new` builds and passes its tests (no bun needed)
 #   semver       cargo-semver-checks: the `rxferrix` crate's public API (default features, chrono and uuid) against
 #                the newest version on crates.io. Fails on a break the version in Cargo.toml doesn't allow: between
@@ -137,7 +137,7 @@ step_ci_olap() {
   df -h . || true
 }
 
-step_lib_tests() { run_tests -p rxferrix --lib; }
+step_lib_tests() { run_tests -p rxferrix --lib --test sqlite_allocator; }
 
 step_semver() {
   cargo semver-checks --version > /dev/null 2>&1 \

@@ -1,6 +1,6 @@
 # Upgrade RxFerrix
 
-RxFerrix is at 0.x: a new minor version (0.22 → 0.23) may change the Rust API, the generated TypeScript, or the format of the data directory. This page says which upgrades are supported, which ones can't be undone, and how to go back.
+RxFerrix is at 0.x: a new minor version (0.23 → 0.24) may change the Rust API, the generated TypeScript, or the format of the data directory. This page says which upgrades are supported, which ones can't be undone, and how to go back.
 
 ## Before every upgrade
 
@@ -20,9 +20,11 @@ RxFerrix is at 0.x: a new minor version (0.22 → 0.23) may change the Rust API,
 
 4. Update the Rust crate and the `@rxferrix/*` packages together, to the same version (see [Client and server versions](#client-and-server-versions)).
 
+If you work with a coding agent, ask it to upgrade RxFerrix: apps from `rxferrix new` contain a skill (`.agents/skills/upgrading-rxferrix`) that goes through the changelog of each version in between. Take the backup and run `check` yourself.
+
 ## Supported version jumps
 
-- **Any patch release** (0.23.0 → 0.23.1) is a drop-in replacement: no API or data format changes. Going back to an earlier patch release of the same minor works too.
+- **Any patch release** (0.24.0 → 0.24.1) is a drop-in replacement: no API or data format changes. Going back to an earlier patch release of the same minor works too.
 - **Any later minor, directly.** A release opens a data directory written by any earlier release since 0.8.0 and upgrades it on its first start, running every upgrade step since then in order. You don't need to install the versions in between, but you do need to read their changelog entries: the code changes they ask for add up.
 - **From before 0.8.0**: not covered here; the changes of those releases are only in the git history. Upgrade a copy of the data directory first.
 
@@ -61,7 +63,7 @@ The server doesn't check the client's version. `@rxferrix/client` sends its vers
 - **Your app's functions and types.** The generated `api.ts` and `dataModel.ts` describe the server they were generated from. A browser tab still running the previous frontend talks to the new server: renamed or removed functions, and changed argument or return types, fail there until the page reloads.
 - **The HTTP endpoints** that `@rxferrix/client` uses for auth and file storage, which can change in a minor version like the rest of the API (the changelog says when).
 
-So deploy a matching pair: the server and the frontend built against the same `@rxferrix/*` version, which is the server's version. Some releases need it: since the release after 0.23.0, the client refuses OAuth sign-ins from an older server, which doesn't return the state it checks (`rxferrix_state`); the changelog says so under **Changed: check these when upgrading** when that happens. A frontend embedded in the binary (`embed_static`) can't drift from it. Clients from the previous minor version usually keep working until they reload, but that is not a promise.
+So deploy a matching pair: the server and the frontend built against the same `@rxferrix/*` version, which is the server's version. Some releases need it: since 0.24.0, the client refuses OAuth sign-ins from an older server, which doesn't return the state it checks (`rxferrix_state`); the changelog says so under **Changed: check these when upgrading** when that happens. A frontend embedded in the binary (`embed_static`) can't drift from it. Clients from the previous minor version usually keep working until they reload, but that is not a promise.
 
 ## Version policy
 
@@ -74,4 +76,4 @@ Until 1.0:
 - **A data format change that an earlier version can't read** is called out in the changelog, and added to [One-way versions](#one-way-versions) above.
 - **What counts as the API**: for the `rxferrix` crate, what its documentation (`cargo doc`) shows. Items marked `#[doc(hidden)]` (the macros' support code and the internal modules) can change in any release, and `#[non_exhaustive]` enums and structs can gain variants and fields in a patch. CI compares every release with the previous one using `cargo-semver-checks`. The [Rust contract](/CONTRACT) ("Stability") has the details.
 
-The three crates (`rxferrix`, `rxferrix-macros`, `rxferrix-cli`) and the three npm packages (`@rxferrix/client`, `@rxferrix/react`, `@rxferrix/svelte`) share one version number. Depend on `rxferrix = "0.23"` (Cargo's caret: patches of 0.23, not 0.24) and `"@rxferrix/client": "~0.23.0"` or `^0.23.0` (npm's caret behaves the same way for 0.x).
+The three crates (`rxferrix`, `rxferrix-macros`, `rxferrix-cli`) and the three npm packages (`@rxferrix/client`, `@rxferrix/react`, `@rxferrix/svelte`) share one version number. Depend on `rxferrix = "0.24"` (Cargo's caret: patches of 0.24, not 0.25) and `"@rxferrix/client": "~0.24.0"` or `^0.24.0` (npm's caret behaves the same way for 0.x).

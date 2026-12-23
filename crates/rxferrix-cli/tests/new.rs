@@ -58,6 +58,8 @@ fn build_and_check_sqlite(app: &Path) {
     let output = cargo(app).args(["run", "-q", "--", "migrate", "status", "--dir"]).arg(app.join("fx_test")).output();
     let log = ok("cargo run -- migrate status", output.unwrap());
     assert!(!log.contains("ENABLE_MEMORY_MANAGEMENT"), "SQLite built without the app's flags:\n{log}");
+    // `cargo fmt` has nothing to change in a new app (it has no rustfmt.toml: the default style, not this repository's).
+    ok("cargo fmt", cargo(app).args(["fmt", "--check"]).output().unwrap());
     // The template's tests (`#[rxferrix::test]` with the app's configuration) pass.
     ok("cargo test", cargo(app).args(["test", "-q"]).output().unwrap());
 }
@@ -103,6 +105,24 @@ fn rebuilt_for_the_web_app(app: &Path, name: &str) {
     assert!(log.contains(&fresh), "{name} was rebuilt with nothing changed:\n{log}");
 }
 
+/// `rxferrix docs` prints a directory that has the documentation, also from a directory inside the app, and so does the
+/// command in `AGENTS.md` for agents without `rxferrix`.
+fn documentation_is_found(app: &Path) {
+    let output =
+        Command::new(env!("CARGO_BIN_EXE_rxferrix")).arg("docs").current_dir(app.join("src")).output().unwrap();
+    assert!(output.status.success(), "rxferrix docs: {}", String::from_utf8_lossy(&output.stderr));
+    let docs = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    for page in ["README.md", "CHANGELOG.md", "guide/functions.md"] {
+        assert!(docs.join(page).is_file(), "no {page} in {}", docs.display());
+    }
+
+    let agents = std::fs::read_to_string(app.join("AGENTS.md")).unwrap();
+    let without_cli = agents.lines().find(|l| l.starts_with("cargo metadata")).expect("the command in AGENTS.md");
+    let manifest = ok("the command in AGENTS.md", command("sh", app).args(["-c", without_cli]).output().unwrap());
+    let manifest = manifest.lines().find(|l| l.ends_with("/Cargo.toml")).expect("it prints a manifest");
+    assert_eq!(Path::new(manifest).parent().unwrap().join("docs"), docs);
+}
+
 fn bun(web: &Path, args: &[&str]) {
     let output = command("bun", web).args(args).output().expect("failed to run bun (is it installed?)");
     ok(&format!("bun {}", args.join(" ")), output);
@@ -117,6 +137,7 @@ fn new_apps_build_and_typecheck() {
 
     let plain = create(tmp.path(), "plain-app", "none");
     assert!(!plain.join("web").exists());
+    documentation_is_found(&plain);
     build_and_check_sqlite(&plain);
 
     for web in ["react", "svelte"] {

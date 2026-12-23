@@ -32,7 +32,7 @@ impl Manager {
                 // In ts order, so the first hit of a query is the commit that ends its version. One hit per query, and
                 // none for queries no longer current: a burst of writes over a range thousands of queries read would
                 // otherwise collect writes × queries entries.
-                let mut hits: HashMap<SharedId, (usize, IndexId)> = HashMap::new();
+                let mut hits: IdMap<(usize, IndexId)> = IdMap::default();
                 let queries = &self.queries;
                 for (i, (_, entry)) in entries.iter().enumerate() {
                     for (index_id, key) in &entry.writes {

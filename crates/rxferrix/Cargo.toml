@@ -137,7 +137,7 @@ features = ["chrono", "uuid"]
 # Zero-downtime takeover (`serve --takeover`): the listening sockets are passed to the new process over a Unix socket.
 # `resource`: `serve` raises its open file limit.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["resource", "socket", "uio"] }
+nix = { version = "0.32.0", default-features = false, features = ["resource", "socket", "uio"] }
 
 [dev-dependencies]
 # Paused time in tests (`#[tokio::test(start_paused = true)]`).

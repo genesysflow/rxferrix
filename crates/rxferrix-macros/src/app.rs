@@ -56,7 +56,8 @@ pub fn expand_test(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
         Ok(Some(i)) if i == "olap" => true,
         _ => return Err(syn::Error::new(attr.span(), "#[rxferrix::test] takes no arguments, or `olap`")),
     };
-    let ItemFn { attrs, vis, sig, block } = syn::parse2(item)?;
+    let ItemFn { attrs, vis, modifiers, sig, block } = syn::parse2(item)?;
+    modifiers.require_empty()?;
     let shape = "#[rxferrix::test] goes on `async fn name(t: TestApp)`";
     if sig.asyncness.is_none() {
         return Err(syn::Error::new(sig.fn_token.span(), format!("{shape}: add `async`")));

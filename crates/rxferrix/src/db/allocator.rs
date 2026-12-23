@@ -6,6 +6,10 @@
 //! seven runs), handing SQLite that allocator made one-insert mutations 15-44% and 10-insert ones 42% faster. Parallel
 //! reads didn't change, and neither did writes on glibc. The process took 10-25 MiB more memory after loading 200,000
 //! documents with 8 indexes (`bench_indexes_large_table`: 165 to 185 MiB).
+//!
+//! It is installed before `main`: SQLite must not be initialized before, or while, its allocator is replaced. It
+//! refuses the former, and the latter crashes (a block from one allocator freed by the other): `sqlite3_config` takes
+//! no lock, so no later moment is safe from another thread that opens a connection, in the app's own code for one.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::ffi::{c_int, c_void};
@@ -16,10 +20,10 @@ use rusqlite::ffi;
 /// SQLite frees a block without saying how big it is, and asks for its size; Rust's allocator must be told. So each
 /// block starts with its size, as in SQLite's own allocator (`mem1.c`) where `malloc_usable_size` isn't used.
 const HEADER: usize = size_of::<u64>();
-/// What SQLite asks of a block's address.
-const ALIGN: usize = align_of::<u64>();
+/// What SQLite asks of a block's address, on 32-bit targets too.
+const ALIGN: usize = 8;
 
-const _: () = assert!(HEADER == 8 && ALIGN <= 8 && HEADER.is_multiple_of(ALIGN));
+const _: () = assert!(HEADER.is_multiple_of(ALIGN) && ALIGN >= align_of::<u64>());
 
 /// The layout of a block of `size` bytes and its header. `None` if there is none that big (32-bit targets).
 fn layout(size: usize) -> Option<Layout> {
@@ -54,8 +58,6 @@ unsafe fn block(ptr: *mut c_void) -> (*mut u8, usize) {
 }
 
 unsafe extern "C" fn x_malloc(size: c_int) -> *mut c_void {
-    #[cfg(test)]
-    tests::ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some((size, layout)) = usize::try_from(size).ok().and_then(|n| Some((n, layout(n)?))) else {
         return null_mut();
     };
@@ -109,9 +111,18 @@ unsafe extern "C" fn x_init(_: *mut c_void) -> c_int {
 
 unsafe extern "C" fn x_shutdown(_: *mut c_void) {}
 
-/// Make SQLite allocate from Rust's global allocator. Returns false, and changes nothing, if SQLite is initialized
-/// already (the app opened a connection of its own first).
-pub(super) fn install() -> bool {
+/// Runs [`configure`] before `main`, as a constructor of the program.
+#[used]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+#[cfg_attr(not(any(target_vendor = "apple", windows)), unsafe(link_section = ".init_array"))]
+static CONFIGURE: extern "C" fn() = configure;
+
+/// Make SQLite allocate from Rust's global allocator, and turn its memory statistics off: they take a global mutex on
+/// every allocation, which serializes reader connections (see [`super::check_sqlite_build`]).
+///
+/// Nothing here may allocate, panic or use the standard library's runtime: it isn't set up yet.
+extern "C" fn configure() {
     let methods = ffi::sqlite3_mem_methods {
         xMalloc: Some(x_malloc),
         xFree: Some(x_free),
@@ -122,18 +133,17 @@ pub(super) fn install() -> bool {
         xShutdown: Some(x_shutdown),
         pAppData: null_mut(),
     };
-    // SAFETY: the variadic argument is the pointer SQLITE_CONFIG_MALLOC expects; SQLite copies what it points to. Once
-    // initialized (blocks of the previous allocator may be live), SQLite refuses with SQLITE_MISUSE.
-    unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MALLOC, &raw const methods) == ffi::SQLITE_OK }
+    // SAFETY: before `main` there is one thread, and no connection yet. The variadic arguments are what the options
+    // expect: a C int, and a pointer to the methods, which SQLite copies.
+    unsafe {
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as c_int);
+        ffi::sqlite3_config(ffi::SQLITE_CONFIG_MALLOC, &raw const methods);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
-
-    pub(super) static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn blocks_keep_their_size_and_contents() {
@@ -158,21 +168,6 @@ mod tests {
             assert!(x_malloc(-1).is_null());
             assert_eq!([x_roundup(1), x_roundup(8), x_roundup(9)], [8, 8, 16]);
             assert!(x_roundup(c_int::MAX) > 0);
-        }
-    }
-
-    /// Opening a database puts the allocator to use. Where tests share a process (`cargo test`; nextest gives each its
-    /// own), another may have opened a connection first: then SQLite keeps the allocator it has.
-    #[test]
-    fn sqlite_allocates_from_it() {
-        let installed = install();
-        let before = ALLOCATIONS.load(Ordering::Relaxed);
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (zeroblob(100000));").unwrap();
-        let sum: i64 = conn.query_row("SELECT sum(length(v)) FROM t", [], |r| r.get(0)).unwrap();
-        assert_eq!(sum, 100_000);
-        if installed {
-            assert!(ALLOCATIONS.load(Ordering::Relaxed) > before, "SQLite uses another allocator");
         }
     }
 }

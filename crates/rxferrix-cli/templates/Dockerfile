@@ -50,8 +50,10 @@ RUN if [ -f web/package.json ]; then \
 # The context includes .cargo/config.toml, which gives the bundled SQLite its build flags (LIBSQLITE3_FLAGS; don't set
 # that variable here or in --build-arg: it would replace them). The CFLAGS are for sqlite-vec, which needs the BSD
 # integer types musl only declares with _BSD_SOURCE.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# A cache per architecture: both are built at once, and the lock cargo takes on its registry is a file outside of it, so
+# in a shared one they would unpack the same crate at the same time, which fails.
+RUN --mount=type=cache,id=cargo-registry-$TARGETARCH,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=target-$TARGETARCH,target=/src/target \
     case "$TARGETARCH" in amd64) target=x86_64-unknown-linux-musl ;; arm64) target=aarch64-unknown-linux-musl ;; *) echo "unsupported architecture $TARGETARCH"; exit 1 ;; esac \
     && rustup target add "$target" \
     && export "CFLAGS_$(echo "$target" | tr '-' '_')=-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int64_t=uint64_t" \

@@ -118,6 +118,10 @@ struct Conn {
     starving: bool,
     /// The subscription that kept the last [`Manager::try_flush`] from flushing: the next one starts there.
     blocker: QueryId,
+    /// The shared query of that subscription and the frontier it had no valid version at, if that check was at the
+    /// frontier. Until that query finishes or the frontier moves, the connection can't be flushed at the frontier.
+    /// (A subscription that is moved or removed is followed by a [`Manager::try_flush`], which sets this anew.)
+    blocked_on: Option<(SharedId, u64)>,
     /// After a hold for it reached [`HOLD_MAX`]: no new hold for it before then.
     no_hold_until: Option<Instant>,
 }
@@ -140,6 +144,7 @@ impl Conn {
             updates: 0,
             starving: false,
             blocker: 0,
+            blocked_on: None,
             no_hold_until: None,
         }
     }
@@ -199,11 +204,11 @@ pub(super) struct Manager {
     /// The frontier: the newest generation's ts. The write log has been checked up to it, and every current query is
     /// valid at it.
     ts: u64,
-    queries: HashMap<SharedId, SharedQuery>,
+    queries: IdMap<SharedQuery>,
     next_id: SharedId,
     by_key: HashMap<QueryKey, SharedId>,
     index: IntervalIndex<SharedId>,
-    conns: HashMap<ConnId, Conn>,
+    conns: IdMap<Conn>,
     /// Connections with a `cover` ts.
     covering: BTreeSet<ConnId>,
     /// Starving connections (see the module docs, Liveness).
@@ -294,11 +299,11 @@ impl Manager {
             events,
             // With no queries yet, any committed ts is consistent (see `pump`).
             ts: app.db().write_log().latest(),
-            queries: HashMap::new(),
+            queries: IdMap::default(),
             next_id: 0,
             by_key: HashMap::new(),
             index: IntervalIndex::new(),
-            conns: HashMap::new(),
+            conns: IdMap::default(),
             covering: BTreeSet::new(),
             starving: BTreeSet::new(),
             holding: false,
@@ -524,6 +529,12 @@ impl Manager {
         }
         assert!(in_flight <= self.in_flight.len(), "query in flight without a job");
         for (c, conn) in &self.conns {
+            if let Some((id, ts)) = conn.blocked_on
+                && ts == self.ts
+            {
+                assert!(conn.subs.values().any(|sub| sub.shared == id), "blocked on a query it doesn't watch");
+                assert!(self.queries[&id].at(ts).is_none(), "blocked on a query that is valid at the frontier");
+            }
             for (qid, sub) in &conn.subs {
                 assert!(self.queries[&sub.shared].subscribers.contains(&(*c, *qid)));
                 subs += 1;

@@ -46,10 +46,14 @@ use crate::runtime::App;
 /// Largest accepted import body.
 pub const MAX_IMPORT_BYTES: u64 = 256 << 20;
 
-/// The routes, merged into the main router by `server::router`.
+/// `/metrics`, which a server without the administrators' API has too.
+pub fn metrics_routes() -> Router<App> {
+    Router::new().route("/metrics", get(metrics))
+}
+
+/// The administrators' routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/metrics", get(metrics))
         .route("/api/admin/backups", get(list_backups).post(create_backup))
         .route("/api/admin/backups/{name}", get(download_backup).delete(delete_backup))
         .route("/api/admin/backups/{name}/restore", post(stage_backup))

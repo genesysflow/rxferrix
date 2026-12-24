@@ -180,7 +180,8 @@ impl TestApp {
         let email = store::normalize_email(email)?;
         let user = match password {
             Some(password) => {
-                let hash = crate::auth::password::hash(password.to_string()).await?;
+                let hash =
+                    self.app.auth().hashing.hash(password.to_string(), crate::auth::hashing::For::Trusted).await?;
                 let user = store::create_password_user(&self.app, email, hash, None).await??;
                 store::mark_email_verified(&self.app, user).await?;
                 user

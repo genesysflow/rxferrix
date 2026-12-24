@@ -30,24 +30,34 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 
 use crate::error::ClientError;
-use crate::runtime::App;
+use crate::runtime::{Api, App};
 use crate::settings::rate_limits;
 use crate::sync::protocol::ClientMessage;
 use crate::sync::worker::{self, Inbound};
 
-/// The axum router for `app`.
+/// The axum router for `app`, with the endpoints [`crate::AppOptions::api`] leaves on.
 pub fn router(app: App) -> Router {
-    Router::new()
-        .route("/api/sync", get(sync_handler))
-        .route("/api/query", post(http_query))
-        .route("/api/mutation", post(http_mutation))
-        .route("/api/action", post(http_action))
+    let api = app.options().api;
+    let mut routes = Router::new()
         .route("/api/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
-        .merge(crate::auth::http::routes())
-        .merge(crate::storage::http::routes())
-        .merge(crate::dashboard::http::routes())
-        .merge(crate::ops::http::routes())
-        .merge(dashboard_ui())
+        .merge(crate::ops::http::metrics_routes());
+    if api != Api::Off {
+        routes = routes
+            .route("/api/sync", get(sync_handler))
+            .route("/api/query", post(http_query))
+            .route("/api/mutation", post(http_mutation))
+            .route("/api/action", post(http_action))
+            .merge(crate::auth::http::routes())
+            .merge(crate::storage::http::routes());
+    }
+    if api == Api::Full {
+        routes = routes
+            .merge(crate::auth::http::admin_routes())
+            .merge(crate::dashboard::http::routes())
+            .merge(crate::ops::http::routes())
+            .merge(dashboard_ui());
+    }
+    routes
         // Inside CORS, so a browser can read a 429; preflights never count.
         .layer(axum::middleware::from_fn_with_state(app.clone(), rate_limits::limit_requests))
         // Permissive CORS is fine: auth uses bearer tokens, never ambient cookies (the OAuth state cookie only rides
@@ -202,7 +212,12 @@ fn socket_limit_per_ip(set: Option<usize>, from_header: bool) -> Option<usize> {
 pub(crate) fn warn_without_socket_limit_per_ip(app: &App) {
     let options = app.options();
     let no_header = app.auth().current().proxy.headers.is_empty();
-    if options.dev || options.max_sockets == 0 || options.max_sockets_per_ip.is_some() || !no_header {
+    if options.api == Api::Off
+        || options.dev
+        || options.max_sockets == 0
+        || options.max_sockets_per_ip.is_some()
+        || !no_header
+    {
         return;
     }
     tracing::warn!(

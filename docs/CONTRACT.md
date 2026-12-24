@@ -526,7 +526,7 @@ pub async fn list(ctx: &QueryCtx, channel: String, pagination_opts: PaginationOp
   In general a function's output refers to named types by name, also inside wrappers (`Array<MessageView>`,
   `ChannelInfo | null`, `PaginationResult<MessageView>`), and declares them in `dataModel.ts`
   (`__private::ts_output`); only table types and the generated args structs are written out as object types
-  (`__private::ts_inline`). Field doc comments become JSDoc on their own lines: an object type with a documented field
+  (`__private::ts_inline`, `__private::ts_fields`). Field doc comments become JSDoc on their own lines: an object type with a documented field
   is laid out one field per line, indented (`codegen::format_ts`); a one-line type doc becomes `/** … */`. A
   function's doc comment becomes the JSDoc of its entry in `api` / `devApi` (`FunctionDef::docs`). In `#[object]`
   and `#[table]` types, an `Option` field with `#[serde(skip_serializing_if = ..)]` is `field?: T | null` (the key is
@@ -2386,7 +2386,14 @@ pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> 
 pub fn encode_output<O: Serialize>(out: O) -> Result<serde_json::Value>;
 pub fn ts_inline<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::inline(cfg) with the runtime's one ts-rs config
                                                                  // ('static: codegen also walks T's dependencies);
-                                                                 // table types and generated args structs
+                                                                 // table types and args structs that derive `TS`
+/// The same for an args struct that doesn't derive `TS`: its fields' JSON names and the tuple of their types.
+pub fn ts_fields<F: TsFields>(names: &[&str]) -> String;
+/// Decodes the struct `S` as `#[derive(Deserialize)]` would, errors included, into the tuple `F` of its fields' types
+/// (§3.1). `Fields` and `TsFields` are implemented for tuples of up to 16 types.
+pub fn deserialize_fields<'de, S: Named, F: Fields<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<F, D::Error>;
+/// The struct's name and its fields' JSON names.
+pub trait Named { const NAME: &'static str; const FIELDS: &'static [&'static str]; }
 pub fn ts_output<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::name(cfg): a function's output, named types by
                                                                  // name (codegen declares them and their dependencies)
 /// `TableDef::validate` of a table: Ok iff `doc` deserializes as `Doc<T>`; Err = the serde error message.
@@ -2451,11 +2458,25 @@ pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<Strin
 Output (the `#[index]` attributes are consumed; any other user attributes and doc comments are kept):
 <!-- snippet: skip (what the macro expands to, abbreviated) -->
 ```rust
-#[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize,
+#[derive(::rxferrix::__private::serde::Serialize,
          ::rxferrix::__private::ts_rs::TS, ::core::clone::Clone, ::core::fmt::Debug)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<String> }
+
+// Instead of the derive, whose output is most of what such a struct costs to compile. A struct derives `Deserialize`
+// after all if it or a field has a `#[serde]`, `#[ts]` or `#[cfg_attr]` attribute, a field a `#[cfg]`, or it has more
+// than 16 fields.
+impl ::rxferrix::__private::Named for Todo {
+    const NAME: &'static str = "Todo";
+    const FIELDS: &'static [&'static str] = &["text", "done", "createdBy"];
+}
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
+    fn deserialize<D: ::rxferrix::__private::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ::rxferrix::__private::deserialize_fields::<Self, (String, bool, Option<String>), D>(deserializer)
+            .map(|fields| Self { text: fields.0, done: fields.1, created_by: fields.2 })
+    }
+}
 
 impl ::rxferrix::Table for Todo {
     const NAME: &'static str = "todos";
@@ -2588,14 +2609,14 @@ pub async fn list(ctx: &QueryCtx, done: Option<bool>, limit: u32) -> Result<Vec<
 
 #[doc(hidden)]                                                    // `<list as FunctionRef>::Args` names it
 #[allow(non_camel_case_types)]
-#[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::serde::Deserialize, ::rxferrix::__private::ts_rs::TS)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase", optional_fields = nullable)]
 pub struct __rxferrix_args_list {
     #[serde(skip_serializing_if = "::core::option::Option::is_none")]
     pub done: Option<bool>,
     pub limit: u32,
 }
+// (and `impl Named` and `impl Deserialize for __rxferrix_args_list`, through `deserialize_fields`, as for a table, §3.1)
 
 impl ::core::convert::From<(Option<bool>, u32,)> for __rxferrix_args_list {
     fn from((done, limit,): (Option<bool>, u32,)) -> Self { Self { done, limit } }
@@ -2625,7 +2646,7 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
         let out = list(&ctx, a.done, a.limit).await?;            // value namespace => the user's fn
         ::rxferrix::__private::encode_output(out)
     })),
-    ts: || (::rxferrix::__private::ts_inline::<__rxferrix_args_list>(),
+    ts: || (::rxferrix::__private::ts_fields::<(Option<bool>, u32)>(&["done", "limit"]),
             ::rxferrix::__private::ts_output::<Vec<Doc<Todo>>>()),
 };
 ```
@@ -2634,7 +2655,10 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
 - `Output` is the `T` in `Result<T>`. The macro must handle `Result<T>`, `rxferrix::Result<T>` and
   `anyhow::Result<T>`: it takes the first generic argument of the last path segment named `Result`. Anything else is
   a compile error.
-- `optional_fields = nullable` makes `Option<T>` args optional in TS (`done?: boolean | null`); serde already treats a missing `Option` field as `None`.
+- `Option<T>` args are optional in TS (`done?: boolean | null`); decoding treats a missing `Option` field as `None`.
+- The args struct derives `Deserialize` instead if a parameter has a `#[serde]` or `#[ts]` attribute or there are more
+  than 16, and `TS` (with `#[ts(crate = .., rename_all = "camelCase", optional_fields = nullable)]`, and
+  `ts_inline::<__rxferrix_args_list>()` in `ts`) also if one has a doc comment. The result is the same.
 - `skip_serializing_if` on every field written as `Option<T>` (unless the param sets its own `skip_serializing*`): a
   typed call with `None` (`ctx.run_query`, the scheduler) sends the args without the field, as clients that omit it
   do, so both share one subscription and query cache entry (args are compared as canonical JSON).
@@ -2769,6 +2793,8 @@ impl ::rxferrix::shape::HasShape for MessageView {
 (an enum whose variants are all units, without `tag` / `content` / `untagged`: `Shape::Text`; another enum, a tuple
 struct of several fields or a unit struct: `Shape::Json`; a newtype or `transparent` struct: its field's shape;
 `guard` returns `Shape::Json` for a type already being computed, so recursive types terminate).
+- A struct with named fields and none of the attributes, generics or numbers of fields that need the derive gets its
+  `Deserialize` impl from `deserialize_fields` instead, as a table does (§3.1).
 - Structs (named, tuple, unit) and enums, generic or not; for an enum, `rename_all` renames the variants
   (`InProgress` → `"inProgress"`), not the fields of struct variants, which keep their Rust names unless the enum sets
   `#[serde(rename_all_fields = "camelCase")]`. A `#[serde(rename_all = "...")]` on the item replaces the camelCase

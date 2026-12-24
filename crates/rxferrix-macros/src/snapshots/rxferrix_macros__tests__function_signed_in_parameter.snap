@@ -13,19 +13,24 @@ pub async fn mine(
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(
-    crate = "::rxferrix::__private::ts_rs",
-    rename_all = "camelCase",
-    optional_fields = nullable
-)]
 pub struct __rxferrix_args_mine {
     pub limit: u32,
+}
+impl ::rxferrix::__private::Named for __rxferrix_args_mine {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_mine";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["limit"];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_mine {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<Self, (u32,), __D>(deserializer)
+            .map(|fields| Self { limit: fields.0 })
+    }
 }
 impl ::core::convert::From<(u32,)> for __rxferrix_args_mine {
     fn from(__rxferrix_tuple: (u32,)) -> Self {
@@ -82,7 +87,7 @@ static __RXFERRIX_FN_mine: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
         ::rxferrix::__private::encode_output(__rxferrix_out)
     })),
     ts: || (
-        ::rxferrix::__private::ts_inline::<__rxferrix_args_mine>(),
+        ::rxferrix::__private::ts_fields::<(u32,)>(&["limit"]),
         ::rxferrix::__private::ts_output::<Vec<u32>>(),
     ),
 };

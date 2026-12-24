@@ -173,6 +173,10 @@ pub struct Bytes(pub Vec<u8>);
 /// The real `rxferrix::shape`, so expansions use exactly its items.
 #[path = "../../../../rxferrix/src/shape.rs"]
 pub mod shape;
+/// The real decoding behind the macros' `Deserialize` impls.
+#[macro_use]
+#[path = "../../../../rxferrix/src/private/fields.rs"]
+mod fields;
 impl PartialEq for TableDef {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
@@ -593,6 +597,33 @@ pub mod __private {
 
     pub fn ts_inline<T: ts_rs::TS + ?Sized + 'static>() -> String {
         T::inline(&ts_rs::Config::default())
+    }
+
+    pub use crate::fields::{Fields, Named, deserialize_fields};
+
+    pub trait TsFields {
+        /// `(IS_OPTION, name)` of each field's type.
+        fn types() -> Vec<(bool, String)>;
+    }
+    macro_rules! ts_field_types {
+        ($($t:ident $value:ident $index:tt),*) => {
+            impl<$($t: ts_rs::TS),*> TsFields for ($($t,)*) {
+                fn types() -> Vec<(bool, String)> {
+                    vec![$(($t::IS_OPTION, $t::name(&ts_rs::Config::default()))),*]
+                }
+            }
+        };
+    }
+    each_arity!(ts_field_types);
+
+    pub fn ts_fields<F: TsFields>(names: &[&str]) -> String {
+        if names.is_empty() {
+            return "Record<symbol, never>".to_owned();
+        }
+        let field = |(name, (optional, ty)): (&&str, (bool, String))| {
+            format!("{name}{}: {ty},", if optional { "?" } else { "" })
+        };
+        format!("{{ {} }}", names.iter().zip(F::types()).map(field).collect::<Vec<_>>().join(" "))
     }
 
     pub fn ts_output<T: ts_rs::TS + ?Sized + 'static>() -> String {

@@ -4,7 +4,6 @@ expression: "table(quote!(), quote!\n{\n    #[search_index(s_porter, search = bo
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
     ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
@@ -16,6 +15,34 @@ struct Doc {
     body: String,
     title: Option<String>,
     embedding: Vec<f32>,
+}
+impl ::rxferrix::__private::Named for Doc {
+    const NAME: &'static ::core::primitive::str = "Doc";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "channel",
+        "body",
+        "title",
+        "embedding",
+    ];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Doc {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            Self,
+            (String, String, Option<String>, Vec<f32>),
+            __D,
+        >(deserializer)
+            .map(|fields| Self {
+                channel: fields.0,
+                body: fields.1,
+                title: fields.2,
+                embedding: fields.3,
+            })
+    }
 }
 impl ::rxferrix::Table for Doc {
     const NAME: &'static str = "doc";

@@ -277,9 +277,15 @@ pub(crate) fn new_job_span() -> u64 {
 pub(crate) fn timed_db<R>(f: impl FnOnce() -> R) -> R {
     let began = ticks();
     let out = f();
+    count_db_time(began);
+    out
+}
+
+/// The end of a database call that began at `began` ([`ticks`]). Apart from [`timed_db`] so that its callers, some of
+/// them compiled per table in the app's crate, don't each get a copy.
+fn count_db_time(began: u64) {
     let spent = ticks().wrapping_sub(began);
     let _ = CAPTURE.try_with(|buffer| buffer.db_ticks.fetch_add(spent, Ordering::Relaxed));
-    out
 }
 
 /// A cheap timestamp, in ticks of unknown length (converted per execution, see [`Buffer::db_us`]): the CPU's

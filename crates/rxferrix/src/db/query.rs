@@ -30,6 +30,7 @@ use crate::db::search::{SearchFilter, SearchQuery};
 use crate::db::{Deadline, Snapshot, WriteTxn, check_table, storage};
 use crate::id::{DocId, Id};
 use crate::keys;
+use crate::private::check_fields;
 use crate::schema::{BY_CREATION_TIME, Doc, Field, Index, IndexPrefix, Order, SearchIndex, Table};
 
 /// Rows fetched per SQL round trip when scanning.
@@ -105,10 +106,6 @@ impl QueryDb {
         self.read_set.lock().unwrap_or_else(|e| e.into_inner()).record(index_id, range);
     }
 
-    fn table<T: Table>(&self) -> anyhow::Result<&Arc<TableInfo>> {
-        self.catalog.table(T::NAME)
-    }
-
     /// The time (ms since the epoch) this context reads at: the snapshot's commit time (queries), or the time the
     /// write transaction commits at (mutations). Deterministic for a given ts.
     pub(crate) fn time(&self) -> f64 {
@@ -126,11 +123,18 @@ impl QueryDb {
 
     /// Fetch a document by id. Errors if the id belongs to another table.
     pub async fn get<T: Table>(&self, id: Id<T>) -> crate::Result<Option<Doc<T>>> {
-        let table = self.table::<T>()?;
+        match self.get_json(T::NAME, id.doc_id())? {
+            Some(json) => parse_doc::<T>(&json).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The stored JSON of the document `id` of the table named `table`.
+    fn get_json(&self, table: &str, id: DocId) -> anyhow::Result<Option<String>> {
+        let table = self.catalog.table(table)?;
         self.check_id(table, id)?;
-        self.record(table.by_id().id, KeyRange::point(id.as_bytes()));
-        let json = self.with_conn(|c| storage::get_document(c, id.as_bytes()))?;
-        json.map(|j| parse_doc::<T>(&j)).transpose()
+        self.record(table.by_id().id, KeyRange::point(&id.0));
+        self.with_conn(|c| storage::get_document(c, &id.0))
     }
 
     /// Start a query over table `T` (default: `by_creation_time`, full range, ascending).
@@ -179,7 +183,7 @@ impl QueryDb {
         Ok((table.clone(), doc_id))
     }
 
-    fn check_id<T>(&self, table: &TableInfo, id: Id<T>) -> anyhow::Result<()> {
+    fn check_id(&self, table: &TableInfo, id: DocId) -> anyhow::Result<()> {
         if id.table_number() != table.number {
             // Not naming the id's table: any table number can be put in an id, so that would list the database's
             // tables to anyone.
@@ -189,49 +193,60 @@ impl QueryDb {
                 format!("id {id} belongs to another table, not `{}`", table.name),
             ));
         }
-        check_table(table, id.doc_id())
+        check_table(table, id)
     }
 }
 
 /// Decode a stored document into `T`. Counted as database time ([`crate::log::timed_db`]): reading a document is
 /// fetching its JSON and decoding it, and for a list of documents the decoding is most of it.
 pub(super) fn parse_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
-    crate::log::timed_db(|| decode_doc(json))
-}
-
-fn decode_doc<T: Table>(json: &str) -> anyhow::Result<Doc<T>> {
-    match serde_json::from_str(json) {
+    crate::log::timed_db(|| match serde_json::from_str(json) {
         Ok(doc) => Ok(doc),
         Err(e) => {
-            // Writes are checked from a JSON value, which takes a little more than the text does: 1e39 in an `f32`
-            // field is infinity there and an error here. What could be written must stay readable.
-            if let Ok(doc) = serde_json::from_str::<Value>(json).and_then(serde_json::from_value) {
-                return Ok(doc);
-            }
-            // Not migrated yet: an `#[migration(on_read)]` of the table brings it to the new shape in memory.
-            if let Some(transformed) = crate::migrations::transform_on_read(T::NAME, json) {
-                let value = transformed.with_context(|| format!("document does not match table `{}`", T::NAME))?;
-                return serde_json::from_value(value).with_context(|| {
-                    format!("document does not match table `{}`, even after its on-read migrations", T::NAME)
-                });
-            }
-            let declared = crate::migrations::declared_for(T::NAME);
-            if declared.is_empty() {
-                return Err(e).with_context(|| format!("document does not match table `{}`", T::NAME));
-            }
-            // Most likely written before a migration of the table that hasn't run yet: say how to run it.
-            let names: Vec<String> = declared.iter().map(|n| format!("`{n}`")).collect();
-            Err(e).with_context(|| {
-                format!(
-                    "document does not match table `{}`: if a migration of the table ({}) hasn't run yet, run it \
-                     (`serve --migrate`, the dashboard's Migrations page, or the app's `migrate` command with the \
-                     server stopped)",
-                    T::NAME,
-                    names.join(", ")
-                )
-            })
+            let mut decoded = None;
+            decode_leniently(T::NAME, json, e, &mut |value| {
+                decoded = Some(crate::private::doc_from_value(value)?);
+                Ok(())
+            })?;
+            decoded.context("the document was not decoded")
         }
+    })
+}
+
+/// A stored document of `table` whose text doesn't decode (`error`): `decode` gets the JSON value(s) to try instead,
+/// and this returns once it took one. Not generic, as little of the typed API as possible is: each generic function is
+/// compiled once per table in the app's crate, which is what a large app's build spends its memory on.
+fn decode_leniently(
+    table: &str,
+    json: &str,
+    error: serde_json::Error,
+    decode: &mut dyn FnMut(&Value) -> serde_json::Result<()>,
+) -> anyhow::Result<()> {
+    // Writes are checked from a JSON value, which takes a little more than the text does: 1e39 in an `f32` field is
+    // infinity there and an error here. What could be written must stay readable.
+    if serde_json::from_str::<Value>(json).and_then(|value| decode(&value)).is_ok() {
+        return Ok(());
     }
+    // Not migrated yet: an `#[migration(on_read)]` of the table brings it to the new shape in memory.
+    if let Some(transformed) = crate::migrations::transform_on_read(table, json) {
+        let value = transformed.with_context(|| format!("document does not match table `{table}`"))?;
+        return decode(&value)
+            .with_context(|| format!("document does not match table `{table}`, even after its on-read migrations"));
+    }
+    let declared = crate::migrations::declared_for(table);
+    if declared.is_empty() {
+        return Err(error).with_context(|| format!("document does not match table `{table}`"));
+    }
+    // Most likely written before a migration of the table that hasn't run yet: say how to run it.
+    let names: Vec<String> = declared.iter().map(|n| format!("`{n}`")).collect();
+    Err(error).with_context(|| {
+        format!(
+            "document does not match table `{table}`: if a migration of the table ({}) hasn't run yet, run it \
+             (`serve --migrate`, the dashboard's Migrations page, or the app's `migrate` command with the server \
+             stopped)",
+            names.join(", ")
+        )
+    })
 }
 
 /// Row decoder of the untyped API: the stored JSON as is. Database time, as [`parse_doc`].
@@ -274,19 +289,22 @@ fn check_patch_keys(table: &super::catalog::TableInfo, patch: &Map<String, Value
     Ok(())
 }
 
-/// The document about to be written must deserialize as `Doc<T>`.
-fn check_doc<T: Table>(doc: &Map<String, Value>, what: &str) -> anyhow::Result<()> {
-    use serde::Deserialize as _;
-    Doc::<T>::deserialize(doc).map(drop).with_context(|| {
+/// Whether a complete document deserializes as `Doc<T>`, for some table `T` ([`crate::private::check_fields`]).
+type DocCheck = fn(&Map<String, Value>) -> serde_json::Result<()>;
+
+/// The document about to be written must deserialize as its table's `Doc<T>`.
+fn check_doc(table: &TableInfo, check: DocCheck, doc: &Map<String, Value>, what: &str) -> anyhow::Result<()> {
+    check(doc).with_context(|| {
         let id = doc.get(crate::schema::ID_FIELD).and_then(Value::as_str).unwrap_or("?");
-        format!("{what} document {id} does not match table `{}`; nothing was written", T::NAME)
+        format!("{what} document {id} does not match table `{}`; nothing was written", table.name)
     })
 }
 
-fn to_fields<T: Table>(value: &T) -> anyhow::Result<Map<String, Value>> {
-    match serde_json::to_value(value)? {
+/// The fields of a `T` of the table named `table`, from what it serialized to.
+fn to_fields(table: &str, value: serde_json::Result<Value>) -> anyhow::Result<Map<String, Value>> {
+    match value? {
         Value::Object(m) => Ok(m),
-        other => bail!("table `{}` must serialize to a JSON object, got {other}", T::NAME),
+        other => bail!("table `{table}` must serialize to a JSON object, got {other}"),
     }
 }
 
@@ -311,35 +329,54 @@ impl MutationDb {
     /// `Serialize` impl that doesn't match its `Deserialize`, e.g. `#[serde(skip_serializing)]` on a required
     /// field, is rejected here rather than breaking every later read).
     pub async fn insert<T: Table>(&self, value: T) -> crate::Result<Id<T>> {
-        let table = self.table::<T>()?.clone();
-        let fields = to_fields(&value)?;
-        let id = self.write(|s| s.insert(&table, fields, |doc| check_doc::<T>(doc, "inserted")))?;
-        Ok(Id::from_doc_id(id))
+        self.insert_value(T::NAME, serde_json::to_value(&value), None, check_fields::<T>).map(Id::from_doc_id)
     }
 
-    /// [`MutationDb::insert`] with the field `field` (its JSON name) set to the document's `_creationTime`.
-    pub(crate) async fn insert_stamped<T: Table>(&self, value: T, field: &str) -> crate::Result<Id<T>> {
-        let table = self.table::<T>()?.clone();
-        let fields = to_fields(&value)?;
-        let id = self.write(|s| {
+    /// Insert what a `T` serialized to, with the field `stamp` (if any) set to the document's `_creationTime`.
+    fn insert_value(
+        &self,
+        table: &str,
+        value: serde_json::Result<Value>,
+        stamp: Option<&str>,
+        check: DocCheck,
+    ) -> anyhow::Result<DocId> {
+        let table = self.catalog().table(table)?.clone();
+        let fields = to_fields(&table.name, value)?;
+        self.write(|s| {
             s.insert_filled(
                 &table,
                 fields,
                 |doc, created| {
-                    doc.insert(field.into(), created.into());
+                    if let Some(field) = stamp {
+                        doc.insert(field.into(), created.into());
+                    }
                 },
-                |doc| check_doc::<T>(doc, "inserted"),
+                |doc| check_doc(&table, check, doc, "inserted"),
             )
-        })?;
-        Ok(Id::from_doc_id(id))
+        })
+    }
+
+    /// [`MutationDb::insert`] with the field `field` (its JSON name) set to the document's `_creationTime`.
+    pub(crate) async fn insert_stamped<T: Table>(&self, value: T, field: &str) -> crate::Result<Id<T>> {
+        self.insert_value(T::NAME, serde_json::to_value(&value), Some(field), check_fields::<T>).map(Id::from_doc_id)
     }
 
     /// Replace a document's user fields (system fields are kept). Round-trip checked like [`MutationDb::insert`].
     pub async fn replace<T: Table>(&self, id: Id<T>, value: T) -> crate::Result<()> {
-        let table = self.table::<T>()?.clone();
+        self.replace_value(T::NAME, id.doc_id(), serde_json::to_value(&value), check_fields::<T>)
+    }
+
+    fn replace_value(
+        &self,
+        table: &str,
+        id: DocId,
+        value: serde_json::Result<Value>,
+        check: DocCheck,
+    ) -> anyhow::Result<()> {
+        let table = self.catalog().table(table)?.clone();
         self.check_id(&table, id)?;
-        let fields = to_fields(&value)?;
-        self.write(|s| s.replace(&table, id.doc_id(), fields, |doc| check_doc::<T>(doc, "replaced")))
+        let fields = to_fields(&table.name, value)?;
+        self.write(|s| s.replace(&table, id, fields, |doc| check_doc(&table, check, doc, "replaced")))
     }
 
     /// Shallow-merge `patch` into the document: a typed [`patch!`](crate::patch!) (`patch!(Todo { done: true })`),
@@ -348,17 +385,31 @@ impl MutationDb {
     /// still deserialize (serde ignores unknown keys) while the field meant stays unchanged. The merged document must
     /// deserialize as `Doc<T>`; otherwise the patch is rejected and nothing is written.
     pub async fn patch<T: Table>(&self, id: Id<T>, patch: impl IntoPatch<T>) -> crate::Result<()> {
-        let table = self.table::<T>()?.clone();
+        self.patch_fields(T::NAME, id.doc_id(), patch.into_patch(), check_fields::<T>)
+    }
+
+    fn patch_fields(
+        &self,
+        table: &str,
+        id: DocId,
+        patch: anyhow::Result<Map<String, Value>>,
+        check: DocCheck,
+    ) -> anyhow::Result<()> {
+        let table = self.catalog().table(table)?.clone();
         self.check_id(&table, id)?;
-        let patch = patch.into_patch()?;
+        let patch = patch?;
         check_patch_keys(&table, &patch)?;
-        self.write(|s| s.patch(&table, id.doc_id(), patch, |merged| check_doc::<T>(merged, "patched")))
+        self.write(|s| s.patch(&table, id, patch, |merged| check_doc(&table, check, merged, "patched")))
     }
 
     pub async fn delete<T: Table>(&self, id: Id<T>) -> crate::Result<()> {
-        let table = self.table::<T>()?.clone();
+        self.delete_id(T::NAME, id.doc_id())
+    }
+
+    fn delete_id(&self, table: &str, id: DocId) -> anyhow::Result<()> {
+        let table = self.catalog().table(table)?.clone();
         self.check_id(&table, id)?;
-        self.write(|s| s.delete(&table, id.doc_id()))
+        self.write(|s| s.delete(&table, id))
     }
 
     /// Untyped [`MutationDb::insert`]: insert the JSON object `fields` (no system fields) into the table named
@@ -455,6 +506,24 @@ struct RangeOp {
 pub(super) struct RangeOps(Vec<RangeOp>);
 
 impl RangeOps {
+    /// An `eq` on each of the first of `fields`, the fields of the index handle `index` ([`Query::by`]).
+    fn equal(index: &str, fields: &'static [&'static str], mut values: Vec<Result<Value, String>>) -> RangeOps {
+        let mut ops = RangeOps::default();
+        // Only a hand-built `Index::with_fields` can list fewer fields than its key type has: fail the query (the
+        // first value becomes the error) rather than drop the values with no field, a broader range than asked for.
+        if values.len() > fields.len() {
+            let error = format!("index handle `{index}` lists {} field(s) for {} value(s)", fields.len(), values.len());
+            match fields.first() {
+                Some(_) => values[0] = Err(error),
+                None => ops.push(Cow::Owned(error), OpKind::Eq, Err(String::new())),
+            }
+        }
+        for (field, value) in fields.iter().zip(values) {
+            ops.push(Cow::Borrowed(field), OpKind::Eq, value);
+        }
+        ops
+    }
+
     fn push(&mut self, field: Cow<'static, str>, kind: OpKind, value: Result<Value, String>) {
         self.0.push(RangeOp { field, kind, value });
     }
@@ -670,6 +739,27 @@ impl Drop for RecordOnUnwind<'_> {
 /// Decodes a stored row (`Doc<T>` for the typed API, JSON for the untyped one).
 pub(super) type Decode<D> = fn(&TableInfo, &str) -> anyhow::Result<D>;
 
+/// Takes each row a scan reads (its stored JSON), and says whether it is one of the results. The scans themselves
+/// ([`scan_rows`], [`pagination::paginate_rows`](crate::db::pagination)) don't know the documents' type, so they are
+/// compiled once, not for every table of the app.
+pub(super) type RowSink<'a> = &'a mut (dyn FnMut(&TableInfo, &str) -> anyhow::Result<bool> + Send);
+
+/// A [`RowSink`] that decodes the rows into `out`, except those `filter` rejects.
+pub(super) fn collect_into<'a, D: Send>(
+    out: &'a mut Vec<D>,
+    decode: Decode<D>,
+    filter: Option<&'a (dyn Fn(&D) -> bool + Send + Sync + 'a)>,
+) -> impl FnMut(&TableInfo, &str) -> anyhow::Result<bool> + Send + 'a {
+    move |table, json| {
+        let doc = decode(table, json)?;
+        let kept = filter.is_none_or(|f| f(&doc));
+        if kept {
+            out.push(doc);
+        }
+        Ok(kept)
+    }
+}
+
 /// Run `plan`, returning up to `limit` decoded documents that pass `filter`, and record what was read.
 async fn scan<D: Send>(
     plan: ScanPlan<'_>,
@@ -677,11 +767,19 @@ async fn scan<D: Send>(
     decode: Decode<D>,
     filter: Option<&(dyn Fn(&D) -> bool + Send + Sync + '_)>,
 ) -> crate::Result<Vec<D>> {
-    let ScanPlan { db, table, index, range, order } = plan;
     let mut out = Vec::new();
+    scan_rows(plan, limit, filter.is_some(), &mut collect_into(&mut out, decode, filter)).await?;
+    Ok(out)
+}
+
+/// Run `plan`, passing its rows to `sink` until it has kept `limit` of them, and record what was read. `filtered`:
+/// whether `sink` may reject rows.
+async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sink: RowSink<'_>) -> crate::Result<()> {
+    let ScanPlan { db, table, index, range, order } = plan;
     if limit == Some(0) {
-        return Ok(out);
+        return Ok(());
     }
+    let mut kept = 0;
 
     let mut cursor: Option<Vec<u8>> = None;
     let mut limit_hit = false;
@@ -691,24 +789,24 @@ async fn scan<D: Send>(
     let guard = RecordOnUnwind::new(db, index.id, &range);
     let result: anyhow::Result<()> = async {
         loop {
-            let batch_size = match (limit, &filter) {
-                (Some(n), None) => (n - out.len()).min(SCAN_BATCH),
-                (_, Some(_)) => {
+            let batch_size = match (limit, filtered) {
+                (Some(n), false) => (n - kept).min(SCAN_BATCH),
+                (_, true) => {
                     let size = filtered_batch;
                     filtered_batch = filtered_batch.saturating_mul(2).min(SCAN_BATCH);
                     size
                 }
-                (None, None) => SCAN_BATCH,
+                (None, false) => SCAN_BATCH,
             };
             let rows =
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &range, order, cursor.as_deref(), batch_size))?;
             let exhausted = rows.len() < batch_size;
             for (key, json) in rows {
-                let doc = decode(&table, &json)?;
+                let keep = sink(&table, &json)?;
                 cursor = Some(key);
-                if filter.is_none_or(|f| f(&doc)) {
-                    out.push(doc);
-                    if limit == Some(out.len()) {
+                if keep {
+                    kept += 1;
+                    if limit == Some(kept) {
                         limit_hit = true;
                         return Ok(());
                     }
@@ -734,7 +832,7 @@ async fn scan<D: Send>(
         _ => range,
     };
     db.record(index.id, recorded);
-    result.map(|()| out)
+    result
 }
 
 /// Count the index entries of `plan`'s range, recording the whole range as read.
@@ -828,27 +926,8 @@ impl<'a, T: Table> Query<'a, T> {
     /// ```
     pub fn by<K>(mut self, index: Index<T, K>, values: impl IndexPrefix<K>) -> Self {
         self.index = index.name();
-        let mut range = IndexRange::new();
-        let mut values = values.into_values();
-        let fields = index.fields();
-        // Only a hand-built `Index::with_fields` can list fewer fields than its key type has: fail the query (the
-        // first value becomes the error) rather than drop the values with no field, a broader range than asked for.
-        if values.len() > fields.len() {
-            let error = format!(
-                "index handle `{}` lists {} field(s) for {} value(s)",
-                index.name(),
-                fields.len(),
-                values.len()
-            );
-            match fields.first() {
-                Some(_) => values[0] = Err(error),
-                None => range.ops.push(Cow::Owned(error), OpKind::Eq, Err(String::new())),
-            }
-        }
-        for (field, value) in fields.iter().zip(values) {
-            range.ops.push(Cow::Borrowed(field), OpKind::Eq, value);
-        }
-        self.range = range;
+        self.range =
+            IndexRange { ops: RangeOps::equal(index.name(), index.fields(), values.into_values()), _p: PhantomData };
         self
     }
 

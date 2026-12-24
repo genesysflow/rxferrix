@@ -239,7 +239,7 @@ impl<T: DeserializeOwned> Future for StepFuture<T> {
         // Pending without a wake-up: the engine runs the body again when the step finishes.
         let Some(outcome) = lock(&this.replay).resolve(this.index, call) else { return Poll::Pending };
         Poll::Ready(match outcome {
-            Ok(value) => serde_json::from_value(value).map_err(|e| {
+            Ok(value) => crate::private::decode_output(&value).map_err(|e| {
                 anyhow::anyhow!("the result of step {} (`{}`) doesn't deserialize: {e}", this.index, call.name)
             }),
             Err(error) => Err(anyhow::anyhow!("{error}")),

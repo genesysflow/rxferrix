@@ -7,12 +7,16 @@ pub use ::serde;
 pub use ::serde_json;
 pub use ::ts_rs;
 
+mod args;
+#[macro_use]
+mod fields;
 pub mod validate;
+
+pub use fields::{Fields, Named, deserialize_fields};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::InvalidArgs;
 use crate::runtime::{ActionCtx, MutationCtx, QueryCtx};
 use crate::schema::TableDef;
 
@@ -443,23 +447,14 @@ pub fn is_system_path(path: &str) -> bool {
 
 /// Deserialize args; on failure the error message starts with `"Invalid args for <name>: "`.
 pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> crate::Result<A> {
-    // A missing body (null) means "no args".
-    let args = if args.is_null() { serde_json::Value::Object(Default::default()) } else { args };
-    serde_path_to_error::deserialize(args).map_err(|e| {
-        // The argument is the first key on the path to the error; a missing one is reported at the top level. Under
-        // anything else (arguments sent as an array) the name isn't known.
-        let argument = match e.path().iter().next() {
-            Some(serde_path_to_error::Segment::Map { key }) => Some(key.clone()),
-            None => missing_field(&e.inner().to_string()),
-            Some(_) => None,
-        };
-        InvalidArgs { message: format!("Invalid args for {name}: {}", e.inner()), argument, uncoded: false }.into()
-    })
+    let mut args = args::Args::new(args);
+    A::deserialize(&mut args).map_err(|e| args.error(name, e))
 }
 
-/// The field named by serde's "missing field `x`" error.
-fn missing_field(message: &str) -> Option<String> {
-    Some(message.strip_prefix("missing field `")?.strip_suffix('`')?.to_string())
+/// A function's result, for a caller in the app (`ctx.run_query`, ...). By reference: documents in it are decoded with
+/// the code that checks them when they are written ([`doc_from_value`]).
+pub(crate) fn decode_output<O: DeserializeOwned>(out: &serde_json::Value) -> serde_json::Result<O> {
+    O::deserialize(out)
 }
 
 pub fn encode_output<O: Serialize>(out: O) -> crate::Result<serde_json::Value> {
@@ -468,7 +463,23 @@ pub fn encode_output<O: Serialize>(out: O) -> crate::Result<serde_json::Value> {
 
 /// `TableDef::validate` for table `T`: the document must deserialize as `Doc<T>`.
 pub fn validate_doc<T: crate::Table>(doc: &serde_json::Value) -> Result<(), String> {
-    <crate::Doc<T> as serde::Deserialize>::deserialize(doc).map(drop).map_err(|e| e.to_string())
+    doc_from_value::<T>(doc).map(drop).map_err(|e| e.to_string())
+}
+
+/// [`validate_doc`] for a document's fields (the system fields included).
+pub(crate) fn check_fields<T: crate::Table>(
+    doc: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Result<()> {
+    <crate::Doc<T> as serde::Deserialize>::deserialize(doc).map(drop)
+}
+
+/// A `Doc<T>` from its JSON. Always through the map: every other `Deserializer` a table's documents are read from is
+/// another copy of the table's decoder in the app.
+pub(crate) fn doc_from_value<T: crate::Table>(doc: &serde_json::Value) -> serde_json::Result<crate::Doc<T>> {
+    match doc {
+        serde_json::Value::Object(fields) => serde::Deserialize::deserialize(fields),
+        other => Err(serde::de::Error::invalid_type(args::unexpected(other), &"struct Doc")),
+    }
 }
 
 /// The inline TS type of `T`, rendered with [`ts_config`]: the body of a table struct (`DataModel`) or of a
@@ -490,6 +501,60 @@ pub fn ts_inline<T: ts_rs::TS + ?Sized + 'static>() -> String {
     T::inline(cfg)
 }
 
+/// A struct's fields as [`ts_fields`] writes them out: a tuple of their types.
+pub trait TsFields {
+    #[doc(hidden)]
+    const FIELDS: &'static [TsField];
+}
+
+/// One field's type: the parts of its `TS` impl that are needed, as values.
+#[doc(hidden)]
+pub struct TsField {
+    optional: bool,
+    name: fn(&ts_rs::Config) -> String,
+    collect: [fn(&mut crate::codegen::Collector); 2],
+}
+
+impl TsField {
+    const fn of<T: ts_rs::TS + 'static>() -> TsField {
+        TsField { optional: T::IS_OPTION, name: T::name, collect: crate::codegen::collectors::<T>() }
+    }
+}
+
+macro_rules! ts_field_types {
+    ($($t:ident $value:ident $index:tt),*) => {
+        impl<$($t: ts_rs::TS + 'static),*> TsFields for ($($t,)*) {
+            const FIELDS: &'static [TsField] = &[$(TsField::of::<$t>()),*];
+        }
+    };
+}
+each_arity!(ts_field_types);
+
+/// The TS object type of a struct whose fields are called `names` and have the types `F`: what [`ts_inline`] returns
+/// for one that derives `TS` with `#[ts(optional_fields = nullable)]`, like a function's args struct, without the code
+/// of the derive in the app (see [`fields`]).
+pub fn ts_fields<F: TsFields>(names: &[&str]) -> String {
+    ts_object(names, F::FIELDS)
+}
+
+fn ts_object(names: &[&str], fields: &[TsField]) -> String {
+    crate::codegen::collect(fields.iter().flat_map(|field| field.collect));
+    if names.is_empty() {
+        return "Record<symbol, never>".to_string();
+    }
+    let mut out = String::from("{ ");
+    for (name, field) in names.iter().zip(fields) {
+        // ts-rs quotes names that aren't plain identifiers.
+        let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            && !name.starts_with(|c: char| c.is_numeric());
+        let quote = if plain { "" } else { "\"" };
+        let optional = if field.optional { "?" } else { "" };
+        out += &format!("{quote}{name}{quote}{optional}: {}, ", (field.name)(ts_config()));
+    }
+    out.push('}');
+    out.replace(" } & { ", " ")
+}
+
 /// The TS type of a function's output, rendered with [`ts_config`]: named types by name, also inside wrappers
 /// (`Array<MessageView>`, `ChannelSummary | null`, `PaginationResult<MessageView>`), and declared in `dataModel.ts`
 /// while a codegen session is active. Types without a name (`string`, tuples, maps) are written out.
@@ -509,6 +574,7 @@ pub fn ts_config() -> &'static ts_rs::Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::InvalidArgs;
 
     #[test]
     fn paths() {

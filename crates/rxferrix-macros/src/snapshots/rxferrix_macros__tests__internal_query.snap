@@ -7,18 +7,23 @@ async fn iq(ctx: &QueryCtx) -> Result<()> {
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(
-    crate = "::rxferrix::__private::ts_rs",
-    rename_all = "camelCase",
-    optional_fields = nullable
-)]
 pub struct __rxferrix_args_iq {}
+impl ::rxferrix::__private::Named for __rxferrix_args_iq {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_iq";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_iq {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<Self, (), __D>(deserializer)
+            .map(|_| Self {})
+    }
+}
 impl ::core::convert::From<()> for __rxferrix_args_iq {
     fn from(_: ()) -> Self {
         Self {}
@@ -56,7 +61,7 @@ static __RXFERRIX_FN_iq: ::rxferrix::__private::FunctionDef = ::rxferrix::__priv
         ::rxferrix::__private::encode_output(__rxferrix_out)
     })),
     ts: || (
-        ::rxferrix::__private::ts_inline::<__rxferrix_args_iq>(),
+        ::rxferrix::__private::ts_fields::<()>(&[]),
         ::rxferrix::__private::ts_output::<()>(),
     ),
 };

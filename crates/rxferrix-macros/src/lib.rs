@@ -14,6 +14,7 @@ use proc_macro::TokenStream;
 
 mod aggregate;
 mod app;
+mod fields;
 mod function;
 mod migration;
 mod object;

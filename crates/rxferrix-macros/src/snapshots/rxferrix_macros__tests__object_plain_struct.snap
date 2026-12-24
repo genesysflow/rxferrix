@@ -1,0 +1,71 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: "pretty(expand_object(quote!(), quote!\n{\n    #[doc = r\" A label.\"] pub struct Label\n    {\n        #[doc = r\" Its text.\"] pub display_name: String, pub r#type:\n        Option<Color>,\n    }\n}).unwrap())"
+---
+#[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::ts_rs::TS)]
+#[serde(crate = "::rxferrix::__private::serde")]
+#[ts(crate = "::rxferrix::__private::ts_rs")]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+/// A label.
+pub struct Label {
+    /// Its text.
+    pub display_name: String,
+    pub r#type: Option<Color>,
+}
+impl ::rxferrix::__private::Named for Label {
+    const NAME: &'static ::core::primitive::str = "Label";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["displayName", "type"];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Label {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            Self,
+            (String, Option<Color>),
+            __D,
+        >(deserializer)
+            .map(|fields| Self {
+                display_name: fields.0,
+                r#type: fields.1,
+            })
+    }
+}
+impl ::rxferrix::shape::HasShape for Label {
+    fn shape() -> ::rxferrix::shape::Shape {
+        ::rxferrix::shape::guard(
+            ::core::any::type_name::<Self>(),
+            || {
+                let mut s = ::rxferrix::shape::StructShape::default();
+                s.field(
+                    "displayName",
+                    {
+                        #[allow(unused_imports)]
+                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
+                        #[allow(clippy::needless_borrow)]
+                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
+                            .probe_shape();
+                        shape
+                    },
+                );
+                s.field(
+                    "type",
+                    {
+                        #[allow(unused_imports)]
+                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
+                        #[allow(clippy::needless_borrow)]
+                        let shape = (&&::rxferrix::shape::ShapeProbe::<
+                            Option<Color>,
+                        >::new())
+                            .probe_shape();
+                        shape
+                    },
+                );
+                ::rxferrix::shape::Shape::Struct(s)
+            },
+        )
+    }
+}

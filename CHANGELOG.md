@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.26.0 - 2026-12-25
+
+Nothing breaks in this release: apps raise the version (`rxferrix = "0.26"`, and the `@rxferrix/*` npm packages) and change nothing else. It is a minor version because `rxferrix` 0.25.0 would accept the macros of a 0.25.1, whose output it can't compile.
+
 ### Performance
 
 - **Large apps take about 40% less memory to build, and debug builds half the time.** Memory grows with the code the macros write for each function and table, and with the framework code compiled again for each of an app's types; both are much smaller. For an app of 100 modules (200 tables, 200 `#[object]` types, 1,000 functions), the compiler's peak goes from 5.0 to 2.9 GB in a debug build (which takes 92 s instead of 188 s), from 3.2 to 2.0 GB in a rebuild after an edit, and from 4.7 to 2.8 GB in a release build. Small apps gain little: compiling the `rxferrix` crate itself, once per version, still takes over 2 GB. An app needs to change nothing. A struct with a `#[serde]` or `#[ts]` attribute on it or a field, or with more than 16 fields, still derives `Deserialize` and gains less; the same goes for a function's parameters.

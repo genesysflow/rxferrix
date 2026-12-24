@@ -1,6 +1,6 @@
 # Upgrade RxFerrix
 
-RxFerrix is at 0.x: a new minor version (0.24 → 0.25) may change the Rust API, the generated TypeScript, or the format of the data directory. This page says which upgrades are supported, which ones can't be undone, and how to go back.
+RxFerrix is at 0.x: a new minor version (0.25 → 0.26) may change the Rust API, the generated TypeScript, or the format of the data directory. This page says which upgrades are supported, which ones can't be undone, and how to go back.
 
 ## Before every upgrade
 
@@ -24,7 +24,7 @@ If you work with a coding agent, ask it to upgrade RxFerrix: apps from `rxferrix
 
 ## Supported version jumps
 
-- **Any patch release** (0.25.0 → 0.25.1) is a drop-in replacement: no API or data format changes. Going back to an earlier patch release of the same minor works too.
+- **Any patch release** (0.26.0 → 0.26.1) is a drop-in replacement: no API or data format changes. Going back to an earlier patch release of the same minor works too.
 - **Any later minor, directly.** A release opens a data directory written by any earlier release since 0.8.0 and upgrades it on its first start, running every upgrade step since then in order. You don't need to install the versions in between, but you do need to read their changelog entries: the code changes they ask for add up.
 - **From before 0.8.0**: not covered here; the changes of those releases are only in the git history. Upgrade a copy of the data directory first.
 
@@ -76,4 +76,4 @@ Until 1.0:
 - **A data format change that an earlier version can't read** is called out in the changelog, and added to [One-way versions](#one-way-versions) above.
 - **What counts as the API**: for the `rxferrix` crate, what its documentation (`cargo doc`) shows. Items marked `#[doc(hidden)]` (the macros' support code and the internal modules) can change in any release, and `#[non_exhaustive]` enums and structs can gain variants and fields in a patch. CI compares every release with the previous one using `cargo-semver-checks`. The [Rust contract](/CONTRACT) ("Stability") has the details.
 
-The three crates (`rxferrix`, `rxferrix-macros`, `rxferrix-cli`) and the three npm packages (`@rxferrix/client`, `@rxferrix/react`, `@rxferrix/svelte`) share one version number. Depend on `rxferrix = "0.25"` (Cargo's caret: patches of 0.25, not 0.26) and `"@rxferrix/client": "~0.25.0"` or `^0.25.0` (npm's caret behaves the same way for 0.x).
+The three crates (`rxferrix`, `rxferrix-macros`, `rxferrix-cli`) and the three npm packages (`@rxferrix/client`, `@rxferrix/react`, `@rxferrix/svelte`) share one version number. Depend on `rxferrix = "0.26"` (Cargo's caret: patches of 0.26, not 0.27) and `"@rxferrix/client": "~0.26.0"` or `^0.26.0` (npm's caret behaves the same way for 0.x).

@@ -4,7 +4,6 @@ expression: "table(quote!(name = \"todos\"), quote!\n{\n    #[index(by_done = [d
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
     ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
@@ -15,6 +14,23 @@ pub struct Todo {
     pub text: String,
     pub done: bool,
     pub created_by: Option<String>,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            (String, bool, Option<String>),
+            __D,
+        >(deserializer, "Todo", &["text", "done", "createdBy"])
+            .map(|fields| Self {
+                text: fields.0,
+                done: fields.1,
+                created_by: fields.2,
+            })
+    }
 }
 impl ::rxferrix::Table for Todo {
     const NAME: &'static str = "todos";

@@ -8,19 +8,23 @@ pub async fn last_code(ctx: &ActionCtx, email: String) -> Result<Option<String>>
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(
-    crate = "::rxferrix::__private::ts_rs",
-    rename_all = "camelCase",
-    optional_fields = nullable
-)]
 pub struct __rxferrix_args_last_code {
     pub email: String,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_last_code {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            (String,),
+            __D,
+        >(deserializer, "__rxferrix_args_last_code", &["email"])
+            .map(|fields| Self { email: fields.0 })
+    }
 }
 impl ::core::convert::From<(String,)> for __rxferrix_args_last_code {
     fn from(__rxferrix_tuple: (String,)) -> Self {
@@ -66,7 +70,7 @@ static __RXFERRIX_FN_last_code: ::rxferrix::__private::FunctionDef = ::rxferrix:
         ::rxferrix::__private::encode_output(__rxferrix_out)
     })),
     ts: || (
-        ::rxferrix::__private::ts_inline::<__rxferrix_args_last_code>(),
+        ::rxferrix::__private::ts_fields::<(String,)>(&["email"]),
         ::rxferrix::__private::ts_output::<Option<String>>(),
     ),
 };

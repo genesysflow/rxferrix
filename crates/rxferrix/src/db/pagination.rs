@@ -33,7 +33,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 
 use crate::db::catalog::{IndexId, IndexInfo};
-use crate::db::query::{Decode, RecordOnUnwind, SCAN_BATCH, ScanPlan};
+use crate::db::query::{Decode, RecordOnUnwind, RowSink, SCAN_BATCH, ScanPlan, collect_into};
 use crate::db::readset::KeyRange;
 use crate::db::storage;
 use crate::keys;
@@ -331,6 +331,20 @@ pub(super) async fn paginate<D: Send>(
     decode: Decode<D>,
     filter: Option<&(dyn Fn(&D) -> bool + Send + Sync + '_)>,
 ) -> crate::Result<PaginationResult<D>> {
+    let mut page = Vec::new();
+    let (is_done, continue_cursor) =
+        paginate_rows(plan, opts, filter.is_some(), &mut collect_into(&mut page, decode, filter)).await?;
+    Ok(PaginationResult { page, is_done, continue_cursor })
+}
+
+/// Pass the rows of one page of `plan` to `sink`; `filtered`: whether it may reject rows. Returns the page's `isDone`
+/// and `continueCursor`.
+async fn paginate_rows(
+    plan: ScanPlan<'_>,
+    opts: PaginationOpts,
+    filtered: bool,
+    sink: RowSink<'_>,
+) -> crate::Result<(bool, String)> {
     let ScanPlan { db, table, index, range, order } = plan;
     let fp = fingerprint(&index, order, &range);
     let start = opts.cursor.as_deref().map(|c| decode_cursor(c, "cursor", &fp, &range)).transpose()?;
@@ -347,7 +361,7 @@ pub(super) async fn paginate<D: Send>(
     let limit = if end.is_some() { None } else { Some(opts.num_items) };
     let scan = span(&range, order, start.as_ref(), end.as_ref());
 
-    let mut page = Vec::new();
+    let mut kept = 0;
     let mut last: Option<Vec<u8>> = None;
     let mut scanned = 0usize;
     let mut stopped_early = false;
@@ -363,8 +377,8 @@ pub(super) async fn paginate<D: Send>(
             let mut batch = SCAN_BATCH;
             if let Some(n) = limit {
                 batch = batch.min(MAX_PAGE_SCAN - scanned);
-                if filter.is_none() {
-                    batch = batch.min(n - page.len());
+                if !filtered {
+                    batch = batch.min(n - kept);
                 } else {
                     batch = batch.min(filtered_batch);
                     filtered_batch = filtered_batch.saturating_mul(2).min(SCAN_BATCH);
@@ -374,14 +388,11 @@ pub(super) async fn paginate<D: Send>(
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &scan, order, last.as_deref(), batch))?;
             let exhausted = rows.len() < batch;
             for (key, json) in rows {
-                let doc = decode(&table, &json)?;
+                kept += usize::from(sink(&table, &json)?);
                 last = Some(key);
                 scanned += 1;
-                if filter.is_none_or(|f| f(&doc)) {
-                    page.push(doc);
-                }
                 if let Some(n) = limit
-                    && (page.len() == n || scanned == MAX_PAGE_SCAN)
+                    && (kept == n || scanned == MAX_PAGE_SCAN)
                 {
                     stopped_early = true;
                     return Ok(());
@@ -410,7 +421,7 @@ pub(super) async fn paginate<D: Send>(
         (None, true, Some(last)) => (false, Position::After(last)),
         _ => (true, Position::End),
     };
-    Ok(PaginationResult { page, is_done, continue_cursor: encode_cursor(&fp, &continue_pos) })
+    Ok((is_done, encode_cursor(&fp, &continue_pos)))
 }
 
 #[cfg(test)]

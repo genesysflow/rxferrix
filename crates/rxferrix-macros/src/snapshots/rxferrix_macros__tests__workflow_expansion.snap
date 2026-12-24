@@ -12,21 +12,28 @@ pub async fn onboard(
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(
-    crate = "::rxferrix::__private::ts_rs",
-    rename_all = "camelCase",
-    optional_fields = nullable
-)]
 pub struct __rxferrix_args_onboard {
     pub user: Id<User>,
     #[serde(skip_serializing_if = "::core::option::Option::is_none")]
     pub delay_days: Option<u32>,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_onboard {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            (Id<User>, Option<u32>),
+            __D,
+        >(deserializer, "__rxferrix_args_onboard", &["user", "delayDays"])
+            .map(|fields| Self {
+                user: fields.0,
+                delay_days: fields.1,
+            })
+    }
 }
 impl ::core::convert::From<(Id<User>, Option<u32>)> for __rxferrix_args_onboard {
     fn from(__rxferrix_tuple: (Id<User>, Option<u32>)) -> Self {

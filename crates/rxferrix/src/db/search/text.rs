@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use crate::db::catalog::TableInfo;
 use crate::db::pagination::{PaginationOpts, PaginationResult};
-use crate::db::query::{QueryDb, parse_doc, parse_value};
+use crate::db::query::{Decode, QueryDb, RowSink, collect_into, parse_doc, parse_value};
 use crate::db::readset::KeyRange;
 use crate::db::search::{SearchIndexInfo, SpecialIndexKind, encode_filter_value, filter_key_prefix};
 use crate::keys;
@@ -148,7 +148,7 @@ impl<'a, T: Table> SearchQuery<'a, T> {
     /// ```
     pub async fn paginate(self, opts: PaginationOpts) -> crate::Result<PaginationResult<Doc<T>>> {
         let (table, plan) = self.plan()?;
-        super::paginate::paginate(self.db, &table, &plan, opts, |json| parse_doc::<T>(json), self.filter.as_deref())
+        super::paginate::paginate(self.db, &table, &plan, opts, |_, json| parse_doc::<T>(json), self.filter.as_deref())
             .await
     }
 
@@ -165,7 +165,7 @@ impl<'a, T: Table> SearchQuery<'a, T> {
 
     async fn run(self, limit: usize) -> crate::Result<Vec<Doc<T>>> {
         let (table, plan) = self.plan()?;
-        run_search(self.db, &table, &plan, limit, |json| parse_doc::<T>(json), self.filter.as_deref()).await
+        run_search(self.db, &table, &plan, limit, |_, json| parse_doc::<T>(json), self.filter.as_deref()).await
     }
 }
 
@@ -216,15 +216,7 @@ impl<'a> RawSearchQuery<'a> {
 
     pub async fn take(self, n: usize) -> crate::Result<Vec<Value>> {
         let (table, plan) = self.plan()?;
-        run_search(
-            self.db,
-            &table,
-            &plan,
-            n.min(MAX_SEARCH_RESULTS),
-            |json| parse_value(&table, json),
-            self.filter.as_deref(),
-        )
-        .await
+        run_search(self.db, &table, &plan, n.min(MAX_SEARCH_RESULTS), parse_value, self.filter.as_deref()).await
     }
 
     pub async fn collect(self) -> crate::Result<Vec<Value>> {
@@ -234,15 +226,7 @@ impl<'a> RawSearchQuery<'a> {
     /// One page of matches; see [`SearchQuery::paginate`].
     pub async fn paginate(self, opts: PaginationOpts) -> crate::Result<PaginationResult<Value>> {
         let (table, plan) = self.plan()?;
-        super::paginate::paginate(
-            self.db,
-            &table,
-            &plan,
-            opts,
-            |json| parse_value(&table, json),
-            self.filter.as_deref(),
-        )
-        .await
+        super::paginate::paginate(self.db, &table, &plan, opts, parse_value, self.filter.as_deref()).await
     }
 
     fn plan(&self) -> anyhow::Result<(Arc<TableInfo>, SearchPlan)> {
@@ -380,35 +364,48 @@ pub(crate) fn fetch_ranked(
 
 /// Run a search: up to `limit` documents passing `keep`, most relevant first, examining at most
 /// [`MAX_SEARCH_RESULTS`] matches. Records the search's synthetic key range and a `by_id` point per examined document.
-pub(crate) async fn run_search<D>(
+pub(crate) async fn run_search<D: Send>(
     db: &QueryDb,
     table: &Arc<TableInfo>,
     plan: &SearchPlan,
     limit: usize,
-    decode: impl Fn(&str) -> anyhow::Result<D>,
+    decode: Decode<D>,
     keep: Option<&(dyn Fn(&D) -> bool + Send + Sync + '_)>,
 ) -> crate::Result<Vec<D>> {
-    let Some(expression) = &plan.expression else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    search_rows(db, table, plan, limit, keep.is_some(), &mut collect_into(&mut out, decode, keep))?;
+    Ok(out)
+}
+
+/// Pass the matches of `plan` to `sink` until it has kept `limit` of them; `filtered`: whether it may reject some.
+fn search_rows(
+    db: &QueryDb,
+    table: &TableInfo,
+    plan: &SearchPlan,
+    limit: usize,
+    filtered: bool,
+    sink: RowSink<'_>,
+) -> anyhow::Result<()> {
+    let Some(expression) = &plan.expression else { return Ok(()) };
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     db.record(plan.index.id, plan.read_range());
     // Without a post-filter, only `limit` rows are needed; with one, examine up to the cap.
-    let fetch = if keep.is_none() { limit.min(MAX_SEARCH_RESULTS) } else { MAX_SEARCH_RESULTS };
+    let fetch = if filtered { MAX_SEARCH_RESULTS } else { limit.min(MAX_SEARCH_RESULTS) };
     let rows = fetch_ranked(db, plan, expression, None, None, Some(fetch))?;
     let by_id = table.by_id().id;
-    let mut out = Vec::new();
+    let mut kept = 0;
     for row in rows {
         db.record(by_id, KeyRange::point(&row.doc_id));
-        let doc = decode(&row.json)?;
-        if keep.is_none_or(|k| k(&doc)) {
-            out.push(doc);
-            if out.len() == limit {
+        if sink(table, &row.json)? {
+            kept += 1;
+            if kept == limit {
                 break;
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ use data_encoding::BASE64URL_NOPAD;
 
 use crate::db::catalog::TableInfo;
 use crate::db::pagination::{PaginationOpts, PaginationResult, invalid_cursor};
-use crate::db::query::QueryDb;
+use crate::db::query::{Decode, QueryDb, RowSink, collect_into};
 use crate::db::readset::KeyRange;
 use crate::db::search::text::{MAX_SEARCH_RESULTS, Rank, SearchPlan, fetch_ranked};
 
@@ -151,14 +151,30 @@ fn is_past(a: Position, b: Position) -> bool {
 }
 
 /// Read one page of a search (typed or untyped: `decode` turns stored JSON into a `D`).
-pub(crate) async fn paginate<D>(
+pub(crate) async fn paginate<D: Send>(
     db: &QueryDb,
     table: &TableInfo,
     plan: &SearchPlan,
     opts: PaginationOpts,
-    decode: impl Fn(&str) -> anyhow::Result<D>,
+    decode: Decode<D>,
     keep: Option<&(dyn Fn(&D) -> bool + Send + Sync + '_)>,
 ) -> crate::Result<PaginationResult<D>> {
+    let mut page = Vec::new();
+    let (is_done, continue_cursor) =
+        paginate_rows(db, table, plan, opts, keep.is_some(), &mut collect_into(&mut page, decode, keep))?;
+    Ok(PaginationResult { page, is_done, continue_cursor })
+}
+
+/// Pass the matches of one page to `sink`; `filtered`: whether it may reject some. Returns the page's `isDone` and
+/// `continueCursor`.
+fn paginate_rows(
+    db: &QueryDb,
+    table: &TableInfo,
+    plan: &SearchPlan,
+    opts: PaginationOpts,
+    filtered: bool,
+    sink: RowSink<'_>,
+) -> anyhow::Result<(bool, String)> {
     // Text without terms matches nothing: one empty, done page (and no read), whatever the cursors say.
     let expression = plan.expression.clone().unwrap_or_default();
     let fp = fingerprint(plan, &expression);
@@ -172,9 +188,8 @@ pub(crate) async fn paginate<D>(
     if end.is_none() && opts.num_items == 0 {
         bail!("paginate: numItems must be at least 1");
     }
-    let done = |page| PaginationResult { page, is_done: true, continue_cursor: encode_cursor(&fp, Position::End) };
     if plan.expression.is_none() || start == Some(Position::End) {
-        return Ok(done(Vec::new()));
+        return Ok((true, encode_cursor(&fp, Position::End)));
     }
     db.record(plan.index.id, plan.read_range());
 
@@ -189,35 +204,32 @@ pub(crate) async fn paginate<D>(
     // Pinned: everything up to the end cursor. Otherwise the page plus one match to know whether more follow (or,
     // with a post-filter, up to the examination cap plus one).
     let num_items = opts.num_items.min(MAX_SEARCH_RESULTS);
-    let limit = match (end, keep) {
+    let limit = match (end, filtered) {
         (Some(_), _) => None,
-        (None, None) => Some(num_items + 1),
-        (None, Some(_)) => Some(MAX_SEARCH_RESULTS + 1),
+        (None, false) => Some(num_items + 1),
+        (None, true) => Some(MAX_SEARCH_RESULTS + 1),
     };
     let rows = fetch_ranked(db, plan, &expression, after, until, limit)?;
 
     let by_id = table.by_id().id;
-    let mut page = Vec::new();
+    let mut kept = 0;
     let mut last: Option<Rank> = None;
     let mut stopped = false;
     for (examined, row) in rows.iter().enumerate() {
-        if end.is_none() && (page.len() == num_items || examined == MAX_SEARCH_RESULTS) {
+        if end.is_none() && (kept == num_items || examined == MAX_SEARCH_RESULTS) {
             stopped = true;
             break;
         }
         db.record(by_id, KeyRange::point(&row.doc_id));
         last = Some(row.rank);
-        let doc = decode(&row.json)?;
-        if keep.is_none_or(|k| k(&doc)) {
-            page.push(doc);
-        }
+        kept += usize::from(sink(table, &row.json)?);
     }
     let (is_done, continue_pos) = match (end, stopped, last) {
         (Some(end), _, _) => (end == Position::End, end),
         (None, true, Some(last)) => (false, Position::After(last)),
         _ => (true, Position::End),
     };
-    Ok(PaginationResult { page, is_done, continue_cursor: encode_cursor(&fp, continue_pos) })
+    Ok((is_done, encode_cursor(&fp, continue_pos)))
 }
 
 #[cfg(test)]

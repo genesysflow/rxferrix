@@ -19,7 +19,7 @@ use crate::db::{Database, Snapshot};
 use crate::error::{FunctionNotFound, MutationTimeout, QueryTimeout};
 use crate::exec_log::{ExecTrace, LogRetention, Logs, StepKind, TraceStep};
 use crate::guard::{Guard, GuardCtx, GuardedFunction, Origin};
-use crate::private::{FUNCTIONS, FunctionDef, FunctionKind, Handler, QueryHandler, TABLES, Visibility};
+use crate::private::{FUNCTIONS, FunctionDef, FunctionKind, Handler, QueryHandler, TABLES, Visibility, decode_output};
 use crate::sync::subscriptions::{SubscriptionManager, SubscriptionStats};
 use crate::{ActionFunction, MutationFunction, QueryFunction, TableDef};
 
@@ -894,12 +894,12 @@ impl App {
         self.typed_action::<F>(args.into(), &Identity::default()).await
     }
 
-    pub(crate) async fn typed_query<F: QueryFunction>(
+    pub(crate) fn typed_query<F: QueryFunction>(
         &self,
         args: F::Args,
         identity: &Identity,
-    ) -> crate::Result<F::Output> {
-        self.typed_query_from::<F>(args, identity, Origin::Server).await
+    ) -> impl Future<Output = crate::Result<F::Output>> + Send {
+        self.typed_query_from::<F>(args, identity, Origin::Server)
     }
 
     pub(crate) async fn typed_query_from<F: QueryFunction>(
@@ -910,7 +910,7 @@ impl App {
     ) -> crate::Result<F::Output> {
         match self.query_or_cached(&F::path(), serde_json::to_value(args)?, identity, origin).await {
             QueryOutcome::Cached(hit) => Ok(serde_json::from_str(hit.value.json())?),
-            QueryOutcome::Ran(run) => Ok(serde_json::from_value(run.result?)?),
+            QueryOutcome::Ran(run) => Ok(decode_output(&run.result?)?),
         }
     }
 
@@ -949,12 +949,12 @@ impl App {
         QueryOutcome::Ran(run)
     }
 
-    pub(crate) async fn typed_mutation<F: MutationFunction>(
+    pub(crate) fn typed_mutation<F: MutationFunction>(
         &self,
         args: F::Args,
         identity: &Identity,
-    ) -> crate::Result<(F::Output, u64)> {
-        self.typed_mutation_from::<F>(args, identity, Origin::Server).await
+    ) -> impl Future<Output = crate::Result<(F::Output, u64)>> + Send {
+        self.typed_mutation_from::<F>(args, identity, Origin::Server)
     }
 
     pub(crate) async fn typed_mutation_from<F: MutationFunction>(
@@ -965,15 +965,15 @@ impl App {
     ) -> crate::Result<(F::Output, u64)> {
         let (out, ts) =
             self.call_mutation(&F::path(), serde_json::to_value(args)?, identity, origin, None).await.result?;
-        Ok((serde_json::from_value(out)?, ts))
+        Ok((decode_output(&out)?, ts))
     }
 
-    pub(crate) async fn typed_action<F: ActionFunction>(
+    pub(crate) fn typed_action<F: ActionFunction>(
         &self,
         args: F::Args,
         identity: &Identity,
-    ) -> crate::Result<F::Output> {
-        self.typed_action_from::<F>(args, identity, Origin::Server).await
+    ) -> impl Future<Output = crate::Result<F::Output>> + Send {
+        self.typed_action_from::<F>(args, identity, Origin::Server)
     }
 
     pub(crate) async fn typed_action_from<F: ActionFunction>(
@@ -983,7 +983,7 @@ impl App {
         origin: Origin,
     ) -> crate::Result<F::Output> {
         let out = self.call_action(&F::path(), serde_json::to_value(args)?, identity, origin).await.result?;
-        Ok(serde_json::from_value(out)?)
+        Ok(decode_output(&out)?)
     }
 
     /// The guard to run for a call of `def` at `path` from `origin`, if any ([`crate::guard`]).

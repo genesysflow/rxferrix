@@ -402,6 +402,24 @@ fn object_err(attr: TokenStream, item: TokenStream) -> String {
 }
 
 #[test]
+fn object_plain_struct() {
+    insta::assert_snapshot!(pretty(
+        expand_object(
+            quote!(),
+            quote! {
+                /// A label.
+                pub struct Label {
+                    /// Its text.
+                    pub display_name: String,
+                    pub r#type: Option<Color>,
+                }
+            }
+        )
+        .unwrap()
+    ));
+}
+
+#[test]
 fn object_struct_with_flattened_doc() {
     insta::assert_snapshot!(object(
         quote!(),

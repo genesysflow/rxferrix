@@ -16,10 +16,10 @@ pub async fn create(
 #[allow(non_camel_case_types)]
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
+    ::rxferrix::__private::serde::Deserialize
 )]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+#[derive(::rxferrix::__private::ts_rs::TS)]
 #[ts(
     crate = "::rxferrix::__private::ts_rs",
     rename_all = "camelCase",

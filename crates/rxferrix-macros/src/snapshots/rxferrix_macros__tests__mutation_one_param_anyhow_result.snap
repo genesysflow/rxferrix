@@ -12,19 +12,23 @@ pub(crate) async fn add(
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(
-    crate = "::rxferrix::__private::ts_rs",
-    rename_all = "camelCase",
-    optional_fields = nullable
-)]
 pub struct __rxferrix_args_add {
     pub text: String,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_add {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            (String,),
+            __D,
+        >(deserializer, "__rxferrix_args_add", &["text"])
+            .map(|fields| Self { text: fields.0 })
+    }
 }
 impl ::core::convert::From<(String,)> for __rxferrix_args_add {
     fn from(__rxferrix_tuple: (String,)) -> Self {
@@ -70,7 +74,7 @@ static __RXFERRIX_FN_add: ::rxferrix::__private::FunctionDef = ::rxferrix::__pri
         ::rxferrix::__private::encode_output(__rxferrix_out)
     })),
     ts: || (
-        ::rxferrix::__private::ts_inline::<__rxferrix_args_add>(),
+        ::rxferrix::__private::ts_fields::<(String,)>(&["text"]),
         ::rxferrix::__private::ts_output::<Id<Todo>>(),
     ),
 };

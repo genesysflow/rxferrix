@@ -15,7 +15,7 @@ use serde::de::{DeserializeSeed, Error, IgnoredAny, IntoDeserializer, MapAccess,
 use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
 
 use super::{CREATION_TIME_FIELD, Doc, ID_FIELD};
-use crate::id::Id;
+use crate::id::{DocId, Id};
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Doc<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -34,35 +34,36 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for DocVisitor<T> {
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Doc<T>, A::Error> {
         let mut fields = Fields { map, id: None, creation_time: None, only: None };
-        let value = T::deserialize(ValueDeserializer(&mut fields))?;
+        let value = T::deserialize(ValueDeserializer(FieldsRef(&mut fields)))?;
         // What `T` left unread: everything, if it is a unit struct.
         fields.only = Some(&[]);
         fields.next()?;
         Ok(Doc {
-            id: fields.id.ok_or_else(|| A::Error::missing_field(ID_FIELD))?,
+            id: Id::from_doc_id(fields.id.ok_or_else(|| A::Error::missing_field(ID_FIELD))?),
             creation_time: fields.creation_time.ok_or_else(|| A::Error::missing_field(CREATION_TIME_FIELD))?,
             value,
         })
     }
 }
 
-/// The document's entries as the user's type sees them: without the system fields, which are kept here.
-struct Fields<A, T> {
+/// The document's entries as the user's type sees them: without the system fields, which are kept here. Not generic in
+/// the table, so that it is compiled once per input format and not once per table.
+struct Fields<A> {
     map: A,
-    id: Option<Id<T>>,
+    id: Option<DocId>,
     creation_time: Option<f64>,
     /// The only keys to pass on; the others are skipped. A struct gets just its own fields: one with
     /// `deny_unknown_fields` must not see the rest, as `flatten` doesn't show them to it.
     only: Option<&'static [&'static str]>,
 }
 
-impl<'de, A: MapAccess<'de>, T> Fields<A, T> {
+impl<'de, A: MapAccess<'de>> Fields<A> {
     /// The next key for the user's type; its value is still to be read.
     fn next(&mut self) -> Result<Option<Cow<'de, str>>, A::Error> {
         while let Some(key) = self.map.next_key_seed(Key)? {
             match &*key {
                 ID_FIELD if self.id.is_some() => return Err(A::Error::duplicate_field(ID_FIELD)),
-                ID_FIELD => self.id = Some(self.map.next_value()?),
+                ID_FIELD => self.id = Some(self.map.next_value::<Id<()>>()?.doc_id()),
                 CREATION_TIME_FIELD if self.creation_time.is_some() => {
                     return Err(A::Error::duplicate_field(CREATION_TIME_FIELD));
                 }
@@ -77,11 +78,13 @@ impl<'de, A: MapAccess<'de>, T> Fields<A, T> {
     }
 }
 
-impl<'de, A: MapAccess<'de>, T> MapAccess<'de> for Fields<A, T> {
+struct FieldsRef<'a, A>(&'a mut Fields<A>);
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for FieldsRef<'_, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
-        match self.next()? {
+        match self.0.next()? {
             Some(Cow::Borrowed(key)) => seed.deserialize(BorrowedStrDeserializer::new(key)).map(Some),
             Some(Cow::Owned(key)) => seed.deserialize(key.into_deserializer()).map(Some),
             None => Ok(None),
@@ -89,14 +92,14 @@ impl<'de, A: MapAccess<'de>, T> MapAccess<'de> for Fields<A, T> {
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
-        self.map.next_value_seed(seed)
+        self.0.map.next_value_seed(seed)
     }
 }
 
 /// What the user's type is deserialized from. Structs and maps matter; the rest is what `flatten` supports besides.
-struct ValueDeserializer<'a, A, T>(&'a mut Fields<A, T>);
+struct ValueDeserializer<'a, A>(FieldsRef<'a, A>);
 
-impl<'de, A: MapAccess<'de>, T> Deserializer<'de> for ValueDeserializer<'_, A, T> {
+impl<'de, A: MapAccess<'de>> Deserializer<'de> for ValueDeserializer<'_, A> {
     type Error = A::Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, A::Error> {
@@ -109,7 +112,7 @@ impl<'de, A: MapAccess<'de>, T> Deserializer<'de> for ValueDeserializer<'_, A, T
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, A::Error> {
-        self.0.only = Some(fields);
+        self.0.0.only = Some(fields);
         visitor.visit_map(self.0)
     }
 
@@ -119,7 +122,7 @@ impl<'de, A: MapAccess<'de>, T> Deserializer<'de> for ValueDeserializer<'_, A, T
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, A::Error> {
-        self.0.only = Some(variants);
+        self.0.0.only = Some(variants);
         MapAccessDeserializer::new(self.0).deserialize_enum(name, variants, visitor)
     }
 

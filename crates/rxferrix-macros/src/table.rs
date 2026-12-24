@@ -653,10 +653,12 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         None => quote!(::rxferrix::shape::Shape::unknown()),
     };
 
+    let deserialize = crate::fields::plain_struct(&strukt);
+    let derive_deserialize = deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
     Ok(quote! {
         #[derive(
             ::rxferrix::__private::serde::Serialize,
-            ::rxferrix::__private::serde::Deserialize,
+            #derive_deserialize
             ::rxferrix::__private::ts_rs::TS,
             ::core::clone::Clone,
             ::core::fmt::Debug
@@ -664,6 +666,8 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
         #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
         #strukt
+
+        #deserialize
 
         #(#cfgs)*
         impl ::rxferrix::Table for #ident {

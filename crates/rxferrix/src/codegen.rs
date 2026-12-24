@@ -116,22 +116,52 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct Collector {
+pub(crate) struct Collector {
     seen: HashSet<TypeId>,
     decls: BTreeMap<String, TypeDecl>,
     errors: Vec<String>,
 }
 
+/// The parts of a type's `TS` impl that [`Collector`] needs, as values: ts-rs visits every type that a table or a
+/// function's signature refers to with a generic function, compiled for each of them in the app's crate.
+struct NamedType {
+    id: fn() -> TypeId,
+    output_path: fn() -> Option<PathBuf>,
+    ident: fn(&ts_rs::Config) -> String,
+    docs: fn() -> Option<String>,
+    decl: fn(&ts_rs::Config) -> String,
+    visit_dependencies: fn(&mut Collector),
+}
+
+impl NamedType {
+    const fn of<T: TS + 'static + ?Sized>() -> NamedType {
+        NamedType {
+            id: TypeId::of::<T>,
+            output_path: T::output_path,
+            ident: T::ident,
+            docs: T::docs,
+            decl: T::decl,
+            visit_dependencies: T::visit_dependencies,
+        }
+    }
+}
+
 impl TypeVisitor for Collector {
     fn visit<T: TS + 'static + ?Sized>(&mut self) {
+        self.visit_type(const { &NamedType::of::<T>() });
+    }
+}
+
+impl Collector {
+    fn visit_type(&mut self, ty: &NamedType) {
         // Types without an output path are built-ins (`string`, `Array<..>`, maps, ...) or have a custom `TS` impl
         // without a declaration, like rxferrix' own `Id<T>` / `Doc<T>`, which codegen declares itself.
-        if T::output_path().is_none() || !self.seen.insert(TypeId::of::<T>()) {
+        if (ty.output_path)().is_none() || !self.seen.insert((ty.id)()) {
             return;
         }
         let cfg = ts_config();
-        let name = T::ident(cfg);
-        let decl = render_decl(T::docs(), &T::decl(cfg));
+        let name = (ty.ident)(cfg);
+        let decl = render_decl((ty.docs)(), &(ty.decl)(cfg));
         match self.decls.get(&name) {
             Some(existing) if existing.decl != decl => self.errors.push(format!(
                 "two different Rust types are both named `{name}` in TypeScript; rename one with #[ts(rename = \"...\")]"
@@ -142,7 +172,7 @@ impl TypeVisitor for Collector {
             }
         }
         // The declaration refers to its own dependencies by name.
-        T::visit_dependencies(self);
+        (ty.visit_dependencies)(self);
     }
 }
 
@@ -165,27 +195,33 @@ fn render_decl(docs: Option<String>, decl: &str) -> String {
 /// refers to. `T::visit_dependencies` visits exactly those (for a derived struct: its field types; for
 /// `Vec<S>` / `Option<S>` / maps, which inline `S`: the dependencies of `S`).
 pub(crate) fn collect_dependencies<T: TS + ?Sized + 'static>() {
+    collect([T::visit_dependencies as fn(&mut Collector)]);
+}
+
+/// What records the named types that a struct refers to with a field of type `T`: `T` itself, and its type parameters.
+pub(crate) const fn collectors<T: TS + 'static>() -> [fn(&mut Collector); 2] {
+    [Collector::visit::<T>, T::visit_generics]
+}
+
+/// Pass the active session's collector, if there is one, to each of `visits`.
+pub(crate) fn collect(visits: impl IntoIterator<Item = fn(&mut Collector)>) {
     // Take the collector out while visiting, so that nothing can observe a borrowed RefCell.
     let Some(mut collector) = SESSION.with(|s| s.borrow_mut().take()) else { return };
-    T::visit_dependencies(&mut collector);
+    for visit in visits {
+        visit(&mut collector);
+    }
     SESSION.with(|s| *s.borrow_mut() = Some(collector));
 }
 
 /// For [`crate::__private::ts_output`]: records `T` if it has a declaration, every named type among its type
 /// parameters (`Vec<S>`, `Option<S>`, ... name `S`), and their dependencies.
 pub(crate) fn collect_named<T: TS + ?Sized + 'static>() {
-    let Some(mut collector) = SESSION.with(|s| s.borrow_mut().take()) else { return };
-    collector.visit::<T>();
-    T::visit_generics(&mut collector);
-    T::visit_dependencies(&mut collector);
-    SESSION.with(|s| *s.borrow_mut() = Some(collector));
+    collect([Collector::visit::<T>, T::visit_generics, T::visit_dependencies]);
 }
 
 /// Like [`collect_dependencies`], but also records `T` itself (which must have a declaration).
 pub(crate) fn collect_type<T: TS + ?Sized + 'static>() {
-    let Some(mut collector) = SESSION.with(|s| s.borrow_mut().take()) else { return };
-    collector.visit::<T>();
-    SESSION.with(|s| *s.borrow_mut() = Some(collector));
+    collect([Collector::visit::<T> as fn(&mut Collector)]);
 }
 
 /// Run `f` with a dependency-collection session on this thread; returns its result and the collected declarations.
@@ -1068,6 +1104,29 @@ mod tests {
             assert_eq!(names(&decls), ["Page"]);
             // Outside a session: just the name.
             assert_eq!(ts_inline::<Page<Status>>(), "Page<Status>");
+        }
+
+        #[test]
+        fn fields_are_written_as_the_derive_does() {
+            use crate::private::ts_fields;
+
+            macro_rules! assert_same {
+                ($($name:ident $json:literal: $ty:ty),*) => {{
+                    #[derive(ts_rs::TS)]
+                    #[ts(optional_fields = nullable)]
+                    #[allow(dead_code)]
+                    struct Args { $(#[ts(rename = $json)] $name: $ty),* }
+                    let derived = with_session(ts_inline::<Args>).unwrap();
+                    let fields = with_session(|| ts_fields::<($($ty,)*)>(&[$($json),*])).unwrap();
+                    assert_eq!(fields.0, derived.0);
+                    let decls = |d: Vec<super::TypeDecl>| d.into_iter().map(|d| (d.name, d.decl)).collect::<Vec<_>>();
+                    assert_eq!(decls(fields.1), decls(derived.1));
+                }};
+            }
+            assert_same!();
+            assert_same!(inner "inner": Inner);
+            assert_same!(a "a": Option<Status>, b "pageOpts": Vec<Inner>, c "c": (u8, Option<i64>), d "$d_1": String);
+            assert_same!(a "two words": Page<Inner>, b "1st": HashMap<String, Option<Page<Status>>>, c "é": Outer);
         }
 
         #[test]

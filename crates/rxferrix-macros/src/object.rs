@@ -108,17 +108,24 @@ pub fn expand_object(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             #[ts(rename_all = "camelCase")]
         }
     };
+    let deserialize = match &item {
+        syn::Item::Struct(s) => crate::fields::plain_struct(s),
+        _ => None,
+    };
+    let derive_deserialize = deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
     let shape_impl = crate::shape::object_impl(&item);
     Ok(quote! {
         #[derive(
             ::rxferrix::__private::serde::Serialize,
-            ::rxferrix::__private::serde::Deserialize,
+            #derive_deserialize
             ::rxferrix::__private::ts_rs::TS
         )]
         #[serde(crate = "::rxferrix::__private::serde")]
         #[ts(crate = "::rxferrix::__private::ts_rs")]
         #rename_all
         #item
+
+        #deserialize
 
         #shape_impl
     })

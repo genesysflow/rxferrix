@@ -13,6 +13,10 @@ pub struct Label {
     pub display_name: String,
     pub r#type: Option<Color>,
 }
+impl ::rxferrix::__private::Named for Label {
+    const NAME: &'static ::core::primitive::str = "Label";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["displayName", "type"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Label {
@@ -20,9 +24,10 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Label {
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
         ::rxferrix::__private::deserialize_fields::<
+            Self,
             (String, Option<Color>),
             __D,
-        >(deserializer, "Label", &["displayName", "type"])
+        >(deserializer)
             .map(|fields| Self {
                 display_name: fields.0,
                 r#type: fields.1,

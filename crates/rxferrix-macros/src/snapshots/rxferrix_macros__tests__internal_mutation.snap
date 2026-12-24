@@ -12,16 +12,17 @@ async fn im(ctx: &MutationCtx, x: i32) -> Result<i32> {
 pub struct __rxferrix_args_im {
     pub x: i32,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_im {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_im";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["x"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_im {
     fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
-        ::rxferrix::__private::deserialize_fields::<
-            (i32,),
-            __D,
-        >(deserializer, "__rxferrix_args_im", &["x"])
+        ::rxferrix::__private::deserialize_fields::<Self, (i32,), __D>(deserializer)
             .map(|fields| Self { x: fields.0 })
     }
 }

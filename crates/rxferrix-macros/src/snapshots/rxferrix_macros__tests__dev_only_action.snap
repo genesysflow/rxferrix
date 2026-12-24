@@ -13,16 +13,17 @@ pub async fn last_code(ctx: &ActionCtx, email: String) -> Result<Option<String>>
 pub struct __rxferrix_args_last_code {
     pub email: String,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_last_code {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_last_code";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["email"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_last_code {
     fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
-        ::rxferrix::__private::deserialize_fields::<
-            (String,),
-            __D,
-        >(deserializer, "__rxferrix_args_last_code", &["email"])
+        ::rxferrix::__private::deserialize_fields::<Self, (String,), __D>(deserializer)
             .map(|fields| Self { email: fields.0 })
     }
 }

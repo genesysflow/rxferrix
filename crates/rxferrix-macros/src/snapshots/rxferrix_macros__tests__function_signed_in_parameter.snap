@@ -18,16 +18,17 @@ pub async fn mine(
 pub struct __rxferrix_args_mine {
     pub limit: u32,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_mine {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_mine";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["limit"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_mine {
     fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
-        ::rxferrix::__private::deserialize_fields::<
-            (u32,),
-            __D,
-        >(deserializer, "__rxferrix_args_mine", &["limit"])
+        ::rxferrix::__private::deserialize_fields::<Self, (u32,), __D>(deserializer)
             .map(|fields| Self { limit: fields.0 })
     }
 }

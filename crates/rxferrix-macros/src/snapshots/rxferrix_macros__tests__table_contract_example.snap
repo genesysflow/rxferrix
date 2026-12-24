@@ -15,6 +15,14 @@ pub struct Todo {
     pub done: bool,
     pub created_by: Option<String>,
 }
+impl ::rxferrix::__private::Named for Todo {
+    const NAME: &'static ::core::primitive::str = "Todo";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "text",
+        "done",
+        "createdBy",
+    ];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
@@ -22,9 +30,10 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
         ::rxferrix::__private::deserialize_fields::<
+            Self,
             (String, bool, Option<String>),
             __D,
-        >(deserializer, "Todo", &["text", "done", "createdBy"])
+        >(deserializer)
             .map(|fields| Self {
                 text: fields.0,
                 done: fields.1,

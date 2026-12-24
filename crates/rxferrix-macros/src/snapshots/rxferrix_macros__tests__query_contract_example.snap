@@ -19,6 +19,10 @@ pub struct __rxferrix_args_list {
     pub done: Option<bool>,
     pub limit: u32,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_list {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_list";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["done", "limit"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_list {
@@ -26,9 +30,10 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_lis
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
         ::rxferrix::__private::deserialize_fields::<
+            Self,
             (Option<bool>, u32),
             __D,
-        >(deserializer, "__rxferrix_args_list", &["done", "limit"])
+        >(deserializer)
             .map(|fields| Self {
                 done: fields.0,
                 limit: fields.1,

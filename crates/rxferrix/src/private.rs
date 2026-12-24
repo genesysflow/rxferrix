@@ -12,7 +12,7 @@ mod args;
 mod fields;
 pub mod validate;
 
-pub use fields::{Fields, deserialize_fields};
+pub use fields::{Fields, Named, deserialize_fields};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

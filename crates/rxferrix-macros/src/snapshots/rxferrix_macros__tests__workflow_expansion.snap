@@ -19,6 +19,10 @@ pub struct __rxferrix_args_onboard {
     #[serde(skip_serializing_if = "::core::option::Option::is_none")]
     pub delay_days: Option<u32>,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_onboard {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_onboard";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["user", "delayDays"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_onboard {
@@ -26,9 +30,10 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_onb
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
         ::rxferrix::__private::deserialize_fields::<
+            Self,
             (Id<User>, Option<u32>),
             __D,
-        >(deserializer, "__rxferrix_args_onboard", &["user", "delayDays"])
+        >(deserializer)
             .map(|fields| Self {
                 user: fields.0,
                 delay_days: fields.1,

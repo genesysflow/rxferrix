@@ -12,41 +12,44 @@ use std::marker::PhantomData;
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
 
+/// The struct a tuple of fields belongs to.
+///
+/// The names are constants so that an optimized build compares keys with them as fast as the derive's `match` does.
+pub trait Named {
+    const NAME: &'static str;
+    /// The fields' JSON names, in declaration order.
+    const FIELDS: &'static [&'static str];
+}
+
 /// A tuple of field types, in declaration order.
 #[doc(hidden)]
 pub trait Fields<'de>: Sized {
-    fn from_map<A: MapAccess<'de>>(names: &'static [&'static str], map: A) -> Result<Self, A::Error>;
+    /// The index of the field `key` in `S::FIELDS`, or `usize::MAX`.
+    fn index<S: Named>(key: &[u8]) -> usize;
+    fn from_map<S: Named, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error>;
     fn from_seq<A: SeqAccess<'de>>(expected: Expected, seq: A) -> Result<Self, A::Error>;
 }
 
-/// Decodes the fields `names` of the struct `name`.
-pub fn deserialize_fields<'de, F: Fields<'de>, D: Deserializer<'de>>(
-    deserializer: D,
-    name: &'static str,
-    names: &'static [&'static str],
-) -> Result<F, D::Error> {
-    deserializer.deserialize_struct(name, names, FieldsVisitor { name, names, fields: PhantomData })
+/// Decodes the fields of the struct `S`, whose types are `F`.
+pub fn deserialize_fields<'de, S: Named, F: Fields<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<F, D::Error> {
+    deserializer.deserialize_struct(S::NAME, S::FIELDS, FieldsVisitor::<S, F>(PhantomData))
 }
 
-struct FieldsVisitor<F> {
-    name: &'static str,
-    names: &'static [&'static str],
-    fields: PhantomData<F>,
-}
+struct FieldsVisitor<S, F>(PhantomData<(S, F)>);
 
-impl<'de, F: Fields<'de>> Visitor<'de> for FieldsVisitor<F> {
+impl<'de, S: Named, F: Fields<'de>> Visitor<'de> for FieldsVisitor<S, F> {
     type Value = F;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "struct {}", self.name)
+        write!(f, "struct {}", S::NAME)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<F, A::Error> {
-        F::from_map(self.names, map)
+        F::from_map::<S, A>(map)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<F, A::Error> {
-        F::from_seq(Expected { name: self.name, len: self.names.len() }, seq)
+        F::from_seq(Expected { name: S::NAME, len: S::FIELDS.len() }, seq)
     }
 }
 
@@ -64,16 +67,10 @@ impl serde::de::Expected for Expected {
     }
 }
 
-/// Reads a key as the index of the field it names (`usize::MAX` for one that isn't a field).
-struct FieldIndex(&'static [&'static str]);
+/// Reads a key as the index of the field it names, with [`Fields::index`].
+struct Key<I>(I);
 
-impl FieldIndex {
-    fn of(&self, key: &[u8]) -> usize {
-        self.0.iter().position(|name| name.as_bytes() == key).unwrap_or(usize::MAX)
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for FieldIndex {
+impl<'de, I: Fn(&[u8]) -> usize> DeserializeSeed<'de> for Key<I> {
     type Value = usize;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
@@ -81,7 +78,7 @@ impl<'de> DeserializeSeed<'de> for FieldIndex {
     }
 }
 
-impl Visitor<'_> for FieldIndex {
+impl<I: Fn(&[u8]) -> usize> Visitor<'_> for Key<I> {
     type Value = usize;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -93,16 +90,17 @@ impl Visitor<'_> for FieldIndex {
     }
 
     fn visit_str<E: Error>(self, key: &str) -> Result<usize, E> {
-        Ok(self.of(key.as_bytes()))
+        Ok((self.0)(key.as_bytes()))
     }
 
     fn visit_bytes<E: Error>(self, key: &[u8]) -> Result<usize, E> {
-        Ok(self.of(key))
+        Ok((self.0)(key))
     }
 }
 
 // One field's steps are functions of their own, generic in its type only: structs share them.
 
+#[inline]
 fn read<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
     value: &mut Option<T>,
     name: &'static str,
@@ -123,6 +121,7 @@ fn element<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
     seq.next_element()?.ok_or_else(|| A::Error::invalid_length(index, &expected))
 }
 
+#[inline]
 fn or_missing<'de, T: Deserialize<'de>, E: Error>(value: Option<T>, name: &'static str) -> Result<T, E> {
     match value {
         Some(value) => Ok(value),
@@ -159,17 +158,25 @@ macro_rules! fields {
         impl<'de, $($t: Deserialize<'de>),*> Fields<'de> for ($($t,)*) {
             // Unused for a struct without fields.
             #[allow(unused_variables, clippy::unused_unit)]
-            fn from_map<A: MapAccess<'de>>(names: &'static [&'static str], mut map: A) -> Result<Self, A::Error> {
+            fn index<S: Named>(key: &[u8]) -> usize {
+                $(if key == S::FIELDS[$index].as_bytes() {
+                    return $index;
+                })*
+                usize::MAX
+            }
+
+            #[allow(unused_variables, clippy::unused_unit)]
+            fn from_map<S: Named, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
                 $(let mut $value: Option<$t> = None;)*
-                while let Some(index) = map.next_key_seed(FieldIndex(names))? {
+                while let Some(index) = map.next_key_seed(Key(Self::index::<S>))? {
                     match index {
-                        $($index => read(&mut $value, names[$index], &mut map)?,)*
+                        $($index => read(&mut $value, S::FIELDS[$index], &mut map)?,)*
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                Ok(($(or_missing($value, names[$index])?,)*))
+                Ok(($(or_missing($value, S::FIELDS[$index])?,)*))
             }
 
             #[allow(unused_variables, unused_mut, clippy::unused_unit)]
@@ -217,9 +224,14 @@ mod tests {
             #[derive(Debug)]
             struct $by_fields { $(#[allow(dead_code)] $field: $ty),* }
 
+            impl Named for $by_fields {
+                const NAME: &'static str = stringify!($by_fields);
+                const FIELDS: &'static [&'static str] = &[$($json),*];
+            }
+
             impl<'de> Deserialize<'de> for $by_fields {
                 fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                    deserialize_fields::<($($ty,)*), D>(deserializer, stringify!($by_fields), &[$($json),*])
+                    deserialize_fields::<Self, ($($ty,)*), D>(deserializer)
                         .map(|($($field,)*)| $by_fields { $($field),* })
                 }
             }
@@ -286,7 +298,7 @@ mod tests {
         use serde::de::value::{Error as ValueError, MapDeserializer};
         let entries = [(1_u64, 7_u32), (9, 8)].into_iter();
         let map = MapDeserializer::<_, ValueError>::new(entries);
-        let (a, b) = deserialize_fields::<(Option<u32>, u32), _>(map, "S", &["a", "b"]).unwrap();
-        assert_eq!((a, b), (None, 7));
+        let (text, size, limit) = deserialize_fields::<Many1, (Option<u32>, u32, Option<u32>), _>(map).unwrap();
+        assert_eq!((text, size, limit), (None, 7, None));
     }
 }

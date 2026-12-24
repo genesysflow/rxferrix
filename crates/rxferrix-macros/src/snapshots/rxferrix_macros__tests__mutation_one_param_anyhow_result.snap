@@ -17,16 +17,17 @@ pub(crate) async fn add(
 pub struct __rxferrix_args_add {
     pub text: String,
 }
+impl ::rxferrix::__private::Named for __rxferrix_args_add {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_add";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &["text"];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_add {
     fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
-        ::rxferrix::__private::deserialize_fields::<
-            (String,),
-            __D,
-        >(deserializer, "__rxferrix_args_add", &["text"])
+        ::rxferrix::__private::deserialize_fields::<Self, (String,), __D>(deserializer)
             .map(|fields| Self { text: fields.0 })
     }
 }

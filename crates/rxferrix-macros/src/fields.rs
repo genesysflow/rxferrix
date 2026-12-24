@@ -33,13 +33,19 @@ pub fn deserialize_impl(
     });
     quote! {
         #(#cfgs)*
+        impl ::rxferrix::__private::Named for #ident {
+            const NAME: &'static ::core::primitive::str = #name;
+            const FIELDS: &'static [&'static ::core::primitive::str] = &[#(#names),*];
+        }
+
+        #(#cfgs)*
         #[automatically_derived]
         #[allow(deprecated)]
         impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for #ident {
             fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
                 deserializer: __D,
             ) -> ::core::result::Result<Self, __D::Error> {
-                ::rxferrix::__private::deserialize_fields::<(#(#types,)*), __D>(deserializer, #name, &[#(#names),*])
+                ::rxferrix::__private::deserialize_fields::<Self, (#(#types,)*), __D>(deserializer)
                     .map(|#tuple| Self { #(#inits),* })
             }
         }

@@ -599,7 +599,7 @@ pub mod __private {
         T::inline(&ts_rs::Config::default())
     }
 
-    pub use crate::fields::{Fields, deserialize_fields};
+    pub use crate::fields::{Fields, Named, deserialize_fields};
 
     pub trait TsFields {
         /// `(IS_OPTION, name)` of each field's type.

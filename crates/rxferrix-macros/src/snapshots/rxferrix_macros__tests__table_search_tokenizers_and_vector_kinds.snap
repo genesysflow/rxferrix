@@ -16,6 +16,15 @@ struct Doc {
     title: Option<String>,
     embedding: Vec<f32>,
 }
+impl ::rxferrix::__private::Named for Doc {
+    const NAME: &'static ::core::primitive::str = "Doc";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "channel",
+        "body",
+        "title",
+        "embedding",
+    ];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Doc {
@@ -23,9 +32,10 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Doc {
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
         ::rxferrix::__private::deserialize_fields::<
+            Self,
             (String, String, Option<String>, Vec<f32>),
             __D,
-        >(deserializer, "Doc", &["channel", "body", "title", "embedding"])
+        >(deserializer)
             .map(|fields| Self {
                 channel: fields.0,
                 body: fields.1,

@@ -10,16 +10,17 @@ async fn count(_ctx: &rxferrix::QueryCtx) -> rxferrix::Result<u64> {
 #[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 pub struct __rxferrix_args_count {}
+impl ::rxferrix::__private::Named for __rxferrix_args_count {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_count";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[];
+}
 #[automatically_derived]
 #[allow(deprecated)]
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_count {
     fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
         deserializer: __D,
     ) -> ::core::result::Result<Self, __D::Error> {
-        ::rxferrix::__private::deserialize_fields::<
-            (),
-            __D,
-        >(deserializer, "__rxferrix_args_count", &[])
+        ::rxferrix::__private::deserialize_fields::<Self, (), __D>(deserializer)
             .map(|_| Self {})
     }
 }

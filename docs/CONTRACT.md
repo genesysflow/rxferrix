@@ -2389,10 +2389,11 @@ pub fn ts_inline<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::inline(cf
                                                                  // table types and args structs that derive `TS`
 /// The same for an args struct that doesn't derive `TS`: its fields' JSON names and the tuple of their types.
 pub fn ts_fields<F: TsFields>(names: &[&str]) -> String;
-/// Decodes a struct as `#[derive(Deserialize)]` would, errors included: its name, its fields' JSON names and the tuple
-/// of their types (§3.1). `Fields` and `TsFields` are implemented for tuples of up to 16 types.
-pub fn deserialize_fields<'de, F: Fields<'de>, D: Deserializer<'de>>(
-    deserializer: D, name: &'static str, names: &'static [&'static str]) -> Result<F, D::Error>;
+/// Decodes the struct `S` as `#[derive(Deserialize)]` would, errors included, into the tuple `F` of its fields' types
+/// (§3.1). `Fields` and `TsFields` are implemented for tuples of up to 16 types.
+pub fn deserialize_fields<'de, S: Named, F: Fields<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<F, D::Error>;
+/// The struct's name and its fields' JSON names.
+pub trait Named { const NAME: &'static str; const FIELDS: &'static [&'static str]; }
 pub fn ts_output<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::name(cfg): a function's output, named types by
                                                                  // name (codegen declares them and their dependencies)
 /// `TableDef::validate` of a table: Ok iff `doc` deserializes as `Doc<T>`; Err = the serde error message.
@@ -2466,11 +2467,14 @@ pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<Strin
 // Instead of the derive, whose output is most of what such a struct costs to compile. A struct derives `Deserialize`
 // after all if it or a field has a `#[serde]`, `#[ts]` or `#[cfg_attr]` attribute, a field a `#[cfg]`, or it has more
 // than 16 fields.
+impl ::rxferrix::__private::Named for Todo {
+    const NAME: &'static str = "Todo";
+    const FIELDS: &'static [&'static str] = &["text", "done", "createdBy"];
+}
 impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
     fn deserialize<D: ::rxferrix::__private::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        ::rxferrix::__private::deserialize_fields::<(String, bool, Option<String>), D>(
-            deserializer, "Todo", &["text", "done", "createdBy"],
-        ).map(|fields| Self { text: fields.0, done: fields.1, created_by: fields.2 })
+        ::rxferrix::__private::deserialize_fields::<Self, (String, bool, Option<String>), D>(deserializer)
+            .map(|fields| Self { text: fields.0, done: fields.1, created_by: fields.2 })
     }
 }
 
@@ -2612,7 +2616,7 @@ pub struct __rxferrix_args_list {
     pub done: Option<bool>,
     pub limit: u32,
 }
-// (and `impl Deserialize for __rxferrix_args_list` through `deserialize_fields`, as for a table, §3.1)
+// (and `impl Named` and `impl Deserialize for __rxferrix_args_list`, through `deserialize_fields`, as for a table, §3.1)
 
 impl ::core::convert::From<(Option<bool>, u32,)> for __rxferrix_args_list {
     fn from((done, limit,): (Option<bool>, u32,)) -> Self { Self { done, limit } }

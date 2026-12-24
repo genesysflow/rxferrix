@@ -4,6 +4,22 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Security
+
+- **Password hashing has a memory budget, and hanging up no longer gets around the limit.** Hashes ran one per core at about 19 MiB each, whatever the memory, and a client that hung up freed its place while its hash ran on. Together they now take at most a quarter of the memory of the machine or container (or one per core, if that is less): `--password-hash-memory` (`RXFERRIX_PASSWORD_HASH_MEMORY`, `AuthConfig::password_hash_memory`). A sign-in waits up to 5 seconds for its turn, in a line of limited length of which one IP gets a quarter; past that it gets 503 `busy`, or 429 `rate_limited` for its own share, with `Retry-After`. The memory of a hash goes back to the system once it is done, instead of staying with the allocator.
+
+### Added
+
+- **`serve --lock-wait 2m`** (`RXFERRIX_LOCK_WAIT`, `RxFerrix::lock_wait`) waits for another server to let go of the data directory instead of failing at once: for a pod that fails over while the one it replaces is still stopping on the same volume. SIGTERM ends the wait. Without it, `serve` fails at once as before.
+- **Turn off endpoints an app doesn't use:** `RxFerrix::without_admin()` serves no dashboard, setup page or `/api/admin/*`, prints no setup link and refuses administrators' tokens; `RxFerrix::without_api()` leaves only the app's own routes and files, `/api/health` and `/metrics` (`AppOptions::api`).
+- **Server limits in code:** `RxFerrix::max_sockets`, `max_sockets_per_ip` and `max_worker_threads`. Flags and environment variables win over them (`TOKIO_WORKER_THREADS` for the threads).
+- **The proxy header with the client IP can be named without the dashboard:** `--trust-proxy-header X-Real-IP` (`RXFERRIX_TRUST_PROXY_HEADER`, `AuthConfig::trusted_proxy_headers`), trusted from the same proxy addresses as `X-Forwarded-For`.
+
+### Changed: check these when upgrading
+
+- **Password sign-in, sign-up and confirming a password can answer 503 `busy`** (with `retryAfterSecs`) when the server has all the password hashing it can do. The password was not checked: an app that shows errors by code should say to try again. On a machine with many cores and little memory, fewer sign-ins are checked at once than before: raise `--password-hash-memory` if that is too few.
+- New `AppOptions` field `api` (struct literals without `..Default::default()` need it).
+
 ## 0.26.0 - 2026-12-25
 
 Nothing breaks in this release: apps raise the version (`rxferrix = "0.26"`, and the `@rxferrix/*` npm packages) and change nothing else. It is a minor version because `rxferrix` 0.25.0 would accept the macros of a 0.25.1, whose output it can't compile.

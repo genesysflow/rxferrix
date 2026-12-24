@@ -46,14 +46,19 @@ pub fn routes() -> Router<App> {
         .route("/api/auth/magic/verify", post(magic_verify))
         .route("/api/auth/oauth/{provider}", get(oauth_start))
         .route("/api/auth/oauth/{provider}/callback", get(oauth_callback).post(oauth_callback_post))
-        .route("/api/auth/admin/signin", post(admin_sign_in))
-        .route("/api/auth/admin/setup", get(admin_setup_status).post(admin_setup))
         .route("/api/auth/mfa", get(mfa_status))
         .route("/api/auth/mfa/verify", post(mfa_verify))
         .route("/api/auth/mfa/totp/setup", post(mfa_totp_setup))
         .route("/api/auth/mfa/totp/confirm", post(mfa_totp_confirm))
         .route("/api/auth/mfa/disable", post(mfa_disable))
         .route("/api/auth/mfa/recovery-codes", post(mfa_recovery_codes))
+}
+
+/// Administrators' sign-in and setup.
+pub fn admin_routes() -> Router<App> {
+    Router::new()
+        .route("/api/auth/admin/signin", post(admin_sign_in))
+        .route("/api/auth/admin/setup", get(admin_setup_status).post(admin_setup))
 }
 
 /// `/_/setup` for builds without the dashboard SPA.

@@ -490,6 +490,47 @@ async fn open_sockets_are_capped() {
     }
 }
 
+/// `RxFerrix::without_admin` and `without_api`: what an app doesn't serve isn't there, and an administrator's token from
+/// before is worth nothing.
+#[tokio::test]
+async fn endpoints_an_app_turns_off() {
+    use rxferrix::Api;
+    use rxferrix::auth::AuthConfig;
+
+    let options = |api| AppOptions { api, auth: AuthConfig::password(), ..Default::default() };
+    let mut t = TestApp::with_options(options(Api::Full)).await.unwrap();
+    t.app().auth().create_admin(t.app(), "admin@example.com", "a long enough password".into()).await.unwrap();
+    let http = reqwest::Client::new();
+    let body = serde_json::json!({ "email": "admin@example.com", "password": "a long enough password" });
+    let base = format!("http://{}", t.serve().await.unwrap());
+    let signed_in = http.post(format!("{base}/api/auth/admin/signin")).json(&body).send().await.unwrap();
+    let tokens: serde_json::Value = signed_in.json().await.unwrap();
+    let token = tokens["accessToken"].as_str().unwrap().to_string();
+
+    let admin = ["/api/admin/stats", "/api/admin/backups", "/api/auth/admin/setup", "/_/setup"];
+    let client = ["/api/sync", "/api/query", "/api/auth/providers", "/api/storage/x"];
+    for (api, admin_on, client_on) in
+        [(Api::Full, true, true), (Api::WithoutAdmin, false, true), (Api::Off, false, false)]
+    {
+        t = t.restart_with(options(api)).await.unwrap();
+        let base = format!("http://{}", t.serve().await.unwrap());
+        let get = async |path: &str| {
+            let r = http.get(format!("{base}{path}")).bearer_auth(&token).send().await.unwrap();
+            // An unknown path has an empty body; a missing file says so.
+            (r.status().as_u16(), r.text().await.unwrap().is_empty())
+        };
+        assert_eq!(get("/api/health").await.0, 200, "{api:?}");
+        for (paths, on) in [(admin, admin_on), (client, client_on)] {
+            for path in paths {
+                assert_eq!(get(path).await != (404, true), on, "{api:?} {path}");
+            }
+        }
+        assert_eq!(t.app().auth().authenticate(t.app(), &token).await.is_ok(), admin_on, "{api:?}");
+    }
+    let refresh = tokens["refreshToken"].as_str().unwrap();
+    assert!(t.app().auth().refresh(t.app(), refresh, Default::default()).await.is_err());
+}
+
 /// The per-IP limit counts IPv6 clients by their /64, as the rate limits do: one subscriber usually has a whole one, and
 /// would otherwise get the limit anew with every address in it.
 #[tokio::test]

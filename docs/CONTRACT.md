@@ -625,6 +625,7 @@ pub struct AppOptions {
     pub guard: Option<rxferrix::Guard>, // None; `RxFerrix::guard`: see below
     pub max_sockets: usize,           // default 10_000 (`--max-sockets`): open WebSockets; past it an upgrade gets 503. 0: no limit
     pub max_sockets_per_ip: Option<usize>, // `--max-sockets-per-ip`: the same per client IP (as the trusted proxy settings resolve it; IPv6: per /64). None: 1_000 (`DEFAULT_MAX_SOCKETS_PER_IP`) for clients whose IP a trusted proxy header gave, no limit for others. Some(0): no limit
+    pub api: rxferrix::Api,             // Full; WithoutAdmin, Off: which of RxFerrix's own endpoints there are (`RxFerrix::without_admin`, `without_api`, §4.4)
 }
 impl Default for AppOptions { /* the defaults above, dev = false */ }
 ```
@@ -908,7 +909,12 @@ device instead, until the account's password changes (tokens given before stop c
 them; without the call `RateLimits::default()`, except under `serve --dev`, where they are off; a 429 carries
 `{ "retryAfterSecs" }` as its error data), `trust_proxy(bool)`, `trusted_proxies([..])` (the proxy's IPs or CIDR ranges: proxy headers count only on
 requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
-§4.1.4),
+§4.1.4), `trusted_proxy_headers([..])` (the headers to take the client IP from, in order, instead of `X-Forwarded-For`;
+implies `trust_proxy`, an invalid name fails the start), `password_hash_memory(bytes)` (what the password hashes computed at one time may take together;
+default: one per core, at most a quarter of the memory of the machine or container; always room for one. A client's hash
+waits up to 5 s in a line of at least 64, 16 per hash that fits, of which one client IP gets a quarter unless `rate_limits` is
+`None`; past that `AuthFailure` 503 `busy`, or 429 `rate_limited` for the IP's share. Hashes for the app and for
+callers that have proven who they are, e.g. with a reset code, wait without a limit),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),
 `impersonation(bool)` (`POST /api/admin/impersonate` and `run_function`'s `asUser`, default true), `on_sign_in(|app: App, sign_in: SignIn| async
 { .. })` (after each successful user sign-in that starts a session, awaited before the response; `SignIn { user,
@@ -919,7 +925,8 @@ public URL's host, else `RxFerrix`), `before_sign_up(|app: App, attempt: SignUpA
 and `allowed_emails([..])` / `allowed_domains([..])` (the sign-up check, below).
 CLI flags / env vars add to it: `--public-url` (`RXFERRIX_PUBLIC_URL`), `--auth-redirect-url` (repeatable;
 `RXFERRIX_AUTH_REDIRECT_URLS`, comma-separated), `--smtp-url` / `--smtp-from` (`RXFERRIX_SMTP_URL`, `RXFERRIX_SMTP_FROM`),
-`--trust-proxy`, `--trust-proxy-from` (repeatable; `RXFERRIX_TRUST_PROXY_FROM`, comma-separated). Commands: `admin create <email> [--password …]`, `admin reset-password <email> [--password …]`
+`--trust-proxy`, `--trust-proxy-from` (repeatable; `RXFERRIX_TRUST_PROXY_FROM`, comma-separated), `--trust-proxy-header`
+(repeatable; `RXFERRIX_TRUST_PROXY_HEADER`, comma-separated), `--password-hash-memory` (`RXFERRIX_PASSWORD_HASH_MEMORY`). Commands: `admin create <email> [--password …]`, `admin reset-password <email> [--password …]`
 (the password is read from stdin when omitted), `admin disable-2fa <email>` (removes an administrator's second factor).
 All three are offline: they take `rxferrix.lock` and refuse while a server holds the data directory.
 
@@ -3062,7 +3069,7 @@ type SettingsView = {
   emailTemplates: EmailTemplates | null;
   emailTemplateDefaults: EmailTemplates; // the built-in emails as templates (each one set, appName null)
   locked: string[];      // fields the configuration fixes: "signups" | "accessTokenTtlSecs" | "sessionTtlSecs" | "redirectUrls" | "smtp" | "oauth.<id>"
-                         // | "trustedProxy" (with AuthConfig::trust_proxy / --trust-proxy)
+                         // | "trustedProxy" (with AuthConfig::trust_proxy / --trust-proxy, trusted_proxy_headers / --trust-proxy-header)
                          // | "trustedProxy.proxies" (with AuthConfig::trusted_proxies / --trust-proxy-from)
                          // | "backups.schedule" | "backups.destination"
   effective: { signups: boolean; accessTokenTtlSecs: number; sessionTtlSecs: number; redirectUrls: string[];
@@ -3082,7 +3089,8 @@ type EmailTemplate = { subject: string; html: string };
 // The headers a reverse proxy puts the client IP in, trusted in order: the first one that holds an IP address wins
 // (else the peer address). In a list (`client, proxy1, proxy2`, over every line of the header) the rightmost entry is
 // taken, or the leftmost with useLeftmostIp. `AuthConfig::trust_proxy` / `--trust-proxy` means
-// `{ headers: ["x-forwarded-for"], useLeftmostIp: false }` and wins over the setting. With `proxies` (IPs or CIDR
+// `{ headers: ["x-forwarded-for"], useLeftmostIp: false }` and wins over the setting;
+// `AuthConfig::trusted_proxy_headers` / `--trust-proxy-header` is the same with other headers. With `proxies` (IPs or CIDR
 // ranges, normalized to `10.0.0.0/8` form, at most 64), the headers count only on requests whose peer is one of them;
 // `AuthConfig::trusted_proxies` / `--trust-proxy-from` replace them. Absent: trusted from loopback and the private
 // ranges only (127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7; a request with
@@ -3483,14 +3491,21 @@ tls::start(router, &Listen::{Http(addr) | Acme { https, redirect, acme } | CertF
 internal functions included, and `app.auth()`; `WebOptions::routes` is a `Router<App>`, a stateless router becomes one
 with `.with_state(())`). In app routes, the extractor `rxferrix::auth::Caller { ip, user_agent }` gives the client
 address as RxFerrix records it (from the trusted proxy headers: the last `X-Forwarded-For` entry with `--trust-proxy`,
-else the `trustedProxy` setting (§4.1.4); otherwise the peer). `RxFerrix::guard(|ctx, function| async { .. })` sets
+the headers of `--trust-proxy-header`, else the `trustedProxy` setting (§4.1.4); otherwise the peer). `RxFerrix::guard(|ctx, function| async { .. })` sets
 `AppOptions::guard` (§1.4). `RxFerrix::on_start(|app: App| async { .. -> Result<()> })` (repeatable, in order) runs in
 `serve` once the app is open, before the scheduler starts and before the server listens; an error stops `serve`
 (`an on_start hook failed: ..`, exit code 1). Other commands and `TestApp` (`TestApp::configured` too) don't run it. Services started from it run
 as `App::spawn(future)`: a tracked task that should end when `App::closed()` resolves; on shutdown `serve` waits up to
 10 s for these tasks (after `begin_close`, before the replication flush and the seal, so they may still run functions),
 then drops the rest, so what they hold (a port) is released before the lock is. With `--takeover` the new process
-runs the hooks after the old one has exited.
+runs the hooks after the old one has exited. `RxFerrix::without_admin()` (`AppOptions::api = Api::WithoutAdmin`): no `/_/*`,
+`/api/admin/*` or `/api/auth/admin/*` (404), no setup link, and an administrator's access or refresh token is refused.
+`RxFerrix::without_api()` (`Api::Off`): besides, no `/api/sync`, `/api/query`, `/api/mutation`, `/api/action`, `/api/auth/*`
+or `/api/storage/*`; `/api/health` and `/metrics` stay. `RxFerrix::max_sockets(n)` and `max_sockets_per_ip(n)` set the
+`AppOptions` of the same name unless the flags do. `RxFerrix::max_worker_threads(n)`: `serve`'s runtime has
+min(cores, n) worker threads, unless `TOKIO_WORKER_THREADS` is set. `RxFerrix::lock_wait(duration)`, or
+`serve --lock-wait` (`RXFERRIX_LOCK_WAIT`), which wins: how long a start without a takeover retries `rxferrix.lock` while another process
+holds it (default 0: fails at once); SIGTERM or SIGINT meanwhile exits 0.
 Routing and caching rules are in `crates/rxferrix/src/ops/web.rs`: RxFerrix's routes and the app's routes first, static
 files as the fallback (never under `/api` or `/_`), SPA fallback to `index.html`, `no-cache` HTML, immutable hashed
 assets, precompressed `.br`/`.gz`, ETags.

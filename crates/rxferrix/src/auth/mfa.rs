@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use super::hashing::For;
 use super::identity::{FORBIDDEN, Identity, UNAUTHENTICATED};
-use super::password;
 use super::service::{AuthFailure, AuthResult, AuthService, AuthTokens, SignInMethod, now_ms, now_s};
 use super::store::{self, ClientInfo, Principal};
 use super::tables::{MfaFactor, Session};
@@ -239,7 +239,7 @@ impl AuthService {
             Principal::Admin(a) => a.to_string(),
         };
         self.limit(super::service::Limit::PasswordConfirm, &key)?;
-        if !password::verify(password, Some(stored)).await {
+        if !self.hashing.verify(password, Some(stored), For::Client(None)).await? {
             return Err(AuthFailure::new(400, "invalid_current_password", "The password is not correct"));
         }
         Ok(())

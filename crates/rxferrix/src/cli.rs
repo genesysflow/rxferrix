@@ -14,7 +14,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::SchedulableFunction;
 use crate::auth::{AuthConfig, SmtpConfig};
-use crate::runtime::{App, AppOptions, registry};
+use crate::runtime::{Api, App, AppOptions, registry};
 use crate::scheduler::SchedulerOptions;
 use crate::storage::{StorageBackend, StorageConfig};
 
@@ -241,6 +241,16 @@ struct ServeArgs {
     /// headers count only on requests from it, so clients reaching the server directly can't pick their IP.
     #[arg(long, env = "RXFERRIX_TRUST_PROXY_FROM", value_name = "ADDRESS", value_delimiter = ',')]
     trust_proxy_from: Vec<String>,
+    /// Take client IPs from this header instead of X-Forwarded-For, e.g. X-Real-IP or CF-Connecting-IP (repeatable, or
+    /// comma-separated: the first one present wins). Only headers your proxy sets itself on every request: one it
+    /// passes on is the client's to choose. Implies --trust-proxy.
+    #[arg(long, env = "RXFERRIX_TRUST_PROXY_HEADER", value_name = "NAME", value_delimiter = ',')]
+    trust_proxy_header: Vec<String>,
+    /// Memory for the password hashes computed at one time, e.g. `128MB`; each takes 19 MiB. Sign-ins past it wait up
+    /// to 5 seconds, then get a 503. Default: one hash per core, at most a quarter of the memory of the machine or
+    /// container.
+    #[arg(long, env = "RXFERRIX_PASSWORD_HASH_MEMORY", value_name = "SIZE", value_parser = parse_size)]
+    password_hash_memory: Option<u64>,
     /// Roll back mutations still running after this long, e.g. `5s`, `500ms`, `2m` (a bare number is seconds).
     /// Only enforced at `.await` points.
     #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
@@ -271,8 +281,9 @@ struct ServeArgs {
     #[arg(value_parser = parse_size)]
     writer_cache_size: u64,
     /// The most WebSockets open at once; past it, new ones are refused with 503 and clients retry. 0: no limit.
-    #[arg(long, env = "RXFERRIX_MAX_SOCKETS", value_name = "N", default_value_t = crate::runtime::DEFAULT_MAX_SOCKETS)]
-    max_sockets: usize,
+    /// Default: 10000, unless the app sets another (`RxFerrix::max_sockets`).
+    #[arg(long, env = "RXFERRIX_MAX_SOCKETS", value_name = "N")]
+    max_sockets: Option<usize>,
     /// The most WebSockets one client IP (IPv6: one /64) may have open at once; 0: no limit. Default: 1000 for clients
     /// whose IP comes from a trusted proxy header, none for others. Behind a proxy, set `--trust-proxy` (or the trusted
     /// headers in the dashboard) before this, or every client counts as the proxy's IP.
@@ -295,6 +306,11 @@ struct ServeArgs {
     /// server carries on. `--takeover=auto`: take over if a server is running, else start normally (containers).
     #[arg(long, env = "RXFERRIX_TAKEOVER", value_enum, num_args = 0..=1, default_missing_value = "require", value_name = "WHEN")]
     takeover: Option<TakeoverMode>,
+    /// Wait up to this long, e.g. `2m`, for another server to let go of the data directory, instead of failing at once:
+    /// for a replacement that starts while the server it replaces is still stopping (a pod that failed over on the same
+    /// volume). Default: no wait, unless the app sets one (`RxFerrix::lock_wait`).
+    #[arg(long, env = "RXFERRIX_LOCK_WAIT", value_name = "DURATION", value_parser = parse_duration)]
+    lock_wait: Option<Duration>,
     /// What this server does once a new process took over from it: `exit` (default), or `wait`: stay alive, serving
     /// nothing and holding nothing, until SIGTERM (containers and pods, so the orchestrator doesn't restart it while it
     /// replaces it).
@@ -368,6 +384,11 @@ pub struct RxFerrix {
     web: crate::ops::WebOptions,
     guard: Option<crate::guard::Guard>,
     on_start: Vec<StartHook>,
+    api: Api,
+    max_sockets: Option<usize>,
+    max_sockets_per_ip: Option<usize>,
+    lock_wait: Option<Duration>,
+    max_worker_threads: Option<usize>,
 }
 
 /// What [`RxFerrix::on_start`] runs.
@@ -549,8 +570,58 @@ impl RxFerrix {
         self
     }
 
+    /// Serve nothing for administrators, for an app that is operated without RxFerrix's dashboard: no dashboard and no
+    /// setup page (`/_/`), no `/api/admin/*`, no administrator sign-in, and access tokens of administrators are refused.
+    /// `serve` prints no setup link. The offline commands (`backup`, `admin`, ...) work as before.
+    pub fn without_admin(mut self) -> Self {
+        if self.api == Api::Full {
+            self.api = Api::WithoutAdmin;
+        }
+        self
+    }
+
+    /// Serve only the app's own routes ([`app_routes`](Self::app_routes)) and static files, for an app whose clients
+    /// speak its own HTTP API: besides [`without_admin`](Self::without_admin), no WebSockets (`/api/sync`), no
+    /// `/api/query`, `/api/mutation` and `/api/action`, no `/api/auth/*` and no `/api/storage/*` (so URLs from
+    /// `ctx.storage` lead nowhere). `/api/health` stays, and `/metrics` when enabled.
+    pub fn without_api(mut self) -> Self {
+        self.api = Api::Off;
+        self
+    }
+
+    /// The most WebSockets `serve` keeps open at once (`0`: no limit), unless `--max-sockets` says otherwise. See
+    /// [`AppOptions::max_sockets`].
+    pub fn max_sockets(mut self, max: usize) -> Self {
+        self.max_sockets = Some(max);
+        self
+    }
+
+    /// The most WebSockets one client IP may have open at once (`0`: no limit), unless `--max-sockets-per-ip` says
+    /// otherwise. See [`AppOptions::max_sockets_per_ip`].
+    pub fn max_sockets_per_ip(mut self, max: usize) -> Self {
+        self.max_sockets_per_ip = Some(max);
+        self
+    }
+
+    /// How long `serve` waits for another server to let go of the data directory, unless `--lock-wait` says otherwise.
+    /// Without either, it fails at once. For a replacement that starts while the server it replaces is still stopping,
+    /// as when a pod fails over to another one on the same volume: failing would leave the restart to the
+    /// orchestrator's backoff. Past the wait, `serve` fails as without one.
+    pub fn lock_wait(mut self, wait: impl Into<Duration>) -> Self {
+        self.lock_wait = Some(wait.into());
+        self
+    }
+
+    /// Serve requests on at most this many threads, for a server with little memory on a machine with many cores: each
+    /// thread keeps some freed memory at hand. Default: one per core. The environment variable `TOKIO_WORKER_THREADS`
+    /// wins over both. The database, password hashing and other blocking work have threads of their own.
+    pub fn max_worker_threads(mut self, max: usize) -> Self {
+        self.max_worker_threads = Some(max);
+        self
+    }
+
     /// `base` with what this builder configures that a [`crate::testing::TestApp`] takes: auth, the scheduler (crons,
-    /// intervals, workpools), the guard, and the storage limits. Nothing leaves the test: no email goes out (the SMTP
+    /// intervals, workpools), the guard, which endpoints are on, the WebSocket limits, and the storage limits. Nothing leaves the test: no email goes out (the SMTP
     /// server and custom mailer are dropped, so the dev mailer gets it: `dev_mailer` when set, else the log), and
     /// files stay in the temp directory (the backend is reset to `<data dir>/storage`, without a URL signer). The web
     /// files and `on_start` hooks are left out.
@@ -563,7 +634,16 @@ impl RxFerrix {
             signer: None,
             ..self.storage
         };
-        AppOptions { auth, storage, scheduler: self.scheduler, guard: self.guard, ..base }
+        AppOptions {
+            auth,
+            storage,
+            scheduler: self.scheduler,
+            guard: self.guard,
+            api: self.api,
+            max_sockets: self.max_sockets.unwrap_or(base.max_sockets),
+            max_sockets_per_ip: self.max_sockets_per_ip.or(base.max_sockets_per_ip),
+            ..base
+        }
     }
 
     /// Parse the command line and run it. Builds its own tokio runtime.
@@ -584,10 +664,8 @@ impl RxFerrix {
             Some(Command::Migrate(args)) => migrate(args, self.auth, self.storage, self.scheduler),
             Some(Command::Check(args)) => check(args),
             Some(Command::Health(args)) => health(args),
-            Some(Command::Serve(args)) => {
-                serve(args, self.auth, self.storage, self.scheduler, self.web, self.guard, self.on_start)
-            }
-            None => serve(cli.serve, self.auth, self.storage, self.scheduler, self.web, self.guard, self.on_start),
+            Some(Command::Serve(args)) => serve(args, self),
+            None => serve(cli.serve, self),
         }
     }
 }
@@ -949,6 +1027,15 @@ fn auth_config(args: &ServeArgs, mut auth: AuthConfig) -> AuthConfig {
     }
     if args.trust_proxy {
         auth.trust_proxy = true;
+        // The flag means `X-Forwarded-For`, whatever the app names.
+        auth.trusted_proxy_headers.clear();
+    }
+    let headers: Vec<String> = args.trust_proxy_header.iter().filter(|h| !h.trim().is_empty()).cloned().collect();
+    if !headers.is_empty() {
+        auth.trusted_proxy_headers = headers;
+    }
+    if args.password_hash_memory.is_some() {
+        auth.password_hash_memory = args.password_hash_memory;
     }
     if !args.trust_proxy_from.is_empty() {
         auth.trusted_proxies = args.trust_proxy_from.clone();
@@ -1005,22 +1092,77 @@ const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// How long a stopping server waits for the tasks of `App::spawn` to end before it drops them.
 const SERVICES_GRACE: Duration = Duration::from_secs(10);
 
-fn serve(
-    args: ServeArgs,
-    auth: AuthConfig,
-    storage: StorageConfig,
-    scheduler: SchedulerOptions,
-    web: crate::ops::WebOptions,
-    guard: Option<crate::guard::Guard>,
-    on_start: Vec<StartHook>,
-) -> crate::Result<()> {
+/// Resolves when the process is told to stop.
+type StopSignal = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The data directory's lock, waiting up to `wait` for another process to let go of it. `None`: told to stop meanwhile.
+/// Having waited, it leaves the signal it listened for in `stop`: from then on the process no longer ends by itself on
+/// SIGTERM, so one that comes while the server starts must not be missed.
+async fn lock_dir(
+    dir: &Path,
+    wait: Duration,
+    stop: &mut Option<StopSignal>,
+) -> crate::Result<Option<crate::ops::DirLock>> {
+    const POLL: Duration = Duration::from_millis(100);
+    const REPORT_EVERY: Duration = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let mut reported: Option<std::time::Instant> = None;
+    loop {
+        let crate::ops::InUse(e) = match crate::ops::DirLock::attempt(dir)? {
+            Ok(lock) => {
+                if reported.is_some() {
+                    tracing::info!(waited_ms = started.elapsed().as_millis() as u64, "the data directory is free");
+                }
+                return Ok(Some(lock));
+            }
+            Err(in_use) => in_use,
+        };
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(if wait.is_zero() { e } else { e.context(format!("waited {wait:?} for the data directory")) });
+        }
+        if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
+            reported = Some(std::time::Instant::now());
+            tracing::warn!(
+                waited_secs = waited.as_secs(),
+                "the data directory {} is in use by another server: waiting up to {wait:?} for it to stop",
+                dir.display()
+            );
+        }
+        // As a container's first process, a server that doesn't listen for SIGTERM would ignore it, and wait on until it
+        // is killed.
+        let stop = stop.get_or_insert_with(|| Box::pin(crate::ops::tls::shutdown_signal()));
+        tokio::select! {
+            _ = stop => return Ok(None),
+            _ = tokio::time::sleep(POLL.min(wait - waited)) => {}
+        }
+    }
+}
+
+/// The runtime `serve` runs on: a thread per core, at most `max_threads`, or `TOKIO_WORKER_THREADS` of them.
+fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(max) = max_threads
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        builder.worker_threads(cores.min(max).max(1));
+    }
+    builder.enable_all().build()
+}
+
+fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
+    let RxFerrix { auth, storage, scheduler, web, guard, on_start, api, .. } = app;
+    let max_sockets = args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS);
+    let max_sockets_per_ip = args.max_sockets_per_ip.or(app.max_sockets_per_ip);
+    let lock_wait = args.lock_wait.or(app.lock_wait).unwrap_or_default();
     // stdout logging (filtered by RUST_LOG) plus the capture of function log lines.
     let stdout_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rxferrix=info".into());
     let format = args.log_format.unwrap_or_else(crate::log::LogFormat::default_for_stdout);
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
     #[cfg(unix)]
-    crate::ops::open_files::raise_for(args.max_sockets, !args.dev);
+    crate::ops::open_files::raise_for(max_sockets, !args.dev);
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
         match out.filter(|o| !o.as_os_str().is_empty()) {
@@ -1038,7 +1180,7 @@ fn serve(
             None => {}
         }
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = serve_runtime(app.max_worker_threads)?;
     // The data directory's lock, set once taken. It outlives the runtime: dropping the runtime waits for its blocking
     // tasks and drops every task, so all connections to the database are closed before a next server (a takeover
     // waiting for this lock) moves `data.db` and its WAL.
@@ -1071,8 +1213,9 @@ fn serve(
             },
             fsync_commits: args.fsync_commits,
             writer_cache_size: args.writer_cache_size,
-            max_sockets: args.max_sockets,
-            max_sockets_per_ip: args.max_sockets_per_ip,
+            max_sockets,
+            max_sockets_per_ip,
+            api,
             readers: args.readers.map_or_else(crate::db::default_readers, usize::from),
             determinism_check: args.dev.then_some(crate::runtime::DEV_DETERMINISM_CHECK),
             auth,
@@ -1095,6 +1238,7 @@ fn serve(
             }
             None => false,
         };
+        let mut stop: Option<StopSignal> = None;
         let (lock, inherited) = if takeover {
             // What can be checked before the running server hands over is checked now: after the handover, a
             // failure leaves nothing serving.
@@ -1107,7 +1251,10 @@ fn serve(
             tracing::info!(from = incoming.from_pid, "took over the data directory");
             (incoming.lock, incoming.listeners)
         } else {
-            let lock = crate::ops::DirLock::acquire(&args.dir)?;
+            let Some(lock) = lock_dir(&args.dir, lock_wait, &mut stop).await? else {
+                tracing::info!("told to stop while waiting for the data directory");
+                return Ok((None, false));
+            };
             crate::ops::takeover::recover(&args.dir)?;
             crate::ops::backup::finish_interrupted_restore(&args.dir)?;
             (lock, Vec::new())
@@ -1194,7 +1341,9 @@ fn serve(
         if let Some(redirect) = server.redirect_addr {
             tracing::info!("redirecting http://{redirect} to https");
         }
-        if let Some(token) = app.auth().create_setup_token(&app).await? {
+        if api == Api::Full
+            && let Some(token) = app.auth().create_setup_token(&app).await?
+        {
             // Printed to the console rather than logged: a one-time secret, valid until used or until restart.
             println!(
                 "\nNo administrator exists yet. Create one at:\n\n    {}/_/setup#token={token}\n\n\
@@ -1205,6 +1354,7 @@ fn serve(
         }
         crate::ops::takeover::sd_notify(&format!("READY=1\nMAINPID={}", std::process::id()));
         let pauser = server.pauser();
+        let stop = stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal()));
         server
             .run_until(async {
                 #[cfg(unix)]
@@ -1217,7 +1367,7 @@ fn serve(
                 #[cfg(not(unix))]
                 let handover = std::future::pending::<()>();
                 tokio::select! {
-                    _ = crate::ops::tls::shutdown_signal() => tracing::info!("shutting down"),
+                    _ = stop => tracing::info!("shutting down"),
                     _ = restart.requested() => tracing::warn!("restarting: shutting down to apply the staged restore"),
                     _ = handover => {
                         handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1561,5 +1711,78 @@ mod tests {
             (true, Some(2 << 30), Some(3), Duration::from_secs(5), 64 << 20, 1 << 30)
         );
         assert!(parse(&["serve", "--olap-memory", "1GB"]).is_err(), "needs --olap");
+    }
+
+    #[test]
+    fn what_the_app_sets_and_the_command_line_overrides() {
+        let serve = |args: &[&str]| {
+            let Some(Command::Serve(a)) = parse(args).unwrap().command else { panic!("serve") };
+            a
+        };
+        let a = serve(&["serve"]);
+        assert_eq!((a.max_sockets, a.max_sockets_per_ip, a.lock_wait), (None, None, None));
+        let a = serve(&["serve", "--lock-wait", "2m", "--max-sockets", "5"]);
+        assert_eq!((a.max_sockets, a.lock_wait), (Some(5), Some(Duration::from_secs(120))));
+
+        let app = || AuthConfig::password().trusted_proxy_headers(["x-real-ip"]).password_hash_memory(1 << 20);
+        let auth = auth_config(&serve(&["serve"]), app());
+        assert_eq!((auth.trusted_proxy_headers, auth.password_hash_memory), (vec!["x-real-ip".into()], Some(1 << 20)));
+        let args = ["serve", "--trust-proxy-header", "a,b", "--password-hash-memory", "64MB"];
+        let auth = auth_config(&serve(&args), app());
+        assert_eq!(
+            (auth.trusted_proxy_headers, auth.password_hash_memory),
+            (vec!["a".into(), "b".into()], Some(64 << 20))
+        );
+        // An empty environment variable is none; `--trust-proxy` is X-Forwarded-For.
+        let auth = auth_config(&serve(&["serve", "--trust-proxy-header", ""]), app());
+        assert_eq!(auth.trusted_proxy_headers, ["x-real-ip"]);
+        let auth = auth_config(&serve(&["serve", "--trust-proxy"]), app());
+        assert!(auth.trust_proxy && auth.trusted_proxy_headers.is_empty());
+    }
+
+    #[test]
+    fn a_test_app_has_the_apps_limits_and_endpoints() {
+        let o = RxFerrix::new().max_sockets(64).max_sockets_per_ip(16).without_api().without_admin();
+        let o = o.into_test_options(AppOptions::default());
+        assert_eq!((o.max_sockets, o.max_sockets_per_ip, o.api), (64, Some(16), Api::Off));
+        let o = RxFerrix::new().without_admin().into_test_options(AppOptions::default());
+        assert_eq!((o.max_sockets, o.api), (crate::runtime::DEFAULT_MAX_SOCKETS, Api::WithoutAdmin));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stop = None;
+        let lock = lock_dir(dir.path(), Duration::ZERO, &mut stop).await.unwrap().expect("free");
+        // Without a wait: refused at once. With one: once it is over.
+        let err = lock_dir(dir.path(), Duration::ZERO, &mut stop).await.unwrap_err();
+        assert!(format!("{err:#}").contains("is in use"), "{err:#}");
+        assert!(stop.is_none(), "no signal handler without a wait");
+        let started = std::time::Instant::now();
+        let err = lock_dir(dir.path(), Duration::from_millis(250), &mut stop).await.unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(format!("{err:#}").contains("waited 250ms") && format!("{err:#}").contains("is in use"), "{err:#}");
+        // Released meanwhile: taken.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(lock);
+        });
+        let started = std::time::Instant::now();
+        assert!(lock_dir(dir.path(), Duration::from_secs(60), &mut stop).await.unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        // A directory that can't be locked at all is no reason to wait.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let started = std::time::Instant::now();
+        assert!(lock_dir(&file, Duration::from_secs(60), &mut stop).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn told_to_stop_while_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = crate::ops::DirLock::acquire(dir.path()).unwrap();
+        let mut stop: Option<StopSignal> = Some(Box::pin(std::future::ready(())));
+        assert!(lock_dir(dir.path(), Duration::from_secs(60), &mut stop).await.unwrap().is_none());
     }
 }

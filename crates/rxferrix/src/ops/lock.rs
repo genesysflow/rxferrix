@@ -20,10 +20,19 @@ pub struct DirLock {
     path: PathBuf,
 }
 
+/// Another process holds the directory; the error to report if it goes on.
+#[derive(Debug)]
+pub(crate) struct InUse(pub crate::Error);
+
 impl DirLock {
     /// Lock `dir` (created if missing), or fail at once if another process (or another `DirLock` in this one) holds
     /// it.
     pub fn acquire(dir: &Path) -> crate::Result<DirLock> {
+        Self::attempt(dir)?.map_err(|InUse(e)| e)
+    }
+
+    /// [`DirLock::acquire`], telling a directory in use apart from one that can't be locked at all.
+    pub(crate) fn attempt(dir: &Path) -> crate::Result<Result<DirLock, InUse>> {
         crate::ops::backup::create_private_dir_all(dir)
             .with_context(|| format!("creating data dir {}", dir.display()))?;
         let path = dir.join(LOCK_FILE);
@@ -41,10 +50,10 @@ impl DirLock {
                 let _ = file.read_to_string(&mut holder);
                 let holder = holder.trim();
                 let by = if holder.is_empty() { String::new() } else { format!(" (by pid {holder})") };
-                anyhow::bail!(
+                return Ok(Err(InUse(anyhow::anyhow!(
                     "the data directory {} is in use{by}: stop the rxferrix server using it first",
                     dir.display()
-                );
+                ))));
             }
             Err(std::fs::TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("locking {}", path.display()));
@@ -54,7 +63,7 @@ impl DirLock {
         file.rewind()?;
         write!(file, "{}", std::process::id())?;
         file.flush()?;
-        Ok(DirLock { file, path })
+        Ok(Ok(DirLock { file, path }))
     }
 
     /// Like [`DirLock::acquire`], retrying for up to `wait` while another process still holds it (a takeover waits

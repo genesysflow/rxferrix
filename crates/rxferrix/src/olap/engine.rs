@@ -196,30 +196,6 @@ fn timeout(message: String) -> crate::Error {
     UserError::new("olap_timeout", message).into()
 }
 
-/// The memory of this machine, or of the cgroup the process runs in when that is less (Linux).
-fn system_memory() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
-        let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
-        Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
-    })?;
-    let limit = |p: &str| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u64>().ok());
-    // cgroup v2: the least limit of the process's group (`0::/path`) and its ancestors (a capped slice above an
-    // uncapped service caps it too; "max" is none); v1: the memory controller's.
-    let v2 = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| {
-        let path = c.lines().find_map(|l| l.strip_prefix("0::"))?.trim_end_matches('/').to_string();
-        let mut groups = vec![String::new()];
-        for part in path.split('/').filter(|p| !p.is_empty()) {
-            groups.push(format!("{}/{part}", groups.last().unwrap()));
-        }
-        groups.iter().filter_map(|g| limit(&format!("/sys/fs/cgroup{g}/memory.max"))).min()
-    });
-    let v1 = limit("/sys/fs/cgroup/memory/memory.limit_in_bytes");
-    Some([Some(total), v2, v1].into_iter().flatten().filter(|&b| b > 0).min().unwrap_or(total))
-}
-
 /// Open `olap.duckdb`, recreating it if it can't be opened (it is derived data).
 fn open_file(path: &Path, options: &OlapOptions) -> anyhow::Result<Connection> {
     let config = || -> anyhow::Result<Config> {
@@ -229,7 +205,7 @@ fn open_file(path: &Path, options: &OlapOptions) -> anyhow::Result<Connection> {
             .with("threads", threads.max(1).to_string())?
             .with("temp_directory", path.with_extension("duckdb.tmp").to_string_lossy())?
             .with("max_temp_directory_size", format!("{}B", options.max_temp_bytes))?;
-        if let Some(bytes) = options.memory_limit.or_else(|| system_memory().map(|m| m / 4)) {
+        if let Some(bytes) = options.memory_limit.or_else(|| crate::memory::system_memory().map(|m| m / 4)) {
             c = c.with("memory_limit", format!("{bytes}B"))?;
         }
         Ok(c)

@@ -85,6 +85,7 @@ pub mod writelog;
 mod cli;
 mod dashboard;
 mod determinism;
+mod memory;
 mod private;
 mod read_lanes;
 
@@ -112,7 +113,7 @@ pub use id::Id;
 pub use precision::{I64String, U64String};
 pub use private::FunctionKind;
 pub use runtime::{
-    ActionCtx, App, AppOptions, Auth, FunctionInfo, Identity, Metrics, MutationCtx, QueryCacheOptions, QueryCtx,
+    ActionCtx, Api, App, AppOptions, Auth, FunctionInfo, Identity, Metrics, MutationCtx, QueryCacheOptions, QueryCtx,
     Registry, registry,
 };
 /// For `RxFerrix::embed_static`: `#[derive(rxferrix::rust_embed::Embed)] #[crate_path = "rxferrix::rust_embed"]`.

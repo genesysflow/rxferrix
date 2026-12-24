@@ -298,6 +298,23 @@ pub struct AppOptions {
     /// Default (`None`): [`DEFAULT_MAX_SOCKETS_PER_IP`] for clients whose IP comes from a trusted proxy header, and no
     /// limit for the others: without one, the address may be a proxy's, which all of its clients share.
     pub max_sockets_per_ip: Option<usize>,
+    /// Which of RxFerrix's own endpoints the server has ([`Api`]). Default: all of them.
+    pub api: Api,
+}
+
+/// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Api {
+    /// All of them.
+    #[default]
+    Full,
+    /// Nothing for administrators ([`RxFerrix::without_admin`](crate::RxFerrix::without_admin)): no dashboard, setup
+    /// page or link, no `/api/admin/*`, and access tokens of administrators are refused.
+    WithoutAdmin,
+    /// Only `/api/health`, and `/metrics` when enabled ([`RxFerrix::without_api`](crate::RxFerrix::without_api)): nothing
+    /// for administrators, and no WebSocket, function, sign-in or file endpoints.
+    Off,
 }
 
 /// Default [`AppOptions::max_sockets`].
@@ -355,6 +372,7 @@ impl Default for AppOptions {
             guard: None,
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_sockets_per_ip: None,
+            api: Api::Full,
         }
     }
 }

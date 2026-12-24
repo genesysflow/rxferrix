@@ -49,6 +49,7 @@ use std::time::Duration;
 pub use backup::{BackupInfo, BackupSpec, BackupTarget, ScheduledBackup};
 pub use export::{ExportFormat, ImportMode, ImportReport};
 pub use lock::DirLock;
+pub(crate) use lock::InUse;
 pub use metrics::MetricsOptions;
 pub use replicate::ReplicationOptions;
 pub use restore::RestartHandle;

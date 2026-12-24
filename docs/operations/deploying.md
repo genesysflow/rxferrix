@@ -115,6 +115,8 @@ HTTPS enables one-year HSTS by default. `--no-hsts` disables it for setups such 
 
 Behind a proxy, configure **Settings → IP proxy headers**, or use `--trust-proxy` for the last `X-Forwarded-For` entry. The headers count only on requests from the proxy's addresses: by default loopback and the private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), which covers a proxy on the same host, in Docker Compose or Kubernetes, and most cloud load balancers. A proxy that connects from a public address, such as a CDN reaching the server directly, must be listed with `--trust-proxy-from IP_OR_CIDR`; `--trust-proxy-from 0.0.0.0/0,::/0` trusts any address, and the server logs a warning, since whoever reaches it directly then picks the address that rate limits count.
 
+If your proxy puts the client IP in another header, name it with `--trust-proxy-header X-Real-IP` (`RXFERRIX_TRUST_PROXY_HEADER`), or in code with `AuthConfig::trusted_proxy_headers(["x-real-ip"])`. It replaces `X-Forwarded-For` and counts only from the same proxy addresses. Name only a header the proxy sets itself on every request: one it passes on is the client's to choose.
+
 The dashboard shows the resolved client IP. Check it before setting per-IP limits; otherwise all users may share the proxy's limit.
 
 With a CDN in front of your own proxy (Cloudflare, then nginx on the same host), trust the CDN's header (`CF-Connecting-IP`) and leave **Proxy addresses** to the proxy that connects to RxFerrix, not the CDN. Then let only the CDN's address ranges reach that proxy, with a firewall or a tunnel: whoever reaches it directly can send the header with any address, a new one per request, and RxFerrix can't tell, since every request comes from your proxy.
@@ -162,6 +164,22 @@ SQLite uses WAL with `synchronous = FULL` by default: a write is acknowledged on
 Writes use one connection; `--writer-cache-size` defaults to 32 MB. Read concurrency defaults to about 1.5 connections per available core and can be changed with `--readers`. Queries averaging at least 5 ms share a limited slow lane so they cannot consume all read slots. Measure your workload before changing these settings.
 
 At most 10,000 WebSockets can be open at once (`--max-sockets`, `RXFERRIX_MAX_SOCKETS`; `0` for no limit); past that, new ones are refused with 503 and clients retry with backoff. `--max-sockets-per-ip` caps one client IP's as well (IPv6 clients count by their /64). Its default is 1,000 for clients whose IP comes from a trusted proxy header, and no limit for others, since an address without one may be a proxy's; `0` turns it off. **Without it, one client can take every place**: behind a reverse proxy, trust its client IP header ([see above](#configure-client-ips-and-request-limits)); without a proxy, set the flag. Refused connections are logged as a warning, at most once a minute. The process needs an open file per socket, and once out of them it accepts no connections at all, HTTP included. `serve` raises its own limit as far as the hard limit allows, and warns if that is too low for `--max-sockets`: then raise the hard limit (`LimitNOFILE=` in systemd, `docker run --ulimit nofile=65536`). An app that serves the router itself, without `serve`, has to raise its limit.
+
+An app can set its own defaults for these in code, with `RxFerrix::max_sockets(64)` and `max_sockets_per_ip(16)`; the flags win. In a container with little memory on a machine with many cores, also limit the threads that serve requests, which each keep some freed memory: `RxFerrix::max_worker_threads(4)`, or the environment variable `TOKIO_WORKER_THREADS`.
+
+## Turn off endpoints the app doesn't use
+
+An app operated without RxFerrix's dashboard can leave out everything for administrators with `.without_admin()`: no dashboard or setup page, no `/api/admin/*`, no setup link in the log, and administrators' tokens are refused. An app whose clients only call its own `.app_routes(...)` can use `.without_api()` instead, which also leaves out the WebSocket, the function, sign-in and file endpoints. `/api/health` stays, and `/metrics` when enabled.
+
+```rust
+RxFerrix::new().app_routes(routes()).without_api().run()
+```
+
+The offline commands, such as `backup`, work as before. Leaving out the `dashboard` Cargo feature alone keeps the administrators' API.
+
+## Wait for a stopping server
+
+Only one server can use a data directory, and `serve` fails at once when another has it. After a failover, the replacement can start while the old server is still stopping on the same volume, and failing would leave the next try to the orchestrator's backoff. `--lock-wait 2m` (`RXFERRIX_LOCK_WAIT`, or `RxFerrix::lock_wait` in code) waits up to that long and starts as soon as the directory is free. The server answers no health checks meanwhile, so give a startup probe more time than the wait. For planned updates, use a [takeover](/operations/zero-downtime), which has no such gap.
 
 Enable [logs and metrics](/operations/monitoring), then use [takeover](/operations/zero-downtime) for compatible updates and [migrations](/guide/migrations) for stored data changes.
 

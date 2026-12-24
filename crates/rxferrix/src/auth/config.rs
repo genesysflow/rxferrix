@@ -60,6 +60,11 @@ pub struct AuthConfig {
     pub(crate) trust_proxy: bool,
     /// The proxy's addresses ([`AuthConfig::trusted_proxies`]), checked when the server starts.
     pub(crate) trusted_proxies: Vec<String>,
+    /// The headers trusted to carry the client IP ([`AuthConfig::trusted_proxy_headers`]), checked when the server
+    /// starts.
+    pub(crate) trusted_proxy_headers: Vec<String>,
+    /// The memory password hashes may take together, in bytes ([`AuthConfig::password_hash_memory`]).
+    pub(crate) password_hash_memory: Option<u64>,
     /// External JWT issuers whose tokens are accepted (`super::jwt`).
     pub(crate) jwt: Vec<super::jwt::JwtProvider>,
     /// How long `_audit_log` entries are kept.
@@ -108,6 +113,8 @@ impl Default for AuthConfig {
             rate_limits_set: false,
             trust_proxy: false,
             trusted_proxies: Vec::new(),
+            trusted_proxy_headers: Vec::new(),
+            password_hash_memory: None,
             jwt: Vec::new(),
             audit_retention: Duration::from_secs(90 * 24 * 3600),
             impersonation: true,
@@ -140,6 +147,8 @@ impl fmt::Debug for AuthConfig {
             .field("rate_limits", &self.rate_limits)
             .field("trust_proxy", &self.trust_proxy)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("trusted_proxy_headers", &self.trusted_proxy_headers)
+            .field("password_hash_memory", &self.password_hash_memory)
             .field("jwt", &self.jwt)
             .field("audit_retention", &self.audit_retention)
             .field("impersonation", &self.impersonation)
@@ -393,6 +402,25 @@ impl AuthConfig {
     /// the `trustedProxy` setting (dashboard: Settings → IP proxy headers) decides which headers are trusted.
     pub fn trust_proxy(mut self, trust: bool) -> Self {
         self.trust_proxy = trust;
+        self
+    }
+
+    /// Take the client IP from these headers, e.g. `["x-real-ip"]` or `["cf-connecting-ip"]`, instead of
+    /// `X-Forwarded-For` ([`Self::trust_proxy`], which this implies): the first one that holds an address, and of a
+    /// list its last entry. As there, only on requests from the proxy's addresses, and instead of the `trustedProxy`
+    /// setting. Name only headers your proxy sets itself on every request: one it passes on is the client's to choose.
+    /// An invalid name fails the start.
+    pub fn trusted_proxy_headers(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.trusted_proxy_headers = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The most memory, in bytes, the password hashes computed at one time may take together. Each takes about 19 MiB
+    /// and a core for tens of milliseconds; sign-ins past it wait their turn for up to 5 seconds, then get a 503
+    /// `busy`. Default: one hash per core, but no more than a quarter of the memory of the machine or container. Always
+    /// room for one.
+    pub fn password_hash_memory(mut self, bytes: u64) -> Self {
+        self.password_hash_memory = Some(bytes);
         self
     }
 

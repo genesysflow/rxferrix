@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::config::{AuthConfig, OAuthProvider};
 use super::effective::Effective;
 use super::email::{Mailer, Purpose, auth_email};
+use super::hashing::{For, Hashing};
 use super::identity::Identity;
 use super::jwt::JwtVerifier;
 use super::oauth::OAuthFlows;
@@ -24,7 +25,7 @@ use super::tables::{Admin, Session, User};
 use super::tokens::{AccessClaims, Keys, TokenError, ct_eq, random_token};
 use crate::UserError;
 use crate::id::Id;
-use crate::runtime::App;
+use crate::runtime::{Api, App};
 use crate::settings::model::StoredSettings;
 use crate::settings::rate_limits::TokenCaller;
 
@@ -260,6 +261,8 @@ pub struct AuthService {
     pub(crate) config_mailer: Option<Arc<dyn Mailer>>,
     /// `config` merged with `_settings`; swapped when the settings change.
     effective: RwLock<Arc<Effective>>,
+    /// Every password hashed or checked, within a memory budget.
+    pub(crate) hashing: Hashing,
     limiter: RateLimiter,
     /// Buckets of the `rateLimits` setting's rules, by (rule, client IP) (`crate::settings::rate_limits`).
     pub(crate) request_limiter: RateLimiter<(u64, IpAddr)>,
@@ -316,12 +319,14 @@ impl AuthService {
         effective.proxy.warn_if_open();
         let jwt = JwtVerifier::new(&config.jwt)?;
         let oauth = OAuthFlows::new(keys.oauth_box());
+        let hashing = Hashing::new(config.password_hash_memory, config.rate_limits.is_some());
         Ok(AuthService {
             config,
             keys,
             dev,
             config_mailer,
             effective: RwLock::new(Arc::new(effective)),
+            hashing,
             limiter: RateLimiter::default(),
             request_limiter: RateLimiter::default(),
             path_limits_on: AtomicBool::new(false),
@@ -394,7 +399,9 @@ impl AuthService {
             };
         }
         match self.keys.verify(token, now_s()) {
-            Ok(claims) if claims.adm => TokenCaller::Admin,
+            Ok(claims) if claims.adm && app.options().api == Api::Full => TokenCaller::Admin,
+            // Refused by `authenticate`: no exemption from the limits either.
+            Ok(claims) if claims.adm => TokenCaller::Guest,
             Ok(_) => TokenCaller::User,
             Err(_) => TokenCaller::Guest,
         }
@@ -523,6 +530,10 @@ impl AuthService {
             return self.authenticate_external(app, token, watch).await;
         }
         let claims = self.keys.verify(token, now_s())?;
+        // Signed in before the app was set up without administrators (`Api::WithoutAdmin`).
+        if claims.adm && app.options().api != Api::Full {
+            return Err(TokenError::SessionEnded);
+        }
         let session: Id<Session> = claims.sid.parse().map_err(|_| TokenError::Malformed)?;
         let (principal, identity) = if claims.adm {
             let admin: Id<Admin> = claims.sub.parse().map_err(|_| TokenError::Malformed)?;
@@ -851,7 +862,7 @@ impl AuthService {
             };
             self.check_sign_up(app, attempt).await?;
         }
-        let hash = password::hash(password).await?;
+        let hash = self.hashing.hash(password, For::Client(client.ip.as_deref())).await?;
         let user = store::create_password_user(app, email.clone(), hash, name).await??;
         if self.current().mailer.is_some() {
             self.send_code(app, email, Purpose::VerifyEmail, Some(user), redirect).await?;
@@ -901,13 +912,13 @@ impl AuthService {
         // The hash the password is checked against: the session only starts if it is still the user's by then.
         let mut checked = stored.clone();
         // Always runs argon2 (against a dummy hash for unknown accounts), so timing reveals nothing.
-        if !password::verify(password, stored).await {
+        if !self.hashing.verify(password, stored, For::Client(client.ip.as_deref())).await? {
             return Err(AuthFailure::invalid_credentials());
         }
         let user = user.expect("verified against a real hash");
         if let Some((old_hash, password)) = rehash {
             let upgraded = async {
-                let new_hash = password::hash(password.clone()).await?;
+                let new_hash = self.hashing.hash(password.clone(), For::Trusted).await?;
                 let replaced = store::upgrade_password_hash(app, user.id, old_hash, new_hash.clone()).await?;
                 Ok::<_, anyhow::Error>(replaced.then_some(new_hash))
             };
@@ -918,7 +929,7 @@ impl AuthService {
                 // After a reset it isn't, and the check at the session's start refuses.
                 Ok(None) => {
                     let current = store::password_hash_of(app, user.id).await?;
-                    if current.is_some() && password::verify(password, current.clone()).await {
+                    if current.is_some() && self.hashing.verify(password, current.clone(), For::Trusted).await? {
                         checked = current;
                     }
                 }
@@ -941,6 +952,10 @@ impl AuthService {
             store::rotate_refresh_token(app, &self.keys, refresh_token, client, now_ms(), self.session_ttl_ms(), grace)
                 .await?;
         match outcome {
+            // `authenticate` would refuse the access token (`Api::WithoutAdmin`).
+            RefreshOutcome::Rotated { principal: Principal::Admin(_), .. } if app.options().api != Api::Full => {
+                Err(AuthFailure::new(401, "invalid_refresh_token", "Invalid refresh token"))
+            }
             RefreshOutcome::Rotated { session, principal, refresh, expires_at, impersonated } => {
                 Ok(self.issue(session, principal, refresh, expires_at, impersonated))
             }
@@ -1126,7 +1141,7 @@ impl AuthService {
                 ));
             };
             self.limit(Limit::PasswordConfirm, &user.to_string())?;
-            if !password::verify(password, Some(stored)).await {
+            if !self.hashing.verify(password, Some(stored), For::Client(None)).await? {
                 return Err(AuthFailure::invalid_credentials());
             }
         }
@@ -1173,7 +1188,8 @@ impl AuthService {
         password::check_password_policy(&new_password)?;
         let row = self.consume(app, Purpose::ResetPassword, proof).await?;
         let user = row.user.ok_or_else(AuthFailure::invalid_code)?;
-        let hash = password::hash(new_password).await?;
+        // The code is spent: the reset must not fail for want of room.
+        let hash = self.hashing.hash(new_password, For::Trusted).await?;
         store::strip_if_unverified(app, user).await?;
         let principal = Principal::User(user);
         if super::mfa::has_confirmed_factor(app, principal).await? {
@@ -1217,10 +1233,10 @@ impl AuthService {
         self.limit(Limit::PasswordConfirm, &user.to_string())?;
         // Always runs the hash check (against a dummy for users without a password), like sign-in.
         let stored = store::password_hash_of(app, user).await?;
-        if !password::verify(current, stored).await {
+        if !self.hashing.verify(current, stored, For::Client(None)).await? {
             return Err(AuthFailure::new(400, "invalid_current_password", "The current password is not correct"));
         }
-        let hash = password::hash(new_password).await?;
+        let hash = self.hashing.hash(new_password, For::Trusted).await?;
         store::set_password_keeping(app, user, hash, session).await?;
         Ok(())
     }
@@ -1359,7 +1375,7 @@ impl AuthService {
         let admin = store::admin_by_email(app, email.clone()).await?;
         let stored = admin.as_ref().map(|a| a.password_hash.clone());
         self.limit_sign_in(Limit::AdminAccount, &email, stored.as_deref(), device_token)?;
-        if !password::verify(password, stored).await {
+        if !self.hashing.verify(password, stored, For::Client(client.ip.as_deref())).await? {
             return Err(AuthFailure::invalid_credentials());
         }
         let admin = admin.expect("verified against a real hash");
@@ -1370,7 +1386,7 @@ impl AuthService {
     pub async fn create_admin(&self, app: &App, email: &str, password: String) -> crate::Result<Id<Admin>> {
         let email = store::normalize_email(email)?;
         password::check_password_policy(&password)?;
-        let hash = password::hash(password).await?;
+        let hash = self.hashing.hash(password, For::Trusted).await?;
         Ok(store::create_admin(app, email, hash, false).await??)
     }
 
@@ -1378,7 +1394,7 @@ impl AuthService {
     pub async fn reset_admin_password(&self, app: &App, email: &str, password: String) -> crate::Result<()> {
         let email = store::normalize_email(email)?;
         password::check_password_policy(&password)?;
-        let hash = password::hash(password).await?;
+        let hash = self.hashing.hash(password, For::Trusted).await?;
         if !store::set_admin_password(app, email.clone(), hash).await? {
             anyhow::bail!("no administrator with email {email}");
         }
@@ -1425,7 +1441,7 @@ impl AuthService {
         }
         let email = store::normalize_email(email)?;
         password::check_password_policy(&password)?;
-        let hash = password::hash(password).await?;
+        let hash = self.hashing.hash(password, For::Trusted).await?;
         let admin = store::create_admin(app, email, hash, true).await??;
         *self.setup_token_hash.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.start_session(app, Principal::Admin(admin), client, None, None).await

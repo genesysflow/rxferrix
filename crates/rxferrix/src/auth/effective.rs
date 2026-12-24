@@ -43,8 +43,8 @@ pub(crate) struct Effective {
     pub app_name: String,
 }
 
-/// The request headers trusted to carry the client IP (`super::http::client_ip`): `AuthConfig::trust_proxy` (the
-/// last `X-Forwarded-For` entry), else the `trustedProxy` setting. Empty: the peer address.
+/// The request headers trusted to carry the client IP (`super::http::client_ip`): `AuthConfig::trusted_proxy_headers`, or
+/// `AuthConfig::trust_proxy` (the last `X-Forwarded-For` entry), else the `trustedProxy` setting. Empty: the peer address.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProxyHeaders {
     /// In order of preference: the first one present wins.
@@ -171,13 +171,20 @@ impl Effective {
         let stored_from = |p: &crate::settings::model::TrustedProxy| -> Vec<ipnet::IpNet> {
             p.proxies.iter().flatten().filter_map(|a| parse_proxy_address(a)).collect()
         };
+        let mut config_headers = Vec::new();
+        for name in &config.trusted_proxy_headers {
+            let Ok(header) = HeaderName::from_bytes(name.trim().as_bytes()) else {
+                anyhow::bail!("trusted proxy header `{name}` is not a header name");
+            };
+            config_headers.push(header);
+        }
+        if config_headers.is_empty() && config.trust_proxy {
+            config_headers.push(HeaderName::from_static("x-forwarded-for"));
+        }
         let mut proxy = match &stored.trusted_proxy {
-            _ if config.trust_proxy => ProxyHeaders {
-                headers: vec![HeaderName::from_static("x-forwarded-for")],
-                leftmost: false,
-                from: Vec::new(),
-                default_from: false,
-            },
+            _ if !config_headers.is_empty() => {
+                ProxyHeaders { headers: config_headers, leftmost: false, from: Vec::new(), default_from: false }
+            }
             Some(p) => ProxyHeaders {
                 headers: p.headers.iter().filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok()).collect(),
                 leftmost: p.use_leftmost_ip,
@@ -242,7 +249,7 @@ pub(crate) fn locked_fields(config: &AuthConfig) -> Vec<String> {
     if config.mailer.is_some() || config.smtp.is_some() {
         out.push("smtp".into());
     }
-    if config.trust_proxy {
+    if config.trust_proxy || !config.trusted_proxy_headers.is_empty() {
         out.push("trustedProxy".into());
     }
     if !config.trusted_proxies.is_empty() {
@@ -314,5 +321,29 @@ mod tests {
         assert!(p.trusts_any_peer());
         // Without trusted headers there is nothing to trust.
         assert!(!proxy_of(&AuthConfig::password(), &StoredSettings::default()).trusts_any_peer());
+    }
+
+    #[test]
+    fn proxy_headers_named_in_the_configuration() {
+        let named = AuthConfig::password().trusted_proxy_headers(["X-Real-IP", " cf-connecting-ip "]);
+        let stored = StoredSettings {
+            trusted_proxy: Some(TrustedProxy {
+                headers: vec!["x-client-ip".into()],
+                use_leftmost_ip: true,
+                proxies: None,
+            }),
+            ..Default::default()
+        };
+        // Instead of X-Forwarded-For and of the setting, and from the same addresses by default.
+        for config in [named.clone(), named.clone().trust_proxy(true)] {
+            let p = proxy_of(&config, &stored);
+            assert_eq!(p.headers, ["x-real-ip", "cf-connecting-ip"]);
+            assert!(!p.leftmost);
+            assert!(p.trusts(ip("10.0.0.2")) && !p.trusts(ip("203.0.113.9")));
+            assert!(locked_fields(&config).contains(&"trustedProxy".to_string()));
+        }
+        let bad = AuthConfig::password().trusted_proxy_headers(["X Real IP"]);
+        let err = Effective::build(&bad, false, None, &stored, 0).err().expect("refused");
+        assert!(err.to_string().contains("X Real IP"), "{err}");
     }
 }

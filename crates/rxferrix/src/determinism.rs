@@ -78,14 +78,8 @@ pub(crate) fn compare(
 fn excerpt(s: &str, at: usize) -> String {
     const BEFORE: usize = 16;
     const AFTER: usize = 24;
-    let mut start = at.saturating_sub(BEFORE).min(s.len());
-    while !s.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (at + AFTER).min(s.len());
-    while !s.is_char_boundary(end) {
-        end += 1;
-    }
+    let start = s.floor_char_boundary(at.saturating_sub(BEFORE));
+    let end = s.ceil_char_boundary(at + AFTER);
     let head = if start > 0 { "…" } else { "" };
     let tail = if end < s.len() { "…" } else { "" };
     format!("`{head}{}{tail}`", &s[start..end])

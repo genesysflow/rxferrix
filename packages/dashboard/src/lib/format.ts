@@ -107,7 +107,7 @@ export function parseJson(text: string): { ok: true; value: Json } | { ok: false
   try {
     return { ok: true, value: JSON.parse(text) as Json };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: errorText(e) };
   }
 }
 
@@ -243,4 +243,9 @@ export function describeUserAgent(ua: string | null | undefined): string | null 
               ? "Linux"
               : null;
   return os ? `${browser} on ${os}` : browser;
+}
+
+/** What to show of a caught error. */
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }

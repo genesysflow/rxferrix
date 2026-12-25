@@ -423,25 +423,32 @@ fn parse_call(body: &[u8]) -> Result<HttpCall, Box<Response>> {
     Ok(call)
 }
 
+/// The call a request makes and who makes it, or the response that refuses it (a bad request or token, or over a
+/// rate limit).
+async fn admit(
+    app: &App,
+    extensions: &axum::http::Extensions,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(HttpCall, crate::runtime::Identity), Box<Response>> {
+    let call = parse_call(body)?;
+    let identity =
+        crate::auth::http::identity_from_headers(app, headers).await.map_err(|e| Box::new(e.into_response()))?;
+    rate_limits::check_function(app, &call.path, &identity, || rate_limits::request_ip(app, extensions, headers))
+        .map_err(|limited| Box::new(limited.into_response()))?;
+    Ok((call, identity))
+}
+
 async fn http_query(
     State(app): State<App>,
     extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let call = match parse_call(&body) {
-        Ok(c) => c,
+    let (call, identity) = match admit(&app, &extensions, &headers, &body).await {
+        Ok(admitted) => admitted,
         Err(r) => return *r,
     };
-    let identity = match crate::auth::http::identity_from_headers(&app, &headers).await {
-        Ok(i) => i,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(limited) = rate_limits::check_function(&app, &call.path, &identity, || {
-        rate_limits::request_ip(&app, &extensions, &headers)
-    }) {
-        return limited.into_response();
-    }
     let run = match app.query_or_cached(&call.path, call.args, &identity, crate::guard::Origin::Client).await {
         // The cached result's JSON text goes into the response as is.
         crate::runtime::QueryOutcome::Cached(hit) => {
@@ -464,19 +471,10 @@ async fn http_mutation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let call = match parse_call(&body) {
-        Ok(c) => c,
+    let (call, identity) = match admit(&app, &extensions, &headers, &body).await {
+        Ok(admitted) => admitted,
         Err(r) => return *r,
     };
-    let identity = match crate::auth::http::identity_from_headers(&app, &headers).await {
-        Ok(i) => i,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(limited) = rate_limits::check_function(&app, &call.path, &identity, || {
-        rate_limits::request_ip(&app, &extensions, &headers)
-    }) {
-        return limited.into_response();
-    }
     let run = app.execute_mutation(&call.path, call.args, &identity, None).await;
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
@@ -491,19 +489,10 @@ async fn http_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let call = match parse_call(&body) {
-        Ok(c) => c,
+    let (call, identity) = match admit(&app, &extensions, &headers, &body).await {
+        Ok(admitted) => admitted,
         Err(r) => return *r,
     };
-    let identity = match crate::auth::http::identity_from_headers(&app, &headers).await {
-        Ok(i) => i,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(limited) = rate_limits::check_function(&app, &call.path, &identity, || {
-        rate_limits::request_ip(&app, &extensions, &headers)
-    }) {
-        return limited.into_response();
-    }
     let run = app.execute_action(&call.path, call.args, &identity).await;
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {

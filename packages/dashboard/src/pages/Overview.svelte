@@ -4,8 +4,9 @@
   import { fetchLargeDocuments, fetchStats, fetchTimeseries } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
   import { fillBuckets, RANGES, rangeWindow, totals } from "../lib/chart.js";
+  import { poll } from "../lib/clock.svelte.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatBytes, formatDuration, formatSpan, formatTime, formatUptime } from "../lib/format.js";
+  import { formatBytes, formatDuration, formatSpan, formatTime, formatUptime, errorText } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
   import Empty from "../components/Empty.svelte";
@@ -22,7 +23,7 @@
    */
   let series = $state<Timeseries | null>(null);
   /** Recent samples of the live counters (one per poll, 5 minutes' worth), for the live charts. */
-  let history = $state<Sample[]>([]);
+  let history = $state.raw<Sample[]>([]);
   let previous: Stats | null = null;
 
   interface Sample {
@@ -45,11 +46,10 @@
   // Restarted (polling at once) when background work is hidden or shown.
   $effect(() => {
     const excludeBackground = background.hidden;
-    let stopped = false;
-    async function poll() {
+    const stopStats = poll(3000, async (stopped) => {
       try {
         const next = await fetchStats(ctx.auth, { excludeBackground });
-        if (stopped) return;
+        if (stopped()) return;
         const o = next.overview;
         const p = previous?.overview;
         // Reruns per second between two polls (the server reports a running total).
@@ -75,39 +75,32 @@
         stats = next;
         error = null;
       } catch (e) {
-        if (stopped) return;
-        error = e instanceof Error ? e.message : String(e);
+        if (stopped()) return;
+        error = errorText(e);
       }
-      if (!stopped) timer = setTimeout(poll, 3000);
-    }
-    async function pollSeries() {
+    });
+    const stopSeries = poll(30_000, async (stopped) => {
       try {
         const { since, until } = rangeWindow(DAY.rangeMs, DAY.bucketMs, Date.now());
         const s = await fetchTimeseries(ctx.auth, { bucket: DAY.bucketMs, since, until, excludeBackground });
-        if (!stopped) series = s;
+        if (!stopped()) series = s;
       } catch {
         // The stats poll reports a failing server; the charts keep their last data.
       }
-      if (!stopped) seriesTimer = setTimeout(pollSeries, 30_000);
-    }
-    async function pollLarge() {
+    });
+    const stopLarge = poll(30_000, async (stopped) => {
       try {
         const l = await fetchLargeDocuments(ctx.auth);
         // An older server (or a stub) without the endpoint's shape: leave the panel loading.
-        if (!stopped && typeof l?.count === "number" && Array.isArray(l.largest)) large = l;
+        if (!stopped() && typeof l?.count === "number" && Array.isArray(l.largest)) large = l;
       } catch {
         // As for the charts.
       }
-      if (!stopped) largeTimer = setTimeout(pollLarge, 30_000);
-    }
-    let timer = setTimeout(poll, 0);
-    let seriesTimer = setTimeout(pollSeries, 0);
-    let largeTimer = setTimeout(pollLarge, 0);
+    });
     return () => {
-      stopped = true;
-      clearTimeout(timer);
-      clearTimeout(seriesTimer);
-      clearTimeout(largeTimer);
+      stopStats();
+      stopSeries();
+      stopLarge();
     };
   });
 

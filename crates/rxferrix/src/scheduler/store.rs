@@ -1,16 +1,13 @@
 //! Reads and writes of `_scheduled_jobs` shared by `ctx.scheduler`, the runner, crons and the dashboard.
 
-use std::future::Future;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::tables::{Backoff, JobKind, JobState, OnComplete, OriginSpan, ScheduledJob};
 use crate::UserError;
-use crate::db::query::{MutationDb, QueryDb, Source};
+use crate::db::query::MutationDb;
 use crate::id::Id;
 use crate::private::FunctionKind;
-use crate::runtime::App;
 
 /// Results and errors stored on a job are cut to this many bytes.
 pub const MAX_OUTCOME_BYTES: usize = 4096;
@@ -261,45 +258,6 @@ pub(crate) async fn cancel_pool(db: &MutationDb, pool: &str, now: f64, reason: &
 }
 
 /// `s` cut to [`MAX_OUTCOME_BYTES`] (on a char boundary, with `…` appended when cut).
-pub(crate) fn truncate(mut s: String) -> String {
-    if s.len() <= MAX_OUTCOME_BYTES {
-        return s;
-    }
-    let mut cut = MAX_OUTCOME_BYTES;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
-    s.push('…');
-    s
-}
-
-/// Run `f` against a fresh snapshot.
-pub(crate) async fn read<R, F, Fut>(app: &App, f: F) -> crate::Result<R>
-where
-    F: FnOnce(QueryDb) -> Fut,
-    Fut: Future<Output = crate::Result<R>>,
-{
-    let snapshot = app.db().snapshot().await?;
-    f(QueryDb::new(Source::Snapshot(snapshot), app.db().catalog().clone())).await
-}
-
-/// Run `f` in one write transaction (not a registered function: no execution log entry); commit when it returns
-/// `Ok`.
-pub(crate) async fn write<R, F, Fut>(app: &App, f: F) -> crate::Result<R>
-where
-    F: FnOnce(MutationDb) -> Fut,
-    Fut: Future<Output = crate::Result<R>>,
-{
-    let txn = app.db().begin_write().await?;
-    match f(MutationDb::new(txn.clone())).await {
-        Ok(v) => {
-            txn.commit_with(|_, _| Ok(())).await?;
-            Ok(v)
-        }
-        Err(e) => {
-            txn.rollback();
-            Err(e)
-        }
-    }
+pub(crate) fn truncate(s: String) -> String {
+    crate::log::truncate(s, MAX_OUTCOME_BYTES)
 }

@@ -1,94 +1,43 @@
 :root {
-  --bg: #f8f9fb;
-  --panel: #ffffff;
-  --panel-2: #f2f4f7;
-  --border: #e4e7ec;
-  --border-strong: #cdd2da;
-  --text: #202630;
-  --muted: #626b78;
-  --faint: #717b88;
-  --accent: #c2410c;
-  --accent-soft: #fdeee6;
-  --accent-text: #9a3412;
-  --link: #2357c6;
-  --ok: #15803d;
-  --ok-soft: #e7f6ec;
-  --warn: #a16207;
-  --warn-soft: #fdf6dd;
-  --err: #b91c1c;
-  --err-soft: #fdecec;
-  --selected: #fff4ec;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 16px rgb(0 0 0 / 0.06);
+  --bg: light-dark(#f8f9fb, #111318);
+  --panel: light-dark(#ffffff, #191c22);
+  --panel-2: light-dark(#f2f4f7, #21252d);
+  --border: light-dark(#e4e7ec, #2b303a);
+  --border-strong: light-dark(#cdd2da, #3a424e);
+  --text: light-dark(#202630, #eef0f4);
+  --muted: light-dark(#626b78, #a5aebb);
+  --faint: light-dark(#717b88, #939baa);
+  --accent: light-dark(#c2410c, #f97316);
+  --accent-soft: light-dark(#fdeee6, #3a2113);
+  --accent-text: light-dark(#9a3412, #fdba74);
+  --link: light-dark(#2357c6, #93b4ff);
+  --ok: light-dark(#15803d, #4ade80);
+  --ok-soft: light-dark(#e7f6ec, #13291b);
+  --warn: light-dark(#a16207, #facc15);
+  --warn-soft: light-dark(#fdf6dd, #2e2810);
+  --err: light-dark(#b91c1c, #f87171);
+  --err-soft: light-dark(#fdecec, #331617);
+  --selected: light-dark(#fff4ec, #2a1d14);
+  --shadow: 0 1px 2px light-dark(rgb(0 0 0 / 0.04), rgb(0 0 0 / 0.3)), 0 4px 16px light-dark(rgb(0 0 0 / 0.06), rgb(0 0 0 / 0.35));
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --radius: 8px;
   /* Chart series (categorical slots 1 to 3, validated all-pairs for both themes). */
-  --series-1: #2a78d6;
-  --series-2: #eb6834;
-  --series-3: #1baf7a;
+  --series-1: light-dark(#2a78d6, #3987e5);
+  --series-2: light-dark(#eb6834, #d95926);
+  --series-3: light-dark(#1baf7a, #199e70);
   /* Timed steps in a trace (log::step). */
-  --trace-step: #7c5cd6;
-  --trace-calls: #f2a600;
+  --trace-step: light-dark(#7c5cd6, #9b84ea);
+  --trace-calls: light-dark(#f2a600, #d28e05);
+  /* What the system prefers, unless the theme is chosen (lib/theme.svelte.ts). Each color: light, then dark. */
+  color-scheme: light dark;
+}
+
+:root[data-theme="light"] {
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #111318;
-    --panel: #191c22;
-    --panel-2: #21252d;
-    --border: #2b303a;
-    --border-strong: #3a424e;
-    --text: #eef0f4;
-    --muted: #a5aebb;
-    --faint: #939baa;
-    --accent: #f97316;
-    --accent-soft: #3a2113;
-    --accent-text: #fdba74;
-    --link: #93b4ff;
-    --ok: #4ade80;
-    --ok-soft: #13291b;
-    --warn: #facc15;
-    --warn-soft: #2e2810;
-    --err: #f87171;
-    --err-soft: #331617;
-    --selected: #2a1d14;
-    --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.35);
-    --series-1: #3987e5;
-    --series-2: #d95926;
-    --series-3: #199e70;
-    --trace-step: #9b84ea;
-    --trace-calls: #d28e05;
-    color-scheme: dark;
-  }
-}
-
 :root[data-theme="dark"] {
-  --bg: #111318;
-  --panel: #191c22;
-  --panel-2: #21252d;
-  --border: #2b303a;
-  --border-strong: #3a424e;
-  --text: #eef0f4;
-  --muted: #a5aebb;
-  --faint: #939baa;
-  --accent: #f97316;
-  --accent-soft: #3a2113;
-  --accent-text: #fdba74;
-  --link: #93b4ff;
-  --ok: #4ade80;
-  --ok-soft: #13291b;
-  --warn: #facc15;
-  --warn-soft: #2e2810;
-  --err: #f87171;
-  --err-soft: #331617;
-  --selected: #2a1d14;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.35);
-  --series-1: #3987e5;
-  --series-2: #d95926;
-  --series-3: #199e70;
-  --trace-step: #9b84ea;
-  --trace-calls: #d28e05;
   color-scheme: dark;
 }
 

@@ -3,8 +3,8 @@
 //! One row per setting key. `value` holds the non-secret part as JSON; `encrypted` holds the secret part (OAuth
 //! client secrets, the SMTP password) sealed with `crate::auth::secretbox`, bound to the row's key. Secrets never
 //! leave the server in clear: `_system/settings:get` returns `"••••"` for a stored secret, the dashboard's data
-//! browser masks the `encrypted` field, and execution logs never see them (the settings functions take them as
-//! arguments only on `update`, whose arguments are not logged; see `super`).
+//! browser masks the `encrypted` field, and execution logs never see them (they mask such
+//! arguments of the settings functions; see `super`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -107,7 +107,9 @@ impl StoredSmtp {
     pub(crate) fn config(&self) -> crate::Result<SmtpConfig> {
         let mut url = url::Url::parse(&self.url).map_err(|e| anyhow::anyhow!("invalid SMTP URL: {e}"))?;
         if let Some(p) = self.password.as_deref().filter(|p| !p.is_empty()) {
-            url.set_password(Some(p)).map_err(|_| anyhow::anyhow!("invalid SMTP URL: it can't carry a password"))?;
+            // `set_password` leaves a `%` as it is, and whoever reads the URL would decode it.
+            url.set_password(Some(&p.replace('%', "%25")))
+                .map_err(|_| anyhow::anyhow!("invalid SMTP URL: it can't carry a password"))?;
         }
         Ok(SmtpConfig::new(url.to_string(), self.from.clone()))
     }

@@ -11,6 +11,7 @@
   import IdLink from "../components/IdLink.svelte";
   import JsonValue from "../components/JsonValue.svelte";
   import Modal from "../components/Modal.svelte";
+  import { ticking } from "../lib/clock.svelte.js";
 
   /** `#[migration]`s in run order: dependencies, live progress, run / cancel / restart, dry runs with before/after examples. */
   const ctx = dashboardContext();
@@ -20,11 +21,8 @@
 
   let busy = $state<string | null>(null);
   let report = $state<{ title: string; reports: MigrationReport[] } | null>(null);
-  let now = $state(Date.now());
-  $effect(() => {
-    const t = setInterval(() => (now = Date.now()), 5000);
-    return () => clearInterval(t);
-  });
+  const clock = ticking(5000);
+  const now = $derived(clock.now);
 
   const rows = $derived(list.data ?? []);
   const migratingTables = $derived([...new Set(rows.filter((m) => m.tableMigrating).map((m) => m.table))]);

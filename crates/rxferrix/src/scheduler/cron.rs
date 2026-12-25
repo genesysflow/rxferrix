@@ -332,7 +332,7 @@ fn format_duration(d: Duration) -> String {
 
 /// Make `_crons` match the declared crons (at startup).
 pub(crate) async fn reconcile(app: &App, crons: &[ParsedCron], now: f64) -> crate::Result<()> {
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let existing = db.query::<Cron>().collect().await?;
         for row in &existing {
             if !crons.iter().any(|c| c.name == row.name) {
@@ -351,7 +351,7 @@ pub(crate) async fn reconcile(app: &App, crons: &[ParsedCron], now: f64) -> crat
 /// Make the `_crons` row of `name` match `cron` (`None`: delete it): a cron declared or withdrawn at runtime
 /// (`App::set_runtime_cron`).
 pub(crate) async fn reconcile_one(app: &App, name: &str, cron: Option<&ParsedCron>, now: f64) -> crate::Result<()> {
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let row = db.query::<Cron>().with_index(Cron::by_name, |q| q.eq(Cron::name, name.to_string())).first().await?;
         match (cron, row) {
             (Some(c), row) => upsert(&db, row.as_ref(), c, now).await,
@@ -399,6 +399,11 @@ async fn upsert(
     Ok(())
 }
 
+/// A run of the cron `name`, due now.
+fn cron_job(name: &str, path: String, kind: super::tables::JobKind, args: Value, now: f64) -> NewJob {
+    NewJob::new(path, kind, args, now, 1, Some(format!("cron:{name}")))
+}
+
 /// Enqueue a run of the cron in `row` now, in the caller's transaction (`_system/scheduler:run_cron_now`): skipped
 /// (`Ok(None)`) while its previous run is still pending or in progress, unless `force`. Updates `lastRun` /
 /// `lastJob`, not `nextRun`.
@@ -416,19 +421,7 @@ pub(crate) async fn enqueue_now(
     }
     let kind = store::kind_of(&row.path)?;
     let mut value = row.value;
-    let job = NewJob {
-        path: value.path.clone(),
-        kind,
-        args: value.args.clone(),
-        run_at: now,
-        max_attempts: 1,
-        pool: None,
-        on_complete: None,
-        backoff: None,
-        jitter: None,
-        origin_span: None,
-        origin: Some(format!("cron:{}", value.name)),
-    };
+    let job = cron_job(&value.name, value.path.clone(), kind, value.args.clone(), now);
     let id = store::insert(db, job, now).await?;
     value.last_run = Some(now);
     value.last_job = Some(id);
@@ -444,10 +437,11 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
     if crons.is_empty() {
         return Ok(0);
     }
-    let due = store::read(app, |db| async move {
-        db.query::<Cron>().with_index(Cron::by_next_run, |q| q.lte(Cron::next_run, now)).collect().await
-    })
-    .await?;
+    let due = app
+        .read(|db| async move {
+            db.query::<Cron>().with_index(Cron::by_next_run, |q| q.lte(Cron::next_run, now)).collect().await
+        })
+        .await?;
     let mut fired = 0;
     let mut stuck: Option<crate::Error> = None;
     for row in due {
@@ -455,52 +449,41 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
         // left alone; `next_due` doesn't wait for it either.
         let Some(cron) = crons.iter().find(|c| c.name == row.name) else { continue };
         let (row_id, row_name) = (row.id, row.name.clone());
-        let enqueued: crate::Result<Option<Id<ScheduledJob>>> = store::write(app, |db| async move {
-            // Re-read under the writer lock: another dispatcher may have fired it already.
-            let Some(current) = db.get(row.id).await? else { return Ok(None) };
-            if current.next_run > now {
-                return Ok(None);
-            }
-            let previous = match current.last_job {
-                Some(job) => db.get(job).await?.filter(|j| !j.state.is_finished()),
-                None => None,
-            };
-            let mut value = current.value;
-            value.next_run = cron.next_after(now);
-            let job = match previous {
-                Some(previous) => {
-                    tracing::warn!(
-                        cron = %cron.name,
-                        job = %previous.id,
-                        "skipping a cron run: the previous run is still {}",
-                        previous.state.as_str()
-                    );
-                    None
+        let enqueued: crate::Result<Option<Id<ScheduledJob>>> = app
+            .write(|db| async move {
+                // Re-read under the writer lock: another dispatcher may have fired it already.
+                let Some(current) = db.get(row.id).await? else { return Ok(None) };
+                if current.next_run > now {
+                    return Ok(None);
                 }
-                None => {
-                    let job = NewJob {
-                        path: cron.path.clone(),
-                        kind: cron.kind,
-                        args: cron.args.clone(),
-                        run_at: now,
-                        max_attempts: 1,
-                        pool: None,
-                        on_complete: None,
-                        backoff: None,
-                        jitter: None,
-                        origin_span: None,
-                        origin: Some(format!("cron:{}", cron.name)),
-                    };
-                    let id = store::insert(&db, job, now).await?;
-                    value.last_run = Some(now);
-                    value.last_job = Some(id);
-                    Some(id)
-                }
-            };
-            db.replace(row.id, value).await?;
-            Ok(job)
-        })
-        .await;
+                let previous = match current.last_job {
+                    Some(job) => db.get(job).await?.filter(|j| !j.state.is_finished()),
+                    None => None,
+                };
+                let mut value = current.value;
+                value.next_run = cron.next_after(now);
+                let job = match previous {
+                    Some(previous) => {
+                        tracing::warn!(
+                            cron = %cron.name,
+                            job = %previous.id,
+                            "skipping a cron run: the previous run is still {}",
+                            previous.state.as_str()
+                        );
+                        None
+                    }
+                    None => {
+                        let job = cron_job(&cron.name, cron.path.clone(), cron.kind, cron.args.clone(), now);
+                        let id = store::insert(&db, job, now).await?;
+                        value.last_run = Some(now);
+                        value.last_job = Some(id);
+                        Some(id)
+                    }
+                };
+                db.replace(row.id, value).await?;
+                Ok(job)
+            })
+            .await;
         match enqueued {
             Ok(job) => fired += usize::from(job.is_some()),
             // One cron that can't be enqueued must not stop the others, nor the jobs the dispatcher runs after the
@@ -524,24 +507,12 @@ pub(crate) async fn fire_due(app: &App, crons: &[ParsedCron], now: f64) -> crate
 /// due again at once, every round), and record the failure as the cron's last job, a `failed` job without args, so
 /// the dashboard shows it like a run that failed.
 async fn skip_failed_run(app: &App, row_id: Id<Cron>, cron: &ParsedCron, now: f64, error: &str) -> crate::Result<()> {
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let Some(current) = db.get(row_id).await? else { return Ok(()) };
         if current.next_run > now {
             return Ok(());
         }
-        let job = NewJob {
-            path: cron.path.clone(),
-            kind: cron.kind,
-            args: Value::Null,
-            run_at: now,
-            max_attempts: 1,
-            pool: None,
-            on_complete: None,
-            backoff: None,
-            jitter: None,
-            origin_span: None,
-            origin: Some(format!("cron:{}", cron.name)),
-        };
+        let job = cron_job(&cron.name, cron.path.clone(), cron.kind, Value::Null, now);
         let id = store::insert(&db, job, now).await?;
         if let Some(job) = db.get(id).await? {
             let mut failed = job.value;
@@ -567,7 +538,7 @@ pub(crate) async fn next_due(app: &App, crons: &[ParsedCron]) -> crate::Result<O
         return Ok(None);
     }
     // `_crons` holds one row per declared cron: reading them all is cheap.
-    let rows = store::read(app, |db| async move { db.query::<Cron>().collect().await }).await?;
+    let rows = app.read(|db| async move { db.query::<Cron>().collect().await }).await?;
     Ok(rows
         .iter()
         .filter(|row| crons.iter().any(|c| c.name == row.name))
@@ -734,9 +705,9 @@ mod tests {
 
     async fn row(app: &App, name: &str) -> crate::schema::Doc<Cron> {
         let name = name.to_string();
-        store::read(app, |db| async move {
-            db.query::<Cron>().with_index(Cron::by_name, |q| q.eq(Cron::name, name)).first().await
-        })
+        app.read(
+            |db| async move { db.query::<Cron>().with_index(Cron::by_name, |q| q.eq(Cron::name, name)).first().await },
+        )
         .await
         .unwrap()
         .unwrap()
@@ -783,7 +754,7 @@ mod tests {
         let huge = row(app, "huge").await;
         assert_eq!(huge.next_run, now + 60_000.0, "skipped to its next run, not due again at once");
         let job = huge.last_job.expect("the failed run is recorded");
-        let job = store::read(app, |db| async move { db.get(job).await }).await.unwrap().unwrap();
+        let job = app.read(|db| async move { db.get(job).await }).await.unwrap().unwrap();
         assert_eq!(job.state, super::super::tables::JobState::Failed);
         assert_eq!(job.origin.as_deref(), Some("cron:huge"));
         assert!(job.error.as_deref().unwrap().contains("too large to schedule"), "{:?}", job.error);

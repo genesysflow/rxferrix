@@ -47,6 +47,8 @@ use serde_json::{Map, Value};
 use crate::Table as _;
 use crate::db::catalog::TableInfo;
 use crate::id::DocId;
+pub use crate::ops::upload::finish_aborts;
+use crate::ops::upload::{PART_SIZE, put_parts};
 use crate::runtime::App;
 use crate::schema::{CREATION_TIME_FIELD, ID_FIELD};
 use crate::shape::Shape;
@@ -115,23 +117,17 @@ pub(crate) fn stored_tables(conn: &Connection) -> crate::Result<Vec<StoredTable>
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Call `f` with every document of a table (stored JSON), in id order.
+/// Call `f` with the id and JSON of every document of a table, in id order. Returns how many there are.
 pub(crate) fn for_each_document(
     conn: &Connection,
     number: u32,
-    mut f: impl FnMut(&[u8], &str) -> crate::Result<()>,
+    mut f: impl FnMut([u8; 16], &str) -> crate::Result<()>,
 ) -> crate::Result<u64> {
-    let start = number.to_be_bytes().to_vec();
-    let end = crate::keys::prefix_successor(&start).unwrap_or_else(|| vec![0xff; 17]);
-    let mut stmt = conn.prepare("SELECT id, json FROM documents WHERE id >= ?1 AND id < ?2 ORDER BY id")?;
-    let mut rows = stmt.query(params![start, end])?;
     let mut n = 0;
-    while let Some(row) = rows.next()? {
-        let id: Vec<u8> = row.get(0)?;
-        let json: String = row.get(1)?;
-        f(&id, &json)?;
+    crate::db::storage::for_each_document(conn, number, |id, json| {
         n += 1;
-    }
+        f(id, json)
+    })?;
     Ok(n)
 }
 
@@ -344,86 +340,15 @@ impl BlobStore {
 /// How many blobs an export or import copies at once.
 const BLOB_CONCURRENCY: usize = 8;
 
-/// Files larger than this are imported in parts of this size.
-const BLOB_PART: usize = 8 << 20;
-
 /// Store the file at `source` as the blob `path`: at once if small, else in parts read one after another.
 async fn put_blob(blobs: &BlobStore, path: &ObjectPath, source: &Path) -> crate::Result<()> {
     let size = tokio::fs::metadata(source).await?.len();
-    if size <= BLOB_PART as u64 {
+    if size <= PART_SIZE as u64 {
         let bytes = tokio::fs::read(source).await?;
         blobs.store.put(path, PutPayload::from(bytes)).await.context("storing a blob")?;
         return Ok(());
     }
-    let mut file = tokio::fs::File::open(source).await?;
-    let upload = object_store::WriteMultipart::new_with_chunk_size(
-        blobs.store.put_multipart(path).await.context("storing a blob")?,
-        BLOB_PART,
-    );
-    // Aborted unless finished, also when this future is dropped part way (another file of the import failed, or the
-    // import was canceled): an object store keeps an abandoned upload's parts.
-    let mut upload = AbortUnlessFinished(Some(upload));
-    let sent = async {
-        loop {
-            let mut part = vec![0u8; BLOB_PART];
-            let mut filled = 0;
-            while filled < part.len() {
-                match tokio::io::AsyncReadExt::read(&mut file, &mut part[filled..]).await? {
-                    0 => break,
-                    n => filled += n,
-                }
-            }
-            if filled == 0 {
-                return Ok::<_, crate::Error>(());
-            }
-            part.truncate(filled);
-            let upload = upload.0.as_mut().expect("taken only below");
-            // At most two parts in flight besides the one being read.
-            upload.wait_for_capacity(2).await.context("storing a blob")?;
-            upload.put(part.into());
-        }
-    }
-    .await
-    .with_context(|| format!("importing {}", source.display()));
-    let upload = upload.0.take().expect("taken only here");
-    match sent {
-        Ok(()) => upload.finish().await.context("storing a blob").map(drop),
-        Err(e) => {
-            // Leave no unfinished upload behind (an object store's parts, a local temporary file).
-            let _ = upload.abort().await;
-            Err(e)
-        }
-    }
-}
-
-/// A multipart upload that is aborted (in a task of its own) if it is dropped before being taken out.
-struct AbortUnlessFinished(Option<object_store::WriteMultipart>);
-
-/// The abort tasks still running ([`AbortUnlessFinished`]), for a caller that is about to drop the runtime
-/// ([`finish_aborts`]).
-static ABORTS: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
-
-impl Drop for AbortUnlessFinished {
-    fn drop(&mut self) {
-        if let Some(upload) = self.0.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let abort = runtime.spawn(async move {
-                let _ = upload.abort().await;
-            });
-            let mut aborts = ABORTS.lock().unwrap_or_else(|e| e.into_inner());
-            aborts.retain(|task| !task.is_finished());
-            aborts.push(abort);
-        }
-    }
-}
-
-/// Wait (for at most `limit`) for the aborts of uploads a failed import left unfinished. A server's runtime runs
-/// them to their end by itself; a command that returns the error and exits would cut them off, leaving the parts
-/// already sent in the bucket.
-pub async fn finish_aborts(limit: std::time::Duration) {
-    let aborts = std::mem::take(&mut *ABORTS.lock().unwrap_or_else(|e| e.into_inner()));
-    let _ = tokio::time::timeout(limit, futures::future::join_all(aborts)).await;
+    put_parts(&blobs.store, path, source).await.with_context(|| format!("importing {}", source.display()))
 }
 
 /// `manifest.json` of an export.
@@ -490,7 +415,6 @@ pub async fn export_to_dir(
             w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             if t.name == crate::storage::StoredFile::NAME && opts.include_files {
                 for_each_document(txn.conn(), t.number, |id, _| {
-                    let id: [u8; 16] = id.try_into().map_err(|_| anyhow::anyhow!("corrupt document id"))?;
                     storage_ids.push(DocId(id).encode());
                     Ok(())
                 })?;
@@ -972,7 +896,7 @@ async fn write_checked(
             let mut replaced = 0;
             for doc in pending.drain(..) {
                 let existed = s.put_imported(&table, doc.id, doc.fields, doc.creation_time, overwrite, |full| {
-                    validate(&Value::Object(full.clone())).map_err(|e| {
+                    validate(full).map_err(|e| {
                         anyhow::anyhow!("imported document {} does not match table `{}`: {e}", doc.id, table.name)
                     })
                 })?;
@@ -1170,7 +1094,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
         let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path().join("blobs"));
         let blobs = BlobStore { store: Arc::new(store.unwrap()), prefix: String::new() };
-        for (name, size) in [("small", 1000usize), ("exact", BLOB_PART), ("large", 2 * BLOB_PART + 12345)] {
+        for (name, size) in [("small", 1000usize), ("exact", PART_SIZE), ("large", 2 * PART_SIZE + 12345)] {
             let source = dir.path().join(name);
             let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             std::fs::write(&source, &content).unwrap();

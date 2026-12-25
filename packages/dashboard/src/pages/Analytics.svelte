@@ -4,6 +4,7 @@
   import { getOlap, olapExport, olapQuery, olapRebuild, saveBlob } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
   import { formatBytes, formatSpan } from "../lib/format.js";
+  import { readStored, writeStored } from "../lib/stored.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
 
@@ -13,8 +14,8 @@
 
   let status = $state<OlapStatus | null | undefined>(undefined);
   let loadError = $state<string | null>(null);
-  let sql = $state(localStorage.getItem(STORE) ?? "");
-  let result = $state<OlapResult | null>(null);
+  let sql = $state(readStored(STORE) ?? "");
+  let result = $state.raw<OlapResult | null>(null);
   let error = $state<string | null>(null);
   let running = $state<string | null>(null);
   let took = $state<number | null>(null);
@@ -36,7 +37,7 @@
   });
 
   $effect(() => {
-    localStorage.setItem(STORE, sql);
+    writeStored(STORE, sql);
   });
 
   async function run() {

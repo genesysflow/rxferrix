@@ -6,12 +6,10 @@
 //! reach execution logs. Every write still goes through `MutationDb`, so indexes, the write log and reactivity work
 //! as for any mutation (a query reading `_users` reruns when a profile changes).
 
-use std::future::Future;
-
 use crate::UserError;
 use crate::auth::tables::*;
 use crate::auth::tokens::{Keys, ct_eq, random_code, random_token};
-use crate::db::query::{MutationDb, QueryDb, Source};
+use crate::db::query::{MutationDb, QueryDb};
 use crate::id::Id;
 use crate::runtime::App;
 use crate::schema::Doc;
@@ -32,36 +30,6 @@ pub const CODE_FAILURE_LONG_WINDOW_MS: f64 = 7.0 * 24.0 * 3600.0 * 1000.0;
 /// Digits of numeric codes.
 pub const CODE_DIGITS: u32 = 6;
 
-/// Run `f` against a fresh snapshot.
-pub(crate) async fn read<R, F, Fut>(app: &App, f: F) -> crate::Result<R>
-where
-    F: FnOnce(QueryDb) -> Fut,
-    Fut: Future<Output = crate::Result<R>>,
-{
-    let snapshot = app.db().snapshot().await?;
-    f(QueryDb::new(Source::Snapshot(snapshot), app.db().catalog().clone())).await
-}
-
-/// Run `f` in one write transaction; commit when it returns `Ok`. Outcomes that must still persist writes (a failed
-/// code attempt, a revoked session) are returned as `Ok` values, not errors.
-pub(crate) async fn write<R, F, Fut>(app: &App, f: F) -> crate::Result<R>
-where
-    F: FnOnce(MutationDb) -> Fut,
-    Fut: Future<Output = crate::Result<R>>,
-{
-    let txn = app.db().begin_write().await?;
-    match f(MutationDb::new(txn.clone())).await {
-        Ok(v) => {
-            txn.commit_with(|_, _| Ok(())).await?;
-            Ok(v)
-        }
-        Err(e) => {
-            txn.rollback();
-            Err(e)
-        }
-    }
-}
-
 /// Trim and lowercase; reject things that are obviously not an address.
 pub fn normalize_email(email: &str) -> Result<String, UserError> {
     let email = email.trim().to_lowercase();
@@ -81,7 +49,7 @@ pub(crate) async fn credential_of(db: &QueryDb, user: Id<User>) -> crate::Result
 
 /// For password sign-in: the user and their password hash, if both exist.
 pub(crate) async fn password_login(app: &App, email: String) -> crate::Result<Option<(Doc<User>, String)>> {
-    read(app, |db| async move {
+    app.read(|db| async move {
         let Some(user) = user_by_email(&db, &email).await? else { return Ok(None) };
         Ok(credential_of(&db, user.id).await?.map(|c| (user, c.value.password_hash)))
     })
@@ -94,7 +62,7 @@ pub(crate) async fn create_password_user(
     password_hash: String,
     name: Option<String>,
 ) -> crate::Result<Result<Id<User>, UserError>> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         if user_by_email(&db, &email).await?.is_some() {
             return Ok(Err(email_in_use()));
         }
@@ -113,7 +81,7 @@ pub(crate) async fn upgrade_password_hash(
     old_hash: String,
     new_hash: String,
 ) -> crate::Result<bool> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         match credential_of(&db, user).await? {
             Some(c) if c.value.password_hash == old_hash => {
                 db.replace(c.id, Credential { user, password_hash: new_hash }).await?;
@@ -137,18 +105,14 @@ pub(crate) async fn set_password_keeping(
     password_hash: String,
     keep: Option<Id<Session>>,
 ) -> crate::Result<()> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         match credential_of(&db, user).await? {
             Some(c) => db.replace(c.id, Credential { user, password_hash }).await?,
             None => {
                 db.insert(Credential { user, password_hash }).await?;
             }
         }
-        let sessions =
-            db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(user))).collect().await?;
-        for s in sessions.into_iter().filter(|s| Some(s.id) != keep) {
-            delete_session_in(&db, s.id).await?;
-        }
+        end_sessions_in(&db, Principal::User(user), keep).await?;
         Ok(())
     })
     .await
@@ -156,14 +120,14 @@ pub(crate) async fn set_password_keeping(
 
 /// A user's password hash, if they have a password.
 pub(crate) async fn password_hash_of(app: &App, user: Id<User>) -> crate::Result<Option<String>> {
-    read(app, |db| async move { Ok(credential_of(&db, user).await?.map(|c| c.value.password_hash)) }).await
+    app.read(|db| async move { Ok(credential_of(&db, user).await?.map(|c| c.value.password_hash)) }).await
 }
 
 /// Mark a user's email verified because they proved they own the inbox (a verification or reset code). Any OAuth
 /// account linked while the address was unverified was linked by someone who never proved it (a provider that
 /// shared an unverified address): those links are dropped, so the earlier holder can't sign in through them.
 pub(crate) async fn mark_email_verified(app: &App, user: Id<User>) -> crate::Result<()> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         if let Some(mut u) = db.get(user).await?
             && !u.email_verified
         {
@@ -186,7 +150,7 @@ fn profile_image(url: Option<String>) -> Option<String> {
 /// the inbox owner) loses its password, sessions, linked providers and second factor, as on the other ways of
 /// claiming it.
 pub(crate) async fn strip_if_unverified(app: &App, user: Id<User>) -> crate::Result<()> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         if db.get(user).await?.is_some_and(|u| !u.email_verified) {
             strip_unverified_account(&db, user).await?;
         }
@@ -209,7 +173,7 @@ pub(crate) async fn passwordless_user(
     email: String,
     allow_signup: bool,
 ) -> crate::Result<Result<Id<User>, UserError>> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         if let Some(mut u) = user_by_email(&db, &email).await? {
             if !u.email_verified {
                 // Whoever set up this unverified account (maybe not the inbox owner) loses its password.
@@ -250,7 +214,7 @@ pub(crate) async fn oauth_user(
     profile: ExternalProfile,
     allow_signup: bool,
 ) -> crate::Result<Result<Id<User>, UserError>> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         let account_id = profile.account_id.clone();
         let existing = db
             .query::<Account>()
@@ -315,7 +279,7 @@ pub(crate) async fn oauth_user(
 pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &ExternalProfile) -> crate::Result<bool> {
     let (provider, account_id) = (provider.to_string(), profile.account_id.clone());
     let email = profile.email.as_deref().and_then(|e| normalize_email(e).ok());
-    read(app, |db| async move {
+    app.read(|db| async move {
         let linked = db
             .query::<Account>()
             .with_index(Account::by_provider_account, |q| {
@@ -346,7 +310,6 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
 /// sign-ins (apps can do that from the claims they receive through their own functions).
 ///
 /// Returns the user id; looks up first in a snapshot so that known subjects cost no write.
-/// The user (and its `_accounts` row) of an external token's `(issuer, subject)`, provisioned on first sight.
 pub(crate) async fn external_user(
     app: &App,
     claims: &super::jwt::ExternalClaims,
@@ -367,11 +330,11 @@ pub(crate) async fn external_user(
         })
     };
     let (p, s) = (provider.clone(), subject.clone());
-    if let Some(Ok(found)) = read(app, |db| lookup(db, p, s)).await? {
+    if let Some(Ok(found)) = app.read(|db| lookup(db, p, s)).await? {
         return Ok(found);
     }
     let claims = claims.clone();
-    write(app, |db| async move {
+    app.write(|db| async move {
         match lookup(db.share(), provider.clone(), subject.clone()).await? {
             Some(Ok(found)) => return Ok(found),
             // An account whose user is gone (shouldn't happen: delete_user removes accounts): replace it.
@@ -395,7 +358,7 @@ pub(crate) async fn external_user(
 
 /// Whether a document (a user, a session) still exists.
 pub(crate) async fn exists(app: &App, id: String) -> crate::Result<bool> {
-    read(app, |db| async move { Ok(db.get_raw(&id).await?.is_some()) }).await
+    app.read(|db| async move { Ok(db.get_raw(&id).await?.is_some()) }).await
 }
 
 fn signups_disabled() -> UserError {
@@ -410,11 +373,7 @@ async fn strip_unverified_account(db: &MutationDb, user: Id<User>) -> crate::Res
     if let Some(c) = credential_of(db, user).await? {
         db.delete(c.id).await?;
     }
-    let sessions =
-        db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(user))).collect().await?;
-    for s in sessions {
-        delete_session_in(db, s.id).await?;
-    }
+    end_sessions_in(db, Principal::User(user), None).await?;
     unlink_accounts(db, user).await?;
     Ok(())
 }
@@ -469,23 +428,24 @@ pub(crate) async fn create_session(
         last_used_at: now,
         impersonated_by: None,
     };
-    let id = write(app, |db| async move {
-        let exists = match principal {
-            Principal::User(u) => db.get(u).await?.is_some(),
-            Principal::Admin(a) => db.get(a).await?.is_some(),
-        };
-        if !exists {
-            return Ok(None);
-        }
-        if let (Some(checked), Principal::User(u)) = (&password_hash, principal) {
-            let current = credential_of(&db, u).await?.map(|c| c.value.password_hash);
-            if current.as_ref() != Some(checked) {
+    let id = app
+        .write(|db| async move {
+            let exists = match principal {
+                Principal::User(u) => db.get(u).await?.is_some(),
+                Principal::Admin(a) => db.get(a).await?.is_some(),
+            };
+            if !exists {
                 return Ok(None);
             }
-        }
-        Ok(Some(db.insert(session).await?))
-    })
-    .await?;
+            if let (Some(checked), Principal::User(u)) = (&password_hash, principal) {
+                let current = credential_of(&db, u).await?.map(|c| c.value.password_hash);
+                if current.as_ref() != Some(checked) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(db.insert(session).await?))
+        })
+        .await?;
     Ok(id.map(|id| (id, refresh)))
 }
 
@@ -505,31 +465,33 @@ pub(crate) async fn create_impersonation_session(
     let refresh = format!("{}{}", crate::auth::tokens::IMPERSONATION_REFRESH_PREFIX, random_token());
     let refresh_token_hash = keys.hash_token(&refresh);
     let expires_at = now + ttl_ms;
-    let found = write(app, |db| async move {
-        // An id of another table is "no such user", not an error.
-        if db.get(user).await.ok().flatten().is_none() {
-            return Ok(None);
-        }
-        let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
-        let session = Session {
-            user: Some(user),
-            admin: None,
-            refresh_token_hash,
-            expires_at,
-            user_agent: Some(format!("impersonation by {admin_email}").chars().take(512).collect()),
-            ip: client.ip,
-            last_used_at: now,
-            impersonated_by: Some(admin),
-        };
-        let id = db.insert(session).await?;
-        let mut details = purpose;
-        details["sessionId"] = id.to_string().into();
-        details["expiresAt"] = expires_at.into();
-        let rec = crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
-        crate::audit::record(&db, Some(admin), rec).await?;
-        Ok(Some(id))
-    })
-    .await?;
+    let found = app
+        .write(|db| async move {
+            // An id of another table is "no such user", not an error.
+            if db.get(user).await.ok().flatten().is_none() {
+                return Ok(None);
+            }
+            let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
+            let session = Session {
+                user: Some(user),
+                admin: None,
+                refresh_token_hash,
+                expires_at,
+                user_agent: Some(format!("impersonation by {admin_email}").chars().take(512).collect()),
+                ip: client.ip,
+                last_used_at: now,
+                impersonated_by: Some(admin),
+            };
+            let id = db.insert(session).await?;
+            let mut details = purpose;
+            details["sessionId"] = id.to_string().into();
+            details["expiresAt"] = expires_at.into();
+            let rec =
+                crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
+            crate::audit::record(&db, Some(admin), rec).await?;
+            Ok(Some(id))
+        })
+        .await?;
     Ok(found.map(|id| (id, refresh, expires_at)))
 }
 
@@ -548,30 +510,50 @@ pub(crate) async fn delete_session_in(db: &MutationDb, session: Id<Session>) -> 
     Ok(())
 }
 
+/// End every session of `principal` but `keep`. Returns how many there were.
+pub(crate) async fn end_sessions_in(
+    db: &MutationDb,
+    principal: Principal,
+    keep: Option<Id<Session>>,
+) -> crate::Result<u32> {
+    let sessions = db.query::<Session>();
+    let sessions = match principal {
+        Principal::User(user) => sessions.with_index(Session::by_user, |q| q.eq(Session::user, Some(user))),
+        Principal::Admin(admin) => sessions.with_index(Session::by_admin, |q| q.eq(Session::admin, Some(admin))),
+    };
+    let mut ended = 0;
+    for s in sessions.collect().await?.into_iter().filter(|s| Some(s.id) != keep) {
+        delete_session_in(db, s.id).await?;
+        ended += 1;
+    }
+    Ok(ended)
+}
+
 pub(crate) async fn delete_session(app: &App, session: Id<Session>) -> crate::Result<()> {
-    write(app, |db| async move { delete_session_in(&db, session).await }).await
+    app.write(|db| async move { delete_session_in(&db, session).await }).await
 }
 
 /// Delete the session whose current refresh token is `refresh` (sign-out with a refresh token). Checked in a
 /// snapshot first: an unknown token (the endpoint is unauthenticated) never takes the write lock.
 pub(crate) async fn delete_session_by_refresh(app: &App, keys: &Keys, refresh: &str) -> crate::Result<bool> {
     let hash = keys.hash_token(refresh);
-    let known = read(app, |db| {
-        let hash = hash.clone();
-        async move {
-            Ok(db
-                .query::<Session>()
-                .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
-                .first()
-                .await?
-                .is_some())
-        }
-    })
-    .await?;
+    let known = app
+        .read(|db| {
+            let hash = hash.clone();
+            async move {
+                Ok(db
+                    .query::<Session>()
+                    .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
+                    .first()
+                    .await?
+                    .is_some())
+            }
+        })
+        .await?;
     if !known {
         return Ok(false);
     }
-    write(app, |db| async move {
+    app.write(|db| async move {
         let session = db
             .query::<Session>()
             .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
@@ -595,7 +577,7 @@ pub(crate) async fn session_active(
     principal: Principal,
     now: f64,
 ) -> crate::Result<Option<f64>> {
-    read(app, |db| async move {
+    app.read(|db| async move {
         let Some(s) = db.get(session).await? else { return Ok(None) };
         let owner = match principal {
             Principal::User(u) => s.user == Some(u),
@@ -641,7 +623,7 @@ pub(crate) async fn rotate_refresh_token(
     // the grace window can be given the same answer.
     let new_refresh = keys.next_refresh_token(refresh);
     let new_hash = keys.hash_token(&new_refresh);
-    write(app, |db| async move {
+    app.write(|db| async move {
         let current = db
             .query::<Session>()
             .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash.clone()))
@@ -748,7 +730,7 @@ pub(crate) async fn create_code(
         long_failures: None,
         long_failures_since: None,
     };
-    write(app, |db| async move {
+    app.write(|db| async move {
         for old in codes_for(&db, &email, purpose).await? {
             if let Some(since) = old.long_failures_since.filter(|since| now - since < CODE_FAILURE_LONG_WINDOW_MS) {
                 let failures = old.long_failures.unwrap_or(0);
@@ -789,7 +771,7 @@ pub(crate) async fn peek_token(
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
     let hash = keys.hash_token(token);
-    read(app, |db| async move {
+    app.read(|db| async move {
         let row = db
             .query::<VerificationCode>()
             .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
@@ -814,7 +796,7 @@ pub(crate) async fn consume_token(
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
     let hash = keys.hash_token(token);
-    write(app, |db| async move {
+    app.write(|db| async move {
         let row = db
             .query::<VerificationCode>()
             .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
@@ -858,7 +840,7 @@ pub(crate) async fn check_code(
     consume: bool,
 ) -> crate::Result<Option<VerificationCode>> {
     let hash = keys.hash_token(code.trim());
-    write(app, |db| async move {
+    app.write(|db| async move {
         let Some(row) = codes_for(&db, &email, purpose).await?.into_iter().next() else { return Ok(None) };
         let window_open = row.failures_since.is_some_and(|since| now - since < CODE_FAILURE_WINDOW_MS);
         let recent = if window_open { row.recent_failures.unwrap_or(0) } else { 0 };
@@ -898,11 +880,11 @@ pub(crate) async fn check_code(
 // ---------------------------------------------------------------------------------------------------------------------
 
 pub(crate) async fn any_admin(app: &App) -> crate::Result<bool> {
-    read(app, |db| async move { Ok(db.query::<Admin>().first().await?.is_some()) }).await
+    app.read(|db| async move { Ok(db.query::<Admin>().first().await?.is_some()) }).await
 }
 
 pub(crate) async fn admin_by_email(app: &App, email: String) -> crate::Result<Option<Doc<Admin>>> {
-    read(app, |db| async move {
+    app.read(|db| async move {
         db.query::<Admin>().with_index(Admin::by_email, |q| q.eq(Admin::email, email)).first().await
     })
     .await
@@ -916,7 +898,7 @@ pub(crate) async fn create_admin(
     password_hash: String,
     only_if_none: bool,
 ) -> crate::Result<Result<Id<Admin>, UserError>> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         if only_if_none && db.query::<Admin>().first().await?.is_some() {
             return Ok(Err(UserError::new("setup_done", "An administrator already exists")));
         }
@@ -932,21 +914,14 @@ pub(crate) async fn create_admin(
 
 /// Set an admin's password and end their sessions. `false` if there is no such admin.
 pub(crate) async fn set_admin_password(app: &App, email: String, password_hash: String) -> crate::Result<bool> {
-    write(app, |db| async move {
+    app.write(|db| async move {
         let Some(admin) =
             db.query::<Admin>().with_index(Admin::by_email, |q| q.eq(Admin::email, email.clone())).first().await?
         else {
             return Ok(false);
         };
         db.replace(admin.id, Admin { email, password_hash }).await?;
-        let sessions = db
-            .query::<Session>()
-            .with_index(Session::by_admin, |q| q.eq(Session::admin, Some(admin.id)))
-            .collect()
-            .await?;
-        for s in sessions {
-            delete_session_in(&db, s.id).await?;
-        }
+        end_sessions_in(&db, Principal::Admin(admin.id), None).await?;
         Ok(true)
     })
     .await
@@ -1010,7 +985,7 @@ mod tests {
         assert!(session_for(&t, user, Some("hash-2")).await.is_some());
 
         // The user is deleted while a sign-in is being checked.
-        write(t.app(), |db| async move { crate::auth::users::delete_user_in(&db, user).await }).await.unwrap();
+        t.app().write(|db| async move { crate::auth::users::delete_user_in(&db, user).await }).await.unwrap();
         assert!(session_for(&t, user, Some("hash-2")).await.is_none());
         assert!(session_for(&t, user, None).await.is_none(), "no session for a user who is gone");
     }

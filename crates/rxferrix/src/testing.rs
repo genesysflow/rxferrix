@@ -187,8 +187,7 @@ impl TestApp {
             }
             None => {
                 let lookup = email.clone();
-                if store::read(&self.app, |db| async move { store::user_by_email(&db, &lookup).await }).await?.is_some()
-                {
+                if self.app.read(|db| async move { store::user_by_email(&db, &lookup).await }).await?.is_some() {
                     return Err(
                         crate::UserError::new("email_in_use", "An account with this email already exists").into()
                     );

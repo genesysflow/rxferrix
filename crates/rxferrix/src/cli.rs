@@ -850,7 +850,6 @@ async fn print_migration_status(app: &App) -> crate::Result<()> {
     Ok(())
 }
 
-/// Read a password from stdin (one line). Prompts on stderr when stdin is a terminal (the input is echoed).
 fn env(cmd: EnvCommand, auth: AuthConfig) -> crate::Result<()> {
     let dir = match &cmd {
         EnvCommand::List { dir, .. } | EnvCommand::Set { dir, .. } | EnvCommand::Unset { dir, .. } => dir.clone(),
@@ -903,16 +902,9 @@ fn read_line(prompt: &str) -> crate::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// Read a password from stdin (one line). Prompts on stderr when stdin is a terminal (the input is echoed).
 fn read_password() -> crate::Result<String> {
-    use std::io::{BufRead, IsTerminal, Write};
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprint!("Password: ");
-        std::io::stderr().flush()?;
-    }
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line)?;
-    let password = line.trim_end_matches(['\r', '\n']).to_string();
+    let password = read_line("Password: ")?;
     if password.is_empty() {
         anyhow::bail!("no password given");
     }

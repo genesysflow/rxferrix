@@ -1,11 +1,17 @@
-error: index name `by_id` is reserved for a built-in index
+error: index name `by_id` is reserved for a built-in index or system field
  --> tests/ui/table_reserved_index.rs:6:9
   |
-6 | #[index(by_id = [done], by_creation_time = [done])]
+6 | #[index(by_id = [done], by_creation_time = [done], _id = [done])]
   |         ^^^^^
 
-error: index name `by_creation_time` is reserved for a built-in index
+error: index name `by_creation_time` is reserved for a built-in index or system field
  --> tests/ui/table_reserved_index.rs:6:25
   |
-6 | #[index(by_id = [done], by_creation_time = [done])]
+6 | #[index(by_id = [done], by_creation_time = [done], _id = [done])]
   |                         ^^^^^^^^^^^^^^^^
+
+error: index name `_id` is reserved for a built-in index or system field
+ --> tests/ui/table_reserved_index.rs:6:52
+  |
+6 | #[index(by_id = [done], by_creation_time = [done], _id = [done])]
+  |                                                    ^^^

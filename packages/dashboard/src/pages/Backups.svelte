@@ -7,9 +7,6 @@
     settings,
     type SettingsView,
     type BackupInfo,
-    type ExportFormat,
-    type ImportMode,
-    type ImportReport,
     type PendingRestore,
     type ReplicationStatus,
     type RestartInfo,
@@ -19,12 +16,8 @@
     createBackup,
     deleteBackup,
     downloadBackup,
-    exportTable,
     getReplication,
-    importFormatOf,
-    importTable,
     listBackups,
-    replicationSnapshot,
     restartServer,
     saveBlob,
     stagePointInTime,
@@ -34,13 +27,15 @@
     waitForRestart,
   } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatBytes, formatRelative, formatSeconds, formatTime } from "../lib/format.js";
+  import { formatBytes, formatRelative, formatTime, errorText } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import BackupSettings from "../components/BackupSettings.svelte";
+  import Replication from "../components/Replication.svelte";
+  import TableTransfer from "../components/TableTransfer.svelte";
   import Empty from "../components/Empty.svelte";
 
-  /** Backups (`/api/admin/backups*`), per-table export and JSONL/CSV import (`/api/admin/export|import/{table}`). */
+  /** Backups and restores (`/api/admin/backups*`, `/api/admin/restore*`), with replication and table export/import. */
   const ctx = dashboardContext();
   const crons = useQuery(scheduler.crons, () => ({}));
   const runCronNow = useMutation(scheduler.runCronNow);
@@ -82,7 +77,6 @@
   // Continuous replication (`--replicate-to`; docs/CONTRACT.md §4.4): null when off.
   let replication = $state<ReplicationStatus | null>(null);
   let replicationKnown = $state(false);
-  let snapshotting = $state(false);
 
   async function refresh() {
     try {
@@ -95,7 +89,7 @@
       replicationKnown = true;
       listError = null;
     } catch (e) {
-      listError = e instanceof Error ? e.message : String(e);
+      listError = errorText(e);
     }
   }
   async function refreshReplication() {
@@ -136,7 +130,7 @@
       ctx.toast(`Backup ${b.name} stored (${formatBytes(b.bytes)})`);
       await refresh();
     } catch (e) {
-      ctx.toast(`Backup failed: ${e instanceof Error ? e.message : String(e)}`, "error");
+      ctx.toast(`Backup failed: ${errorText(e)}`, "error");
     } finally {
       creating = false;
     }
@@ -147,7 +141,7 @@
     try {
       saveBlob(await downloadBackup(ctx.auth, b.name));
     } catch (e) {
-      ctx.toast(`Download failed: ${e instanceof Error ? e.message : String(e)}`, "error");
+      ctx.toast(`Download failed: ${errorText(e)}`, "error");
     } finally {
       busyName = null;
     }
@@ -161,7 +155,7 @@
       ctx.toast(`Deleted ${b.name}`);
       await refresh();
     } catch (e) {
-      ctx.toast(e instanceof Error ? e.message : String(e), "error");
+      ctx.toast(errorText(e), "error");
     } finally {
       busyName = null;
     }
@@ -190,7 +184,7 @@
       restartInfo = r.restart;
       ctx.toast(`${label} checked and staged; it is restored at the next start`);
     } catch (e) {
-      restoreError = e instanceof Error ? e.message : String(e);
+      restoreError = errorText(e);
     } finally {
       staging = null;
     }
@@ -210,56 +204,7 @@
     void restore(file.name, () => uploadRestore(ctx.auth, file, file.name));
   }
 
-  async function snapshotNow() {
-    snapshotting = true;
-    try {
-      const s = await replicationSnapshot(ctx.auth);
-      ctx.toast(`Snapshot ${s.name} stored (ts ${s.ts}, ${formatBytes(s.bytes)})`);
-      await refreshReplication();
-    } catch (e) {
-      ctx.toast(`Snapshot failed: ${e instanceof Error ? e.message : String(e)}`, "error");
-    } finally {
-      snapshotting = false;
-    }
-  }
-
-  // Point-in-time restore: a time (the state after the last commit at or before it) or a commit ts.
-  let pitrMode = $state<"time" | "ts">("time");
-  let pitrTime = $state("");
-  let pitrTs = $state<number | null>(null);
-  /** "" = the newest generation (or, by time, the one that was live then). */
-  let pitrGeneration = $state("");
-  const generations = $derived(replication?.generations ?? []);
-  const pitrRange = $derived(
-    generations.find((g) => g.id === pitrGeneration) ?? generations.find((g) => g.current) ?? generations.at(-1) ?? null,
-  );
-
-  /** `ms` as a `datetime-local` value (local time, whole seconds). */
-  function localInput(ms: number): string {
-    const d = new Date(ms);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-  $effect(() => {
-    if (!pitrTime && replication?.shippedTime) pitrTime = localInput(replication.shippedTime);
-    if (pitrTs === null && replication) pitrTs = replication.shippedTs;
-  });
-
-  function restorePointInTime() {
-    const point: PointInTimeRequest = {};
-    if (pitrGeneration) point.generation = pitrGeneration;
-    let label: string;
-    if (pitrMode === "ts") {
-      if (pitrTs === null || !Number.isInteger(pitrTs) || pitrTs < 0) return;
-      point.toTs = pitrTs;
-      label = `commit ts ${pitrTs}`;
-    } else {
-      const ms = new Date(pitrTime).getTime();
-      if (!pitrTime || !Number.isFinite(ms)) return;
-      // The whole second: everything committed during it is included.
-      point.toTime = ms + 999;
-      label = formatTime(ms);
-    }
+  function restorePoint(label: string, point: PointInTimeRequest) {
     if (!confirm(`Restore the data as it was at ${label}?\n\n${restoreWarning}`)) return;
     void restore(`The state at ${label}`, () => stagePointInTime(ctx.auth, point));
   }
@@ -270,7 +215,7 @@
       await cancelRestore(ctx.auth);
       ctx.toast("Restore canceled");
     } catch (e) {
-      ctx.toast(e instanceof Error ? e.message : String(e), "error");
+      ctx.toast(errorText(e), "error");
     }
     await refresh();
   }
@@ -286,7 +231,7 @@
     try {
       await restartServer(ctx.auth);
     } catch (e) {
-      ctx.toast(e instanceof Error ? e.message : String(e), "error");
+      ctx.toast(errorText(e), "error");
       return;
     }
     restarting = "waiting";
@@ -294,63 +239,6 @@
     else restarting = "timeout";
   }
 
-  // Export
-  const tables = $derived(ctx.tables ?? []);
-  const appTables = $derived(tables.filter((t) => !t.system));
-  let exportName = $state("");
-  let exportFormat = $state<ExportFormat>("jsonl");
-  let exporting = $state(false);
-  $effect(() => {
-    if (!exportName && appTables[0]) exportName = appTables[0].name;
-  });
-
-  async function runExport() {
-    if (!exportName) return;
-    exporting = true;
-    try {
-      const d = await exportTable(ctx.auth, exportName, exportFormat);
-      saveBlob(d);
-      ctx.toast(`Exported ${exportName} (${formatBytes(d.blob.size)})`);
-    } catch (e) {
-      ctx.toast(`Export failed: ${e instanceof Error ? e.message : String(e)}`, "error");
-    } finally {
-      exporting = false;
-    }
-  }
-
-  // Import
-  let importName = $state("");
-  let importMode = $state<ImportMode>("insert");
-  let importFile = $state<File | null>(null);
-  let importFormat = $state<ExportFormat>("jsonl");
-  let importing = $state(false);
-  let importResult = $state<{ ok: true; report: ImportReport } | { ok: false; error: string } | null>(null);
-  $effect(() => {
-    if (!importName && appTables[0]) importName = appTables[0].name;
-  });
-  const importTable_ = $derived(appTables.find((t) => t.name === importName));
-
-  async function runImport() {
-    if (!importName || !importFile) return;
-    if (importMode === "replace" && !confirm(`Replace mode deletes every document of ${importName} (${importTable_?.documents ?? "?"}) before importing. Continue?`)) return;
-    importing = true;
-    importResult = null;
-    try {
-      const report = await importTable(ctx.auth, importName, importMode, importFile, importFormat);
-      importResult = { ok: true, report };
-      ctx.toast(`Imported into ${importName}`);
-    } catch (e) {
-      importResult = { ok: false, error: e instanceof Error ? e.message : String(e) };
-    } finally {
-      importing = false;
-    }
-  }
-
-  const modeHelp: Record<ImportMode, string> = {
-    insert: "Add documents; fails if an id already exists.",
-    upsert: "Add new documents and replace those whose id exists.",
-    replace: "Delete every document of the table first, then add these.",
-  };
 </script>
 
 <div class="page">
@@ -488,223 +376,8 @@
       {/if}
     </section>
 
-    <section class="card section" aria-labelledby="r-head" data-testid="replication">
-      <div class="head row">
-        <h2 id="r-head">Continuous replication</h2>
-        <span class="spacer"></span>
-        {#if replication}
-          <button onclick={snapshotNow} disabled={snapshotting}>{snapshotting ? "Taking a snapshot…" : "Snapshot now"}</button>
-        {/if}
-      </div>
-      {#if !replicationKnown}
-        <p class="faint">Loading…</p>
-      {:else if !replication}
-        <p class="muted small" data-testid="replication-off">
-          Off. Start the server with <code>--replicate-to s3://bucket/prefix</code> (or a directory) to journal every commit,
-          ship it within a second and restore any point in time (<code>--snapshot-every 24h</code>,
-          <code>--replicate-keep 7d</code>).
-        </p>
-      {:else}
-        {@const r = replication}
-        <dl class="facts">
-          <dt>Target</dt>
-          <dd class="mono" data-testid="replication-target">{r.target}</dd>
-          <dt>Status</dt>
-          <dd data-testid="replication-health">
-            {#if r.lastError}
-              <span class="badge serverError">failing</span>
-              <span class="error-text">{r.lastError}</span>
-              <span class="faint"
-                >({r.failures} attempt{r.failures === 1 ? "" : "s"}{r.lastErrorAt ? `, last ${formatRelative(r.lastErrorAt, now)}` : ""};
-                the journal is kept locally until the target is back: {formatBytes(r.pendingBytes)} of at most {formatBytes(
-                  r.maxPendingBytes,
-                )})</span>
-            {:else if !r.journaling}
-              <span class="badge userError">paused</span>
-              <span class="faint">the journal was dropped; a new generation starts at the next contact</span>
-            {:else}
-              <span class="badge success">healthy</span>
-              {#if r.lastSuccessAt}<span class="faint">last contact {formatRelative(r.lastSuccessAt, now)}</span>{/if}
-            {/if}
-          </dd>
-          <dt>Lag</dt>
-          <dd data-testid="replication-lag">
-            {#if r.lagCommits === 0}
-              caught up · ts <span class="mono">{r.shippedTs}</span> is in the target
-            {:else}
-              <strong>{r.lagCommits}</strong> commit{r.lagCommits === 1 ? "" : "s"} behind ({formatSeconds(r.lagMs / 1000)}) · shipped
-              ts <span class="mono">{r.shippedTs}</span> of <span class="mono">{r.currentTs}</span>
-            {/if}
-          </dd>
-          <dt>Last segment</dt>
-          <dd data-testid="replication-last-segment">
-            {#if r.lastSegment}
-              ts <span class="mono">{r.lastSegment.from}–{r.lastSegment.to}</span> ({r.lastSegment.entries} commit{r.lastSegment.entries === 1
-                ? ""
-                : "s"}, {formatBytes(r.lastSegment.bytes)}) shipped {formatRelative(r.lastSegment.shippedAt, now)}
-            {:else}
-              <span class="faint">none since the server started</span>
-            {/if}
-          </dd>
-          <dt>Last snapshot</dt>
-          <dd data-testid="replication-last-snapshot">
-            {#if r.lastSnapshot}
-              <span class="mono">{r.lastSnapshot.name}</span> (ts {r.lastSnapshot.ts}, {formatRelative(r.lastSnapshot.createdAt, now)},
-              {formatBytes(r.lastSnapshot.bytes)}){#if r.nextSnapshotAt}&nbsp;· next {formatRelative(r.nextSnapshotAt, now)}{/if}
-            {:else}
-              <span class="faint">—</span>
-            {/if}
-          </dd>
-          <dt>Schedule</dt>
-          <dd data-testid="replication-schedule">
-            ships every {formatSeconds(r.everyMs / 1000)}{r.jobsEveryMs ? ` (the scheduler's own progress alone: every ${formatSeconds(r.jobsEveryMs / 1000)})` : ""}, a snapshot every {formatSeconds(r.snapshotEveryMs / 1000)}, restorable
-            for {formatSeconds(r.keepMs / 1000)}
-          </dd>
-        </dl>
-
-        <h3>Point-in-time restore</h3>
-        {#if generations.length === 0}
-          <p class="faint small">Nothing restorable yet: the first snapshot is taken when the target is reachable.</p>
-        {:else}
-          <table class="grid" data-testid="replication-generations">
-            <thead><tr><th>Generation</th><th>From</th><th>To</th><th>Snapshots</th><th>Segments</th></tr></thead>
-            <tbody>
-              {#each generations as g (g.id)}
-                <tr>
-                  <td class="mono">{g.id}{#if g.current}&nbsp;<span class="badge">current</span>{/if}</td>
-                  <td>ts <span class="mono">{g.fromTs ?? "—"}</span>{#if g.fromTime}&nbsp;<span class="faint">({formatTime(g.fromTime)})</span>{/if}</td>
-                  <td>ts <span class="mono">{g.toTs ?? "—"}</span>{#if g.toTime}&nbsp;<span class="faint">({formatTime(g.toTime)})</span>{/if}</td>
-                  <td>{g.snapshots.length}</td>
-                  <td>{g.segments}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-          <div class="row pitr" data-testid="pitr">
-            <label class="inline"><input type="radio" bind:group={pitrMode} value="time" /> at a time</label>
-            <label class="inline"><input type="radio" bind:group={pitrMode} value="ts" /> at a commit ts</label>
-            {#if pitrMode === "time"}
-              <input type="datetime-local" step="1" aria-label="Restore time" bind:value={pitrTime} />
-            {:else}
-              <input type="number" min={pitrRange?.fromTs ?? 0} aria-label="Restore commit ts" bind:value={pitrTs} />
-            {/if}
-            <select aria-label="Generation" bind:value={pitrGeneration}>
-              <option value="">{pitrMode === "time" ? "the generation live then" : "the newest generation"}</option>
-              {#each generations as g (g.id)}<option value={g.id}>{g.id}</option>{/each}
-            </select>
-            <button
-              class="primary"
-              onclick={restorePointInTime}
-              disabled={!!pending || !!staging}
-              title={pending
-                ? "A restore is pending"
-                : "Rebuild this point from the newest snapshot before it plus the journal, check it, and restore it at the next start"}
-              data-testid="pitr-restore">Restore to this point</button>
-          </div>
-          {#if pitrRange && pitrMode === "ts"}
-            <p class="faint small">Generation <span class="mono">{pitrRange.id}</span> restores ts {pitrRange.fromTs}–{pitrRange.toTs}.</p>
-          {/if}
-        {/if}
-        <details class="help">
-          <summary>How point-in-time restores work</summary>
-          <p>
-            Every commit is journaled with the data and shipped in segments; a point is rebuilt from the newest snapshot before
-            it and the journal after it, then checked and staged like a backup. Offline, with the app's command:
-            <code>restore --from {r.target} --to-time 2026-10-09T12:00:00Z</code>. The blobs of stored files are not
-            journaled.
-          </p>
-        </details>
-      {/if}
-    </section>
-
-    <div class="two">
-      <section class="card section" aria-labelledby="e-head">
-        <h2 id="e-head">Export a table</h2>
-        <p class="muted small">The whole table from one consistent snapshot, in id order. Secrets of system tables are masked.</p>
-        <div class="row">
-          <select aria-label="Table to export" bind:value={exportName}>
-            <optgroup label="App tables">
-              {#each appTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
-            </optgroup>
-            <optgroup label="System tables">
-              {#each tables.filter((t) => t.system) as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
-            </optgroup>
-          </select>
-          <select aria-label="Export format" bind:value={exportFormat}>
-            <option value="jsonl">JSONL</option>
-            <option value="csv">CSV</option>
-          </select>
-          <button onclick={runExport} disabled={exporting || !exportName}>{exporting ? "Exporting…" : "Export"}</button>
-        </div>
-      </section>
-
-      <section class="card section" aria-labelledby="i-head">
-        <h2 id="i-head">Import into a table</h2>
-        <p class="muted small">JSONL or CSV, as exported. Every document is checked before anything is written.</p>
-        <details class="help">
-          <summary>File formats</summary>
-          <p>
-            JSONL has one document per line; CSV has a header row, and its cells are typed with the table's fields. Every
-            document is validated against the table before anything is written; ids and creation times are kept.
-          </p>
-        </details>
-        <div class="form">
-          <label for="import-table">Table</label>
-          <select id="import-table" bind:value={importName}>
-            {#each appTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
-          </select>
-          <label for="import-mode">Mode</label>
-          <div>
-            <select id="import-mode" bind:value={importMode}>
-              <option value="insert">insert</option>
-              <option value="upsert">upsert</option>
-              <option value="replace">replace</option>
-            </select>
-            <span class="faint small" class:error-text={importMode === "replace"}>{modeHelp[importMode]}</span>
-          </div>
-          <label for="import-file">File</label>
-          <input
-            id="import-file"
-            type="file"
-            accept=".jsonl,.ndjson,.csv,application/x-ndjson,application/json,text/csv,text/plain"
-            onchange={(e) => {
-              importFile = e.currentTarget.files?.[0] ?? null;
-              if (importFile) importFormat = importFormatOf(importFile.name);
-            }}
-          />
-          <label for="import-format">Format</label>
-          <select id="import-format" bind:value={importFormat}>
-            <option value="jsonl">JSONL</option>
-            <option value="csv">CSV</option>
-          </select>
-        </div>
-        <div class="row">
-          <button class="primary" onclick={runImport} disabled={importing || !importFile || !importName}>
-            {importing ? "Importing…" : "Import"}
-          </button>
-          {#if importFile}<span class="faint small">{importFile.name} · {formatBytes(importFile.size)}</span>{/if}
-        </div>
-        {#if importResult?.ok}
-          {@const r = importResult.report}
-          <div class="result" role="status" data-testid="import-result">
-            {#each r.tables as t (t.table)}
-              <div>
-                <strong>{t.documents}</strong> document{t.documents === 1 ? "" : "s"} imported into <a href={href("data", [t.table])} onclick={link}>{t.table}</a>
-                {#if t.replaced}· {t.replaced} replaced{/if}
-                {#if t.deleted}· {t.deleted} deleted first{/if}
-                {#if t.droppedFields.length}
-                  <div class="muted">Left out fields the table doesn't define: {t.droppedFields.join(", ")}</div>
-                {/if}
-              </div>
-            {/each}
-            {#if r.remappedIds}<div class="muted">Ids were rewritten for this database's table numbers.</div>{/if}
-            {#if r.missingFiles}<div class="error-text">{r.missingFiles} referenced files are missing.</div>{/if}
-          </div>
-        {:else if importResult && !importResult.ok}
-          <div class="alert" role="alert" data-testid="import-error">Nothing was imported.{"\n"}{importResult.error}</div>
-        {/if}
-      </section>
-    </div>
+    <Replication {replication} known={replicationKnown} {now} busy={!!pending || !!staging} restorePending={!!pending} onchange={refreshReplication} onrestore={restorePoint} />
+    <TableTransfer />
   </div>
 </div>
 
@@ -720,6 +393,7 @@
 {/if}
 
 <style>
+  /* `:global`: shared with the sections in components of their own (Replication, TableTransfer). */
   .backup-options {
     margin-top: 16px;
     gap: 10px 20px;
@@ -732,10 +406,7 @@
     flex-shrink: 0;
     margin-top: 2px;
   }
-  .facts dd {
-    min-width: 0;
-  }
-  .small {
+  .page-body :global(.small) {
     font-size: 12.5px;
   }
   .page-body {
@@ -743,14 +414,15 @@
     flex-direction: column;
     gap: 16px;
   }
-  .section {
+  .page-body :global(.section) {
     padding: 22px;
     min-width: 0;
+    flex-shrink: 0;
   }
-  .head h2 {
+  .page-body :global(.head h2) {
     margin: 0;
   }
-  .facts {
+  .page-body :global(.facts) {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
     gap: 4px 14px;
@@ -758,43 +430,18 @@
     font-size: 13px;
     align-items: center;
   }
-  .facts dt {
+  .page-body :global(.facts dt) {
     color: var(--muted);
   }
-  .facts dd {
+  .page-body :global(.facts dd) {
+    min-width: 0;
     margin: 0;
     overflow-wrap: anywhere;
   }
-  table.grid tbody tr {
+  .page-body :global(table.grid tbody tr) {
     cursor: default;
   }
-  .two {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
-    gap: 16px;
-  }
-  .form {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: 8px 12px;
-    align-items: center;
-    margin: 6px 0 10px;
-  }
-  .form label {
-    color: var(--muted);
-    font-size: 13px;
-  }
-  .form select {
-    margin-right: 8px;
-  }
-  .result {
-    margin-top: 10px;
-    padding: 8px 12px;
-    border-radius: var(--radius);
-    background: var(--ok-soft);
-    color: var(--text);
-  }
-  .alert {
+  .page-body :global(.alert) {
     margin-top: 10px;
   }
   .pending {
@@ -837,41 +484,29 @@
     margin: 8px 0;
     gap: 8px;
   }
-  h3 {
-    margin: 16px 0 8px;
-    font-size: 14px;
-  }
-  .pitr {
-    margin: 10px 0 4px;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
   .configure {
     margin-left: 8px;
   }
-  .section {
-    flex-shrink: 0;
-  }
-  .form > *, .upload > * {
+  .upload > * {
     min-width: 0;
     max-width: 100%;
   }
-  .section :global(input[type="file"]) {
+  .page-body :global(.section input[type="file"]) {
     max-width: 100%;
   }
   @media (max-width: 760px) {
-    .section {
+    .page-body :global(.section) {
       padding: 16px;
     }
-    .head {
+    .page-body :global(.head) {
       align-items: flex-start;
     }
 
-    .facts, .form {
+    .page-body :global(.facts) {
       grid-template-columns: minmax(0, 1fr);
       gap: 6px;
     }
-    .facts dd {
+    .page-body :global(.facts dd) {
       margin-bottom: 8px;
     }
   }

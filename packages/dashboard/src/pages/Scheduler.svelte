@@ -10,6 +10,7 @@
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import JobDetail from "../components/JobDetail.svelte";
+  import { ticking } from "../lib/clock.svelte.js";
 
   let { route }: { route: Route } = $props();
   const ctx = dashboardContext();
@@ -45,11 +46,8 @@
   let open = $state<string | null>(null);
 
   // Relative times ("in 5m") tick.
-  let now = $state(Date.now());
-  $effect(() => {
-    const timer = setInterval(() => (now = Date.now()), 1000);
-    return () => clearInterval(timer);
-  });
+  const clock = ticking(1000);
+  const now = $derived(clock.now);
 
   function setFilter(s: JobState | null) {
     router.navigate(href("scheduler", [], { state: s }));
@@ -108,7 +106,7 @@
   ];
   const historyPage = 50;
   let historyState = $state<HistoryState | null>(null);
-  let history = $state<ScheduledJob[]>([]);
+  let history = $state.raw<ScheduledJob[]>([]);
   let historyMore = $state(false);
   let historyLoading = $state(false);
   let historyError = $state<string | null>(null);

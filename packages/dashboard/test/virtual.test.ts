@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { columnWidths, nearEnd, rowWindow, scrollToRow } from "../src/lib/virtual.js";
+import { columnWidths, nearEnd, rowWindow } from "../src/lib/virtual.js";
 
 describe("rowWindow", () => {
   const base = { viewportHeight: 320, rowHeight: 32, count: 10_000, overscan: 5 };
@@ -49,14 +49,6 @@ describe("nearEnd", () => {
     expect(nearEnd({ start: 0, end: 20, padTop: 0, padBottom: 0 }, 200, 50)).toBe(false);
     expect(nearEnd({ start: 130, end: 151, padTop: 0, padBottom: 0 }, 200, 50)).toBe(true);
     expect(nearEnd({ start: 0, end: 0, padTop: 0, padBottom: 0 }, 0)).toBe(true);
-  });
-});
-
-describe("scrollToRow", () => {
-  it("scrolls the least needed to show a row", () => {
-    expect(scrollToRow(5, 0, 320, 32)).toBe(0); // already visible
-    expect(scrollToRow(20, 0, 320, 32)).toBe(21 * 32 - 320); // below: align its bottom
-    expect(scrollToRow(2, 640, 320, 32)).toBe(64); // above: align its top
   });
 });
 

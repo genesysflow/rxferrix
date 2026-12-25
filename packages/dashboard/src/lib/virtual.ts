@@ -44,15 +44,6 @@ export function nearEnd(window: RowWindow, count: number, threshold = 50): boole
   return count === 0 || window.end >= count - threshold;
 }
 
-/** The `scrollTop` that brings row `index` into view (unchanged if it already is). */
-export function scrollToRow(index: number, scrollTop: number, viewportHeight: number, rowHeight: number): number {
-  const top = index * rowHeight;
-  const bottom = top + rowHeight;
-  if (top < scrollTop) return top;
-  if (bottom > scrollTop + viewportHeight) return bottom - viewportHeight;
-  return scrollTop;
-}
-
 /**
  * Column widths (px) for a fixed-layout grid, from the longest rendered text in a sample of rows: stable while
  * scrolling (rows come and go, widths don't jump), clamped to `[min, max]`.

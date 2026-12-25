@@ -29,7 +29,6 @@ use super::service::{StorageService, TokenProblem, WriteError, check_upload_rate
 use super::thumbs::{self, ThumbError, ThumbSpec};
 use crate::auth::AuthFailure;
 use crate::auth::http::Caller;
-use crate::db::query::{QueryDb, Source};
 use crate::id::{DocId, Id};
 use crate::runtime::App;
 use crate::schema::{Doc, Table};
@@ -369,9 +368,7 @@ async fn load(app: &App, id: &str) -> crate::Result<Option<Doc<StoredFile>>> {
     if app.db().catalog().table(StoredFile::NAME)?.number != doc_id.table_number() {
         return Ok(None);
     }
-    let snapshot = app.db().snapshot().await?;
-    let db = QueryDb::new(Source::Snapshot(snapshot), app.db().catalog().clone());
-    db.get(Id::<StoredFile>::from_doc_id(doc_id)).await
+    app.latest_db().await?.get(Id::<StoredFile>::from_doc_id(doc_id)).await
 }
 
 fn set(h: &mut HeaderMap, name: header::HeaderName, value: &str) {

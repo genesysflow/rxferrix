@@ -16,8 +16,6 @@ use crate::util::{Errors, attr_items, camel_case, is_cfg, rebuild_attr};
 
 /// Derives `#[table]` adds itself; users must not derive them again.
 const ADDED_DERIVES: &[&str] = &["Serialize", "Deserialize", "TS", "Clone", "Debug"];
-/// Index names reserved for the built-in indexes.
-const RESERVED_INDEXES: &[&str] = &["by_id", "by_creation_time"];
 /// Associated consts generated for system fields / built-in indexes; user fields and indexes must not reuse them.
 const RESERVED_ITEMS: &[&str] = &["_id", "_creation_time", "by_creation_time", "by_id"];
 
@@ -320,8 +318,11 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
     let mut seen_index = HashSet::new();
     for spec in &index_specs {
         let name = spec.name.unraw().to_string();
-        if RESERVED_INDEXES.contains(&name.as_str()) {
-            errors.error(&spec.name, format_args!("index name `{name}` is reserved for a built-in index"));
+        if RESERVED_ITEMS.contains(&name.as_str()) {
+            errors.error(
+                &spec.name,
+                format_args!("index name `{name}` is reserved for a built-in index or system field"),
+            );
         } else if !seen_index.insert(name.clone()) {
             errors.error(&spec.name, format_args!("duplicate index name `{name}`"));
         } else if field_by_name.contains_key(&name) {
@@ -369,7 +370,7 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
     for spec in &special_specs {
         let attr = spec.kind.attr();
         let name = spec.name.unraw().to_string();
-        if RESERVED_INDEXES.contains(&name.as_str()) || RESERVED_ITEMS.contains(&name.as_str()) {
+        if RESERVED_ITEMS.contains(&name.as_str()) {
             errors.error(
                 &spec.name,
                 format_args!("index name `{name}` is reserved for a built-in index or system field"),
@@ -471,7 +472,7 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
     let mut aggregate_defs = Vec::new();
     for spec in &aggregate_specs {
         let name = spec.name.unraw().to_string();
-        if RESERVED_INDEXES.contains(&name.as_str()) || RESERVED_ITEMS.contains(&name.as_str()) {
+        if RESERVED_ITEMS.contains(&name.as_str()) {
             errors.error(
                 &spec.name,
                 format_args!("aggregate name `{name}` is reserved for a built-in index or system field"),

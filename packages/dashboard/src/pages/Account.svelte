@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { RxFerrixError, type MfaSetup, type MfaStatus } from "@rxferrix/client";
+  import type { MfaSetup, MfaStatus } from "@rxferrix/client";
   import { useQuery } from "@rxferrix/svelte";
+  import { saveBlob } from "../lib/admin.js";
   import { dashboard } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Modal from "../components/Modal.svelte";
   import AccountSessions from "./AccountSessions.svelte";
+  import { errorText } from "../lib/format.js";
 
   /**
    * The signed-in administrator's own account: two-factor authentication with an authenticator app (TOTP) and
@@ -31,7 +33,6 @@
     void load();
   });
 
-  const errorText = (e: unknown) => (e instanceof RxFerrixError ? e.message : e instanceof Error ? e.message : String(e));
 
   // Enabling: password → QR code → first code → recovery codes.
   let enabling = $state<"password" | "scan" | "codes" | null>(null);
@@ -146,12 +147,7 @@
   function downloadCodes() {
     if (!recoveryCodes) return;
     const text = `RxFerrix recovery codes for ${me.data?.email ?? "your administrator account"}\n\n${recoveryCodes.join("\n")}\n`;
-    const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "rxferrix-recovery-codes.txt";
-    a.click();
-    URL.revokeObjectURL(url);
+    saveBlob({ blob: new Blob([text], { type: "text/plain" }), filename: "rxferrix-recovery-codes.txt" });
   }
 </script>
 

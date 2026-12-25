@@ -2,7 +2,7 @@
   import type { CommitReruns, LogEntry, Rerun } from "../lib/api.js";
   import { fetchReruns } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatDuration, formatSpan } from "../lib/format.js";
+  import { formatDuration, formatSpan, errorText } from "../lib/format.js";
   import { niceSpan, summarize, timelineRows, wastedReruns } from "../lib/reruns.js";
 
   /**
@@ -24,10 +24,12 @@
     let stopped = false;
     fetchReruns(ctx.auth, ts).then(
       (c) => {
-        if (!stopped) data = c;
+        if (stopped) return;
+        data = c;
+        error = null;
       },
       (e) => {
-        if (!stopped) error = e instanceof Error ? e.message : String(e);
+        if (!stopped) error = errorText(e);
       },
     );
     return () => {

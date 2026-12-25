@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{self, Record};
 use crate::auth::secretbox::SecretBox;
-use crate::db::query::{QueryDb, Source};
+use crate::db::query::QueryDb;
 use crate::prelude::*;
 use crate::runtime::App;
 
@@ -74,7 +74,7 @@ impl Env {
     }
 
     pub(crate) fn in_action(app: App) -> Env {
-        let sbox = Arc::new(app.auth().keys.secret_box());
+        let sbox = app.env_box();
         Env { source: EnvSource::App(app), sbox }
     }
 
@@ -88,10 +88,7 @@ impl Env {
     pub async fn get(&self, name: &str) -> Result<Option<String>> {
         match &self.source {
             EnvSource::Db(db) => read(db, &self.sbox, name).await,
-            EnvSource::App(app) => {
-                let db = QueryDb::new(Source::Snapshot(app.db().snapshot().await?), app.db().catalog().clone());
-                read(&db, &self.sbox, name).await
-            }
+            EnvSource::App(app) => read(&app.latest_db().await?, &self.sbox, name).await,
         }
     }
 
@@ -263,8 +260,7 @@ pub async fn put(ctx: &MutationCtx, name: String, value: Option<String>) -> Resu
 /// The variables' names and values, for `env list` (by name).
 pub(crate) async fn list_all(app: &App) -> Result<Vec<(String, String)>> {
     let sbox = app.env_box();
-    let db = QueryDb::new(Source::Snapshot(app.db().snapshot().await?), app.db().catalog().clone());
-    let mut rows = db.query::<EnvVar>().collect().await?;
+    let mut rows = app.latest_db().await?.query::<EnvVar>().collect().await?;
     rows.sort_by(|a, b| a.value.name.cmp(&b.value.name));
     rows.into_iter()
         .map(|doc| Ok((doc.value.name.clone(), open(&sbox, &doc.value.name, &doc.value.value_encrypted)?)))

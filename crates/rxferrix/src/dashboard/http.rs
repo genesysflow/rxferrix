@@ -61,8 +61,9 @@ use std::convert::Infallible;
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{FromRequestParts, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -71,7 +72,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::auth::{AuthFailure, Authenticated, SessionWatch};
+use crate::auth::http::reply;
+use crate::auth::service::AuthResult;
+use crate::auth::{Admin, AuthFailure, Authenticated, SessionWatch};
 use crate::exec_log::LogFilter;
 use crate::id::Id;
 use crate::runtime::App;
@@ -93,10 +96,6 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
         .route("/api/admin/client-ip", get(client_ip))
         .route("/api/admin/impersonate", axum::routing::post(super::impersonate::impersonate))
-}
-
-fn no_store() -> [(header::HeaderName, &'static str); 1] {
-    [(header::CACHE_CONTROL, "no-store")]
 }
 
 /// The caller's admin session, or the failure (401 without or with a bad token, 403 for a user token).
@@ -129,29 +128,45 @@ pub(crate) async fn require_admin_watched(
     Ok((auth, session))
 }
 
-fn bad_query(e: impl std::fmt::Display) -> Response {
-    AuthFailure::new(400, "invalid_request", format!("Invalid query string: {e}")).into_response()
+/// The administrator who sends a request. As a handler's first argument it refuses anyone else before what is wrong
+/// with their request shows.
+pub(crate) struct AsAdmin(pub Option<Id<Admin>>);
+
+impl FromRequestParts<App> for AsAdmin {
+    type Rejection = AuthFailure;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> AuthResult<Self> {
+        let auth = require_admin(app, &parts.headers).await.map_err(|failure| *failure)?;
+        Ok(AsAdmin(auth.identity.admin_id.as_deref().and_then(|id| id.parse().ok())))
+    }
 }
 
-async fn logs(
-    State(app): State<App>,
-    headers: HeaderMap,
-    filter: Result<Query<LogFilter>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
+/// The query string, with its errors in the shape of the others.
+struct Params<T>(T);
+
+impl<T: serde::de::DeserializeOwned> FromRequestParts<App> for Params<T> {
+    type Rejection = AuthFailure;
+
+    async fn from_request_parts(parts: &mut Parts, _: &App) -> AuthResult<Self> {
+        Query::try_from_uri(&parts.uri).map(|Query(q)| Params(q)).map_err(bad_query)
     }
-    let Query(filter) = match filter {
-        Ok(f) => f,
-        Err(e) => return bad_query(e),
-    };
-    match app.logs().query(filter).await {
-        Ok(entries) => (no_store(), axum::Json(json!({ "entries": entries }))).into_response(),
-        Err(e) => {
-            tracing::error!("admin logs query failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
+}
+
+fn bad_query(e: impl std::fmt::Display) -> AuthFailure {
+    AuthFailure::new(400, "invalid_request", format!("Invalid query string: {e}"))
+}
+
+/// The answer when `what` failed; the reason is only logged.
+fn failed(what: &str) -> impl FnOnce(crate::Error) -> AuthFailure {
+    move |e| {
+        tracing::error!("{what} failed: {e:#}");
+        AuthFailure::new(500, "server_error", "Server Error")
     }
+}
+
+async fn logs(State(app): State<App>, _: AsAdmin, Params(filter): Params<LogFilter>) -> AuthResult<Response> {
+    let entries = app.logs().query(filter).await.map_err(failed("admin logs query"))?;
+    reply(json!({ "entries": entries }))
 }
 
 #[derive(serde::Deserialize)]
@@ -161,52 +176,26 @@ struct TraceQuery {
 
 async fn log_trace(
     State(app): State<App>,
-    headers: HeaderMap,
+    _: AsAdmin,
     trace_id: Result<axum::extract::Path<u64>, axum::extract::rejection::PathRejection>,
-    q: Result<Query<TraceQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let axum::extract::Path(trace_id) = match trace_id {
-        Ok(id) => id,
-        Err(e) => return AuthFailure::new(400, "invalid_request", format!("Invalid trace id: {e}")).into_response(),
-    };
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
-    match app.logs().trace(trace_id, q.span).await {
-        Ok(entries) => (no_store(), axum::Json(json!({ "entries": entries }))).into_response(),
-        Err(e) => {
-            tracing::error!("admin log trace query failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    Params(q): Params<TraceQuery>,
+) -> AuthResult<Response> {
+    let axum::extract::Path(trace_id) =
+        trace_id.map_err(|e| AuthFailure::new(400, "invalid_request", format!("Invalid trace id: {e}")))?;
+    let entries = app.logs().trace(trace_id, q.span).await.map_err(failed("admin log trace query"))?;
+    reply(json!({ "entries": entries }))
 }
 
 async fn job_history(
     State(app): State<App>,
-    headers: HeaderMap,
-    filter: Result<Query<HistoryFilter>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(filter) = match filter {
-        Ok(f) => f,
-        Err(e) => return bad_query(e),
-    };
+    _: AsAdmin,
+    Params(filter): Params<HistoryFilter>,
+) -> AuthResult<Response> {
     if filter.before_completed_at.is_some() != filter.before_id.is_some() {
-        return bad_query("pass both `beforeCompletedAt` and `beforeId`, or neither");
+        return Err(bad_query("pass both `beforeCompletedAt` and `beforeId`, or neither"));
     }
-    match app.job_history(filter).await {
-        Ok(jobs) => (no_store(), axum::Json(json!({ "jobs": jobs }))).into_response(),
-        Err(e) => {
-            tracing::error!("admin job history query failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    let jobs = app.job_history(filter).await.map_err(failed("admin job history query"))?;
+    reply(json!({ "jobs": jobs }))
 }
 
 #[derive(Deserialize)]
@@ -216,55 +205,38 @@ struct RetryRequest {
 
 async fn retry_from_history(
     State(app): State<App>,
-    headers: HeaderMap,
+    _: AsAdmin,
     body: Result<axum::Json<RetryRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let not_found =
-        |id: &str| AuthFailure::new(404, "not_found", format!("The job history has no job {id}")).into_response();
-    let id = match body {
-        Ok(axum::Json(r)) => r.id,
-        Err(e) => return AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")).into_response(),
-    };
-    let Ok(job_id) = id.parse::<Id<ScheduledJob>>() else { return not_found(&id) };
+) -> AuthResult<Response> {
+    let axum::Json(RetryRequest { id }) =
+        body.map_err(|e| AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")))?;
+    let not_found = || AuthFailure::new(404, "not_found", format!("The job history has no job {id}"));
+    let job_id = id.parse::<Id<ScheduledJob>>().map_err(|_| not_found())?;
     let result: crate::Result<Option<Id<ScheduledJob>>> = async {
         let Some(job) = app.job_history_get(job_id).await? else { return Ok(None) };
         let now = app.db().clock().now_ms();
-        let new = crate::scheduler::store::write(&app, |db| async move {
-            crate::scheduler::store::insert(&db, crate::scheduler::rerun(job.value, now)?, now).await
-        })
-        .await?;
+        let new = app
+            .write(|db| async move {
+                crate::scheduler::store::insert(&db, crate::scheduler::rerun(job.value, now)?, now).await
+            })
+            .await?;
         Ok(Some(new))
     }
     .await;
-    match result {
-        Ok(Some(new)) => (no_store(), axum::Json(json!({ "id": new.to_string() }))).into_response(),
-        Ok(None) => not_found(&id),
-        Err(e) => match e.downcast_ref::<crate::UserError>() {
-            Some(user) => AuthFailure::new(400, &user.code, user.message.clone()).into_response(),
-            None => {
-                tracing::error!("retrying a job from the history failed: {e:#}");
-                AuthFailure::new(500, "server_error", "Server Error").into_response()
-            }
-        },
-    }
+    let new = result.map_err(|e| match e.downcast_ref::<crate::UserError>() {
+        Some(user) => AuthFailure::new(400, &user.code, user.message.clone()),
+        None => failed("retrying a job from the history")(e),
+    })?;
+    reply(json!({ "id": new.ok_or_else(not_found)?.to_string() }))
 }
 
 async fn logs_stream(
     State(app): State<App>,
     headers: HeaderMap,
-    filter: Result<Query<LogFilter>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    let (auth, session) = match require_admin_watched(&app, &headers, true).await {
-        Ok(a) => a,
-        Err(failure) => return failure.into_response(),
-    };
-    let Query(filter) = match filter {
-        Ok(f) => f,
-        Err(e) => return bad_query(e),
-    };
+    filter: AuthResult<Params<LogFilter>>,
+) -> AuthResult<Response> {
+    let (auth, session) = require_admin_watched(&app, &headers, true).await.map_err(|failure| *failure)?;
+    let Params(filter) = filter?;
     let left = auth.expires_at.duration_since(SystemTime::now()).unwrap_or_default();
     let expires = tokio::time::Instant::now() + left;
     struct Tail {
@@ -313,12 +285,8 @@ async fn logs_stream(
     let ready = futures::stream::once(async { Ok::<_, Infallible>(Event::default().event("ready").data("{}")) });
     let sse = Sse::new(ready.chain(entries)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
     // `X-Accel-Buffering: no` keeps nginx-style proxies from buffering the stream.
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-accel-buffering"), "no")],
-        sse,
-    )
-        .into_response()
+    let headers = [(header::CACHE_CONTROL, "no-store"), (header::HeaderName::from_static("x-accel-buffering"), "no")];
+    Ok((headers, sse).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -342,10 +310,12 @@ const PROXY_HEADERS: &[&str] = &[
     "forwarded",
 ];
 
-async fn client_ip(State(app): State<App>, extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
+async fn client_ip(
+    State(app): State<App>,
+    _: AsAdmin,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> AuthResult<Response> {
     let peer = extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
     let effective = app.auth().current();
     let (ip, header) = crate::auth::http::client_ip(&effective.proxy, &headers, peer);
@@ -364,25 +334,14 @@ async fn client_ip(State(app): State<App>, extensions: axum::http::Extensions, h
         "peer": peer.map(|ip| ip.to_string()),
         "proxyHeaders": present,
     });
-    (no_store(), axum::Json(body)).into_response()
+    reply(body)
 }
 
 fn file_size(path: &std::path::Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-async fn stats(
-    State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<StatsQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
+async fn stats(State(app): State<App>, _: AsAdmin, Params(q): Params<StatsQuery>) -> AuthResult<Response> {
     let now = crate::db::wall_clock_ms();
     let since = q.since.unwrap_or(now as i64 - 24 * 3600 * 1000);
     let result: crate::Result<serde_json::Value> = async {
@@ -437,13 +396,8 @@ async fn stats(
         }))
     }
     .await;
-    match result {
-        Ok(body) => (no_store(), axum::Json(body)).into_response(),
-        Err(e) => {
-            tracing::error!("admin stats failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    let body = result.map_err(failed("admin stats"))?;
+    reply(body)
 }
 
 #[derive(Deserialize, Default)]
@@ -458,16 +412,9 @@ const MAX_LARGEST_DOCUMENTS: usize = 200;
 
 async fn large_documents(
     State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<LargeDocumentsQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
+    _: AsAdmin,
+    Params(q): Params<LargeDocumentsQuery>,
+) -> AuthResult<Response> {
     let limit = q.limit.unwrap_or(LARGEST_DOCUMENTS).min(MAX_LARGEST_DOCUMENTS);
     let result: crate::Result<serde_json::Value> = async {
         let snapshot = app.db().snapshot().await?;
@@ -489,13 +436,8 @@ async fn large_documents(
         Ok(json!({ "ts": ts, "warnBytes": crate::db::WARN_DOC_BYTES, "count": count, "largest": largest }))
     }
     .await;
-    match result {
-        Ok(body) => (no_store(), axum::Json(body)).into_response(),
-        Err(e) => {
-            tracing::error!("admin large documents failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    let body = result.map_err(failed("admin large documents"))?;
+    reply(body)
 }
 
 #[derive(Deserialize, Default)]
@@ -506,6 +448,50 @@ struct TimeseriesQuery {
     since: Option<i64>,
     until: Option<i64>,
     exclude_background: bool,
+}
+
+impl TimeseriesQuery {
+    /// What to aggregate: the last hour by the minute, unless the query says otherwise.
+    fn spec(self) -> Result<crate::exec_log::TimeseriesSpec, String> {
+        let bucket_ms = self
+            .bucket
+            .as_deref()
+            .map_or(Some(60_000), parse_bucket)
+            .ok_or("`bucket` must be milliseconds or a duration such as 30s, 1m, 15m, 1h or 1d")?;
+        let until = self.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
+        // Times before the epoch can't hold executions; clamping also keeps the bucket arithmetic in range.
+        let since = self.since.unwrap_or(until.saturating_sub(3_600_000)).max(0);
+        if until <= since {
+            return Err("`until` must be after `since`".into());
+        }
+        let buckets = crate::exec_log::bucket_count(since, until, bucket_ms);
+        if buckets > crate::exec_log::MAX_TIMESERIES_BUCKETS as i128 {
+            return Err(format!(
+                "{buckets} buckets requested; at most {} (use a larger bucket or a shorter range)",
+                crate::exec_log::MAX_TIMESERIES_BUCKETS
+            ));
+        }
+        Ok(crate::exec_log::TimeseriesSpec {
+            path: self.path.filter(|p| !p.is_empty()),
+            since,
+            until,
+            bucket_ms,
+            exclude_background: self.exclude_background,
+        })
+    }
+}
+
+/// The part of a response that says what it aggregates.
+fn window_json(spec: &crate::exec_log::TimeseriesSpec) -> serde_json::Map<String, serde_json::Value> {
+    [
+        ("path", json!(spec.path)),
+        ("bucket", json!(spec.bucket_ms)),
+        ("since", json!(spec.since.div_euclid(spec.bucket_ms) * spec.bucket_ms)),
+        ("until", json!(spec.until)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
 }
 
 /// A bucket size: milliseconds (`60000`) or a number with a unit (`30s`, `1m`, `15m`, `1h`, `1d`).
@@ -524,113 +510,27 @@ fn parse_bucket(s: &str) -> Option<i64> {
     n.checked_mul(ms)
 }
 
-async fn timeseries(
-    State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<TimeseriesQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
-    let Some(bucket_ms) = q.bucket.as_deref().map_or(Some(60_000), parse_bucket) else {
-        return bad_query("`bucket` must be milliseconds or a duration such as 30s, 1m, 15m, 1h or 1d");
-    };
-    let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
-    // Times before the epoch can't hold executions; clamping also keeps the bucket arithmetic in range.
-    let since = q.since.unwrap_or(until.saturating_sub(3_600_000)).max(0);
-    let path = q.path.filter(|p| !p.is_empty());
-    let spec = crate::exec_log::TimeseriesSpec {
-        path: path.clone(),
-        since,
-        until,
-        bucket_ms,
-        exclude_background: q.exclude_background,
-    };
-    if until <= since {
-        return bad_query("`until` must be after `since`");
-    }
-    let buckets = crate::exec_log::bucket_count(since, until, bucket_ms);
-    if buckets > crate::exec_log::MAX_TIMESERIES_BUCKETS as i128 {
-        return bad_query(format!(
-            "{buckets} buckets requested; at most {} (use a larger bucket or a shorter range)",
-            crate::exec_log::MAX_TIMESERIES_BUCKETS
-        ));
-    }
-    match app.logs().timeseries(spec).await {
-        Ok(points) => (
-            no_store(),
-            axum::Json(json!({
-                "path": path,
-                "bucket": bucket_ms,
-                "since": since.div_euclid(bucket_ms) * bucket_ms,
-                "until": until,
-                "points": points,
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!("admin timeseries failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+async fn timeseries(State(app): State<App>, _: AsAdmin, Params(q): Params<TimeseriesQuery>) -> AuthResult<Response> {
+    let spec = q.spec().map_err(bad_query)?;
+    let mut body = window_json(&spec);
+    let points = app.logs().timeseries(spec).await.map_err(failed("admin timeseries"))?;
+    body.insert("points".into(), json!(points));
+    reply(body)
 }
 
 /// `GET /api/admin/stats/phases`: one function's time by phase ([`crate::exec_log::Logs::phases`]).
-async fn phases(
-    State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<TimeseriesQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
+async fn phases(State(app): State<App>, _: AsAdmin, Params(q): Params<TimeseriesQuery>) -> AuthResult<Response> {
+    if q.path.as_deref().is_none_or(str::is_empty) {
+        return Err(bad_query("`path` is required"));
     }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
-    let Some(path) = q.path.filter(|p| !p.is_empty()) else { return bad_query("`path` is required") };
-    let Some(bucket_ms) = q.bucket.as_deref().map_or(Some(60_000), parse_bucket) else {
-        return bad_query("`bucket` must be milliseconds or a duration such as 30s, 1m, 15m, 1h or 1d");
-    };
-    let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
-    let since = q.since.unwrap_or(until.saturating_sub(3_600_000)).max(0);
-    if until <= since {
-        return bad_query("`until` must be after `since`");
+    let spec = q.spec().map_err(bad_query)?;
+    let window = window_json(&spec);
+    let series = app.logs().phases(spec).await.map_err(failed("admin phases"))?;
+    let mut body = json!(series);
+    if let Some(o) = body.as_object_mut() {
+        o.extend(window);
     }
-    let buckets = crate::exec_log::bucket_count(since, until, bucket_ms);
-    if buckets > crate::exec_log::MAX_TIMESERIES_BUCKETS as i128 {
-        return bad_query(format!(
-            "{buckets} buckets requested; at most {} (use a larger bucket or a shorter range)",
-            crate::exec_log::MAX_TIMESERIES_BUCKETS
-        ));
-    }
-    let spec = crate::exec_log::TimeseriesSpec {
-        path: Some(path.clone()),
-        since,
-        until,
-        bucket_ms,
-        exclude_background: q.exclude_background,
-    };
-    match app.logs().phases(spec).await {
-        Ok(series) => {
-            let mut body = serde_json::to_value(&series).unwrap_or_default();
-            if let Some(o) = body.as_object_mut() {
-                o.insert("path".into(), json!(path));
-                o.insert("bucket".into(), json!(bucket_ms));
-                o.insert("since".into(), json!(since.div_euclid(bucket_ms) * bucket_ms));
-                o.insert("until".into(), json!(until));
-            }
-            (no_store(), axum::Json(body)).into_response()
-        }
-        Err(e) => {
-            tracing::error!("admin phases failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    reply(body)
 }
 
 #[derive(Deserialize, Default)]
@@ -642,30 +542,18 @@ struct WriterQuery {
 }
 
 /// `GET /api/admin/stats/writer`: what held the writer in a window ([`crate::exec_log::Logs::writer_holders`]).
-async fn writer_holders(
-    State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<WriterQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
+async fn writer_holders(State(app): State<App>, _: AsAdmin, Params(q): Params<WriterQuery>) -> AuthResult<Response> {
     let until = q.until.unwrap_or(crate::db::wall_clock_ms() as i64 + 1);
     let since = q.since.unwrap_or(until.saturating_sub(3_600_000));
     if until <= since {
-        return bad_query("`until` must be after `since`");
+        return Err(bad_query("`until` must be after `since`"));
     }
-    match app.logs().writer_holders(since, until, q.limit.unwrap_or(5).clamp(1, 50)).await {
-        Ok(holders) => (no_store(), axum::Json(json!({ "holders": holders }))).into_response(),
-        Err(e) => {
-            tracing::error!("admin writer holders failed: {e:#}");
-            AuthFailure::new(500, "server_error", "Server Error").into_response()
-        }
-    }
+    let holders = app
+        .logs()
+        .writer_holders(since, until, q.limit.unwrap_or(5).clamp(1, 50))
+        .await
+        .map_err(failed("admin writer holders"))?;
+    reply(json!({ "holders": holders }))
 }
 
 #[derive(serde::Deserialize)]
@@ -675,24 +563,13 @@ struct RerunsQuery {
 
 /// The subscription queries the commit at `ts` made run again ([`crate::sync::subscriptions::Reruns`]), with the
 /// index that invalidated each by name.
-async fn reruns(
-    State(app): State<App>,
-    headers: HeaderMap,
-    q: Result<Query<RerunsQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    if let Err(failure) = require_admin(&app, &headers).await {
-        return failure.into_response();
-    }
-    let Query(q) = match q {
-        Ok(q) => q,
-        Err(e) => return bad_query(e),
-    };
+async fn reruns(State(app): State<App>, _: AsAdmin, Params(q): Params<RerunsQuery>) -> AuthResult<Response> {
     let catalog = app.db().catalog();
     let index_name = |id| {
         catalog.tables().find_map(|t| t.indexes.iter().find(|i| i.id == id).map(|i| format!("{}.{}", t.name, i.name)))
     };
     let reruns = app.subscriptions().reruns().of_commit(q.ts, index_name);
-    (no_store(), axum::Json(reruns)).into_response()
+    reply(reruns)
 }
 
 #[cfg(test)]

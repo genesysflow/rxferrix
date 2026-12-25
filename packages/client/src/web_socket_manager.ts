@@ -120,11 +120,6 @@ export class WebSocketManager {
     return this.rawSend(message);
   }
 
-  /** Called by the client once the server has proven healthy (a Transition was applied): resets the backoff. */
-  markHealthy(): void {
-    this.retries = 0;
-  }
-
   /** Holds back `onOpen` and client sends until `resume()`. Pings are still answered. */
   pause(): void {
     if (this._state === "stopped") return;

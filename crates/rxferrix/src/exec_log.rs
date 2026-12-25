@@ -1487,11 +1487,7 @@ mod tests {
             if s.len() <= MAX_ARGS_BYTES {
                 return (s, false);
             }
-            let mut cut = MAX_ARGS_BYTES;
-            while !s.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            s.truncate(cut);
+            s.truncate(s.floor_char_boundary(MAX_ARGS_BYTES));
             (s, true)
         };
         // Around the limit, with one- to four-byte chars straddling it.

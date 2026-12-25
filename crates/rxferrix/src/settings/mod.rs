@@ -227,58 +227,62 @@ pub async fn update(
     let sbox = auth.keys.secret_box();
     let dev = app.options().dev;
     let app2 = app.clone();
-    let stored = crate::auth::store::write(&app, |db| async move {
-        let before = StoredSettings::load(&db, &sbox).await?;
-        let after = changes.apply(&before, dev)?;
-        // Build the effective config now: anything that can't be used (an SMTP URL lettre rejects) fails here.
-        Effective::build(&app2.auth().config, dev, app2.auth().config_mailer.clone(), &after, 0)
-            .map_err(|e| invalid(format!("{e:#}")))?;
-        let now = db.txn().now();
-        let old_rows: BTreeMap<_, _> = before.rows().into_iter().collect();
-        let mut changed = Vec::new();
-        for (key, row) in after.rows() {
-            let old = old_rows.get(key).cloned().flatten();
-            if old == row {
-                continue;
-            }
-            changed.push(key);
-            let existing = db
-                .query::<Setting>()
-                .with_index(Setting::by_key, |q| q.eq(Setting::key, key.to_string()))
-                .first()
-                .await?;
-            match (existing, row) {
-                (Some(doc), None) => db.delete(doc.id).await?,
-                (existing, Some((value, secret))) => {
-                    let encrypted = secret.map(|s| sbox.seal(key, &s));
-                    let setting = Setting {
-                        key: key.to_string(),
-                        value,
-                        encrypted,
-                        updated_at: now,
-                        updated_by: Some(admin.to_string()),
-                    };
-                    match existing {
-                        Some(doc) => db.replace(doc.id, setting).await?,
-                        None => {
-                            db.insert(setting).await?;
+    let stored = app
+        .write(|db| async move {
+            let before = StoredSettings::load(&db, sbox).await?;
+            let after = changes.apply(&before, dev)?;
+            // Build the effective config now: anything that can't be used (an SMTP URL lettre rejects) fails here.
+            Effective::build(&app2.auth().config, dev, app2.auth().config_mailer.clone(), &after, 0)
+                .map_err(|e| invalid(format!("{e:#}")))?;
+            let now = db.txn().now();
+            let old_rows: BTreeMap<_, _> = before.rows().into_iter().collect();
+            let mut changed = Vec::new();
+            for (key, row) in after.rows() {
+                let old = old_rows.get(key).cloned().flatten();
+                if old == row {
+                    continue;
+                }
+                changed.push(key);
+                let existing = db
+                    .query::<Setting>()
+                    .with_index(Setting::by_key, |q| q.eq(Setting::key, key.to_string()))
+                    .first()
+                    .await?;
+                match (existing, row) {
+                    (Some(doc), None) => db.delete(doc.id).await?,
+                    (existing, Some((value, secret))) => {
+                        let encrypted = secret.map(|s| sbox.seal(key, &s));
+                        let setting = Setting {
+                            key: key.to_string(),
+                            value,
+                            encrypted,
+                            updated_at: now,
+                            updated_by: Some(admin.to_string()),
+                        };
+                        match existing {
+                            Some(doc) => db.replace(doc.id, setting).await?,
+                            None => {
+                                db.insert(setting).await?;
+                            }
                         }
                     }
+                    (None, None) => {}
                 }
-                (None, None) => {}
             }
-        }
-        if !changed.is_empty() {
-            let (b, a) = (masked_json(&before), masked_json(&after));
-            let (b, a) = audit::diff(&b, &a);
-            let rec =
-                Record { before: Some(b), after: Some(a), ..Record::new("settings_update").target("_settings", None) }
-                    .details(serde_json::json!({ "keys": changed }));
-            audit::record(&db, Some(admin), rec).await?;
-        }
-        Ok(after)
-    })
-    .await?;
+            if !changed.is_empty() {
+                let (b, a) = (masked_json(&before), masked_json(&after));
+                let (b, a) = audit::diff(&b, &a);
+                let rec = Record {
+                    before: Some(b),
+                    after: Some(a),
+                    ..Record::new("settings_update").target("_settings", None)
+                }
+                .details(serde_json::json!({ "keys": changed }));
+                audit::record(&db, Some(admin), rec).await?;
+            }
+            Ok(after)
+        })
+        .await?;
     auth.reload_settings(&app).await?;
     backups::apply(&app, stored.backups.as_ref()).await?;
     Ok(view(&app, &stored))
@@ -342,7 +346,7 @@ pub async fn send_test_email(ctx: &ActionCtx, to: String, smtp: Option<SmtpInput
 /// Read and decrypt the stored settings.
 pub(crate) async fn load(app: &App) -> Result<StoredSettings> {
     let sbox = app.auth().keys.secret_box();
-    crate::auth::store::read(app, |db| async move { StoredSettings::load(&db, &sbox).await }).await
+    app.read(|db| async move { StoredSettings::load(&db, sbox).await }).await
 }
 
 fn mask_secret(s: &Option<String>) -> Option<String> {
@@ -451,9 +455,7 @@ fn smtp_from_input(input: SmtpInput, stored: Option<&StoredSmtp>) -> Result<Stor
     if !matches!(url.scheme(), "smtp" | "smtps") || url.host_str().is_none_or(str::is_empty) {
         return Err(invalid("SMTP URL must look like smtp://user@host:587 or smtps://user@host:465"));
     }
-    let inline = url.password().map(|p| {
-        url::form_urlencoded::parse(format!("p={p}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
-    });
+    let inline = url.password().map(percent_decoded);
     let _ = url.set_password(None);
     // A stored password is only ever sent to the server it was saved for, the way it was sent then: kept for
     // another host, a test email (or the next real one) would hand it to whoever runs that host, and kept for
@@ -482,6 +484,13 @@ fn smtp_from_input(input: SmtpInput, stored: Option<&StoredSmtp>) -> Result<Stor
         return Err(invalid("SMTP password is too long"));
     }
     Ok(StoredSmtp { url: url.to_string(), from, password })
+}
+
+/// A URL's password without its percent-encoding. (A form field's decoder, with what means something only in a form
+/// escaped: `+` is a plus here, and `&` ends nothing.)
+fn percent_decoded(password: &str) -> String {
+    let field = format!("p={}", password.replace('+', "%2B").replace('&', "%26"));
+    url::form_urlencoded::parse(field.as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
 /// Whether the stored SMTP URL names the host of `url` and connects the same way (the scheme and the query, which
@@ -860,6 +869,31 @@ mod tests {
         let nested = json!({ "path": "_system/settings:update", "args": { "smtp": { "password": "p" } } });
         assert_eq!(redact_args("_system/dashboard:run_function", &nested)["args"]["smtp"]["password"], MASK);
         assert!(matches!(redact_args("_system/x:y", &json!({ "a": 1 })), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn smtp_passwords_reach_the_server_as_given() {
+        let smtp = |input: Value| {
+            let input: SmtpInput = serde_json::from_value(input).unwrap();
+            smtp_from_input(input, None).unwrap()
+        };
+        for password in ["plain", "a+b", "a&b=c", "a%41", "100%", "a@b:c/d", "p ä?#"] {
+            let field = smtp(json!({ "url": "smtp://u@h:587", "password": password, "from": "a@b.c" }));
+            // The same password written into the URL, every byte percent-encoded or only what must be.
+            let bytes: String = password.bytes().map(|b| format!("%{b:02X}")).collect();
+            let encoded = smtp(json!({ "url": format!("smtp://u:{bytes}@h:587"), "from": "a@b.c" }));
+            let sent = field.config().unwrap().url;
+            let resent = smtp(json!({ "url": sent, "from": "a@b.c" }));
+            for stored in [&field, &encoded, &resent] {
+                assert_eq!(stored.password.as_deref(), Some(password));
+                assert_eq!(stored.url, "smtp://u@h:587");
+            }
+            // As lettre reads it.
+            let url = url::Url::parse(&sent).unwrap();
+            assert_eq!(percent_decoded(url.password().unwrap()), password, "{sent}");
+        }
+        let inline = smtp(json!({ "url": "smtp://u:a+b&c@h:587", "from": "a@b.c" }));
+        assert_eq!(inline.password.as_deref(), Some("a+b&c"));
     }
 
     #[test]

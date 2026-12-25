@@ -167,7 +167,10 @@ impl WriterShared {
     fn record_duration(&self, label: &str, took: Duration) {
         let mut durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
         let micros = took.as_secs_f64() * 1e6;
-        let entry = durations.entry(label.to_string()).or_insert((micros, None));
+        let entry = match durations.get_mut(label) {
+            Some(entry) => entry,
+            None => durations.entry(label.to_string()).or_insert((micros, None)),
+        };
         // Weighted towards recent runs, so a function that got slow (or fast) is noticed within a few calls.
         entry.0 += (micros - entry.0) / 4.0;
         // Once a minute per label, or sooner for a hold at least twice as long as the one reported.
@@ -282,7 +285,6 @@ impl WriterShared {
                 }
                 for member in &mut batch.members {
                     member.result = Err(format!("commit failed: {e:#}"));
-                    member.on_commit.clear();
                 }
             }
         }
@@ -290,14 +292,9 @@ impl WriterShared {
     }
 }
 
-/// Run committed members' `on_commit` hooks and wake every member's caller.
+/// Wake every member's caller with its result ([`WriterShared::commit_batch`] ran their `on_commit` hooks).
 pub(super) fn finish_members(members: Vec<Member>) {
     for member in members {
-        if member.result.is_ok() {
-            for hook in member.on_commit {
-                hook();
-            }
-        }
         // The caller may be gone (its future dropped while waiting); its writes are committed regardless.
         let _ = member.done.send(member.result);
     }
@@ -381,7 +378,6 @@ impl WriterGuard {
                     if let Some(batch) = batch {
                         for mut member in batch.members {
                             member.result = Err(format!("rolled back: {e:#}"));
-                            member.on_commit.clear();
                             finish_members(vec![member]);
                         }
                     }

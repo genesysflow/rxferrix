@@ -3,7 +3,7 @@
   import { useMutation, usePaginatedQuery, useQuery } from "@rxferrix/svelte";
   import { storage, type FileSummary } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatBytes, formatTime, hasThumbnail, previewKind, sameOriginPath, thumbUrl } from "../lib/format.js";
+  import { formatBytes, formatTime, hasThumbnail, previewKind, sameOriginPath, thumbUrl, errorText } from "../lib/format.js";
   import { href, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
@@ -73,7 +73,7 @@
         ctx.toast(`Uploaded ${file.name}`);
         select(id);
       } catch (e) {
-        ctx.toast(`${file.name}: ${e instanceof Error ? e.message : String(e)}`, "error");
+        ctx.toast(`${file.name}: ${errorText(e)}`, "error");
       } finally {
         uploads = uploads.filter((u) => u.key !== entry.key);
       }
@@ -99,6 +99,11 @@
   $effect(() => {
     const f = selected;
     if (!f || previewKind(f.contentType) !== "text") return;
+    if (f.size === 0) {
+      // No range of an empty file can be satisfied (416).
+      text = { id: f._id, body: "", truncated: false };
+      return;
+    }
     let cancelled = false;
     void fetch(fileUrl(f), { headers: { Range: `bytes=0-${TEXT_PREVIEW_BYTES - 1}` } })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))

@@ -286,7 +286,7 @@ impl App {
 /// Returns how many will be retried and how many failed.
 async fn recover_interrupted(app: &App, now: f64) -> crate::Result<(usize, usize)> {
     let st = app.scheduler_state();
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let running = db
             .query::<ScheduledJob>()
             .with_index(ScheduledJob::by_state_run_at, |q| q.eq(ScheduledJob::state, JobState::InProgress))
@@ -320,15 +320,16 @@ async fn discover_pools(app: &App) -> crate::Result<()> {
     let mut after: Option<String> = None;
     loop {
         let last = after.clone();
-        let next = store::read(app, |db| async move {
-            db.query::<ScheduledJob>()
-                .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
-                    q.eq(ScheduledJob::kind, JobKind::Action).gt(ScheduledJob::pool, last)
-                })
-                .first()
-                .await
-        })
-        .await?;
+        let next = app
+            .read(|db| async move {
+                db.query::<ScheduledJob>()
+                    .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
+                        q.eq(ScheduledJob::kind, JobKind::Action).gt(ScheduledJob::pool, last)
+                    })
+                    .first()
+                    .await
+            })
+            .await?;
         let Some(name) = next.and_then(|job| job.value.pool) else { return Ok(()) };
         if !st.pools.contains_key(&name) {
             let size = st.options.concurrency;
@@ -395,27 +396,28 @@ async fn cleanup(app: &App, now: f64) -> crate::Result<usize> {
 async fn move_to_history(app: &App, cutoff: f64) -> crate::Result<usize> {
     let mut total = 0;
     loop {
-        let (batch, more) = store::read(app, |db| async move {
-            let keep: std::collections::BTreeSet<_> =
-                db.query::<Cron>().collect().await?.into_iter().filter_map(|c| c.value.last_job).collect();
-            // Fetching past the kept jobs guarantees a full batch whenever there is more to move.
-            let limit = CLEANUP_BATCH + keep.len();
-            let old = db
-                .query::<ScheduledJob>()
-                .with_index(ScheduledJob::by_completed_at, |q| {
-                    q.gt(ScheduledJob::completed_at, None).lt(ScheduledJob::completed_at, Some(cutoff))
-                })
-                .take(limit)
-                .await?;
-            let more = old.len() == limit;
-            Ok((old.into_iter().filter(|job| !keep.contains(&job.id)).collect::<Vec<_>>(), more))
-        })
-        .await?;
+        let (batch, more) = app
+            .read(|db| async move {
+                let keep: std::collections::BTreeSet<_> =
+                    db.query::<Cron>().collect().await?.into_iter().filter_map(|c| c.value.last_job).collect();
+                // Fetching past the kept jobs guarantees a full batch whenever there is more to move.
+                let limit = CLEANUP_BATCH + keep.len();
+                let old = db
+                    .query::<ScheduledJob>()
+                    .with_index(ScheduledJob::by_completed_at, |q| {
+                        q.gt(ScheduledJob::completed_at, None).lt(ScheduledJob::completed_at, Some(cutoff))
+                    })
+                    .take(limit)
+                    .await?;
+                let more = old.len() == limit;
+                Ok((old.into_iter().filter(|job| !keep.contains(&job.id)).collect::<Vec<_>>(), more))
+            })
+            .await?;
         if !batch.is_empty() {
             let ids: Vec<Id<ScheduledJob>> = batch.iter().map(|job| job.id).collect();
             total += batch.len();
             app.logs().write_with(move |conn| super::history::insert(conn, &batch)).await?;
-            store::write(app, |db| async move {
+            app.write(|db| async move {
                 for id in ids {
                     if db.get(id).await?.is_some() {
                         db.delete(id).await?;
@@ -435,20 +437,21 @@ async fn move_to_history(app: &App, cutoff: f64) -> crate::Result<usize> {
 async fn delete_finished(app: &App, cutoff: f64) -> crate::Result<usize> {
     let mut total = 0;
     loop {
-        let deleted = store::write(app, |db| async move {
-            let old = db
-                .query::<ScheduledJob>()
-                .with_index(ScheduledJob::by_completed_at, |q| {
-                    q.gt(ScheduledJob::completed_at, None).lt(ScheduledJob::completed_at, Some(cutoff))
-                })
-                .take(CLEANUP_BATCH)
-                .await?;
-            for job in &old {
-                db.delete(job.id).await?;
-            }
-            Ok(old.len())
-        })
-        .await?;
+        let deleted = app
+            .write(|db| async move {
+                let old = db
+                    .query::<ScheduledJob>()
+                    .with_index(ScheduledJob::by_completed_at, |q| {
+                        q.gt(ScheduledJob::completed_at, None).lt(ScheduledJob::completed_at, Some(cutoff))
+                    })
+                    .take(CLEANUP_BATCH)
+                    .await?;
+                for job in &old {
+                    db.delete(job.id).await?;
+                }
+                Ok(old.len())
+            })
+            .await?;
         total += deleted;
         if deleted < CLEANUP_BATCH {
             return Ok(total);
@@ -493,17 +496,18 @@ async fn dispatch(app: &App) -> crate::Result<usize> {
 /// Run due mutation jobs, in order, one at a time (up to a batch). Returns how many ran.
 async fn run_due_mutations(app: &App) -> crate::Result<usize> {
     let now = app.db().clock().now_ms();
-    let due = store::read(app, |db| async move {
-        db.query::<ScheduledJob>()
-            .with_index(ScheduledJob::by_kind_state_run_at, |q| {
-                q.eq(ScheduledJob::kind, JobKind::Mutation)
-                    .eq(ScheduledJob::state, JobState::Pending)
-                    .lte(ScheduledJob::run_at, now)
-            })
-            .take(BATCH)
-            .await
-    })
-    .await?;
+    let due = app
+        .read(|db| async move {
+            db.query::<ScheduledJob>()
+                .with_index(ScheduledJob::by_kind_state_run_at, |q| {
+                    q.eq(ScheduledJob::kind, JobKind::Mutation)
+                        .eq(ScheduledJob::state, JobState::Pending)
+                        .lte(ScheduledJob::run_at, now)
+                })
+                .take(BATCH)
+                .await
+        })
+        .await?;
     let mut ran = 0;
     for job in due {
         if run_job(app, job, None).await? {
@@ -520,18 +524,19 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
         return Ok(0);
     }
     let now = app.db().clock().now_ms();
-    let due = store::read(app, |db| async move {
-        db.query::<ScheduledJob>()
-            .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
-                q.eq(ScheduledJob::kind, JobKind::Action)
-                    .eq(ScheduledJob::pool, pool)
-                    .eq(ScheduledJob::state, JobState::Pending)
-                    .lte(ScheduledJob::run_at, now)
-            })
-            .take(free.min(BATCH))
-            .await
-    })
-    .await?;
+    let due = app
+        .read(|db| async move {
+            db.query::<ScheduledJob>()
+                .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
+                    q.eq(ScheduledJob::kind, JobKind::Action)
+                        .eq(ScheduledJob::pool, pool)
+                        .eq(ScheduledJob::state, JobState::Pending)
+                        .lte(ScheduledJob::run_at, now)
+                })
+                .take(free.min(BATCH))
+                .await
+        })
+        .await?;
     // The actions are claimed in one write transaction, then spawned. Jobs whose function is no longer an action go
     // through `run_job` (which runs or fails them).
     let mut claiming = Vec::new();
@@ -577,7 +582,7 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
             // Make sure its pool has slots that `start_due_actions` goes through (a pool is created on first use).
             app.scheduler_state().slots_of(&job.pool);
             let id = job.id;
-            store::write(app, |db| async move {
+            app.write(|db| async move {
                 if let Some(job) = db.get(id).await?
                     && job.state == JobState::Pending
                     && job.kind == JobKind::Mutation
@@ -643,7 +648,9 @@ impl MutationHook for JobTxn<'_> {
             job.completed_at = Some(now);
             job.result = Some(store::truncate(serde_json::to_string(value)?));
             job.error = None;
-            store::finished(db, self.id, &job, WorkResult::Success { return_value: value.clone() }, now).await?;
+            if job.on_complete.is_some() {
+                store::finished(db, self.id, &job, WorkResult::Success { return_value: value.clone() }, now).await?;
+            }
             db.replace(self.id, job).await
         })
     }
@@ -664,23 +671,24 @@ async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<b
             crate::log::job_run(job.id.to_string(), span, true, async {
                 let error = store::truncate(format!("{e:#}"));
                 let failed = error.clone();
-                let recorded = store::write(app, |db| async move {
-                    let Some(current) = db.get(job.id).await? else { return Ok(false) };
-                    if current.state != JobState::Pending {
-                        return Ok(false);
-                    }
-                    let mut value = current.value;
-                    let now = app.db().clock().now_ms();
-                    value.state = JobState::Failed;
-                    value.attempts += 1;
-                    value.started_at = Some(started);
-                    value.completed_at = Some(now);
-                    value.error = Some(error.clone());
-                    store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
-                    db.replace(job.id, value).await?;
-                    Ok(true)
-                })
-                .await?;
+                let recorded = app
+                    .write(|db| async move {
+                        let Some(current) = db.get(job.id).await? else { return Ok(false) };
+                        if current.state != JobState::Pending {
+                            return Ok(false);
+                        }
+                        let mut value = current.value;
+                        let now = app.db().clock().now_ms();
+                        value.state = JobState::Failed;
+                        value.attempts += 1;
+                        value.started_at = Some(started);
+                        value.completed_at = Some(now);
+                        value.error = Some(error.clone());
+                        store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
+                        db.replace(job.id, value).await?;
+                        Ok(true)
+                    })
+                    .await?;
                 // In a transaction of its own: if ending the workflow fails too, the job stays failed (logged).
                 if recorded && let Err(e) = crate::workflow::engine_job_failed(app, &job.path, &job.args, &failed).await
                 {
@@ -696,7 +704,7 @@ async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<b
 /// Mark a pending job `failed` without running it.
 async fn fail_pending(app: &App, id: Id<ScheduledJob>, msg: &str) -> crate::Result<bool> {
     tracing::error!(job = %id, "{msg}");
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let Some(job) = db.get(id).await? else { return Ok(false) };
         if job.state != JobState::Pending {
             return Ok(false);
@@ -718,7 +726,7 @@ async fn claim_actions(app: &App, ids: Vec<Id<ScheduledJob>>) -> crate::Result<V
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let now = app.db().clock().now_ms();
         let mut claimed = Vec::with_capacity(ids.len());
         for id in ids {
@@ -768,52 +776,53 @@ async fn run_action_job(app: &App, job: Doc<ScheduledJob>, registration: &Regist
     let run = app.call_action(&job.path, job.args.clone(), &Identity::anonymous(), Origin::Server).await;
     let st = app.scheduler_state();
     let canceled = signal.is_canceled();
-    let recorded = store::write(app, |db| async move {
-        let Some(current) = db.get(job.id).await? else { return Ok(()) };
-        if current.state == JobState::Canceled && canceled {
+    let recorded = app
+        .write(|db| async move {
+            let Some(current) = db.get(job.id).await? else { return Ok(()) };
+            if current.state == JobState::Canceled && canceled {
+                let mut value = current.value;
+                let ending = match &run.result {
+                    Err(e) if e.is::<ActionAborted>() => format!("aborted after the {:?} grace period", signal.grace()),
+                    Err(e) => format!("it stopped with an error: {e:#}"),
+                    Ok(result) => {
+                        value.result = Some(store::truncate(serde_json::to_string(result)?));
+                        "it returned before being aborted".to_string()
+                    }
+                };
+                let error = value.error.take().unwrap_or_else(|| "Canceled".to_string());
+                value.error = Some(store::truncate(format!("{error}; {ending}")));
+                return db.replace(job.id, value).await;
+            }
+            if current.state != JobState::InProgress {
+                return Ok(());
+            }
+            let now = app.db().clock().now_ms();
             let mut value = current.value;
-            let ending = match &run.result {
-                Err(e) if e.is::<ActionAborted>() => format!("aborted after the {:?} grace period", signal.grace()),
-                Err(e) => format!("it stopped with an error: {e:#}"),
+            match run.result {
                 Ok(result) => {
-                    value.result = Some(store::truncate(serde_json::to_string(result)?));
-                    "it returned before being aborted".to_string()
-                }
-            };
-            let error = value.error.take().unwrap_or_else(|| "Canceled".to_string());
-            value.error = Some(store::truncate(format!("{error}; {ending}")));
-            return db.replace(job.id, value).await;
-        }
-        if current.state != JobState::InProgress {
-            return Ok(());
-        }
-        let now = app.db().clock().now_ms();
-        let mut value = current.value;
-        match run.result {
-            Ok(result) => {
-                value.state = JobState::Success;
-                value.result = Some(store::truncate(serde_json::to_string(&result)?));
-                value.error = None;
-                value.completed_at = Some(now);
-                store::finished(&db, job.id, &value, WorkResult::Success { return_value: result }, now).await?;
-            }
-            Err(e) => {
-                let error = format!("{e:#}");
-                value.error = Some(store::truncate(error.clone()));
-                // (`rxferrix::permanent`: trying again can't help.)
-                if value.attempts < value.max_attempts && e.downcast_ref::<crate::Permanent>().is_none() {
-                    value.state = JobState::Pending;
-                    value.run_at = now + retry_delay(&value, &st.options).as_secs_f64() * 1000.0;
-                } else {
-                    value.state = JobState::Failed;
+                    value.state = JobState::Success;
+                    value.result = Some(store::truncate(serde_json::to_string(&result)?));
+                    value.error = None;
                     value.completed_at = Some(now);
-                    store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
+                    store::finished(&db, job.id, &value, WorkResult::Success { return_value: result }, now).await?;
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    value.error = Some(store::truncate(error.clone()));
+                    // (`rxferrix::permanent`: trying again can't help.)
+                    if value.attempts < value.max_attempts && e.downcast_ref::<crate::Permanent>().is_none() {
+                        value.state = JobState::Pending;
+                        value.run_at = now + retry_delay(&value, &st.options).as_secs_f64() * 1000.0;
+                    } else {
+                        value.state = JobState::Failed;
+                        value.completed_at = Some(now);
+                        store::finished(&db, job.id, &value, WorkResult::Failed { error }, now).await?;
+                    }
                 }
             }
-        }
-        db.replace(job.id, value).await
-    })
-    .await;
+            db.replace(job.id, value).await
+        })
+        .await;
     if let Err(e) = recorded {
         tracing::error!(job = %job.id, "could not record the outcome of a scheduled action: {e:#}");
     }
@@ -861,30 +870,31 @@ async fn next_wake(app: &App) -> crate::Result<Option<f64>> {
             pools.push(pool);
         }
     }
-    let job = store::read(app, |db| async move {
-        let mut first = db
-            .query::<ScheduledJob>()
-            .with_index(ScheduledJob::by_kind_state_run_at, |q| {
-                q.eq(ScheduledJob::kind, JobKind::Mutation).eq(ScheduledJob::state, JobState::Pending)
-            })
-            .first()
-            .await?
-            .map(|j| j.run_at);
-        for pool in pools {
-            let action = db
+    let job = app
+        .read(|db| async move {
+            let mut first = db
                 .query::<ScheduledJob>()
-                .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
-                    q.eq(ScheduledJob::kind, JobKind::Action)
-                        .eq(ScheduledJob::pool, pool)
-                        .eq(ScheduledJob::state, JobState::Pending)
+                .with_index(ScheduledJob::by_kind_state_run_at, |q| {
+                    q.eq(ScheduledJob::kind, JobKind::Mutation).eq(ScheduledJob::state, JobState::Pending)
                 })
                 .first()
-                .await?;
-            first = [first, action.map(|j| j.run_at)].into_iter().flatten().reduce(f64::min);
-        }
-        Ok(first)
-    })
-    .await?;
+                .await?
+                .map(|j| j.run_at);
+            for pool in pools {
+                let action = db
+                    .query::<ScheduledJob>()
+                    .with_index(ScheduledJob::by_kind_pool_state_run_at, |q| {
+                        q.eq(ScheduledJob::kind, JobKind::Action)
+                            .eq(ScheduledJob::pool, pool)
+                            .eq(ScheduledJob::state, JobState::Pending)
+                    })
+                    .first()
+                    .await?;
+                first = [first, action.map(|j| j.run_at)].into_iter().flatten().reduce(f64::min);
+            }
+            Ok(first)
+        })
+        .await?;
     let cron = cron::next_due(app, &st.crons()).await?;
     let cleanup = match (st.options.retention, *st.last_cleanup.lock().unwrap_or_else(|e| e.into_inner())) {
         (Some(_), Some(last)) => Some(last + st.options.cleanup_interval.as_secs_f64() * 1000.0),
@@ -980,20 +990,9 @@ mod tests {
         let t = crate::testing::TestApp::new().await.unwrap();
         let app = t.app();
         let now = app.db().clock().now_ms();
-        let job = store::NewJob {
-            path: <crate::storage::sweep_orphans as crate::FunctionRef>::path(),
-            kind: JobKind::Mutation,
-            args: serde_json::json!({}),
-            run_at: now,
-            max_attempts: 1,
-            origin: None,
-            pool: None,
-            on_complete: None,
-            backoff: None,
-            jitter: None,
-            origin_span: None,
-        };
-        let id = store::write(app, |db| async move { store::insert(&db, job, now).await }).await.unwrap();
+        let path = <crate::storage::sweep_orphans as crate::FunctionRef>::path();
+        let job = store::NewJob::new(path, JobKind::Mutation, serde_json::json!({}), now, 1, None);
+        let id = app.write(|db| async move { store::insert(&db, job, now).await }).await.unwrap();
         let slots = app.scheduler_state().slots_of(&None);
         let all = slots.semaphore.available_permits() as u32;
         let held = slots.semaphore.clone().acquire_many_owned(all).await.unwrap();
@@ -1005,7 +1004,7 @@ mod tests {
             .expect("dispatch doesn't wait for a slot")
             .unwrap();
         assert_eq!(ran, 0);
-        let get = || store::read(app, |db| async move { db.get(id).await });
+        let get = || app.read(|db| async move { db.get(id).await });
         let stored = get().await.unwrap().unwrap();
         assert_eq!((stored.kind, stored.state), (JobKind::Action, JobState::Pending));
 

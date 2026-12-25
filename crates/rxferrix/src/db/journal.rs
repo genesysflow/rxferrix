@@ -257,7 +257,7 @@ impl JournalEntry {
             .with_context(|| format!("journal entry ts {}: invalid changes", self.ts))?;
         Ok(raw
             .into_iter()
-            .map(|(table, id, doc)| RawChange { table, id, doc: doc.map(|d| d.get().to_string()) })
+            .map(|(table, id, doc)| RawChange { table, id, doc: doc.map(|d| Box::<str>::from(d).into()) })
             .collect())
     }
 }

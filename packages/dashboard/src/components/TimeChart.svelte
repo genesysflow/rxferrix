@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { linePath, nearestIndex, niceTicks, scale, stackSegments, timeLabel, type ChartPoint } from "../lib/chart.js";
+  import { axisMs, barBox, hhmm, linePath, niceTicks, stackSegments, type ChartPoint } from "../lib/chart.js";
+  import ChartFrame from "./ChartFrame.svelte";
 
   /**
    * A small SVG time chart over filled buckets (lib/chart.ts): `latency` draws p50 and p95 lines (ms; gaps where a
@@ -15,35 +16,15 @@
     height = 180,
   }: { points: ChartPoint[]; bucket: number; variant: "latency" | "volume"; label: string; height?: number } = $props();
 
-  let width = $state(600);
-  let hover = $state<number | null>(null);
-  const M = { top: 10, right: 16, bottom: 22, left: 48 };
-
-  const t0 = $derived(points[0]?.t ?? 0);
-  const t1 = $derived((points.at(-1)?.t ?? 0) + bucket);
-  const x = $derived(scale(t0, t1, M.left, Math.max(M.left + 10, width - M.right)));
   const max = $derived(
     variant === "latency"
       ? Math.max(0, ...points.map((p) => p.p95 ?? 0))
       : Math.max(0, ...points.map((p) => p.calls)),
   );
   const ticks = $derived(niceTicks(max || (variant === "latency" ? 1 : 4), 4, variant === "volume"));
-  const top = $derived(ticks.at(-1) ?? 1);
-  const y = $derived(scale(0, top, height - M.bottom, M.top));
-  const barWidth = $derived(Math.max(1, x(t0 + bucket) - x(t0) - 2));
-  const xTicks = $derived.by(() => {
-    const n = Math.max(2, Math.min(6, Math.floor(width / 110)));
-    const out: number[] = [];
-    for (let i = 0; i <= n; i++) out.push(t0 + ((t1 - t0) * i) / n);
-    return out;
-  });
-  const p50Path = $derived(variant === "latency" ? linePath(points, (p) => p.p50, (t) => x(t + bucket / 2), y) : "");
-  const p95Path = $derived(variant === "latency" ? linePath(points, (p) => p.p95, (t) => x(t + bucket / 2), y) : "");
-  const hovered = $derived(hover === null ? null : (points[hover] ?? null));
-
   function fmtValue(v: number): string {
     if (variant === "volume") return Number.isInteger(v) ? String(v) : v.toFixed(1);
-    return v >= 1000 ? `${(v / 1000).toFixed(v >= 10_000 ? 0 : 1)}s` : v >= 10 ? `${Math.round(v)}ms` : `${Number(v.toFixed(2))}ms`;
+    return axisMs(v);
   }
 
   function ms(v: number | null): string {
@@ -51,20 +32,14 @@
     return v >= 1000 ? `${(v / 1000).toFixed(2)} s` : v >= 10 ? `${v.toFixed(0)} ms` : `${v.toFixed(2)} ms`;
   }
 
-  function onmove(e: PointerEvent) {
-    const svg = e.currentTarget as SVGSVGElement;
-    const px = e.clientX - svg.getBoundingClientRect().left;
-    hover = px < M.left || px > width - M.right ? null : nearestIndex(points, px, x, bucket);
-  }
-
   function clock(t: number) {
     const d = new Date(t);
     const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm(t)}`;
   }
 </script>
 
-<figure class="chart" bind:clientWidth={width} data-testid={`chart-${variant}`}>
+<figure class="chart" data-testid={`chart-${variant}`}>
   <figcaption>
     <span class="title">{label}</span>
     <span class="legend">
@@ -78,75 +53,51 @@
       {/if}
     </span>
   </figcaption>
-  <svg
-    {width}
-    {height}
-    role="img"
-    aria-label={label}
-    onpointermove={onmove}
-    onpointerleave={() => (hover = null)}
-  >
-    {#each ticks as t (t)}
-      <line class="grid" x1={M.left} x2={width - M.right} y1={y(t)} y2={y(t)} />
-      <text class="axis" x={M.left - 6} y={y(t)} text-anchor="end" dominant-baseline="middle">{fmtValue(t)}</text>
-    {/each}
-    {#each xTicks as t, i (i)}
-      <text class="axis" x={x(t)} y={height - 6} text-anchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
-        >{timeLabel(t, t1 - t0)}</text
-      >
-    {/each}
-    <line class="baseline" x1={M.left} x2={width - M.right} y1={y(0)} y2={y(0)} />
-
-    {#if variant === "volume"}
-      {#each points as p (p.t)}
-        {#if p.calls > 0}
-          {@const ok = p.calls - p.errors}
-          {@const bx = x(p.t) + 1}
-          <!-- Stacked from the bottom: successful calls, user errors, server errors; a 1px gap between segments. -->
-          {#each stackSegments(y(0), y(0) - y(1), [{ key: "s1", n: ok }, { key: "warn", n: p.userErrors }, { key: "err", n: p.serverErrors }]) as seg (seg.key)}
-            <rect class="bar {seg.key}" x={bx} width={barWidth} y={seg.y} height={seg.height} rx={Math.min(2, barWidth / 2)} />
-          {/each}
-        {/if}
-      {/each}
-    {:else}
-      <path class="series s2" d={p95Path} />
-      <path class="series s1" d={p50Path} />
-      {#each points as p, i (p.t)}
-        <!-- Isolated buckets (no neighbors) would be invisible as a line: draw a dot. -->
-        {#if p.p50 !== null}
-          {#if (points[i - 1]?.p50 ?? null) === null && (points[i + 1]?.p50 ?? null) === null}
-            <circle class="dot s2" cx={x(p.t + bucket / 2)} cy={y(p.p95 ?? 0)} r="2.5" />
-            <circle class="dot s1" cx={x(p.t + bucket / 2)} cy={y(p.p50)} r="2.5" />
+  <ChartFrame {points} step={bucket} {ticks} format={fmtValue} {label} {height} left={48}>
+    {#snippet marks({ x, y, cx })}
+      {#if variant === "volume"}
+        {#each points as p (p.t)}
+          {#if p.calls > 0}
+            {@const ok = p.calls - p.errors}
+            <!-- Stacked from the bottom: successful calls, user errors, server errors; a 1px gap between segments. -->
+            {#each stackSegments(y(0), y(0) - y(1), [{ key: "s1", n: ok }, { key: "warn", n: p.userErrors }, { key: "err", n: p.serverErrors }]) as seg (seg.key)}
+              <rect class="bar {seg.key}" {...barBox(x, p.t, bucket)} y={seg.y} height={seg.height} />
+            {/each}
           {/if}
-        {/if}
-      {/each}
-    {/if}
-
-    {#if hovered}
-      {@const cx = x(hovered.t + bucket / 2)}
-      <line class="crosshair" x1={cx} x2={cx} y1={M.top} y2={height - M.bottom} />
-      {#if variant === "latency" && hovered.p50 !== null}
-        <circle class="mark s2" cx={cx} cy={y(hovered.p95 ?? 0)} r="4" />
-        <circle class="mark s1" cx={cx} cy={y(hovered.p50)} r="4" />
+        {/each}
+      {:else}
+        <path class="series s2" d={linePath(points, (p) => p.p95, cx, y)} />
+        <path class="series s1" d={linePath(points, (p) => p.p50, cx, y)} />
+        {#each points as p, i (p.t)}
+          <!-- Isolated buckets (no neighbors) would be invisible as a line: draw a dot. -->
+          {#if p.p50 !== null && (points[i - 1]?.p50 ?? null) === null && (points[i + 1]?.p50 ?? null) === null}
+            <circle class="dot s2" cx={cx(p.t)} cy={y(p.p95 ?? 0)} r="2.5" />
+            <circle class="dot s1" cx={cx(p.t)} cy={y(p.p50)} r="2.5" />
+          {/if}
+        {/each}
       {/if}
-    {/if}
-  </svg>
-  {#if hovered}
-    {@const left = x(hovered.t + bucket / 2)}
-    <div class="tooltip" style:left={`${Math.min(Math.max(left, 90), width - 90)}px`} role="status">
-      <div class="when">{clock(hovered.t)} – {clock(hovered.t + bucket).slice(6)}</div>
+    {/snippet}
+    {#snippet front({ y, cx }, i)}
+      {@const p = points[i]!}
+      {#if variant === "latency" && p.p50 !== null}
+        <circle class="mark s2" cx={cx(p.t)} cy={y(p.p95 ?? 0)} r="4" />
+        <circle class="mark s1" cx={cx(p.t)} cy={y(p.p50)} r="4" />
+      {/if}
+    {/snippet}
+    {#snippet tooltip(i)}
+      {@const p = points[i]!}
+      <div class="when">{clock(p.t)} – {hhmm(p.t + bucket)}</div>
       <div>
-        <strong>{hovered.calls}</strong> calls{#if hovered.userErrors}, <strong class="warn-text">{hovered.userErrors}</strong> user errors{/if}{#if hovered.serverErrors},
-          <strong class="error-text">{hovered.serverErrors}</strong> server errors{/if}
+        <strong>{p.calls}</strong> calls{#if p.userErrors}, <strong class="warn-text">{p.userErrors}</strong> user errors{/if}{#if p.serverErrors},
+          <strong class="error-text">{p.serverErrors}</strong> server errors{/if}
       </div>
-      <div><strong>{ms(hovered.p50)}</strong> p50 · <strong>{ms(hovered.p95)}</strong> p95</div>
-    </div>
-  {/if}
+      <div><strong>{ms(p.p50)}</strong> p50 · <strong>{ms(p.p95)}</strong> p95</div>
+    {/snippet}
+  </ChartFrame>
 </figure>
 
 <style>
   .chart {
-    position: relative;
     margin: 0;
     min-width: 0;
   }
@@ -191,24 +142,6 @@
   .swatch.warn {
     background: var(--warn);
   }
-  svg {
-    display: block;
-    touch-action: none;
-  }
-  .grid {
-    stroke: var(--border);
-    stroke-width: 1;
-  }
-  .baseline {
-    stroke: var(--border-strong);
-    stroke-width: 1;
-  }
-  .axis {
-    fill: var(--muted);
-    font-size: 11px;
-    font-family: var(--sans);
-    font-variant-numeric: tabular-nums;
-  }
   .series {
     fill: none;
     stroke-width: 2;
@@ -239,27 +172,6 @@
   }
   .bar.warn {
     fill: var(--warn);
-  }
-  .crosshair {
-    stroke: var(--muted);
-    stroke-width: 1;
-    stroke-dasharray: 3 3;
-    pointer-events: none;
-  }
-  .tooltip {
-    position: absolute;
-    top: 26px;
-    transform: translateX(-50%);
-    background: var(--panel);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow);
-    border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 12px;
-    pointer-events: none;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-    z-index: 2;
   }
   .when {
     color: var(--muted);

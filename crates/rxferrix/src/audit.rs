@@ -270,18 +270,19 @@ pub async fn sweep(app: &App) -> Result<usize> {
     let cutoff = app.db().clock().now_ms() - retention.as_secs_f64() * 1000.0;
     let mut total = 0;
     loop {
-        let n = crate::auth::store::write(app, |db| async move {
-            let old = db
-                .query::<AuditEntry>()
-                .with_index(AuditEntry::by_at, |r| r.lt(AuditEntry::at, cutoff))
-                .take(500)
-                .await?;
-            for e in &old {
-                db.delete(e.id).await?;
-            }
-            Ok(old.len())
-        })
-        .await?;
+        let n = app
+            .write(|db| async move {
+                let old = db
+                    .query::<AuditEntry>()
+                    .with_index(AuditEntry::by_at, |r| r.lt(AuditEntry::at, cutoff))
+                    .take(500)
+                    .await?;
+                for e in &old {
+                    db.delete(e.id).await?;
+                }
+                Ok(old.len())
+            })
+            .await?;
         total += n;
         if n < 500 {
             return Ok(total);

@@ -60,13 +60,7 @@ impl Users {
 
     /// End every session of `user` (signed out everywhere). Returns how many there were.
     pub async fn revoke_sessions(&self, user: Id<User>) -> crate::Result<u32> {
-        let db = &self.db;
-        let sessions =
-            db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(user))).collect().await?;
-        for s in &sessions {
-            store::delete_session_in(db, s.id).await?;
-        }
-        Ok(sessions.len() as u32)
+        store::end_sessions_in(&self.db, store::Principal::User(user), None).await
     }
 
     /// End one session (a user's or an administrator's). `false` if it had already ended.
@@ -82,11 +76,8 @@ impl Users {
 /// [`Users::delete`].
 pub(crate) async fn delete_user_in(db: &MutationDb, id: Id<User>) -> crate::Result<Option<DeletedUser>> {
     let Some(doc) = db.get(id).await? else { return Ok(None) };
-    let mut out = DeletedUser::default();
-    for s in db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(id))).collect().await? {
-        store::delete_session_in(db, s.id).await?;
-        out.sessions += 1;
-    }
+    let sessions = store::end_sessions_in(db, store::Principal::User(id), None).await?;
+    let mut out = DeletedUser { sessions, ..Default::default() };
     for a in db.query::<Account>().with_index(Account::by_user, |q| q.eq(Account::user, id)).collect().await? {
         db.delete(a.id).await?;
         out.accounts += 1;

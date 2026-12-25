@@ -17,11 +17,11 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::db::catalog::Catalog;
+use crate::db::storage;
 use crate::id::DocId;
 use crate::schema::TableDef;
 
@@ -156,7 +156,7 @@ pub fn run(
 pub fn check_table(conn: &Connection, table_number: u32, def: &TableDef) -> anyhow::Result<Option<BadTable>> {
     let start = std::time::Instant::now();
     let mut report = BadTable { name: def.name.to_string(), total: 0, bad: 0, examples: Vec::new() };
-    for_each_document(conn, table_number, |id, json| {
+    storage::for_each_document(conn, table_number, |id, json| {
         report.total += 1;
         let error = match serde_json::from_str::<Value>(json) {
             Ok(v) => (def.validate)(&v).err(),
@@ -241,25 +241,6 @@ fn format_report(tables: &[BadTable], migrations: &Migrations) -> String {
          - start once with `--skip-schema-check` (reads of mismatching documents will then fail at runtime)."
     ));
     s
-}
-
-/// Stream `(id, json)` of every document of a table.
-fn for_each_document(
-    conn: &Connection,
-    table_number: u32,
-    mut f: impl FnMut([u8; 16], &str) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let start = table_number.to_be_bytes().to_vec();
-    let end = crate::keys::prefix_successor(&start).unwrap_or_else(|| vec![0xFF; 17]);
-    let mut stmt = conn.prepare("SELECT id, json FROM documents WHERE id >= ?1 AND id < ?2 ORDER BY id")?;
-    let mut rows = stmt.query(params![start, end])?;
-    while let Some(row) = rows.next()? {
-        let id: Vec<u8> = row.get(0)?;
-        let id: [u8; 16] = id.try_into().ok().context("corrupt document id")?;
-        let json: String = row.get(1)?;
-        f(id, &json)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

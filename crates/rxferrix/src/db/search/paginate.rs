@@ -49,7 +49,7 @@
 //! [`super`]), plus a `by_id` point per examined document. A write to a matching document therefore reruns every page
 //! of the search (cheap: each page fetches only its own interval), and a write to another filter value reruns none.
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use data_encoding::BASE64URL_NOPAD;
 
 use crate::db::catalog::TableInfo;
@@ -209,7 +209,7 @@ fn paginate_rows(
         (None, false) => Some(num_items + 1),
         (None, true) => Some(MAX_SEARCH_RESULTS + 1),
     };
-    let rows = fetch_ranked(db, plan, &expression, after, until, limit)?;
+    let rows = fetch_ranked(db, plan, &expression, after, until, limit, true)?;
 
     let by_id = table.by_id().id;
     let mut kept = 0;
@@ -222,7 +222,7 @@ fn paginate_rows(
         }
         db.record(by_id, KeyRange::point(&row.doc_id));
         last = Some(row.rank);
-        kept += usize::from(sink(table, &row.json)?);
+        kept += usize::from(sink(table, row.json.as_deref().context("a match without its document")?)?);
     }
     let (is_done, continue_pos) = match (end, stopped, last) {
         (Some(end), _, _) => (end == Position::End, end),

@@ -8,6 +8,7 @@
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
+  import { ticking } from "../lib/clock.svelte.js";
 
   let { route }: { route: Route } = $props();
   const ctx = dashboardContext();
@@ -30,11 +31,8 @@
   const steps = useQuery(workflows.steps, () => (open ? { id: open } : "skip"));
   const cancelWorkflow = useMutation(workflows.cancelWorkflow);
 
-  let now = $state(Date.now());
-  $effect(() => {
-    const timer = setInterval(() => (now = Date.now()), 1000);
-    return () => clearInterval(timer);
-  });
+  const clock = ticking(1000);
+  const now = $derived(clock.now);
 
   function navigate(state: WorkflowState | null, id: string | null) {
     router.navigate(href("workflows", [], { state, id }));

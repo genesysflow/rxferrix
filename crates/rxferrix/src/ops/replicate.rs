@@ -46,6 +46,7 @@
 //! up separately.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -288,8 +289,7 @@ pub async fn list_generations(target: &BackupTarget) -> crate::Result<Vec<Genera
 
 /// The time in a snapshot name (`rxferrix-auto-<time>-ts<N>.tar.zst`).
 fn snapshot_time(name: &str) -> Option<f64> {
-    let rest = name.strip_prefix("rxferrix-auto-").or_else(|| name.strip_prefix(backup::NAME_PREFIX))?;
-    super::parse_file_timestamp(rest.get(..20)?)
+    super::parse_file_timestamp(backup::name_after_prefix(name)?.get(..20)?)
 }
 
 async fn put(target: &BackupTarget, rel: &str, bytes: Vec<u8>) -> crate::Result<()> {
@@ -358,10 +358,11 @@ pub fn encode_segment(generation: &str, entries: &[JournalEntry]) -> crate::Resu
         bytes: body.len() as u64,
         sha256: data_encoding::HEXLOWER.encode(&Sha256::digest(body.as_bytes())),
     };
-    let mut raw = serde_json::to_vec(&header)?;
-    raw.push(b'\n');
-    raw.extend_from_slice(body.as_bytes());
-    Ok(zstd::encode_all(raw.as_slice(), 3)?)
+    let mut out = zstd::Encoder::new(Vec::new(), 3)?;
+    serde_json::to_writer(&mut out, &header)?;
+    out.write_all(b"\n")?;
+    out.write_all(body.as_bytes())?;
+    Ok(out.finish()?)
 }
 
 /// Decode and check a segment: the header, the body's size and checksum, consecutive entries matching the header's
@@ -1040,8 +1041,11 @@ impl Replicator {
             let snapshot = app.db().snapshot().await?;
             let (max_entries, max_bytes) =
                 (self.options.segment_max_entries.max(1), self.options.segment_max_bytes.max(1));
-            let entries = snapshot.with_conn(|c| journal::read_after(c, shipped, max_entries, max_bytes))?;
-            drop(snapshot);
+            // Up to a whole segment: not on a thread that serves requests.
+            let entries = tokio::task::spawn_blocking(move || {
+                snapshot.with_conn(|c| journal::read_after(c, shipped, max_entries, max_bytes))
+            })
+            .await??;
             let (Some(first), Some(last)) = (entries.first(), entries.last()) else { return Ok(()) };
             if lazy && first_segment {
                 // A full segment ships anyway: there is a lot to ship, and it may hide other commits after it.

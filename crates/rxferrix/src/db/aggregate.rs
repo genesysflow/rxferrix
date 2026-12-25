@@ -124,10 +124,6 @@ impl Sum {
             Sum::Float(f) => Number::from_f64(f).map_or(Value::from(0), Value::Number),
         }
     }
-
-    fn from_json(v: &Value) -> Sum {
-        Sum::of(Some(v))
-    }
 }
 
 /// A group's (or a range of groups') count and sums.
@@ -359,7 +355,7 @@ fn sums_json(sums: &[Sum]) -> String {
 
 fn parse_sums(text: &str) -> anyhow::Result<Vec<Sum>> {
     let values: Vec<Value> = serde_json::from_str(text)?;
-    Ok(values.iter().map(Sum::from_json).collect())
+    Ok(values.iter().map(|v| Sum::of(Some(v))).collect())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -453,16 +449,18 @@ impl QueryDb {
     }
 
     /// The aggregate `name` of `table` and its key range for `ops`.
-    fn aggregate_range(&self, table: &str, name: &str, ops: &RangeOps) -> anyhow::Result<(AggregateInfo, KeyRange)> {
+    fn aggregate_range(&self, table: &str, name: &str, ops: &RangeOps) -> anyhow::Result<(&AggregateInfo, KeyRange)> {
         let t = self.catalog().table(table)?;
         let info = t
             .aggregates
             .iter()
             .find(|a| a.name == name)
-            .cloned()
             .ok_or_else(|| anyhow::anyhow!("table `{table}` has no aggregate `{name}`"))?;
-        let range =
-            ops.to_range(t, (&info.spec.group_fields, &info.spec.timestamp_fields), &format!("aggregate `{name}`"))?;
+        let range = ops.to_range(
+            t,
+            (&info.spec.group_fields, &info.spec.timestamp_fields),
+            format_args!("aggregate `{name}`"),
+        )?;
         Ok((info, range))
     }
 
@@ -540,7 +538,7 @@ impl<T: Table> AggregateQuery<'_, T> {
             );
         }
         let mut value = AggregateValue::zero(&info.spec);
-        for (_, count, sums) in self.db.aggregate_rows(&info, &range, Order::Asc, Some(1))? {
+        for (_, count, sums) in self.db.aggregate_rows(info, &range, Order::Asc, Some(1))? {
             value.absorb(count, &sums);
         }
         Ok(value)
@@ -557,7 +555,7 @@ impl<T: Table> AggregateQuery<'_, T> {
         let ops = range(IndexRange::new()).into_ops();
         let (info, range) = self.db.aggregate_range(self.table, self.name, &ops)?;
         let mut value = AggregateValue::zero(&info.spec);
-        for (_, count, sums) in self.db.aggregate_rows(&info, &range, Order::Asc, None)? {
+        for (_, count, sums) in self.db.aggregate_rows(info, &range, Order::Asc, None)? {
             value.absorb(count, &sums);
         }
         Ok(value)
@@ -572,7 +570,7 @@ impl<T: Table> AggregateQuery<'_, T> {
     ) -> crate::Result<Vec<AggregateGroup>> {
         let ops = range(IndexRange::new()).into_ops();
         let (info, range) = self.db.aggregate_range(self.table, self.name, &ops)?;
-        let rows = self.db.aggregate_rows(&info, &range, order, Some(limit))?;
+        let rows = self.db.aggregate_rows(info, &range, order, Some(limit))?;
         // At most `limit` groups: the read set covers only what was returned (later keys can't change it).
         let mut out = Vec::with_capacity(rows.len());
         for (key, count, sums) in rows {

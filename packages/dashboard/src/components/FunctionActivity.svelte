@@ -3,8 +3,9 @@
   import { fetchTimeseries } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
   import { fillBuckets, RANGES, rangeWindow, totals, type RangeId } from "../lib/chart.js";
+  import { poll } from "../lib/clock.svelte.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatDuration } from "../lib/format.js";
+  import { formatDuration, errorText } from "../lib/format.js";
   import BackgroundToggle from "./BackgroundToggle.svelte";
   import FunctionPhases from "./FunctionPhases.svelte";
   import TimeChart from "./TimeChart.svelte";
@@ -22,28 +23,20 @@
     const { rangeMs, bucketMs } = range;
     const p = path;
     const excludeBackground = background.hidden;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     series = null;
     error = null;
-    async function poll() {
+    return poll(10_000, async (stopped) => {
       try {
         const { since, until } = rangeWindow(rangeMs, bucketMs, Date.now());
         const s = await fetchTimeseries(ctx.auth, { path: p, bucket: bucketMs, since, until, excludeBackground });
-        if (!stopped) {
+        if (!stopped()) {
           series = s;
           error = null;
         }
       } catch (e) {
-        if (!stopped) error = e instanceof Error ? e.message : String(e);
+        if (!stopped()) error = errorText(e);
       }
-      if (!stopped) timer = setTimeout(poll, 10_000);
-    }
-    void poll();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+    });
   });
 
   const points = $derived(series ? fillBuckets(series) : []);

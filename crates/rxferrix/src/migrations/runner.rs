@@ -319,9 +319,7 @@ pub(super) async fn run(app: &App, name: &str, options: &RunOptions) -> crate::R
 
 /// The dependencies of `def` that aren't done, at the latest snapshot.
 async fn unmet(app: &App, def: &MigrationDef) -> crate::Result<Vec<(String, MigrationState)>> {
-    let snapshot = app.db().snapshot().await?;
-    let db = crate::QueryDb::new(crate::db::query::Source::Snapshot(snapshot), app.db().catalog().clone());
-    unmet_dependencies(&db, def).await
+    unmet_dependencies(&app.latest_db().await?, def).await
 }
 
 /// Run one migration; a migration whose dependencies aren't done is a `Blocked` report (with the reason in `error`).

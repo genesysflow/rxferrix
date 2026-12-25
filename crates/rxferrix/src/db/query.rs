@@ -530,7 +530,7 @@ impl RangeOps {
 
     /// Turn the constraints into a byte range over the index keys.
     fn to_key_range(&self, table: &TableInfo, index: &IndexInfo) -> anyhow::Result<KeyRange> {
-        self.to_range(table, (&index.key_fields, &index.timestamps), &format!("index `{}`", index.name))
+        self.to_range(table, (&index.key_fields, &index.timestamps), format_args!("index `{}`", index.name))
     }
 
     /// Whether these are exactly an `eq` on each of the first `n` fields (one key of `n` fields).
@@ -544,7 +544,7 @@ impl RangeOps {
         &self,
         table: &TableInfo,
         (fields, timestamps): (&[String], &[String]),
-        what: &str,
+        what: std::fmt::Arguments<'_>,
     ) -> anyhow::Result<KeyRange> {
         let ctx = || format!("invalid range for {what} of table `{}` (fields {fields:?})", table.name);
         let mut prefix = Vec::new();
@@ -686,21 +686,21 @@ impl RawIndexRange {
 /// What a query scans: one index of one table, a key range of it, and a direction.
 pub(super) struct ScanPlan<'a> {
     pub db: &'a QueryDb,
-    pub table: Arc<TableInfo>,
-    pub index: IndexInfo,
+    pub table: &'a TableInfo,
+    pub index: &'a IndexInfo,
     pub range: KeyRange,
     pub order: Order,
 }
 
 impl<'a> ScanPlan<'a> {
     fn new(db: &'a QueryDb, table: &str, index: &str, ops: &RangeOps, order: Order) -> anyhow::Result<Self> {
-        let table = db.catalog.table(table)?.clone();
+        let table = &**db.catalog.table(table)?;
         let index =
-            table.index(index).with_context(|| format!("index `{index}` not found on table `{}`", table.name))?.clone();
+            table.index(index).with_context(|| format!("index `{index}` not found on table `{}`", table.name))?;
         if index.is_by_id() {
             bail!("index `by_id` cannot be scanned; use db.get(id)");
         }
-        let range = ops.to_key_range(&table, &index)?;
+        let range = ops.to_key_range(table, index)?;
         Ok(ScanPlan { db, table, index, range, order })
     }
 }
@@ -802,7 +802,7 @@ async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sin
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &range, order, cursor.as_deref(), batch_size))?;
             let exhausted = rows.len() < batch_size;
             for (key, json) in rows {
-                let keep = sink(&table, &json)?;
+                let keep = sink(table, &json)?;
                 cursor = Some(key);
                 if keep {
                     kept += 1;
@@ -833,6 +833,22 @@ async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sin
     };
     db.record(index.id, recorded);
     result
+}
+
+/// Count the documents of `plan`'s range that pass `filter`, keeping none of them.
+async fn count_matching<D: Send>(
+    plan: ScanPlan<'_>,
+    decode: Decode<D>,
+    filter: &(dyn Fn(&D) -> bool + Send + Sync + '_),
+) -> crate::Result<u64> {
+    let mut n = 0;
+    scan_rows(plan, None, true, &mut |table, json| {
+        let kept = filter(&decode(table, json)?);
+        n += u64::from(kept);
+        Ok(kept)
+    })
+    .await?;
+    Ok(n)
 }
 
 /// Count the index entries of `plan`'s range, recording the whole range as read.
@@ -980,7 +996,7 @@ impl<'a, T: Table> Query<'a, T> {
     pub async fn count(self) -> crate::Result<u64> {
         let plan = self.plan()?;
         match self.filter {
-            Some(filter) => Ok(scan(plan, None, |_, json| parse_doc::<T>(json), Some(&*filter)).await?.len() as u64),
+            Some(filter) => count_matching(plan, |_, json| parse_doc::<T>(json), &*filter).await,
             None => count_range(plan).await,
         }
     }
@@ -1066,21 +1082,25 @@ impl<'a> RawQuery<'a> {
 
     /// The number of matching documents; see [`Query::count`].
     pub async fn count(self) -> crate::Result<u64> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
-        match self.filter {
-            Some(filter) => Ok(scan(plan, None, parse_value, Some(&*filter)).await?.len() as u64),
+        let plan = self.plan()?;
+        match self.filter.as_deref() {
+            Some(filter) => count_matching(plan, parse_value, filter).await,
             None => count_range(plan).await,
         }
     }
 
     /// One page of results; see [`Query::paginate`].
     pub async fn paginate(self, opts: PaginationOpts) -> crate::Result<PaginationResult<Value>> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
+        let plan = self.plan()?;
         crate::db::pagination::paginate(plan, opts, parse_value, self.filter.as_deref()).await
     }
 
+    fn plan(&self) -> crate::Result<ScanPlan<'_>> {
+        ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)
+    }
+
     async fn run(self, limit: Option<usize>) -> crate::Result<Vec<Value>> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
+        let plan = self.plan()?;
         scan(plan, limit, parse_value, self.filter.as_deref()).await
     }
 }

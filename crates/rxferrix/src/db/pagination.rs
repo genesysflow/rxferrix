@@ -346,7 +346,7 @@ async fn paginate_rows(
     sink: RowSink<'_>,
 ) -> crate::Result<(bool, String)> {
     let ScanPlan { db, table, index, range, order } = plan;
-    let fp = fingerprint(&index, order, &range);
+    let fp = fingerprint(index, order, &range);
     let start = opts.cursor.as_deref().map(|c| decode_cursor(c, "cursor", &fp, &range)).transpose()?;
     let end = opts.end_cursor.as_deref().map(|c| decode_cursor(c, "endCursor", &fp, &range)).transpose()?;
     if let (Some(s), Some(e)) = (&start, &end)
@@ -388,7 +388,7 @@ async fn paginate_rows(
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &scan, order, last.as_deref(), batch))?;
             let exhausted = rows.len() < batch;
             for (key, json) in rows {
-                kept += usize::from(sink(&table, &json)?);
+                kept += usize::from(sink(table, &json)?);
                 last = Some(key);
                 scanned += 1;
                 if let Some(n) = limit

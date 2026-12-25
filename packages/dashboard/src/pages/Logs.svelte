@@ -6,6 +6,7 @@
   import PageHeading from "../components/PageHeading.svelte";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
   import LogTail from "../components/LogTail.svelte";
+  import { readStored, writeStored } from "../lib/stored.js";
 
   /**
    * `?fn=<path>`: only that function (the function view links here). `?minUs=<µs>`: only calls at least that slow (the
@@ -40,22 +41,10 @@
   let includeSystem = $state(false);
   /** Nested calls under their caller (stored per browser), or every execution as its own row. */
   const GROUPED_KEY = "rxferrix.dashboard.logsFlat";
-  let grouped = $state(readGrouped());
-  function readGrouped(): boolean {
-    try {
-      return localStorage.getItem(GROUPED_KEY) !== "1";
-    } catch {
-      return true;
-    }
-  }
+  let grouped = $state(readStored(GROUPED_KEY) !== "1");
   function setGrouped(on: boolean) {
     grouped = on;
-    try {
-      if (on) localStorage.removeItem(GROUPED_KEY);
-      else localStorage.setItem(GROUPED_KEY, "1");
-    } catch {
-      // storage unavailable
-    }
+    writeStored(GROUPED_KEY, on ? null : "1");
   }
   let paused = $state(false);
   let status = $state<"connecting" | "live" | "error">("connecting");

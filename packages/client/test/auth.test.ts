@@ -155,6 +155,18 @@ describe("RxFerrixAuth", () => {
     expect(auth.state().isAuthenticated).toBe(false);
   });
 
+  it("rejects with network_error when the server can't be reached", async () => {
+    const fetch = vi.fn(async () => Promise.reject(new TypeError("Failed to fetch")));
+    const auth = new RxFerrixAuth(client, { storage, fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false });
+    await openAndDrain();
+    const signIn = () => auth.signIn({ email: "a@b.co", password: "pw" });
+    for (const call of [() => auth.providers(), () => auth.needsAdminSetup(), signIn]) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RxFerrixError);
+      expect(err).toMatchObject({ code: "network_error" });
+    }
+  });
+
   it("refreshes an expired stored token first and persists the rotated tokens", async () => {
     storage.setItem(KEY, stored("old", Date.now() - 1000));
     const fresh = tokens("new");

@@ -10,6 +10,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **`count()` with a `filter` keeps no documents in memory.** It collected every match to count them.
 - **The client reuses what did not change after a reconnect.** It compares the full results the server sends again with the ones it has, so unchanged documents keep their identity and nothing is drawn again for them. After a reconnect with 10,000 documents, an update of another query took 2.9 ms each time and now takes 0.004 ms.
 - **The dashboard's logs and data grid do less per change**: a log line about 20 times less, a change in a table of 5,000 rows about 7 times less.
+- **Static files with a matching `ETag`, and `HEAD` requests, no longer read the file**, only its size and time.
 
 ### Fixed
 

@@ -106,8 +106,15 @@ pub fn router(app: App, web: &WebOptions) -> Router {
 
 /// A file found in the static source.
 struct Found {
-    data: Cow<'static, [u8]>,
+    len: u64,
     etag: String,
+    content: Content,
+}
+
+/// Where a file's bytes are. One in a directory is read once it is known to be sent.
+enum Content {
+    Embedded(Cow<'static, [u8]>),
+    File(PathBuf),
 }
 
 fn not_found() -> Response {
@@ -223,19 +230,23 @@ async fn lookup(files: &StaticFiles, rel: &str) -> Option<Found> {
         StaticFiles::Embedded(get) => {
             let file = get(rel)?;
             let hash = data_encoding::HEXLOWER.encode(&file.metadata.sha256_hash()[..16]);
-            Some(Found { data: file.data, etag: format!("\"{hash}\"") })
+            Some(Found {
+                len: file.data.len() as u64,
+                content: Content::Embedded(file.data),
+                etag: format!("\"{hash}\""),
+            })
         }
         StaticFiles::Dir(root) => {
             let path = root.join(rel);
             let meta = tokio::fs::metadata(&path).await.ok().filter(|m| m.is_file())?;
-            let data = tokio::fs::read(&path).await.ok()?;
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            Some(Found { data: Cow::Owned(data), etag: format!("W/\"{:x}-{mtime:x}\"", meta.len()) })
+            let etag = format!("W/\"{:x}-{mtime:x}\"", meta.len());
+            Some(Found { len: meta.len(), content: Content::File(path), etag })
         }
     }
 }
@@ -275,15 +286,35 @@ async fn respond(files: &StaticFiles, rel: &str, file: Found, headers: &HeaderMa
             }
         }
     }
-    let (body, etag, encoding) = match variant {
-        Some((coding, found)) => (found.data, format!("{}-{coding}\"", found.etag.trim_end_matches('"')), Some(coding)),
-        None => (file.data, file.etag, None),
+    let (file, etag, encoding) = match variant {
+        Some((coding, found)) => {
+            let etag = format!("{}-{coding}\"", found.etag.trim_end_matches('"'));
+            (found, etag, Some(coding))
+        }
+        None => {
+            let etag = file.etag.clone();
+            (file, etag, None)
+        }
     };
     let mut response = if etag_matches(headers, &etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        let len = body.len();
-        let mut r = if head { Response::new(Body::empty()) } else { Response::new(Body::from(body)) };
+        let (body, len) = if head {
+            (Body::empty(), file.len)
+        } else {
+            match file.content {
+                Content::Embedded(data) => (Body::from(data), file.len),
+                Content::File(path) => match tokio::fs::read(&path).await {
+                    // Its size now: it may have been replaced since.
+                    Ok(data) => {
+                        let len = data.len() as u64;
+                        (Body::from(data), len)
+                    }
+                    Err(_) => return not_found(),
+                },
+            }
+        };
+        let mut r = Response::new(body);
         r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
         r
     };

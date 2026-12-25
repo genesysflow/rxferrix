@@ -611,7 +611,7 @@ fn backfill(conn: &Connection, table: &str, table_number: u32, info: &SearchInde
         let doc: Value = serde_json::from_str(json)?;
         let doc = doc.as_object().context("stored document is not an object")?;
         match Entry::of(info, doc) {
-            Ok(Some(entry)) => entry.insert(conn, info, &DocId(id))?,
+            Ok(Some(entry)) => entry.insert(conn, info, &DocId(id), None)?,
             Ok(None) => {}
             Err(_) => skipped += 1,
         }
@@ -695,14 +695,15 @@ impl Entry {
         }
     }
 
-    fn insert(&self, conn: &Connection, info: &SearchIndexInfo, id: &DocId) -> anyhow::Result<()> {
+    /// Add the entry of `id`. `rowid`: the one a search entry keeps, if [`Entry::delete`] just returned it.
+    fn insert(&self, conn: &Connection, info: &SearchIndexInfo, id: &DocId, rowid: Option<i64>) -> anyhow::Result<()> {
         match self {
             Entry::Text { text, filters } => {
-                let rowid: i64 = match conn
-                    .prepare_cached(&format!("SELECT rowid FROM {} WHERE doc_id = ?1", info.docs_table()))?
-                    .query_row([&id.0[..]], |r| r.get(0))
-                    .optional()?
-                {
+                let known = match rowid {
+                    Some(r) => Some(r),
+                    None => Self::rowid(conn, info, id)?,
+                };
+                let rowid = match known {
                     Some(r) => r,
                     None => {
                         conn.prepare_cached(&format!("INSERT INTO {} (doc_id) VALUES (?1)", info.docs_table()))?
@@ -719,11 +720,13 @@ impl Entry {
                 let sql =
                     format!("INSERT INTO {} (rowid, t{cols}) VALUES (?1, ?2{placeholders})", info.storage_table());
                 let mut stmt = conn.prepare_cached(&sql)?;
-                let mut values: Vec<rusqlite::types::Value> = vec![rowid.into(), text.clone().into()];
-                values.extend(filters.iter().map(|f| f.clone().into()));
+                let mut values: Vec<&dyn rusqlite::ToSql> = vec![&rowid, text];
+                values.extend(filters.iter().map(|f| f as &dyn rusqlite::ToSql));
+                let tokens: String;
                 if info.has_filter_tokens() {
-                    let tokens: Vec<String> = filters.iter().enumerate().map(|(i, f)| filter_token(i, f)).collect();
-                    values.push(tokens.join(" ").into());
+                    let each: Vec<String> = filters.iter().enumerate().map(|(i, f)| filter_token(i, f)).collect();
+                    tokens = each.join(" ");
+                    values.push(&tokens);
                 }
                 stmt.execute(rusqlite::params_from_iter(values))?;
             }
@@ -742,17 +745,14 @@ impl Entry {
     }
 
     /// Remove the entry of `id`. With `keep_rowid` (a search entry about to be re-inserted), the rowid mapping is
-    /// kept so the document keeps its rowid (its tie-break position among equal ranks).
-    fn delete(info: &SearchIndexInfo, conn: &Connection, id: &DocId, keep_rowid: bool) -> anyhow::Result<()> {
+    /// kept so the document keeps its rowid (its tie-break position among equal ranks), and returned.
+    fn delete(info: &SearchIndexInfo, conn: &Connection, id: &DocId, keep_rowid: bool) -> anyhow::Result<Option<i64>> {
         if info.is_vector() {
             conn.prepare_cached(&format!("DELETE FROM {} WHERE doc_id = ?1", info.storage_table()))?
                 .execute([id.encode()])?;
-            return Ok(());
+            return Ok(None);
         }
-        let rowid: Option<i64> = conn
-            .prepare_cached(&format!("SELECT rowid FROM {} WHERE doc_id = ?1", info.docs_table()))?
-            .query_row([&id.0[..]], |r| r.get(0))
-            .optional()?;
+        let rowid = Self::rowid(conn, info, id)?;
         if let Some(rowid) = rowid {
             conn.prepare_cached(&format!("DELETE FROM {} WHERE rowid = ?1", info.storage_table()))?.execute([rowid])?;
             if !keep_rowid {
@@ -760,7 +760,15 @@ impl Entry {
                     .execute([rowid])?;
             }
         }
-        Ok(())
+        Ok(rowid.filter(|_| keep_rowid))
+    }
+
+    /// The rowid of a document in a search index's tables.
+    fn rowid(conn: &Connection, info: &SearchIndexInfo, id: &DocId) -> anyhow::Result<Option<i64>> {
+        Ok(conn
+            .prepare_cached(&format!("SELECT rowid FROM {} WHERE doc_id = ?1", info.docs_table()))?
+            .query_row([&id.0[..]], |r| r.get(0))
+            .optional()?)
     }
 }
 
@@ -815,11 +823,12 @@ impl<'a> SpecialWrites<'a> {
         writes: &mut Vec<(IndexId, Vec<u8>)>,
     ) -> anyhow::Result<()> {
         for (info, old, new) in self.changes {
-            if old.is_some() {
-                Entry::delete(info, conn, &id, new.is_some())?;
-            }
+            let rowid = match old {
+                Some(_) => Entry::delete(info, conn, &id, new.is_some())?,
+                None => None,
+            };
             if let Some(entry) = &new {
-                entry.insert(conn, info, &id)?;
+                entry.insert(conn, info, &id, rowid)?;
             }
             let mut keys = Vec::new();
             for entry in old.iter().chain(&new) {

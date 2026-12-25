@@ -11,6 +11,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **The client reuses what did not change after a reconnect.** It compares the full results the server sends again with the ones it has, so unchanged documents keep their identity and nothing is drawn again for them. After a reconnect with 10,000 documents, an update of another query took 2.9 ms each time and now takes 0.004 ms.
 - **The dashboard's logs and data grid do less per change**: a log line about 20 times less, a change in a table of 5,000 rows about 7 times less.
 - **Static files with a matching `ETag`, and `HEAD` requests, no longer read the file**, only its size and time.
+- **Searches with a `filter` read documents one at a time**, until they have enough. They read all matches (up to 1,024) first.
+- **Vector searches and index updates allocate less**: no copy of the vector and of each neighbour list, and an exact search sorts only the closest matches.
 
 ### Fixed
 

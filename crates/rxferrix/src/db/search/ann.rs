@@ -797,15 +797,15 @@ impl State {
             }
         }
         // Few matches (or the graph search kept coming up short): compute the matching documents exactly.
-        let mut hits = hits.unwrap_or_else(|| self.brute_force(vector, branches));
+        let mut hits = hits.unwrap_or_else(|| self.brute_force(vector, branches, limit));
         hits.truncate(limit);
         hits.into_iter().map(|(d, n)| (self.nodes[n as usize].doc, 1.0 - d)).collect()
     }
 
-    /// Exact distances to every live node matching `branches`, closest first.
-    fn brute_force(&self, vector: &[f32], branches: &[Vec<(usize, String)>]) -> Vec<(f32, u32)> {
+    /// The `limit` live nodes matching `branches` that are closest to `vector`, by their exact distances.
+    fn brute_force(&self, vector: &[f32], branches: &[Vec<(usize, String)>], limit: usize) -> Vec<(f32, u32)> {
         let q = normalized(vector);
-        let mut candidates: HashSet<u32> = HashSet::new();
+        let mut candidates: Vec<u32> = Vec::new();
         for branch in branches {
             // The smallest posting set of the branch (or every live node, without conditions), checked fully.
             let smallest = branch
@@ -820,9 +820,19 @@ impl State {
                 }
             }
         }
+        if branches.len() > 1 {
+            // A node can match several.
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
         let mut out: Vec<(f32, u32)> =
             candidates.into_iter().map(|n| (1.0 - dot(&q, self.graph.vector(n)), n)).collect();
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let closer = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if limit < out.len() {
+            out.select_nth_unstable_by(limit, closer);
+            out.truncate(limit);
+        }
+        out.sort_unstable_by(closer);
         out
     }
 }

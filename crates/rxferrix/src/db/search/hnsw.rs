@@ -144,11 +144,11 @@ impl Graph {
             nodes = Vec::new();
             let mut visited = self.take_visited();
             for node in orphans {
-                let q = self.vector(node).to_vec();
-                let mut found = self.nearest(&q, self.params.ef_construction, &mut visited, Some(node));
+                let q = self.vector(node);
+                let mut found = self.nearest(q, self.params.ef_construction, &mut visited, Some(node));
                 if found.is_empty() {
                     // The descent ended on the node itself (it is linked on an upper layer): its own neighbours.
-                    found = self.neighbours(node, 0).into_iter().map(|n| (self.distance(&q, n), n)).collect();
+                    found = self.neighbours(node, 0).into_iter().map(|n| (self.distance(q, n), n)).collect();
                     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 }
                 // The closest node with room for one more link, else the closest one, dropping its farthest link.
@@ -262,6 +262,15 @@ impl Graph {
         links.get(layer).cloned().unwrap_or_default()
     }
 
+    /// [`Graph::neighbours`] into a buffer the caller reuses.
+    fn neighbours_into(&self, node: u32, layer: usize, out: &mut Vec<u32>) {
+        out.clear();
+        let links = self.links[node as usize].read().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = links.get(layer) {
+            out.extend_from_slice(l);
+        }
+    }
+
     fn max_links(&self, layer: usize) -> usize {
         if layer == 0 { 2 * self.params.m } else { self.params.m }
     }
@@ -276,7 +285,7 @@ impl Graph {
     /// of the nodes practically unreachable, so even a search for a node's own vector missed it.
     pub fn link(&self, node: u32) {
         let level = self.levels[node as usize];
-        let q = self.vector(node).to_vec();
+        let q = self.vector(node);
         let entry = *self.entry.lock().unwrap_or_else(|e| e.into_inner());
         let Some((ep, top)) = entry else {
             let mut entry = self.entry.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,14 +297,14 @@ impl Graph {
             return self.link(node);
         };
         let mut visited = self.take_visited();
-        let mut cur = (self.distance(&q, ep), ep);
+        let mut cur = (self.distance(q, ep), ep);
         for layer in (level as usize + 1..=top as usize).rev() {
-            cur = self.greedy(&q, cur, layer);
+            cur = self.greedy(q, cur, layer);
         }
         let mut eps = vec![cur];
         let mut back_links: Vec<(usize, Vec<(f32, u32)>)> = Vec::new();
         for layer in (0..=(level.min(top) as usize)).rev() {
-            let found = self.search_layer(&q, &eps, self.params.ef_construction, layer, &mut visited, Some(node));
+            let found = self.search_layer(q, &eps, self.params.ef_construction, layer, &mut visited, Some(node));
             let chosen = self.select_with(&found, self.params.m, true);
             {
                 // Keep links other inserts may already have added (none should: the node isn't reachable before
@@ -308,7 +317,7 @@ impl Graph {
                     }
                 }
                 if list.len() > self.max_links(layer) {
-                    let mut cands: Vec<(f32, u32)> = list.iter().map(|&n| (self.distance(&q, n), n)).collect();
+                    let mut cands: Vec<(f32, u32)> = list.iter().map(|&n| (self.distance(q, n), n)).collect();
                     cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     list = self.select(&cands, self.max_links(layer)).into_iter().map(|(_, n)| n).collect();
                 }
@@ -383,9 +392,11 @@ impl Graph {
 
     /// Greedy walk on one layer towards `q`.
     fn greedy(&self, q: &[f32], mut cur: (f32, u32), layer: usize) -> (f32, u32) {
+        let mut near = Vec::new();
         loop {
             let mut changed = false;
-            for n in self.neighbours(cur.1, layer) {
+            self.neighbours_into(cur.1, layer, &mut near);
+            for &n in &near {
                 let d = self.distance(q, n);
                 if d < cur.0 {
                     cur = (d, n);
@@ -421,11 +432,13 @@ impl Graph {
         if let Some(s) = skip {
             visited.insert(s);
         }
+        let mut near = Vec::with_capacity(self.max_links(layer) + 1);
         while let Some(std::cmp::Reverse(Cand(d, c))) = candidates.pop() {
             if results.len() >= ef && results.peek().is_some_and(|w| d > w.0) {
                 break;
             }
-            for n in self.neighbours(c, layer) {
+            self.neighbours_into(c, layer, &mut near);
+            for &n in &near {
                 if !visited.insert(n) {
                     continue;
                 }

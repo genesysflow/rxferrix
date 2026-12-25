@@ -34,6 +34,7 @@ use crate::db::pagination::{PaginationOpts, PaginationResult};
 use crate::db::query::{Decode, QueryDb, RowSink, collect_into, parse_doc, parse_value};
 use crate::db::readset::KeyRange;
 use crate::db::search::{SearchIndexInfo, SpecialIndexKind, encode_filter_value, filter_key_prefix};
+use crate::db::storage;
 use crate::keys;
 use crate::schema::{Doc, Field, SearchIndex, Table, TokenizerKind};
 
@@ -298,15 +299,16 @@ impl SearchPlan {
 /// A position in relevance order: `(score, FTS rowid)`, ordered by score descending, then rowid ascending.
 pub(crate) type Rank = (f64, i64);
 
-/// One ranked match: its position, document id and stored JSON.
+/// One ranked match: its position, document id and (if asked for) stored JSON.
 pub(crate) struct RankedRow {
     pub rank: Rank,
-    pub doc_id: Vec<u8>,
-    pub json: String,
+    pub doc_id: [u8; 16],
+    pub json: Option<String>,
 }
 
 /// The matches of `plan` in relevance order, strictly after `after` and up to and including `until` (`None`: from
-/// the start / to the end), at most `limit` (`None`: all). Records nothing; callers record what they read.
+/// the start / to the end), at most `limit` (`None`: all). `with_json`: read the documents too. Records nothing;
+/// callers record what they read.
 pub(crate) fn fetch_ranked(
     db: &QueryDb,
     plan: &SearchPlan,
@@ -314,6 +316,7 @@ pub(crate) fn fetch_ranked(
     after: Option<Rank>,
     until: Option<Rank>,
     limit: Option<usize>,
+    with_json: bool,
 ) -> anyhow::Result<Vec<RankedRow>> {
     let fts = plan.index.storage_table();
     // The text in `t` only (with filter fields, `g` holds tokens), and each `eq`'s token in `g`, so FTS5 only visits
@@ -341,13 +344,14 @@ pub(crate) fn fetch_ranked(
     }
     let limit = param(limit.map_or(-1, |l| l as i64).into());
     // Rank inside FTS5 first, then join only the rows that made the cut.
+    let (json, documents) = if with_json { ("d.json", "JOIN documents d ON d.id = m.doc_id") } else { ("NULL", "") };
     let sql = format!(
-        "SELECT s.sc, s.rowid, m.doc_id, d.json FROM (
+        "SELECT s.sc, s.rowid, m.doc_id, {json} FROM (
              SELECT rowid, rxferrix_score({fts}) AS sc FROM {fts} WHERE {fts} MATCH ?1{conds}
              ORDER BY sc DESC, rowid LIMIT {limit}
          ) s
          JOIN {docs} m ON m.rowid = s.rowid
-         JOIN documents d ON d.id = m.doc_id
+         {documents}
          ORDER BY s.sc DESC, s.rowid",
         docs = plan.index.docs_table(),
     );
@@ -393,12 +397,19 @@ fn search_rows(
     db.record(plan.index.id, plan.read_range());
     // Without a post-filter, only `limit` rows are needed; with one, examine up to the cap.
     let fetch = if filtered { MAX_SEARCH_RESULTS } else { limit.min(MAX_SEARCH_RESULTS) };
-    let rows = fetch_ranked(db, plan, expression, None, None, Some(fetch))?;
+    // A filter often keeps enough of the first matches: their documents are read one at a time then.
+    let rows = fetch_ranked(db, plan, expression, None, None, Some(fetch), !filtered)?;
     let by_id = table.by_id().id;
     let mut kept = 0;
     for row in rows {
         db.record(by_id, KeyRange::point(&row.doc_id));
-        if sink(table, &row.json)? {
+        let json = match row.json {
+            Some(json) => json,
+            None => db
+                .with_conn(|c| storage::get_document(c, &row.doc_id))?
+                .context("a document of the search index is missing")?,
+        };
+        if sink(table, &json)? {
             kept += 1;
             if kept == limit {
                 break;

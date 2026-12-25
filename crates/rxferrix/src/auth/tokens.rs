@@ -19,6 +19,7 @@
 //! are signed the same way with the same key; the `typ` check keeps them apart.
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, bail};
 use data_encoding::BASE64URL_NOPAD;
@@ -26,6 +27,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+
+use super::secretbox::SecretBox;
 
 /// What the refresh tokens of impersonation sessions start with (and no other: `.` is not in the base64url
 /// alphabet of the others). With the access tokens' `imp` claim, it lets the client tell a link an administrator
@@ -40,14 +43,15 @@ const ISSUER: &str = "rxferrix";
 const ACCESS_TYPE: &str = "access";
 const MFA_TYPE: &str = "mfa";
 const DEVICE_TYPE: &str = "device";
-const JWT_HEADER: &str = r#"{"alg":"HS256","typ":"JWT"}"#;
+/// The header of every token signed here, as it stands in them.
+static ENCODED_HEADER: LazyLock<String> = LazyLock::new(|| BASE64URL_NOPAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#));
 
 /// Keys derived from the server secret.
 pub struct Keys {
     jwt: [u8; 32],
     hash: [u8; 32],
     storage: [u8; 32],
-    settings: [u8; 32],
+    settings: Arc<SecretBox>,
 }
 
 impl Keys {
@@ -83,7 +87,10 @@ impl Keys {
             jwt: blake3::derive_key("rxferrix auth v1 access token HS256 key", secret),
             hash: blake3::derive_key("rxferrix auth v1 stored token hash key", secret),
             storage: blake3::derive_key("rxferrix storage v1 upload url HMAC key", secret),
-            settings: blake3::derive_key("rxferrix settings v1 XChaCha20-Poly1305 secret encryption key", secret),
+            settings: Arc::new(SecretBox::new(blake3::derive_key(
+                "rxferrix settings v1 XChaCha20-Poly1305 secret encryption key",
+                secret,
+            ))),
         }
     }
 
@@ -92,14 +99,14 @@ impl Keys {
         &self.storage
     }
 
-    /// Encrypts and decrypts secrets stored in `_settings`.
-    pub(crate) fn secret_box(&self) -> super::secretbox::SecretBox {
-        super::secretbox::SecretBox::new(self.settings)
+    /// Encrypts and decrypts secrets stored in `_settings` and `_env`.
+    pub(crate) fn secret_box(&self) -> &Arc<SecretBox> {
+        &self.settings
     }
 
     /// Encrypts and decrypts the OAuth flow cookie (`super::oauth`).
-    pub(crate) fn oauth_box(&self) -> super::secretbox::SecretBox {
-        super::secretbox::SecretBox::new(blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &self.hash))
+    pub(crate) fn oauth_box(&self) -> SecretBox {
+        SecretBox::new(blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &self.hash))
     }
 
     /// The keyed hash under which a token or code is stored (hex).
@@ -177,7 +184,7 @@ impl Keys {
     }
 
     fn sign_claims<T: Serialize>(&self, claims: &T) -> String {
-        let header = BASE64URL_NOPAD.encode(JWT_HEADER.as_bytes());
+        let header = &*ENCODED_HEADER;
         let payload = BASE64URL_NOPAD.encode(&serde_json::to_vec(claims).expect("claims serialize"));
         let signing_input = format!("{header}.{payload}");
         let sig = self.mac(signing_input.as_bytes()).finalize().into_bytes();
@@ -191,10 +198,8 @@ impl Keys {
         else {
             return Err(TokenError::Malformed);
         };
-        let header_json = BASE64URL_NOPAD.decode(header.as_bytes()).map_err(|_| TokenError::Malformed)?;
-        let header_value: serde_json::Value =
-            serde_json::from_slice(&header_json).map_err(|_| TokenError::Malformed)?;
-        if header_value.get("alg").and_then(|a| a.as_str()) != Some("HS256") {
+        // Ours is always the same; any other is read.
+        if header != *ENCODED_HEADER && header_alg(token).as_deref() != Some("HS256") {
             return Err(TokenError::Malformed);
         }
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| TokenError::Malformed)?;

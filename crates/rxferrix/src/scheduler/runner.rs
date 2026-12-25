@@ -643,7 +643,9 @@ impl MutationHook for JobTxn<'_> {
             job.completed_at = Some(now);
             job.result = Some(store::truncate(serde_json::to_string(value)?));
             job.error = None;
-            store::finished(db, self.id, &job, WorkResult::Success { return_value: value.clone() }, now).await?;
+            if job.on_complete.is_some() {
+                store::finished(db, self.id, &job, WorkResult::Success { return_value: value.clone() }, now).await?;
+            }
             db.replace(self.id, job).await
         })
     }

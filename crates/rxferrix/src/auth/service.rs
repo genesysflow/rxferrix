@@ -351,7 +351,7 @@ impl AuthService {
         let ts = snapshot.ts;
         let db =
             crate::db::query::QueryDb::new(crate::db::query::Source::Snapshot(snapshot), app.db().catalog().clone());
-        let stored = StoredSettings::load(&db, &self.keys.secret_box()).await?;
+        let stored = StoredSettings::load(&db, self.keys.secret_box()).await?;
         drop(db);
         let next = match Effective::build(&self.config, self.dev, self.config_mailer.clone(), &stored, ts) {
             Ok(e) => e,

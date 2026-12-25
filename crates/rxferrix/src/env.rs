@@ -74,7 +74,7 @@ impl Env {
     }
 
     pub(crate) fn in_action(app: App) -> Env {
-        let sbox = Arc::new(app.auth().keys.secret_box());
+        let sbox = app.env_box();
         Env { source: EnvSource::App(app), sbox }
     }
 

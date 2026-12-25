@@ -68,7 +68,7 @@ impl Replay {
     }
 
     /// The outcome of step `index`, if it has one; else it is recorded as new (or found running) and `None`.
-    fn resolve(&mut self, index: u32, call: &Call) -> Option<Result<Value, String>> {
+    fn resolve(&mut self, index: u32, call: &Call) -> Option<Result<&Value, &str>> {
         let Some(step) = self.journal.get(&index) else {
             if !self.new_steps.iter().any(|s| s.index == index) {
                 self.new_steps.push(NewStep { index, call: call.clone() });
@@ -92,9 +92,9 @@ impl Replay {
         }
         match step.state {
             StepState::Running => None,
-            StepState::Success => Some(Ok(step.result.clone().unwrap_or(Value::Null))),
-            StepState::Failed => Some(Err(step.error.clone().unwrap_or_else(|| "failed".to_string()))),
-            StepState::Canceled => Some(Err(step.error.clone().unwrap_or_else(|| "canceled".to_string()))),
+            StepState::Success => Some(Ok(step.result.as_ref().unwrap_or(&Value::Null))),
+            StepState::Failed => Some(Err(step.error.as_deref().unwrap_or("failed"))),
+            StepState::Canceled => Some(Err(step.error.as_deref().unwrap_or("canceled"))),
         }
     }
 }
@@ -237,9 +237,10 @@ impl<T: DeserializeOwned> Future for StepFuture<T> {
             Err(e) => return Poll::Ready(Err(anyhow::anyhow!("the step's args don't serialize: {e}"))),
         };
         // Pending without a wake-up: the engine runs the body again when the step finishes.
-        let Some(outcome) = lock(&this.replay).resolve(this.index, call) else { return Poll::Pending };
+        let mut replay = lock(&this.replay);
+        let Some(outcome) = replay.resolve(this.index, call) else { return Poll::Pending };
         Poll::Ready(match outcome {
-            Ok(value) => crate::private::decode_output(&value).map_err(|e| {
+            Ok(value) => crate::private::decode_output(value).map_err(|e| {
                 anyhow::anyhow!("the result of step {} (`{}`) doesn't deserialize: {e}", this.index, call.name)
             }),
             Err(error) => Err(anyhow::anyhow!("{error}")),

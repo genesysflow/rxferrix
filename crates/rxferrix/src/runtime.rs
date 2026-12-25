@@ -803,7 +803,7 @@ impl App {
 
     /// The key that seals environment variables (`crate::env`), for a context.
     pub(crate) fn env_box(&self) -> Arc<crate::auth::secretbox::SecretBox> {
-        Arc::new(self.auth().keys.secret_box())
+        self.auth().keys.secret_box().clone()
     }
 
     pub fn auth(&self) -> &crate::auth::AuthService {
@@ -934,7 +934,6 @@ impl App {
                 return QueryOutcome::Cached(hit);
             }
         }
-        let run = self.call_query(path, args.clone(), identity, origin).await;
         // A run that skipped the guard (server code) must not answer a client's call later, which would skip it too.
         let unguarded = def.as_ref().is_ok_and(|d| {
             self.options().guard.is_some()
@@ -943,9 +942,11 @@ impl App {
         });
         // Only results a client may subscribe to are shared: an internal query's must stay with server code.
         let public = def.as_ref().is_ok_and(|d| d.visibility == Visibility::Public);
-        if public && !unguarded {
-            self.subscriptions().offer(path, &args, identity, &run);
+        if !public || unguarded {
+            return QueryOutcome::Ran(self.call_query(path, args, identity, origin).await);
         }
+        let run = self.call_query(path, args.clone(), identity, origin).await;
+        self.subscriptions().offer(path, &args, identity, &run);
         QueryOutcome::Ran(run)
     }
 

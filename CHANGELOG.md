@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Fixed
+
+- **SMTP passwords with `+`, `&` or `%` work.** In the dashboard's SMTP settings, a password written inside the URL was read as a form field (`a+b` became `a b`, `a&b` became `a`), and a `%` in the password field reached the mail server decoded (`a%41` as `aA`). If you typed `%25` in the password field to work around it, enter the password as it is.
+
 ## 0.26.0 - 2026-12-25
 
 Nothing breaks in this release: apps raise the version (`rxferrix = "0.26"`, and the `@rxferrix/*` npm packages) and change nothing else. It is a minor version because `rxferrix` 0.25.0 would accept the macros of a 0.25.1, whose output it can't compile.

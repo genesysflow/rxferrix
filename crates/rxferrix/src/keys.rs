@@ -92,11 +92,12 @@ fn float_from_bits(enc: u64) -> f64 {
 }
 
 fn encode_str_body(s: &[u8], out: &mut Vec<u8>) {
-    for &b in s {
-        out.push(b);
-        if b == 0 {
-            out.push(0xFF);
-        }
+    out.reserve(s.len() + 2);
+    let mut runs = s.split(|&b| b == 0);
+    out.extend_from_slice(runs.next().unwrap_or_default());
+    for run in runs {
+        out.extend_from_slice(&[0x00, 0xFF]);
+        out.extend_from_slice(run);
     }
     out.extend_from_slice(&[0x00, 0x00]);
 }

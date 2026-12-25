@@ -7,6 +7,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Performance
 
 - **Document ids are written and read faster**: about 4 and 2 times as fast. Every document read, write and id in an argument takes at least one. Queries also no longer copy their index's description. Together, a query for one row runs 8% fewer instructions, a scan of 1 KB documents 5% fewer.
+- **`count()` with a `filter` keeps no documents in memory.** It collected every match to count them.
 
 ### Fixed
 

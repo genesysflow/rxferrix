@@ -24,7 +24,9 @@
     let stopped = false;
     fetchReruns(ctx.auth, ts).then(
       (c) => {
-        if (!stopped) data = c;
+        if (stopped) return;
+        data = c;
+        error = null;
       },
       (e) => {
         if (!stopped) error = e instanceof Error ? e.message : String(e);

@@ -99,6 +99,11 @@
   $effect(() => {
     const f = selected;
     if (!f || previewKind(f.contentType) !== "text") return;
+    if (f.size === 0) {
+      // No range of an empty file can be satisfied (416).
+      text = { id: f._id, body: "", truncated: false };
+      return;
+    }
     let cancelled = false;
     void fetch(fileUrl(f), { headers: { Range: `bytes=0-${TEXT_PREVIEW_BYTES - 1}` } })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))

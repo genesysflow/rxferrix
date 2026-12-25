@@ -116,7 +116,13 @@
     const last = entries.at(-1);
     if (!last) return;
     const key = filterKey;
-    const older = await fetchLogs(ctx.auth, { ...filter, limit: pageSize, beforeId: last.id });
+    let older: LogEntry[];
+    try {
+      older = await fetchLogs(ctx.auth, { ...filter, limit: pageSize, beforeId: last.id });
+    } catch (e) {
+      ctx.toast(`Older entries could not be loaded: ${String(e)}`, "error");
+      return;
+    }
     if (key !== filterKey) return;
     if (older.length < pageSize) olderDone = true;
     cap = Math.max(cap, entries.length + older.length);

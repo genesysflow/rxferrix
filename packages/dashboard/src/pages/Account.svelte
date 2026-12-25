@@ -1,6 +1,7 @@
 <script lang="ts">
   import { RxFerrixError, type MfaSetup, type MfaStatus } from "@rxferrix/client";
   import { useQuery } from "@rxferrix/svelte";
+  import { saveBlob } from "../lib/admin.js";
   import { dashboard } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
   import PageHeading from "../components/PageHeading.svelte";
@@ -146,12 +147,7 @@
   function downloadCodes() {
     if (!recoveryCodes) return;
     const text = `RxFerrix recovery codes for ${me.data?.email ?? "your administrator account"}\n\n${recoveryCodes.join("\n")}\n`;
-    const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "rxferrix-recovery-codes.txt";
-    a.click();
-    URL.revokeObjectURL(url);
+    saveBlob({ blob: new Blob([text], { type: "text/plain" }), filename: "rxferrix-recovery-codes.txt" });
   }
 </script>
 

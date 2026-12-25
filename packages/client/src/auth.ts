@@ -631,17 +631,23 @@ export class RxFerrixAuth {
   // ---------------------------------------------------------------------------------------------------------------
   // Endpoints
 
-  private async post<T>(path: string, body: unknown, bearer?: string): Promise<T> {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  /** The JSON answer of an auth endpoint (`null` if it isn't JSON); rejects with an {@link RxFerrixError}. */
+  private async request(path: string, init?: RequestInit): Promise<unknown> {
     let res: Response;
     try {
-      res = await this.fetchImpl(`${this.baseUrl}/api/auth/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+      res = await this.fetchImpl(`${this.baseUrl}/api/auth/${path}`, init);
     } catch (e) {
       throw new RxFerrixError("Could not reach the server", { code: "network_error", cause: e });
     }
     const json = (await res.json().catch(() => null)) as unknown;
     if (!res.ok) throw errorFrom(res.status, json);
+    return json;
+  }
+
+  private async post<T>(path: string, body: unknown, bearer?: string): Promise<T> {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (bearer) headers.Authorization = `Bearer ${bearer}`;
+    const json = await this.request(path, { method: "POST", headers, body: JSON.stringify(body) });
     const device = (json as { deviceToken?: unknown } | null)?.deviceToken;
     if (typeof device === "string") await this.rememberDevice(device);
     return json as T;
@@ -676,10 +682,7 @@ export class RxFerrixAuth {
 
   /** The sign-in methods enabled on the server. */
   async providers(): Promise<AuthProviders> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/auth/providers`);
-    const json = (await res.json().catch(() => null)) as unknown;
-    if (!res.ok) throw errorFrom(res.status, json);
-    return json as AuthProviders;
+    return (await this.request("providers")) as AuthProviders;
   }
 
   /**
@@ -750,15 +753,7 @@ export class RxFerrixAuth {
   /** Whether the signed-in account has two-factor authentication, and how many recovery codes are left. */
   async getMfaStatus(): Promise<MfaStatus> {
     const token = await this.bearer();
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.baseUrl}/api/auth/mfa`, { headers: { Authorization: `Bearer ${token}` } });
-    } catch (e) {
-      throw new RxFerrixError("Could not reach the server", { code: "network_error", cause: e });
-    }
-    const json = (await res.json().catch(() => null)) as unknown;
-    if (!res.ok) throw errorFrom(res.status, json);
-    return json as MfaStatus;
+    return (await this.request("mfa", { headers: { Authorization: `Bearer ${token}` } })) as MfaStatus;
   }
 
   /**
@@ -793,9 +788,7 @@ export class RxFerrixAuth {
 
   /** Whether the server has no administrator yet (`GET /api/auth/admin/setup`). */
   async needsAdminSetup(): Promise<boolean> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/auth/admin/setup`);
-    const json = (await res.json().catch(() => null)) as { needsSetup?: boolean } | null;
-    if (!res.ok) throw errorFrom(res.status, json);
+    const json = (await this.request("admin/setup")) as { needsSetup?: boolean } | null;
     return json?.needsSetup === true;
   }
 

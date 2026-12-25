@@ -559,9 +559,7 @@ impl App {
 
     /// Every migration with its state, as `_system/migrations:list` returns it.
     pub async fn migration_summaries(&self) -> crate::Result<Vec<MigrationSummary>> {
-        let snapshot = self.db().snapshot().await?;
-        let db = crate::QueryDb::new(crate::db::query::Source::Snapshot(snapshot), self.db().catalog().clone());
-        summaries(&db).await
+        summaries(&self.latest_db().await?).await
     }
 }
 

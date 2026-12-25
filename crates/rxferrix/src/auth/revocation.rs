@@ -179,16 +179,17 @@ impl Revocations {
 
     /// Fire the watches of the `docs` that no longer exist.
     async fn check(&self, app: &App, docs: Vec<String>) {
-        let gone = super::store::read(app, |db| async move {
-            let mut gone = Vec::new();
-            for doc in docs {
-                if db.get_raw(&doc).await?.is_none() {
-                    gone.push(doc);
+        let gone = app
+            .read(|db| async move {
+                let mut gone = Vec::new();
+                for doc in docs {
+                    if db.get_raw(&doc).await?.is_none() {
+                        gone.push(doc);
+                    }
                 }
-            }
-            Ok(gone)
-        })
-        .await;
+                Ok(gone)
+            })
+            .await;
         match gone {
             Ok(gone) => {
                 for doc in gone {

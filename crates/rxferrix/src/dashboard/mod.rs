@@ -607,7 +607,7 @@ pub async fn run_function(
     if kind != FunctionKind::Mutation {
         // Recorded before the run: an action's writes happen in their own transactions.
         let rec = audit_entry(json!("started"));
-        store::write(app, |db| async move { audit::record(&db, Some(admin), rec).await }).await?;
+        app.write(|db| async move { audit::record(&db, Some(admin), rec).await }).await?;
     }
     let started = Instant::now();
     let (result, ts, log_lines) = match kind {
@@ -622,7 +622,7 @@ pub async fn run_function(
             let run = app.call_mutation_hooked(&path, args, &identity, Origin::Server, None, Some(&hook)).await;
             if run.result.is_err() {
                 let rec = audit_entry(json!("error"));
-                store::write(app, |db| async move { audit::record(&db, Some(admin), rec).await }).await?;
+                app.write(|db| async move { audit::record(&db, Some(admin), rec).await }).await?;
             }
             let ts = run.result.as_ref().ok().map(|(_, ts)| *ts);
             (run.result.map(|(v, _)| v), ts, run.log_lines)

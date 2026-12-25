@@ -350,7 +350,7 @@ impl Drop for TimedStep {
         let _ = CAPTURE.try_with(|buffer| {
             buffer.push_step(TraceStep {
                 kind: StepKind::Step,
-                name: truncate_name(std::mem::take(&mut self.name)),
+                name: truncate(std::mem::take(&mut self.name), MAX_STEP_NAME_BYTES),
                 start_us: buffer.offset_us(self.began),
                 duration_us: duration.as_micros() as u64,
                 ..TraceStep::default()
@@ -359,16 +359,13 @@ impl Drop for TimedStep {
     }
 }
 
-fn truncate_name(mut name: String) -> String {
-    if name.len() > MAX_STEP_NAME_BYTES {
-        let mut cut = MAX_STEP_NAME_BYTES;
-        while !name.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        name.truncate(cut);
-        name.push('…');
+/// `s` cut to at most `max` bytes, on a char boundary, with `…` appended when cut.
+pub(crate) fn truncate(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+        s.push('…');
     }
-    name
+    s
 }
 
 /// [`Duration`] in whole µs.
@@ -522,19 +519,7 @@ fn format_event(event: &Event<'_>) -> String {
         line.push_str(&v.message);
     }
     line.push_str(&v.fields);
-    truncate_line(line)
-}
-
-fn truncate_line(mut line: String) -> String {
-    if line.len() > MAX_LINE_BYTES {
-        let mut cut = MAX_LINE_BYTES;
-        while !line.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        line.truncate(cut);
-        line.push('…');
-    }
-    line
+    truncate(line, MAX_LINE_BYTES)
 }
 
 struct LineVisitor {
@@ -698,7 +683,7 @@ mod tests {
         .await;
         assert_eq!(lines.len(), MAX_LINES + 1);
         assert!(lines.last().unwrap().contains("6 more log line(s) dropped"), "{:?}", lines.last());
-        let long = truncate_line(format!("[INFO] {}", "é".repeat(MAX_LINE_BYTES)));
+        let long = truncate(format!("[INFO] {}", "é".repeat(MAX_LINE_BYTES)), MAX_LINE_BYTES);
         assert!(long.len() <= MAX_LINE_BYTES + '…'.len_utf8() && long.ends_with('…'));
     }
 }

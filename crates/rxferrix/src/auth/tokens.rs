@@ -139,12 +139,7 @@ impl Keys {
     /// Verify an access token's header, signature, issuer, type and expiry (`now_s`: seconds since the epoch).
     pub fn verify(&self, token: &str, now_s: u64) -> Result<AccessClaims, TokenError> {
         let claims: AccessClaims = self.verify_claims(token)?;
-        if claims.iss != ISSUER || claims.typ != ACCESS_TYPE {
-            return Err(TokenError::Malformed);
-        }
-        if claims.exp <= now_s {
-            return Err(TokenError::Expired);
-        }
+        check(&claims.iss, &claims.typ, ACCESS_TYPE, claims.exp, now_s)?;
         Ok(claims)
     }
 
@@ -157,12 +152,7 @@ impl Keys {
     /// accepted here, nor the other way round: the two types are checked exactly.
     pub fn verify_mfa(&self, token: &str, now_s: u64) -> Result<MfaClaims, TokenError> {
         let claims: MfaClaims = self.verify_claims(token)?;
-        if claims.iss != ISSUER || claims.typ != MFA_TYPE {
-            return Err(TokenError::Malformed);
-        }
-        if claims.exp <= now_s {
-            return Err(TokenError::Expired);
-        }
+        check(&claims.iss, &claims.typ, MFA_TYPE, claims.exp, now_s)?;
         Ok(claims)
     }
 
@@ -174,12 +164,7 @@ impl Keys {
     /// Verify a device token (same checks as [`Keys::verify`], for `typ: "device"`).
     pub fn verify_device(&self, token: &str, now_s: u64) -> Result<DeviceClaims, TokenError> {
         let claims: DeviceClaims = self.verify_claims(token)?;
-        if claims.iss != ISSUER || claims.typ != DEVICE_TYPE {
-            return Err(TokenError::Malformed);
-        }
-        if claims.exp <= now_s {
-            return Err(TokenError::Expired);
-        }
+        check(&claims.iss, &claims.typ, DEVICE_TYPE, claims.exp, now_s)?;
         Ok(claims)
     }
 
@@ -215,6 +200,17 @@ impl Keys {
         mac.update(data);
         mac
     }
+}
+
+/// The checks of the claims every token has: issued here, as a token of type `expected`, and not expired.
+fn check(iss: &str, typ: &str, expected: &str, exp: u64, now_s: u64) -> Result<(), TokenError> {
+    if iss != ISSUER || typ != expected {
+        return Err(TokenError::Malformed);
+    }
+    if exp <= now_s {
+        return Err(TokenError::Expired);
+    }
+    Ok(())
 }
 
 /// The `alg` of a JWT's header, without verifying anything (to route a token to rxferrix's own verifier or to an

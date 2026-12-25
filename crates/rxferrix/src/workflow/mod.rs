@@ -235,28 +235,29 @@ pub(crate) async fn cleanup(app: &App, cutoff: f64) -> crate::Result<usize> {
     const BATCH: usize = 64;
     let mut total = 0;
     loop {
-        let deleted = store::write(app, |db| async move {
-            let old = db
-                .query::<Workflow>()
-                .with_index(Workflow::by_completed_at, |q| {
-                    q.gt(Workflow::completed_at, None).lt(Workflow::completed_at, Some(cutoff))
-                })
-                .take(BATCH)
-                .await?;
-            for wf in &old {
-                let steps = db
-                    .query::<WorkflowStep>()
-                    .with_index(WorkflowStep::by_workflow, |q| q.eq(WorkflowStep::workflow, wf.id))
-                    .collect()
+        let deleted = app
+            .write(|db| async move {
+                let old = db
+                    .query::<Workflow>()
+                    .with_index(Workflow::by_completed_at, |q| {
+                        q.gt(Workflow::completed_at, None).lt(Workflow::completed_at, Some(cutoff))
+                    })
+                    .take(BATCH)
                     .await?;
-                for step in steps {
-                    db.delete(step.id).await?;
+                for wf in &old {
+                    let steps = db
+                        .query::<WorkflowStep>()
+                        .with_index(WorkflowStep::by_workflow, |q| q.eq(WorkflowStep::workflow, wf.id))
+                        .collect()
+                        .await?;
+                    for step in steps {
+                        db.delete(step.id).await?;
+                    }
+                    db.delete(wf.id).await?;
                 }
-                db.delete(wf.id).await?;
-            }
-            Ok(old.len())
-        })
-        .await?;
+                Ok(old.len())
+            })
+            .await?;
         total += deleted;
         if deleted < BATCH {
             return Ok(total);
@@ -354,7 +355,7 @@ pub(crate) async fn engine_job_failed(app: &App, path: &str, args: &Value, error
         return Ok(());
     }
     let (path, args, error) = (path.to_string(), args.clone(), error.to_string());
-    store::write(app, |db| async move {
+    app.write(|db| async move {
         let Some(wf) = workflow_of_engine_job(&db, &path, &args).await? else { return Ok(()) };
         if wf.state.is_finished() {
             return Ok(());

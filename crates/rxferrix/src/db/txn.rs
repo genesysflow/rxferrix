@@ -116,30 +116,22 @@ impl WriteTxn {
         let mut state = state.context("the mutation's transaction has already finished")?;
         let (done, committed) = tokio::sync::oneshot::channel();
         let on_commit = std::mem::take(&mut *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()));
-        let ts = if state.writes.is_empty() && !state.force_ts_bump {
-            let response = before_commit(&state.conn, state.prev_ts)?;
-            let member = Member { entry: None, journaled: 0, on_commit, done, result: Ok(()) };
-            let meta = (state.prev_ts, state.now, state.last_creation_time);
-            state.take_conn().finish(member, meta, response)?;
-            meta.0
-        } else {
-            let ts = state.prev_ts + 1;
-            let response = before_commit(&state.conn, ts)?;
-            // In the same SQLite transaction as the writes and the ts bump: journaled exactly once, or not at all.
-            let journaled = match state.journal.take() {
-                Some(changes) => {
-                    let encoded = changes.encode();
-                    journal::insert(&state.conn, ts, state.now, &encoded)?;
-                    encoded.len() as u64
-                }
-                None => 0,
-            };
-            let entry = Some(CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
-            let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
-            let meta = (ts, state.now, state.last_creation_time);
-            state.take_conn().finish(member, meta, response)?;
-            ts
+        let writes = !state.writes.is_empty() || state.force_ts_bump;
+        let ts = state.prev_ts + u64::from(writes);
+        let response = before_commit(&state.conn, ts)?;
+        // In the same SQLite transaction as the writes and the ts bump: journaled exactly once, or not at all.
+        let journaled = match state.journal.take() {
+            Some(changes) if writes => {
+                let encoded = changes.encode();
+                journal::insert(&state.conn, ts, state.now, &encoded)?;
+                encoded.len() as u64
+            }
+            _ => 0,
         };
+        let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
+        let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
+        let meta = (ts, state.now, state.last_creation_time);
+        state.take_conn().finish(member, meta, response)?;
         match committed.await {
             Ok(Ok(())) => Ok(ts),
             Ok(Err(e)) => bail!("{e}"),

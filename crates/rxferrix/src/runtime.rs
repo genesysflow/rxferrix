@@ -800,6 +800,46 @@ impl App {
         }
     }
 
+    /// Reads at `snapshot`.
+    pub(crate) fn db_at(&self, snapshot: Arc<Snapshot>) -> QueryDb {
+        QueryDb::new(Source::Snapshot(snapshot), self.db().catalog().clone())
+    }
+
+    /// Reads at the latest snapshot.
+    pub(crate) async fn latest_db(&self) -> crate::Result<QueryDb> {
+        Ok(self.db_at(self.db().snapshot().await?))
+    }
+
+    /// Run `f` against the latest snapshot.
+    pub(crate) async fn read<R, F, Fut>(&self, f: F) -> crate::Result<R>
+    where
+        F: FnOnce(QueryDb) -> Fut,
+        Fut: Future<Output = crate::Result<R>>,
+    {
+        f(self.latest_db().await?).await
+    }
+
+    /// Run `f` in one write transaction (not a registered function: no execution log entry); commit when it returns
+    /// `Ok`. Outcomes that must still persist writes (a failed code attempt, a revoked session) are returned as `Ok`
+    /// values, not errors.
+    pub(crate) async fn write<R, F, Fut>(&self, f: F) -> crate::Result<R>
+    where
+        F: FnOnce(MutationDb) -> Fut,
+        Fut: Future<Output = crate::Result<R>>,
+    {
+        let txn = self.db().begin_write().await?;
+        match f(MutationDb::new(txn.clone())).await {
+            Ok(v) => {
+                txn.commit_with(|_, _| Ok(())).await?;
+                Ok(v)
+            }
+            Err(e) => {
+                txn.rollback();
+                Err(e)
+            }
+        }
+    }
+
     /// The key that seals environment variables (`crate::env`), for a context.
     pub(crate) fn env_box(&self) -> Arc<crate::auth::secretbox::SecretBox> {
         self.auth().keys.secret_box().clone()
@@ -1033,12 +1073,9 @@ impl App {
         };
         let guard = self.guard_for(def, path, origin);
         let Handler::Query(handler) = def.handler else { unreachable!("kind checked by lookup") };
-        let db = QueryDb::new(Source::Snapshot(snapshot.clone()), self.db().catalog().clone());
-        let read_set = db.read_set_handle();
-        let storage = crate::storage::QueryStorage::new(db.share(), self.storage().clone());
-        let env = crate::env::Env::in_db(db.share(), self.env_box());
         let (auth, auth_access) = Auth::tracked(identity.clone());
-        let ctx = QueryCtx { db, auth, storage, env, dev: self.options().dev };
+        let ctx = self.query_ctx(snapshot, auth);
+        let read_set = ctx.db.read_set_handle();
         let exec = Execution::start(path, FunctionKind::Query, identity, &args);
         let check = self.inner.determinism.as_ref().filter(|c| c.due(path));
         let rerun_args = check.map(|_| args.clone());
@@ -1052,10 +1089,7 @@ impl App {
             && !read_set.reads_clock()
         {
             check.start(path);
-            let db = QueryDb::new(Source::Snapshot(snapshot.clone()), self.db().catalog().clone());
-            let storage = crate::storage::QueryStorage::new(db.share(), self.storage().clone());
-            let env = crate::env::Env::in_db(db.share(), self.env_box());
-            let ctx = QueryCtx { db, auth: Auth::new(identity.clone()), storage, env, dev: self.options().dev };
+            let ctx = self.query_ctx(snapshot, Auth::new(identity.clone()));
             let guarded = self.guarded_query(guard, &ctx);
             let again = crate::log::discard(self.run_query_handler(handler, ctx, args, path, guarded)).await;
             if let Some(warning) = crate::determinism::compare(path, ts, &result, &again) {
@@ -1075,8 +1109,21 @@ impl App {
         ctx: &QueryCtx,
     ) -> Option<(Guard, GuardCtx, GuardedFunction)> {
         let (guard, function) = guard?;
-        let env = crate::env::Env::in_db(ctx.db.share(), self.env_box());
-        Some((guard, GuardCtx { db: ctx.db.share(), auth: ctx.auth.clone(), env }, function))
+        Some((guard, self.guard_ctx(ctx.db.share(), &ctx.auth), function))
+    }
+
+    /// The context of a query at `snapshot`.
+    fn query_ctx(&self, snapshot: &Arc<Snapshot>, auth: Auth) -> QueryCtx {
+        let db = self.db_at(snapshot.clone());
+        let storage = crate::storage::QueryStorage::new(db.share(), self.storage().clone());
+        let env = crate::env::Env::in_db(db.share(), self.env_box());
+        QueryCtx { db, auth, storage, env, dev: self.options().dev }
+    }
+
+    /// The context of a guard that reads `db`.
+    fn guard_ctx(&self, db: QueryDb, auth: &Auth) -> GuardCtx {
+        let env = crate::env::Env::in_db(db.share(), self.env_box());
+        GuardCtx { db, auth: auth.clone(), env }
     }
 
     /// Run a query's handler (after its guard), with the query timeout and panics caught.
@@ -1186,10 +1233,9 @@ impl App {
             dev: self.options().dev,
         };
         // In the transaction: what the guard reads is part of the mutation's reads.
-        let guard = self.guard_for(def, path, origin).map(|(guard, function)| {
-            let env = crate::env::Env::in_db(ctx.db.share(), self.env_box());
-            (guard, GuardCtx { db: ctx.db.share(), auth: ctx.auth.clone(), env }, function)
-        });
+        let guard = self
+            .guard_for(def, path, origin)
+            .map(|(guard, function)| (guard, self.guard_ctx(ctx.db.share(), &ctx.auth), function));
         let timeout = self.options().mutation_timeout;
         // Returns the result and, if it committed, when the commit began.
         let run = async {
@@ -1280,10 +1326,8 @@ impl App {
                 let auth = ctx.auth.clone();
                 let handled = handler(ctx, args);
                 Box::pin(async move {
-                    let snapshot = app.db().snapshot().await?;
-                    let db = QueryDb::new(Source::Snapshot(snapshot), app.db().catalog().clone());
-                    let env = crate::env::Env::in_db(db.share(), app.env_box());
-                    guard.check(GuardCtx { db, auth, env }, function).await?;
+                    let ctx = app.guard_ctx(app.latest_db().await?, &auth);
+                    guard.check(ctx, function).await?;
                     handled.await
                 })
             }
@@ -1473,17 +1517,8 @@ impl Execution {
 /// The execution log's summary of who called (`Identity::log_summary`: `user:<id>` / `admin:<id>`, never a token or
 /// session id); the anonymous identity logs as `None`, or as `scheduler` inside a scheduled job.
 fn identity_summary(identity: &Identity) -> Option<String> {
-    const MAX: usize = 256;
-    let mut s = identity.log_summary().or_else(crate::scheduler::log_caller)?;
-    if s.len() > MAX {
-        let mut cut = MAX;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push('…');
-    }
-    Some(s)
+    let summary = identity.log_summary().or_else(crate::scheduler::log_caller)?;
+    Some(crate::log::truncate(summary, 256))
 }
 
 /// Turn a panic inside user code into an error, so a buggy function can't take down a connection (and so that a

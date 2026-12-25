@@ -349,10 +349,7 @@ impl AuthService {
     pub(crate) async fn reload_settings(&self, app: &App) -> crate::Result<()> {
         let snapshot = app.db().snapshot().await?;
         let ts = snapshot.ts;
-        let db =
-            crate::db::query::QueryDb::new(crate::db::query::Source::Snapshot(snapshot), app.db().catalog().clone());
-        let stored = StoredSettings::load(&db, self.keys.secret_box()).await?;
-        drop(db);
+        let stored = StoredSettings::load(&app.db_at(snapshot), self.keys.secret_box()).await?;
         let next = match Effective::build(&self.config, self.dev, self.config_mailer.clone(), &stored, ts) {
             Ok(e) => e,
             Err(e) => {
@@ -445,7 +442,7 @@ impl AuthService {
     /// Whether signing in as `email` would create an account (none has the address), for the magic link and code.
     async fn new_email(&self, app: &App, email: &str) -> AuthResult<bool> {
         let email = email.to_string();
-        Ok(store::read(app, |db| async move { store::user_by_email(&db, &email).await }).await?.is_none())
+        Ok(app.read(|db| async move { store::user_by_email(&db, &email).await }).await?.is_none())
     }
 
     fn access_ttl_s(&self) -> u64 {
@@ -668,16 +665,19 @@ impl AuthService {
 
     /// A fresh device token for `principal`'s account, if it has an email (password sign-ins are by email).
     async fn device_token_of(&self, app: &App, principal: Principal) -> Option<String> {
-        let found = store::read(app, |db| async move {
-            Ok(match principal {
-                Principal::User(u) => match db.get(u).await?.and_then(|d| d.value.email) {
-                    Some(email) => Some((email, store::credential_of(&db, u).await?.map(|c| c.value.password_hash))),
-                    None => None,
-                },
-                Principal::Admin(a) => db.get(a).await?.map(|d| (d.value.email, Some(d.value.password_hash))),
+        let found = app
+            .read(|db| async move {
+                Ok(match principal {
+                    Principal::User(u) => match db.get(u).await?.and_then(|d| d.value.email) {
+                        Some(email) => {
+                            Some((email, store::credential_of(&db, u).await?.map(|c| c.value.password_hash)))
+                        }
+                        None => None,
+                    },
+                    Principal::Admin(a) => db.get(a).await?.map(|d| (d.value.email, Some(d.value.password_hash))),
+                })
             })
-        })
-        .await;
+            .await;
         let (email, password_hash) = match found {
             Ok(found) => found?,
             Err(e) => {
@@ -770,12 +770,12 @@ impl AuthService {
     /// Delete `user` with their sessions, accounts, password, second factor and email codes, in a transaction of its
     /// own (from a mutation: `ctx.users.delete`, [`super::Users`]). `None` if there is no such user.
     pub async fn delete_user(&self, app: &App, user: Id<User>) -> crate::Result<Option<super::DeletedUser>> {
-        store::write(app, |db| async move { super::users::delete_user_in(&db, user).await }).await
+        app.write(|db| async move { super::users::delete_user_in(&db, user).await }).await
     }
 
     /// End every session of `user` (from a mutation: `ctx.users.revoke_sessions`). Returns how many there were.
     pub async fn revoke_sessions(&self, app: &App, user: Id<User>) -> crate::Result<u32> {
-        store::write(app, |db| async move { super::Users::new(db).revoke_sessions(user).await }).await
+        app.write(|db| async move { super::Users::new(db).revoke_sessions(user).await }).await
     }
 
     /// Impersonation: a real session of `user` minted by `admin`, marked `impersonated_by`, expiring after `ttl`
@@ -1054,11 +1054,12 @@ impl AuthService {
         let redirect = self.resolve_redirect(redirect_to)?;
         let Ok(email) = store::normalize_email(email) else { return Ok(()) };
         self.limit(Limit::Email, &email)?;
-        let user = store::read(app, |db| {
-            let email = email.clone();
-            async move { store::user_by_email(&db, &email).await }
-        })
-        .await?;
+        let user = app
+            .read(|db| {
+                let email = email.clone();
+                async move { store::user_by_email(&db, &email).await }
+            })
+            .await?;
         if let Some(user) = user.filter(|u| !u.email_verified) {
             self.send_code(app, email, Purpose::VerifyEmail, Some(user.id), redirect).await?;
         }
@@ -1135,11 +1136,12 @@ impl AuthService {
         let redirect = self.resolve_redirect(redirect_to)?;
         let Ok(email) = store::normalize_email(email) else { return Ok(()) };
         self.limit(Limit::Email, &email)?;
-        let user = store::read(app, |db| {
-            let email = email.clone();
-            async move { store::user_by_email(&db, &email).await }
-        })
-        .await?;
+        let user = app
+            .read(|db| {
+                let email = email.clone();
+                async move { store::user_by_email(&db, &email).await }
+            })
+            .await?;
         if let Some(user) = user {
             self.send_code(app, email, Purpose::ResetPassword, Some(user.id), redirect).await?;
         }

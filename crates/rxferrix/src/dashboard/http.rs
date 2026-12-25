@@ -232,7 +232,7 @@ async fn retry_from_history(
     let result: crate::Result<Option<Id<ScheduledJob>>> = async {
         let Some(job) = app.job_history_get(job_id).await? else { return Ok(None) };
         let now = app.db().clock().now_ms();
-        let new = crate::scheduler::store::write(&app, |db| async move {
+        let new = app.write(|db| async move {
             crate::scheduler::store::insert(&db, crate::scheduler::rerun(job.value, now)?, now).await
         })
         .await?;

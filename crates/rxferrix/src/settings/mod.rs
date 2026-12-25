@@ -227,58 +227,62 @@ pub async fn update(
     let sbox = auth.keys.secret_box();
     let dev = app.options().dev;
     let app2 = app.clone();
-    let stored = crate::auth::store::write(&app, |db| async move {
-        let before = StoredSettings::load(&db, &sbox).await?;
-        let after = changes.apply(&before, dev)?;
-        // Build the effective config now: anything that can't be used (an SMTP URL lettre rejects) fails here.
-        Effective::build(&app2.auth().config, dev, app2.auth().config_mailer.clone(), &after, 0)
-            .map_err(|e| invalid(format!("{e:#}")))?;
-        let now = db.txn().now();
-        let old_rows: BTreeMap<_, _> = before.rows().into_iter().collect();
-        let mut changed = Vec::new();
-        for (key, row) in after.rows() {
-            let old = old_rows.get(key).cloned().flatten();
-            if old == row {
-                continue;
-            }
-            changed.push(key);
-            let existing = db
-                .query::<Setting>()
-                .with_index(Setting::by_key, |q| q.eq(Setting::key, key.to_string()))
-                .first()
-                .await?;
-            match (existing, row) {
-                (Some(doc), None) => db.delete(doc.id).await?,
-                (existing, Some((value, secret))) => {
-                    let encrypted = secret.map(|s| sbox.seal(key, &s));
-                    let setting = Setting {
-                        key: key.to_string(),
-                        value,
-                        encrypted,
-                        updated_at: now,
-                        updated_by: Some(admin.to_string()),
-                    };
-                    match existing {
-                        Some(doc) => db.replace(doc.id, setting).await?,
-                        None => {
-                            db.insert(setting).await?;
+    let stored = app
+        .write(|db| async move {
+            let before = StoredSettings::load(&db, &sbox).await?;
+            let after = changes.apply(&before, dev)?;
+            // Build the effective config now: anything that can't be used (an SMTP URL lettre rejects) fails here.
+            Effective::build(&app2.auth().config, dev, app2.auth().config_mailer.clone(), &after, 0)
+                .map_err(|e| invalid(format!("{e:#}")))?;
+            let now = db.txn().now();
+            let old_rows: BTreeMap<_, _> = before.rows().into_iter().collect();
+            let mut changed = Vec::new();
+            for (key, row) in after.rows() {
+                let old = old_rows.get(key).cloned().flatten();
+                if old == row {
+                    continue;
+                }
+                changed.push(key);
+                let existing = db
+                    .query::<Setting>()
+                    .with_index(Setting::by_key, |q| q.eq(Setting::key, key.to_string()))
+                    .first()
+                    .await?;
+                match (existing, row) {
+                    (Some(doc), None) => db.delete(doc.id).await?,
+                    (existing, Some((value, secret))) => {
+                        let encrypted = secret.map(|s| sbox.seal(key, &s));
+                        let setting = Setting {
+                            key: key.to_string(),
+                            value,
+                            encrypted,
+                            updated_at: now,
+                            updated_by: Some(admin.to_string()),
+                        };
+                        match existing {
+                            Some(doc) => db.replace(doc.id, setting).await?,
+                            None => {
+                                db.insert(setting).await?;
+                            }
                         }
                     }
+                    (None, None) => {}
                 }
-                (None, None) => {}
             }
-        }
-        if !changed.is_empty() {
-            let (b, a) = (masked_json(&before), masked_json(&after));
-            let (b, a) = audit::diff(&b, &a);
-            let rec =
-                Record { before: Some(b), after: Some(a), ..Record::new("settings_update").target("_settings", None) }
-                    .details(serde_json::json!({ "keys": changed }));
-            audit::record(&db, Some(admin), rec).await?;
-        }
-        Ok(after)
-    })
-    .await?;
+            if !changed.is_empty() {
+                let (b, a) = (masked_json(&before), masked_json(&after));
+                let (b, a) = audit::diff(&b, &a);
+                let rec = Record {
+                    before: Some(b),
+                    after: Some(a),
+                    ..Record::new("settings_update").target("_settings", None)
+                }
+                .details(serde_json::json!({ "keys": changed }));
+                audit::record(&db, Some(admin), rec).await?;
+            }
+            Ok(after)
+        })
+        .await?;
     auth.reload_settings(&app).await?;
     backups::apply(&app, stored.backups.as_ref()).await?;
     Ok(view(&app, &stored))
@@ -342,7 +346,7 @@ pub async fn send_test_email(ctx: &ActionCtx, to: String, smtp: Option<SmtpInput
 /// Read and decrypt the stored settings.
 pub(crate) async fn load(app: &App) -> Result<StoredSettings> {
     let sbox = app.auth().keys.secret_box();
-    crate::auth::store::read(app, |db| async move { StoredSettings::load(&db, &sbox).await }).await
+    app.read(|db| async move { StoredSettings::load(&db, &sbox).await }).await
 }
 
 fn mask_secret(s: &Option<String>) -> Option<String> {

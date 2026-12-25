@@ -114,7 +114,7 @@ pub(crate) async fn factor_in(db: &QueryDb, principal: Principal) -> crate::Resu
 
 /// Whether `principal` has a confirmed second factor (so a sign-in needs a code).
 pub(crate) async fn has_confirmed_factor(app: &App, principal: Principal) -> crate::Result<bool> {
-    store::read(app, |db| async move { Ok(factor_in(&db, principal).await?.is_some_and(|f| f.confirmed)) }).await
+    app.read(|db| async move { Ok(factor_in(&db, principal).await?.is_some_and(|f| f.confirmed)) }).await
 }
 
 /// Delete the factor of `principal` (confirmed or pending). Returns whether there was one.
@@ -130,7 +130,7 @@ pub(crate) async fn remove_factor_in(db: &MutationDb, principal: Principal) -> c
 
 /// [`remove_factor_in`] in its own transaction.
 pub(crate) async fn remove_factor(app: &App, principal: Principal) -> crate::Result<bool> {
-    store::write(app, |db| async move { remove_factor_in(&db, principal).await }).await
+    app.write(|db| async move { remove_factor_in(&db, principal).await }).await
 }
 
 /// Administrators' own changes are audited (users' aren't: the audit log records administrator actions).
@@ -199,11 +199,8 @@ impl AuthService {
                 "Two-factor authentication is managed by accounts signed in through this server",
             ));
         };
-        let impersonated =
-            store::read(
-                app,
-                |db| async move { Ok(db.get(session).await?.is_some_and(|s| s.impersonated_by.is_some())) },
-            )
+        let impersonated = app
+            .read(|db| async move { Ok(db.get(session).await?.is_some_and(|s| s.impersonated_by.is_some())) })
             .await?;
         if impersonated {
             return Err(AuthFailure::new(
@@ -223,7 +220,7 @@ impl AuthService {
         let stored = match principal {
             Principal::User(u) => store::password_hash_of(app, u).await?,
             Principal::Admin(a) => {
-                store::read(app, |db| async move { Ok(db.get(a).await?.map(|d| d.value.password_hash)) }).await?
+                app.read(|db| async move { Ok(db.get(a).await?.map(|d| d.value.password_hash)) }).await?
             }
         };
         let Some(stored) = stored else { return Ok(()) };
@@ -262,7 +259,7 @@ impl AuthService {
     /// Whether the account of `access_token` has two-factor authentication (`GET /api/auth/mfa`).
     pub async fn mfa_status(&self, app: &App, access_token: &str) -> AuthResult<MfaStatus> {
         let principal = self.mfa_principal(app, access_token).await?;
-        let factor = store::read(app, |db| async move { factor_in(&db, principal).await }).await?;
+        let factor = app.read(|db| async move { factor_in(&db, principal).await }).await?;
         Ok(status_of(factor.as_ref().map(|f| &f.value)))
     }
 
@@ -280,41 +277,42 @@ impl AuthService {
             Principal::User(u) => (Some(u), None),
             Principal::Admin(a) => (None, Some(a)),
         };
-        let account = store::write(app, |db| async move {
-            if let Principal::User(u) = principal
-                && db.get(u).await?.is_some_and(|u| u.email.is_some() && !u.email_verified)
-            {
-                return Ok(Err(AuthFailure::new(
-                    403,
-                    "email_not_verified",
-                    "Verify your email address before setting up two-factor authentication",
-                )));
-            }
-            if factor_in(&db, principal).await?.is_some_and(|f| f.confirmed) {
-                return Ok(Err(AuthFailure::new(
-                    400,
-                    "mfa_already_enabled",
-                    "Two-factor authentication is already enabled; disable it before setting it up again",
-                )));
-            }
-            remove_factor_in(&db, principal).await?;
-            db.insert(MfaFactor {
-                user,
-                admin,
-                kind: KIND_TOTP.to_string(),
-                secret_encrypted: sealed,
-                confirmed: false,
-                recovery_code_hashes: Vec::new(),
-                last_used_step: None,
-                failed_attempts: 0,
-                locked_until: None,
-                long_failures: None,
-                long_failures_since: None,
+        let account = app
+            .write(|db| async move {
+                if let Principal::User(u) = principal
+                    && db.get(u).await?.is_some_and(|u| u.email.is_some() && !u.email_verified)
+                {
+                    return Ok(Err(AuthFailure::new(
+                        403,
+                        "email_not_verified",
+                        "Verify your email address before setting up two-factor authentication",
+                    )));
+                }
+                if factor_in(&db, principal).await?.is_some_and(|f| f.confirmed) {
+                    return Ok(Err(AuthFailure::new(
+                        400,
+                        "mfa_already_enabled",
+                        "Two-factor authentication is already enabled; disable it before setting it up again",
+                    )));
+                }
+                remove_factor_in(&db, principal).await?;
+                db.insert(MfaFactor {
+                    user,
+                    admin,
+                    kind: KIND_TOTP.to_string(),
+                    secret_encrypted: sealed,
+                    confirmed: false,
+                    recovery_code_hashes: Vec::new(),
+                    last_used_step: None,
+                    failed_attempts: 0,
+                    locked_until: None,
+                    long_failures: None,
+                    long_failures_since: None,
+                })
+                .await?;
+                Ok(Ok(account_label(&db, principal).await?))
             })
-            .await?;
-            Ok(Ok(account_label(&db, principal).await?))
-        })
-        .await??;
+            .await??;
         let uri = totp::otpauth_uri(&self.totp_issuer(), &account, &secret);
         let qr_svg = totp::qr_svg(&uri)?;
         Ok(MfaSetup { secret: totp::encode_secret(&secret), uri, qr_svg })
@@ -328,7 +326,7 @@ impl AuthService {
         let hashes = self.recovery_hashes(&codes);
         let secret_box = self.keys.secret_box();
         let (code, now_s) = (code.to_string(), now_s());
-        store::write(app, |db| async move {
+        app.write(|db| async move {
             let Some(f) = factor_in(&db, principal).await? else {
                 return Ok(Err(AuthFailure::new(400, "mfa_not_pending", "Start the setup first")));
             };
@@ -381,7 +379,7 @@ impl AuthService {
         let recovery_hash = totp::normalize_recovery_code(code).map(|c| self.keys.hash_token(&c));
         let code = code.to_string();
         let long_window_ms = MFA_FAILURE_LONG_WINDOW.as_secs_f64() * 1000.0;
-        store::write(app, |db| async move {
+        app.write(|db| async move {
             let Some(f) = factor_in(&db, principal).await?.filter(|f| f.confirmed) else {
                 return Ok(Err(AuthFailure::new(400, "mfa_not_enabled", "Two-factor authentication is not enabled")));
             };
@@ -482,14 +480,14 @@ impl AuthService {
     /// recovery code; a pending setup is just dropped. `mfa_not_enabled` if there is none.
     pub async fn mfa_disable(&self, app: &App, access_token: &str, code: Option<&str>) -> AuthResult<()> {
         let principal = self.mfa_principal(app, access_token).await?;
-        let factor = store::read(app, |db| async move { factor_in(&db, principal).await }).await?;
+        let factor = app.read(|db| async move { factor_in(&db, principal).await }).await?;
         let Some(factor) = factor else {
             return Err(AuthFailure::new(400, "mfa_not_enabled", "Two-factor authentication is not enabled"));
         };
         if factor.confirmed {
             self.check_code(app, principal, code.unwrap_or_default()).await?;
         }
-        store::write(app, |db| async move {
+        app.write(|db| async move {
             let removed = remove_factor_in(&db, principal).await?;
             if removed && factor.confirmed {
                 audit_admin(&db, principal, "mfa_disable").await?;
@@ -512,7 +510,7 @@ impl AuthService {
         self.check_code(app, principal, code).await?;
         let codes = totp::recovery_codes(totp::RECOVERY_CODES);
         let hashes = self.recovery_hashes(&codes);
-        store::write(app, |db| async move {
+        app.write(|db| async move {
             let Some(f) = factor_in(&db, principal).await?.filter(|f| f.confirmed) else {
                 anyhow::bail!("the factor disappeared while its codes were being replaced");
             };

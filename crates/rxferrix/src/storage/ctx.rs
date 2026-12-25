@@ -281,9 +281,7 @@ impl ActionStorage {
     }
 
     async fn metadata(&self, id: Id<StoredFile>) -> Result<Option<Doc<StoredFile>>> {
-        let snapshot = self.app.db().snapshot().await?;
-        let db = QueryDb::new(crate::db::query::Source::Snapshot(snapshot), self.app.db().catalog().clone());
-        db.get(id).await
+        self.app.latest_db().await?.get(id).await
     }
 
     /// See [`QueryStorage::get_url`] (read at the latest snapshot).

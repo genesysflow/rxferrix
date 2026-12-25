@@ -194,14 +194,18 @@ impl AnnIndexes {
     }
 }
 
-/// Delete `vector_index_<id>.hnsw` files that belong to no HNSW index (removed, or switched to exact).
+/// Delete `vector_index_<id>.hnsw` files that belong to no HNSW index (removed, or switched to exact), and the temporary
+/// files of saves a stopped process didn't finish ([`AnnIndex::save`]). Runs before anything here is saved.
 fn remove_stale_files(dir: &Path, indexes: &HashMap<IndexId, Arc<AnnIndex>>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(id) = name.strip_prefix("vector_index_").and_then(|n| n.strip_suffix(".hnsw")) else { continue };
-        if id.parse::<IndexId>().is_ok_and(|id| !indexes.contains_key(&id)) {
+        let Some((id, extension)) = name.strip_prefix("vector_index_").and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        let Ok(id) = id.parse::<IndexId>() else { continue };
+        if extension.starts_with("hnsw.tmp") || extension == "hnsw" && !indexes.contains_key(&id) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -558,10 +562,27 @@ impl AnnIndex {
         static SAVES: AtomicUsize = AtomicUsize::new(0);
         let n = SAVES.fetch_add(1, Ordering::Relaxed);
         let tmp = self.file.with_extension(format!("hnsw.tmp{}-{n}", std::process::id()));
-        {
+        let unsaved = self.unsaved.load(Ordering::Relaxed);
+        let saved = self.write_file(&tmp).and_then(|written| {
+            if written {
+                std::fs::rename(&tmp, &self.file).with_context(|| format!("renaming {}", tmp.display()))?;
+            }
+            Ok(())
+        });
+        if saved.is_err() {
+            // Still to be saved, whatever was counted since.
+            self.unsaved.fetch_max(unsaved, Ordering::Relaxed);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        saved
+    }
+
+    /// Write the graph to `path`; false if there is none.
+    fn write_file(&self, path: &Path) -> anyhow::Result<bool> {
+        let file = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let Some(state) = state.as_ref() else { return Ok(()) };
-            let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+            let Some(state) = state.as_ref() else { return Ok(false) };
+            let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
             let mut w = HashingWriter { inner: BufWriter::new(file), hasher: blake3::Hasher::new() };
             w.write_all(MAGIC)?;
             w.write_all(&self.id.to_le_bytes())?;
@@ -581,11 +602,13 @@ impl AnnIndex {
             state.graph.write_to(&mut w)?;
             let digest = w.hasher.finalize();
             w.inner.write_all(digest.as_bytes())?;
-            w.inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            let file = w.inner.into_inner().map_err(|e| e.into_error())?;
             self.unsaved.store(0, Ordering::Relaxed);
-        }
-        std::fs::rename(&tmp, &self.file).with_context(|| format!("renaming {}", tmp.display()))?;
-        Ok(())
+            file
+        };
+        // Without the lock: updates of the graph don't wait for the disk.
+        file.sync_all()?;
+        Ok(true)
     }
 
     fn load_file(&self) -> anyhow::Result<State> {
@@ -937,5 +960,23 @@ impl<R: Read> Read for HashingReader<R> {
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_and_stale_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["vector_index_7.hnsw", "vector_index_7.hnsw.tmp1-0", "vector_index_x.hnsw", "data.db"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        remove_stale_files(dir.path(), &HashMap::new());
+        let mut left: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["data.db", "vector_index_x.hnsw"]);
     }
 }

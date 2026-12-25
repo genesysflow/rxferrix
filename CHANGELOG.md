@@ -9,6 +9,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **SMTP passwords with `+`, `&` or `%` work.** In the dashboard's SMTP settings, a password written inside the URL was read as a form field (`a+b` became `a b`, `a&b` became `a`), and a `%` in the password field reached the mail server decoded (`a%41` as `aA`). If you typed `%25` in the password field to work around it, enter the password as it is.
 - **Backups are listed newest first.** The list was sorted by file name, so every scheduled backup came before every manual one.
 - **A canceled backup upload leaves no parts in the bucket.** They were deleted only when the upload failed by itself.
+- **Temporary files of vector indexes are deleted** at the next start when a process stopped while writing one, and when writing one fails. A failed save is also tried again sooner, and a save no longer makes index updates wait for the disk.
 
 ## 0.26.0 - 2026-12-25
 

@@ -4,7 +4,7 @@
   import { dashboard, settings, type Impersonation, type UserSummary } from "../lib/api.js";
   import { impersonate } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatTime } from "../lib/format.js";
+  import { formatTime, errorText } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
@@ -38,7 +38,7 @@
         redirectUrls = (await getSettings({})).effective.redirectUrls;
       } catch (e) {
         redirectUrls = [];
-        impersonateError = e instanceof Error ? e.message : String(e);
+        impersonateError = errorText(e);
       }
     }
     if (!redirectTo) redirectTo = redirectUrls[0] ?? "";

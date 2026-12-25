@@ -9,6 +9,7 @@
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
   import JsonValue from "../components/JsonValue.svelte";
+  import { ticking } from "../lib/clock.svelte.js";
 
   /**
    * The audit log (`_system/audit:list`): every dashboard write, settings change, impersonation and function run,
@@ -80,11 +81,8 @@
   });
   const filtered = $derived(Boolean(admin || action || table || target || range));
 
-  let now = $state(Date.now());
-  $effect(() => {
-    const t = setInterval(() => (now = Date.now()), 15_000);
-    return () => clearInterval(t);
-  });
+  const clock = ticking(15_000);
+  const now = $derived(clock.now);
 
   const actionLabels: Record<string, string> = {
     insert: "insert",

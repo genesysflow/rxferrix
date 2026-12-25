@@ -1,16 +1,13 @@
+import { readStored, writeStored } from "./stored.js";
+
 /** Light / dark / system theme, stored per browser. Applied as `data-theme` on <html> (see app.css). */
 export type Theme = "light" | "dark" | "system";
 
 const KEY = "rxferrix.dashboard.theme";
 
 function load(): Theme {
-  try {
-    const t = localStorage.getItem(KEY);
-    if (t === "light" || t === "dark" || t === "system") return t;
-  } catch {
-    // storage unavailable
-  }
-  return "system";
+  const t = readStored(KEY);
+  return t === "light" || t === "dark" ? t : "system";
 }
 
 class ThemeState {
@@ -24,11 +21,7 @@ class ThemeState {
 
   cycle() {
     this.current = this.current === "system" ? "dark" : this.current === "dark" ? "light" : "system";
-    try {
-      localStorage.setItem(KEY, this.current);
-    } catch {
-      // storage unavailable
-    }
+    writeStored(KEY, this.current);
     this.apply();
   }
 }

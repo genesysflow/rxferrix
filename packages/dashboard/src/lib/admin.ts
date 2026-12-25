@@ -28,9 +28,11 @@ import type {
   Timeseries,
   WriterHolder,
 } from "./api.js";
+import { errorText } from "./format.js";
 import { readSse } from "./sse.js";
 
-export function filterQuery(filter: LogFilter): string {
+/** `filter` as a query string, without what is unset. */
+export function filterQuery(filter: LogFilter | JobHistoryFilter): string {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(filter)) {
     if (v === undefined || v === null || v === "" || v === false) continue;
@@ -57,61 +59,69 @@ export async function adminFetch(auth: RxFerrixAuth, path: string, init: Request
   }
 }
 
+async function getJson<T>(auth: RxFerrixAuth, path: string): Promise<T> {
+  return (await (await adminFetch(auth, path)).json()) as T;
+}
+
+/** A `POST` of `body` as JSON (or of nothing). */
+function post(auth: RxFerrixAuth, path: string, body?: unknown): Promise<Response> {
+  if (body === undefined) return adminFetch(auth, path, { method: "POST" });
+  return adminFetch(auth, path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function postJson<T>(auth: RxFerrixAuth, path: string, body?: unknown): Promise<T> {
+  return (await (await post(auth, path, body)).json()) as T;
+}
+
+/** The status of an optional feature (`{ enabled, … }`), or null when it is off. */
+async function statusOf<T>(auth: RxFerrixAuth, path: string): Promise<T | null> {
+  const { enabled, ...status } = await getJson<{ enabled: boolean }>(auth, path);
+  return enabled ? (status as T) : null;
+}
+
 export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<LogEntry[]> {
-  const res = await adminFetch(auth, `/api/admin/logs${filterQuery(filter)}`);
-  return ((await res.json()) as { entries: LogEntry[] }).entries;
+  return (await getJson<{ entries: LogEntry[] }>(auth, `/api/admin/logs${filterQuery(filter)}`)).entries;
 }
 
 /** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */
 export async function fetchTrace(auth: RxFerrixAuth, traceId: number, span?: number): Promise<LogEntry[]> {
   // Past 1000 executions, the root, `span` and the calls it made are the ones always returned.
-  const res = await adminFetch(auth, `/api/admin/logs/trace/${traceId}${span ? `?span=${span}` : ""}`);
-  return ((await res.json()) as { entries: LogEntry[] }).entries;
+  const query = span ? `?span=${span}` : "";
+  return (await getJson<{ entries: LogEntry[] }>(auth, `/api/admin/logs/trace/${traceId}${query}`)).entries;
 }
 
 /** `GET /api/admin/reruns`: the subscription queries the commit at `ts` made run again. */
-export async function fetchReruns(auth: RxFerrixAuth, ts: number): Promise<CommitReruns> {
-  const res = await adminFetch(auth, `/api/admin/reruns?ts=${ts}`);
-  return (await res.json()) as CommitReruns;
+export function fetchReruns(auth: RxFerrixAuth, ts: number): Promise<CommitReruns> {
+  return getJson(auth, `/api/admin/reruns?ts=${ts}`);
 }
 
 /** `GET /api/admin/job-history`: finished jobs moved out of `_scheduled_jobs`, most recently finished first. */
 export async function fetchJobHistory(auth: RxFerrixAuth, filter: JobHistoryFilter): Promise<ScheduledJob[]> {
-  const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(filter)) {
-    if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
-  }
-  const s = p.toString();
-  const res = await adminFetch(auth, `/api/admin/job-history${s ? `?${s}` : ""}`);
-  return ((await res.json()) as { jobs: ScheduledJob[] }).jobs;
+  return (await getJson<{ jobs: ScheduledJob[] }>(auth, `/api/admin/job-history${filterQuery(filter)}`)).jobs;
 }
 
 /** `POST /api/admin/job-history/retry`: run a job from the history again (a new job, due now). Its id. */
 export async function retryFromHistory(auth: RxFerrixAuth, id: string): Promise<string> {
-  const res = await adminFetch(auth, "/api/admin/job-history/retry", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id }),
-  });
-  return ((await res.json()) as { id: string }).id;
+  return (await postJson<{ id: string }>(auth, "/api/admin/job-history/retry", { id })).id;
 }
 
 /** `GET /api/admin/stats`; the per-function stats without background work with `excludeBackground`. */
 export async function fetchStats(auth: RxFerrixAuth, opts: { excludeBackground?: boolean } = {}): Promise<Stats> {
-  const res = await adminFetch(auth, `/api/admin/stats${opts.excludeBackground ? "?excludeBackground=true" : ""}`);
-  return (await res.json()) as Stats;
+  return getJson<Stats>(auth, `/api/admin/stats${opts.excludeBackground ? "?excludeBackground=true" : ""}`);
 }
 
 /** `GET /api/admin/stats/large-documents`: the documents over 64 KiB, largest first (from an index: cheap to poll). */
-export async function fetchLargeDocuments(auth: RxFerrixAuth, limit = 20): Promise<LargeDocuments> {
-  const res = await adminFetch(auth, `/api/admin/stats/large-documents?limit=${limit}`);
-  return (await res.json()) as LargeDocuments;
+export function fetchLargeDocuments(auth: RxFerrixAuth, limit = 20): Promise<LargeDocuments> {
+  return getJson(auth, `/api/admin/stats/large-documents?limit=${limit}`);
 }
 
 /** `GET /api/admin/client-ip`: this request's client IP as the server resolves it, and the proxy headers it carried. */
-export async function fetchClientIp(auth: RxFerrixAuth): Promise<ClientIp> {
-  const res = await adminFetch(auth, "/api/admin/client-ip");
-  return (await res.json()) as ClientIp;
+export function fetchClientIp(auth: RxFerrixAuth): Promise<ClientIp> {
+  return getJson(auth, "/api/admin/client-ip");
 }
 
 export interface TailHandlers {
@@ -143,7 +153,7 @@ export async function tailLogs(auth: RxFerrixAuth, filter: LogFilter, handlers: 
       }
     } catch (e) {
       if (signal.aborted) return;
-      handlers.onStatus("error", e instanceof Error ? e.message : String(e));
+      handlers.onStatus("error", errorText(e));
       delay = Math.min(delay * 2, 10_000);
     }
     if (signal.aborted) return;
@@ -165,29 +175,27 @@ export interface TimeseriesOptions {
   excludeBackground?: boolean;
 }
 
-export async function fetchTimeseries(auth: RxFerrixAuth, opts: TimeseriesOptions): Promise<Timeseries> {
+function windowQuery(opts: TimeseriesOptions): URLSearchParams {
   const p = new URLSearchParams({ bucket: String(opts.bucket), since: String(Math.floor(opts.since)) });
   if (opts.path) p.set("path", opts.path);
   if (opts.until !== undefined) p.set("until", String(Math.ceil(opts.until)));
   if (opts.excludeBackground) p.set("excludeBackground", "true");
-  const res = await adminFetch(auth, `/api/admin/stats/timeseries?${p}`);
-  return (await res.json()) as Timeseries;
+  return p;
+}
+
+export function fetchTimeseries(auth: RxFerrixAuth, opts: TimeseriesOptions): Promise<Timeseries> {
+  return getJson(auth, `/api/admin/stats/timeseries?${windowQuery(opts)}`);
 }
 
 /** `GET /api/admin/stats/phases`: one function's time by phase (`path` required). */
 export async function fetchPhases(auth: RxFerrixAuth, opts: TimeseriesOptions & { path: string }): Promise<PhaseSeries> {
-  const p = new URLSearchParams({ path: opts.path, bucket: String(opts.bucket), since: String(Math.floor(opts.since)) });
-  if (opts.until !== undefined) p.set("until", String(Math.ceil(opts.until)));
-  if (opts.excludeBackground) p.set("excludeBackground", "true");
-  const res = await adminFetch(auth, `/api/admin/stats/phases?${p}`);
-  return (await res.json()) as PhaseSeries;
+  return getJson<PhaseSeries>(auth, `/api/admin/stats/phases?${windowQuery(opts)}`);
 }
 
 /** `GET /api/admin/stats/writer`: the functions whose mutations held the writer longest in `[since, until)`. */
 export async function fetchWriterHolders(auth: RxFerrixAuth, since: number, until: number, limit = 3): Promise<WriterHolder[]> {
   const p = new URLSearchParams({ since: String(Math.floor(since)), until: String(Math.ceil(until)), limit: String(limit) });
-  const res = await adminFetch(auth, `/api/admin/stats/writer?${p}`);
-  return ((await res.json()) as { holders: WriterHolder[] }).holders;
+  return (await getJson<{ holders: WriterHolder[] }>(auth, `/api/admin/stats/writer?${p}`)).holders;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -215,8 +223,8 @@ export function filenameFromDisposition(header: string | null, fallback: string)
   return name ? name.replace(/[/\\]/g, "_") : fallback;
 }
 
-async function download(auth: RxFerrixAuth, path: string, fallback: string): Promise<Download> {
-  const res = await adminFetch(auth, path);
+async function download(request: Promise<Response>, fallback: string): Promise<Download> {
+  const res = await request;
   const blob = await res.blob();
   return { blob, filename: filenameFromDisposition(res.headers.get("content-disposition"), fallback) };
 }
@@ -249,7 +257,7 @@ export function exportTable(
   const variant = spreadsheet ? "&spreadsheet=true" : "";
   // A name of its own: importing the spreadsheet file as the table's CSV would write its `'`s back.
   const name = spreadsheet ? `${table}.sheet.${format}` : `${table}.${format}`;
-  return download(auth, `/api/admin/export/${encodeURIComponent(table)}?format=${format}${variant}`, name);
+  return download(adminFetch(auth, `/api/admin/export/${encodeURIComponent(table)}?format=${format}${variant}`), name);
 }
 
 /** `POST /api/admin/import/{table}?mode=…&format=…` with a JSONL or CSV body (CSV as exported, with a header). */
@@ -277,24 +285,19 @@ export function importFormatOf(name: string): ExportFormat {
 // Backups
 
 export async function listBackups(auth: RxFerrixAuth): Promise<BackupListing> {
-  const res = await adminFetch(auth, "/api/admin/backups");
-  const r = (await res.json()) as Partial<BackupListing> & { target: string; backups: BackupInfo[] };
+  type Answer = Partial<BackupListing> & { target: string; backups: BackupInfo[] };
+  const r = await getJson<Answer>(auth, "/api/admin/backups");
   return { pendingRestore: null, restart: { available: false, exitCode: null }, replication: null, ...r };
 }
 
 /** `GET /api/admin/replication`: the replication status, or null when replication is off. */
 export async function getReplication(auth: RxFerrixAuth): Promise<ReplicationStatus | null> {
-  const res = await adminFetch(auth, "/api/admin/replication");
-  const r = (await res.json()) as { enabled: boolean } & Partial<ReplicationStatus>;
-  if (!r.enabled) return null;
-  const { enabled: _, ...status } = r;
-  return status as ReplicationStatus;
+  return statusOf<ReplicationStatus>(auth, "/api/admin/replication");
 }
 
 /** `POST /api/admin/replication/snapshot`: take a snapshot of the current generation now. */
-export async function replicationSnapshot(auth: RxFerrixAuth): Promise<ReplicationSnapshot> {
-  const res = await adminFetch(auth, "/api/admin/replication/snapshot", { method: "POST" });
-  return (await res.json()) as ReplicationSnapshot;
+export function replicationSnapshot(auth: RxFerrixAuth): Promise<ReplicationSnapshot> {
+  return postJson(auth, "/api/admin/replication/snapshot");
 }
 
 /** Which point a point-in-time restore restores: a commit ts or a time (ms), in a generation (default: the newest). */
@@ -308,13 +311,8 @@ export interface PointInTimeRequest {
  * `POST /api/admin/restore/point-in-time`: restore the replicated state at a commit ts or time (the newest snapshot
  * before it plus the journal up to it), check it like a backup, and stage it for the next start.
  */
-export async function stagePointInTime(auth: RxFerrixAuth, point: PointInTimeRequest): Promise<RestoreState> {
-  const res = await adminFetch(auth, "/api/admin/restore/point-in-time", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(point),
-  });
-  return (await res.json()) as RestoreState;
+export function stagePointInTime(auth: RxFerrixAuth, point: PointInTimeRequest): Promise<RestoreState> {
+  return postJson(auth, "/api/admin/restore/point-in-time", point);
 }
 
 /** The pending restore and restart availability, as the staging endpoints answer. */
@@ -324,9 +322,8 @@ export type RestoreState = Pick<BackupListing, "pendingRestore" | "restart">;
  * `POST /api/admin/backups/{name}/restore`: validate a stored backup completely (checksums, SQLite integrity, schema,
  * indexes) and stage it to replace the database at the next start. Throws with the reason when it can't be restored.
  */
-export async function stageRestore(auth: RxFerrixAuth, name: string): Promise<RestoreState> {
-  const res = await adminFetch(auth, `/api/admin/backups/${encodeURIComponent(name)}/restore`, { method: "POST" });
-  return (await res.json()) as RestoreState;
+export function stageRestore(auth: RxFerrixAuth, name: string): Promise<RestoreState> {
+  return postJson(auth, `/api/admin/backups/${encodeURIComponent(name)}/restore`);
 }
 
 /** `POST /api/admin/restore?name=…` with an archive from this computer: the same validation and staging. */
@@ -345,9 +342,8 @@ export async function cancelRestore(auth: RxFerrixAuth): Promise<void> {
 }
 
 /** `POST /api/admin/restore/restart`: the server shuts down gracefully and exits for its supervisor to restart it. */
-export async function restartServer(auth: RxFerrixAuth): Promise<{ restarting: boolean; exitCode: number }> {
-  const res = await adminFetch(auth, "/api/admin/restore/restart", { method: "POST" });
-  return (await res.json()) as { restarting: boolean; exitCode: number };
+export function restartServer(auth: RxFerrixAuth): Promise<{ restarting: boolean; exitCode: number }> {
+  return postJson(auth, "/api/admin/restore/restart");
 }
 
 /** Resolves once `GET /api/health` answers again after it stopped answering (or after `timeoutMs`: `false`). */
@@ -371,16 +367,11 @@ export async function createBackup(
   auth: RxFerrixAuth,
   options: { includeAux: boolean; includeFiles: boolean },
 ): Promise<BackupInfo> {
-  const res = await adminFetch(auth, "/api/admin/backups", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(options),
-  });
-  return (await res.json()) as BackupInfo;
+  return postJson<BackupInfo>(auth, "/api/admin/backups", options);
 }
 
 export function downloadBackup(auth: RxFerrixAuth, name: string): Promise<Download> {
-  return download(auth, `/api/admin/backups/${encodeURIComponent(name)}`, name);
+  return download(adminFetch(auth, `/api/admin/backups/${encodeURIComponent(name)}`), name);
 }
 
 export async function deleteBackup(auth: RxFerrixAuth, name: string): Promise<void> {
@@ -398,12 +389,7 @@ export async function impersonate(
   auth: RxFerrixAuth,
   body: { user: string; ttlSeconds: number; redirectTo?: string | null },
 ): Promise<Impersonation> {
-  const res = await adminFetch(auth, "/api/admin/impersonate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const r = (await res.json()) as Impersonation & { accessToken?: string; refreshToken?: string };
+  const r = await postJson<Impersonation>(auth, "/api/admin/impersonate", body);
   return { userId: r.userId, sessionId: r.sessionId, expiresAt: r.expiresAt, url: r.url ?? null };
 }
 
@@ -412,35 +398,20 @@ export async function impersonate(
 
 /** `GET /api/admin/olap`: the analytics copy's status, or null when the server runs without `--olap`. */
 export async function getOlap(auth: RxFerrixAuth): Promise<OlapStatus | null> {
-  const res = await adminFetch(auth, "/api/admin/olap");
-  const r = (await res.json()) as { enabled: boolean } & Partial<OlapStatus>;
-  if (!r.enabled) return null;
-  const { enabled: _, ...status } = r;
-  return status as OlapStatus;
+  return statusOf<OlapStatus>(auth, "/api/admin/olap");
 }
 
 /** `POST /api/admin/olap/query`: one SELECT over the analytics copy (the sandbox of `ctx.olap`; audited). */
-export async function olapQuery(auth: RxFerrixAuth, sql: string, params: Json[] = []): Promise<OlapResult> {
-  const res = await adminFetch(auth, "/api/admin/olap/query", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sql, params }),
-  });
-  return (await res.json()) as OlapResult;
+export function olapQuery(auth: RxFerrixAuth, sql: string, params: Json[] = []): Promise<OlapResult> {
+  return postJson(auth, "/api/admin/olap/query", { sql, params });
 }
 
 /** The whole result of one SELECT as a CSV or Parquet file. */
-export async function olapExport(auth: RxFerrixAuth, sql: string, format: "csv" | "parquet", params: Json[] = []): Promise<Download> {
-  const res = await adminFetch(auth, "/api/admin/olap/query", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sql, params, format }),
-  });
-  const blob = await res.blob();
-  return { blob, filename: filenameFromDisposition(res.headers.get("content-disposition"), `query.${format}`) };
+export function olapExport(auth: RxFerrixAuth, sql: string, format: "csv" | "parquet", params: Json[] = []): Promise<Download> {
+  return download(post(auth, "/api/admin/olap/query", { sql, params, format }), `query.${format}`);
 }
 
 /** `POST /api/admin/olap/rebuild`: rebuild every table of the copy from a snapshot, in the background. */
 export async function olapRebuild(auth: RxFerrixAuth): Promise<void> {
-  await adminFetch(auth, "/api/admin/olap/rebuild", { method: "POST" });
+  await post(auth, "/api/admin/olap/rebuild");
 }

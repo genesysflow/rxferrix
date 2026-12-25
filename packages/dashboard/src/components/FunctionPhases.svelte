@@ -1,10 +1,12 @@
 <script lang="ts">
   import type { PhaseSeries, Phases, WriterHolder } from "../lib/api.js";
   import { fetchPhases, fetchWriterHolders } from "../lib/admin.js";
-  import { niceTicks, rangeWindow, scale, stackSegments, timeLabel, nearestIndex } from "../lib/chart.js";
+  import { axisMs, barBox, hhmm, niceTicks, rangeWindow, stackSegments } from "../lib/chart.js";
+  import { poll } from "../lib/clock.svelte.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatDuration } from "../lib/format.js";
+  import { formatDuration, errorText } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
+  import ChartFrame from "./ChartFrame.svelte";
   import { fillPhaseBuckets, mainDifference, NO_PHASES, shownPhases, totalUs, waitSpike, type PhaseKey } from "../lib/phases.js";
 
   /**
@@ -27,28 +29,20 @@
 
   $effect(() => {
     const [p, r, b, bg] = [path, rangeMs, bucketMs, excludeBackground];
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     series = null;
     error = null;
-    async function poll() {
+    return poll(10_000, async (stopped) => {
       try {
         const { since, until } = rangeWindow(r, b, Date.now());
         const s = await fetchPhases(ctx.auth, { path: p, bucket: b, since, until, excludeBackground: bg });
-        if (!stopped) {
+        if (!stopped()) {
           series = s;
           error = null;
         }
       } catch (e) {
-        if (!stopped) error = e instanceof Error ? e.message : String(e);
+        if (!stopped()) error = errorText(e);
       }
-      if (!stopped) timer = setTimeout(poll, 10_000);
-    }
-    void poll();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+    });
   });
 
   const buckets = $derived(series ? fillPhaseBuckets(series) : []);
@@ -80,38 +74,9 @@
   });
 
   // The chart.
-  let width = $state(600);
-  let hover = $state<number | null>(null);
-  const height = 200;
-  const M = { top: 10, right: 16, bottom: 22, left: 52 };
-  const t0 = $derived(buckets[0]?.t ?? 0);
-  const t1 = $derived((buckets.at(-1)?.t ?? 0) + (series?.bucket ?? 1));
-  const x = $derived(scale(t0, t1, M.left, Math.max(M.left + 10, width - M.right)));
   const value = (b: (typeof buckets)[number]): Phases | null => (stat === "avg" ? b.avg : b.slow);
   const maxMs = $derived(Math.max(0, ...buckets.map((b) => totalUs(value(b) ?? NO_PHASES) / 1000)));
   const ticks = $derived(niceTicks(maxMs || 1, 4));
-  const top = $derived(ticks.at(-1) ?? 1);
-  const y = $derived(scale(0, top, height - M.bottom, M.top));
-  const barWidth = $derived(Math.max(1, x(t0 + (series?.bucket ?? 1)) - x(t0) - 2));
-  const xTicks = $derived.by(() => {
-    const n = Math.max(2, Math.min(6, Math.floor(width / 110)));
-    return Array.from({ length: n + 1 }, (_, i) => t0 + ((t1 - t0) * i) / n);
-  });
-  const hovered = $derived(hover === null ? null : (buckets[hover] ?? null));
-
-  function onmove(e: PointerEvent) {
-    const svg = e.currentTarget as SVGSVGElement;
-    const px = e.clientX - svg.getBoundingClientRect().left;
-    hover = px < M.left || px > width - M.right || !series ? null : nearestIndex(buckets, px, x, series.bucket);
-  }
-  function fmtMs(v: number): string {
-    return v >= 1000 ? `${(v / 1000).toFixed(v >= 10_000 ? 0 : 1)}s` : v >= 10 ? `${Math.round(v)}ms` : `${Number(v.toFixed(2))}ms`;
-  }
-  function clock(t: number) {
-    const d = new Date(t);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
   const segments = (p: Phases) => shown.map((ph) => ({ key: ph.cls, n: p[ph.key] / 1000 }));
 
   // Typical against slow, on the slow call's scale.
@@ -162,57 +127,42 @@
           <li><span class="swatch {ph.cls}"></span>{ph.label}</li>
         {/each}
       </ul>
-      <figure class="chart" bind:clientWidth={width}>
-        <svg {width} {height} role="img" aria-label="Time by phase per bucket" onpointermove={onmove} onpointerleave={() => (hover = null)}>
-          {#each ticks as t (t)}
-            <line class="grid" x1={M.left} x2={width - M.right} y1={y(t)} y2={y(t)} />
-            <text class="axis" x={M.left - 6} y={y(t)} text-anchor="end" dominant-baseline="middle">{fmtMs(t)}</text>
-          {/each}
-          {#each xTicks as t, i (i)}
-            <text class="axis" x={x(t)} y={height - 6} text-anchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
-              >{timeLabel(t, t1 - t0)}</text
-            >
-          {/each}
+      <ChartFrame points={buckets} step={series.bucket} {ticks} format={axisMs} label="Time by phase per bucket" height={200} left={52} tooltipHalf={110}>
+        {#snippet marks({ x, y })}
           {#if spike}
-            <rect class="spike" x={x(spike.from)} width={Math.max(2, x(spike.to) - x(spike.from))} y={M.top} height={height - M.top - M.bottom} />
+            <rect class="spike" x={x(spike.from)} width={Math.max(2, x(spike.to) - x(spike.from))} y={y(ticks.at(-1) ?? 1)} height={y(0) - y(ticks.at(-1) ?? 1)} />
           {/if}
-          <line class="baseline" x1={M.left} x2={width - M.right} y1={y(0)} y2={y(0)} />
           {#each buckets as b (b.t)}
             {@const v = value(b)}
             {#if v}
               {#each stackSegments(y(0), y(0) - y(1), segments(v), 1) as seg (seg.key)}
-                <rect class="bar {seg.key}" x={x(b.t) + 1} width={barWidth} y={seg.y} height={seg.height} rx={Math.min(2, barWidth / 2)} />
+                <rect class="bar {seg.key}" {...barBox(x, b.t, series!.bucket)} y={seg.y} height={seg.height} />
               {/each}
             {/if}
           {/each}
-          {#if hovered}
-            {@const cx = x(hovered.t + series.bucket / 2)}
-            <line class="crosshair" x1={cx} x2={cx} y1={M.top} y2={height - M.bottom} />
+        {/snippet}
+        {#snippet tooltip(i)}
+          {@const b = buckets[i]!}
+          {@const v = value(b)}
+          <div class="when">{hhmm(b.t)} – {hhmm(b.t + series!.bucket)} · {b.calls} calls</div>
+          {#if v}
+            {#each [...shown].reverse() as ph (ph.key)}
+              {#if v[ph.key] > 0}
+                <div class="tip-row"><span class="swatch {ph.cls}"></span>{ph.label} <strong>{formatDuration(v[ph.key])}</strong></div>
+              {/if}
+            {/each}
+            <div class="tip-row total">Total <strong>{formatDuration(totalUs(v))}</strong></div>
+          {:else}
+            <div class="faint">No calls</div>
           {/if}
-        </svg>
-        {#if hovered}
-          {@const v = value(hovered)}
-          <div class="tooltip" style:left={`${Math.min(Math.max(x(hovered.t + series.bucket / 2), 110), width - 110)}px`} role="status">
-            <div class="when">{clock(hovered.t)} – {clock(hovered.t + series.bucket)} · {hovered.calls} calls</div>
-            {#if v}
-              {#each [...shown].reverse() as ph (ph.key)}
-                {#if v[ph.key] > 0}
-                  <div class="tip-row"><span class="swatch {ph.cls}"></span>{ph.label} <strong>{formatDuration(v[ph.key])}</strong></div>
-                {/if}
-              {/each}
-              <div class="tip-row total">Total <strong>{formatDuration(totalUs(v))}</strong></div>
-            {:else}
-              <div class="faint">No calls</div>
-            {/if}
-          </div>
-        {/if}
-      </figure>
+        {/snippet}
+      </ChartFrame>
 
       {#if spike}
         <div class="insight" data-testid="writer-spike">
           <span>
             <strong>Waiting for the writer</strong> rose from {formatDuration(spike.usualUs)} to {formatDuration(spike.peakUs)} on average between
-            {clock(spike.from)} and {clock(spike.to)}.
+            {hhmm(spike.from)} and {hhmm(spike.to)}.
           </span>
           {#if holders && holders.length}
             <span class="faint">
@@ -314,34 +264,8 @@
     border-radius: 2px;
     flex: none;
   }
-  .chart {
-    position: relative;
-    margin: 0;
-    min-width: 0;
-  }
-  svg {
-    display: block;
-    touch-action: none;
-  }
-  .grid {
-    stroke: var(--border);
-  }
-  .baseline {
-    stroke: var(--border-strong);
-  }
-  .axis {
-    fill: var(--muted);
-    font-size: 11px;
-    font-family: var(--sans);
-    font-variant-numeric: tabular-nums;
-  }
   .spike {
     fill: color-mix(in srgb, var(--series-2) 10%, transparent);
-  }
-  .crosshair {
-    stroke: var(--muted);
-    stroke-dasharray: 3 3;
-    pointer-events: none;
   }
   .own {
     background: var(--border-strong);
@@ -366,21 +290,6 @@
   .wait {
     background: var(--series-2);
     fill: var(--series-2);
-  }
-  .tooltip {
-    position: absolute;
-    top: 6px;
-    transform: translateX(-50%);
-    background: var(--panel);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow);
-    border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 12px;
-    pointer-events: none;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-    z-index: 2;
   }
   .tip-row strong {
     margin-left: auto;

@@ -1,12 +1,11 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { RxFerrixError } from "@rxferrix/client";
   import { useMutation, useQuery } from "@rxferrix/svelte";
   import { ENV_NAME, env, type EnvVarView } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
   import { parseDotenv } from "../lib/dotenv.js";
   import { flash } from "../lib/flash.js";
-  import { formatRelative, formatTime } from "../lib/format.js";
+  import { formatRelative, formatTime, errorText } from "../lib/format.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import Modal from "../components/Modal.svelte";
@@ -60,10 +59,6 @@
     }
     seen = next;
   });
-
-  function errorText(e: unknown): string {
-    return e instanceof RxFerrixError ? e.message : String(e);
-  }
 
   async function add(e: SubmitEvent) {
     e.preventDefault();

@@ -10,6 +10,7 @@
   import DocumentForm from "../components/DocumentForm.svelte";
   import JsonEditor from "../components/JsonEditor.svelte";
   import JsonValue from "../components/JsonValue.svelte";
+  import { readStored, writeStored } from "../lib/stored.js";
 
   /**
    * The side panel: one document (live) with an editor, or a new document when `id` is null. The editor is a form
@@ -39,19 +40,10 @@
 
   /** Form or JSON, remembered per browser. */
   const MODE_KEY = "rxferrix.dashboard.editor";
-  let mode = $state<"form" | "json">(readMode());
-  function readMode(): "form" | "json" {
-    try {
-      return localStorage.getItem(MODE_KEY) === "json" ? "json" : "form";
-    } catch {
-      return "form";
-    }
-  }
+  let mode = $state<"form" | "json">(readStored(MODE_KEY) === "json" ? "json" : "form");
   function setMode(m: "form" | "json") {
     mode = m;
-    try {
-      localStorage.setItem(MODE_KEY, m);
-    } catch {}
+    writeStored(MODE_KEY, m);
   }
   const current = $derived(doc.data?.document);
   // The panel is keyed by id (see Data.svelte), so the initial props are all it needs.

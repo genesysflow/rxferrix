@@ -15,7 +15,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { diffSnapshots, snapshot, withGhosts, type Removed, type Snapshot } from "../lib/changes.js";
   import { FLASH_MS, GHOST_MS, flash } from "../lib/flash.js";
-  import { columnsOf, documentMatches, parseFilterValue } from "../lib/format.js";
+  import { columnsOf, documentMatches, parseFilterValue, errorText } from "../lib/format.js";
   import { href, link, router } from "../lib/router.svelte.js";
   import { columnWidths, nearEnd, rowWindow } from "../lib/virtual.js";
   import { defaultObject, parseTsType } from "../lib/tsType.js";
@@ -246,7 +246,7 @@
       saveBlob(await exportTable(ctx.auth, table.name, file, format === "sheet"));
       ctx.toast(`Exported ${table.name} as ${file.toUpperCase()}`);
     } catch (e) {
-      ctx.toast(`Export failed: ${e instanceof Error ? e.message : String(e)}`, "error");
+      ctx.toast(`Export failed: ${errorText(e)}`, "error");
     } finally {
       exporting = null;
     }

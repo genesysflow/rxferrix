@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { RxFerrixError, type MfaSetup, type MfaStatus } from "@rxferrix/client";
+  import type { MfaSetup, MfaStatus } from "@rxferrix/client";
   import { useQuery } from "@rxferrix/svelte";
   import { saveBlob } from "../lib/admin.js";
   import { dashboard } from "../lib/api.js";
@@ -7,6 +7,7 @@
   import PageHeading from "../components/PageHeading.svelte";
   import Modal from "../components/Modal.svelte";
   import AccountSessions from "./AccountSessions.svelte";
+  import { errorText } from "../lib/format.js";
 
   /**
    * The signed-in administrator's own account: two-factor authentication with an authenticator app (TOTP) and
@@ -32,7 +33,6 @@
     void load();
   });
 
-  const errorText = (e: unknown) => (e instanceof RxFerrixError ? e.message : e instanceof Error ? e.message : String(e));
 
   // Enabling: password → QR code → first code → recovery codes.
   let enabling = $state<"password" | "scan" | "codes" | null>(null);

@@ -1,3 +1,5 @@
+import { readStored, writeStored } from "./stored.js";
+
 /**
  * Whether the views of the execution log (the Overview's function charts and tables, a function's activity, Logs)
  * leave out background work: scheduled jobs, crons and workflow steps, and the functions they call. What is left is
@@ -5,17 +7,8 @@
  */
 const KEY = "rxferrix.dashboard.hideBackground";
 
-function load(): boolean {
-  try {
-    return localStorage.getItem(KEY) === "1";
-  } catch {
-    // storage unavailable
-    return false;
-  }
-}
-
 class BackgroundState {
-  #hidden = $state(load());
+  #hidden = $state(readStored(KEY) === "1");
 
   get hidden(): boolean {
     return this.#hidden;
@@ -23,12 +16,7 @@ class BackgroundState {
 
   set hidden(hidden: boolean) {
     this.#hidden = hidden;
-    try {
-      if (hidden) localStorage.setItem(KEY, "1");
-      else localStorage.removeItem(KEY);
-    } catch {
-      // storage unavailable
-    }
+    writeStored(KEY, hidden ? "1" : null);
   }
 }
 

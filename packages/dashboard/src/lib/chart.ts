@@ -213,3 +213,26 @@ export function rangeWindow(rangeMs: number, bucketMs: number, now: number): { s
   const until = (Math.floor(now / bucketMs) + 1) * bucketMs;
   return { since: until - Math.ceil(rangeMs / bucketMs) * bucketMs, until };
 }
+
+/** `n + 1` times evenly spaced from `t0` to `t1`. */
+export function evenTicks(t0: number, t1: number, n: number): number[] {
+  return Array.from({ length: n + 1 }, (_, i) => t0 + ((t1 - t0) * i) / n);
+}
+
+/** Milliseconds on an axis: `0.25ms`, `140ms`, `1.5s`. */
+export function axisMs(v: number): string {
+  if (v >= 1000) return `${(v / 1000).toFixed(v >= 10_000 ? 0 : 1)}s`;
+  return v >= 10 ? `${Math.round(v)}ms` : `${Number(v.toFixed(2))}ms`;
+}
+
+/** The local time of day, `09:05`. */
+export function hhmm(t: number): string {
+  const d = new Date(t);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** Where the bar of the bucket at `t` stands, with a gap to the next one. */
+export function barBox(x: (t: number) => number, t: number, bucket: number): { x: number; width: number; rx: number } {
+  const width = Math.max(1, x(t + bucket) - x(t) - 2);
+  return { x: x(t) + 1, width, rx: Math.min(2, width / 2) };
+}

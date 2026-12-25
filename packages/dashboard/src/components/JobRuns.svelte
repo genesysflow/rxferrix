@@ -2,7 +2,7 @@
   import type { LogEntry, ScheduledJob } from "../lib/api.js";
   import { fetchLogs, fetchTrace } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatDuration, formatTime } from "../lib/format.js";
+  import { formatDuration, formatTime, errorText } from "../lib/format.js";
   import { layoutTrace } from "../lib/trace.js";
   import TraceView from "./TraceView.svelte";
 
@@ -53,7 +53,7 @@
       () => fetchLogs(ctx.auth, { jobId: id, limit: 50 }),
       (entries) => entries.length >= ended,
       (entries) => (runs = [...entries].reverse()),
-      (e) => (error = e instanceof Error ? e.message : String(e)),
+      (e) => (error = errorText(e)),
     );
   });
 

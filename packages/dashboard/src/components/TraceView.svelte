@@ -2,7 +2,7 @@
   import type { LogEntry } from "../lib/api.js";
   import { fetchTrace } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { formatDuration, prettyArgs } from "../lib/format.js";
+  import { formatDuration, prettyArgs, errorText } from "../lib/format.js";
   import { hasTrace, layoutTrace, ticks, type TraceRow } from "../lib/trace.js";
   import TraceView from "./TraceView.svelte";
 
@@ -32,7 +32,7 @@
     try {
       others = await fetchTrace(ctx.auth, entry.traceId, entry.spanId);
     } catch (e) {
-      othersError = e instanceof Error ? e.message : String(e);
+      othersError = errorText(e);
     } finally {
       loading = false;
     }

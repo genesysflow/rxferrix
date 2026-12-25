@@ -39,6 +39,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use tokio::io::AsyncReadExt;
 
 use crate::runtime::App;
 
@@ -111,10 +112,11 @@ struct Found {
     content: Content,
 }
 
-/// Where a file's bytes are. One in a directory is read once it is known to be sent.
+/// A file's bytes. One in a directory is read once it is known to be sent, from the file its `ETag` was made of: another
+/// may have been put in its place since.
 enum Content {
     Embedded(Cow<'static, [u8]>),
-    File(PathBuf),
+    File(tokio::fs::File),
 }
 
 fn not_found() -> Response {
@@ -237,8 +239,8 @@ async fn lookup(files: &StaticFiles, rel: &str) -> Option<Found> {
             })
         }
         StaticFiles::Dir(root) => {
-            let path = root.join(rel);
-            let meta = tokio::fs::metadata(&path).await.ok().filter(|m| m.is_file())?;
+            let file = tokio::fs::File::open(root.join(rel)).await.ok()?;
+            let meta = file.metadata().await.ok().filter(|m| m.is_file())?;
             let mtime = meta
                 .modified()
                 .ok()
@@ -246,7 +248,7 @@ async fn lookup(files: &StaticFiles, rel: &str) -> Option<Found> {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let etag = format!("W/\"{:x}-{mtime:x}\"", meta.len());
-            Some(Found { len: meta.len(), content: Content::File(path), etag })
+            Some(Found { len: meta.len(), content: Content::File(file), etag })
         }
     }
 }
@@ -304,14 +306,14 @@ async fn respond(files: &StaticFiles, rel: &str, file: Found, headers: &HeaderMa
         } else {
             match file.content {
                 Content::Embedded(data) => (Body::from(data), file.len),
-                Content::File(path) => match tokio::fs::read(&path).await {
-                    // Its size now: it may have been replaced since.
-                    Ok(data) => {
-                        let len = data.len() as u64;
-                        (Body::from(data), len)
+                Content::File(mut from) => {
+                    let mut data = Vec::with_capacity(file.len as usize);
+                    if from.read_to_end(&mut data).await.is_err() {
+                        return not_found();
                     }
-                    Err(_) => return not_found(),
-                },
+                    let len = data.len() as u64;
+                    (Body::from(data), len)
+                }
             }
         };
         let mut r = Response::new(body);
@@ -412,6 +414,23 @@ mod tests {
         assert_eq!(cache_control("assets/a-12345678.js"), "public, max-age=31536000, immutable");
         assert_eq!(content_type("a.js"), "text/javascript; charset=utf-8");
         assert_eq!(content_type("a.png"), "image/png");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_file_is_not_sent_with_the_etag_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.js");
+        std::fs::write(&path, "old").unwrap();
+        let files = StaticFiles::Dir(dir.path().to_path_buf());
+        let found = lookup(&files, "a.js").await.unwrap();
+        let etag = found.etag.clone();
+        std::fs::write(dir.path().join("new"), "longer").unwrap();
+        std::fs::rename(dir.path().join("new"), &path).unwrap();
+        let response = respond(&files, "a.js", found, &HeaderMap::new(), false).await;
+        assert_eq!(response.headers()[header::ETAG], etag);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "3");
+        assert_eq!(axum::body::to_bytes(response.into_body(), 100).await.unwrap(), "old");
+        assert!(lookup(&files, "").await.is_none(), "a directory is no file");
     }
 
     #[test]

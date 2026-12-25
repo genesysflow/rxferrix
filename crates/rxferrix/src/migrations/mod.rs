@@ -516,10 +516,6 @@ impl App {
         runner::run(self, name, &options).await
     }
 
-    /// Run the migration named `name`. Errors for an unknown name, a database failure, or (unless
-    /// [`RunOptions::force`]) a migration it runs after that isn't done (`dependencies_not_done`); a migration that
-    /// fails on a document is a report with `outcome: Failed`.
-    ///
     /// Run every migration that isn't done, in run order (dependencies first, then name order), stopping after the
     /// first that doesn't complete (fails, is canceled, or is blocked by a dependency running elsewhere). With
     /// `dry_run`, every one is dry-run (each sees the data as it is now).
@@ -678,11 +674,6 @@ pub async fn start(ctx: &MutationCtx, name: String, restart: bool, force: Option
     };
     let id = row.id;
     let mut value = row.value;
-    match value.state {
-        MigrationState::Running => return Ok(StartOutcome::AlreadyRunning),
-        MigrationState::Done if !restart => return Ok(StartOutcome::AlreadyDone),
-        _ => {}
-    }
     if restart {
         value.cursor = None;
         value.processed = 0;

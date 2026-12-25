@@ -124,10 +124,6 @@ impl Sum {
             Sum::Float(f) => Number::from_f64(f).map_or(Value::from(0), Value::Number),
         }
     }
-
-    fn from_json(v: &Value) -> Sum {
-        Sum::of(Some(v))
-    }
 }
 
 /// A group's (or a range of groups') count and sums.
@@ -359,7 +355,7 @@ fn sums_json(sums: &[Sum]) -> String {
 
 fn parse_sums(text: &str) -> anyhow::Result<Vec<Sum>> {
     let values: Vec<Value> = serde_json::from_str(text)?;
-    Ok(values.iter().map(Sum::from_json).collect())
+    Ok(values.iter().map(|v| Sum::of(Some(v))).collect())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

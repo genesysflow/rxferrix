@@ -631,7 +631,7 @@ impl AuthService {
     /// Start a session. A user sign-in (`method`) then runs the `on_sign_in` hook. `password_hash`: the hash a
     /// password sign-in was just checked against; the session is refused if it changed meanwhile, or if the principal
     /// is gone (`store::create_session`).
-    async fn start_session(
+    pub(super) async fn start_session(
         &self,
         app: &App,
         principal: Principal,
@@ -758,17 +758,6 @@ impl AuthService {
         );
         claims.pwd = pending_password;
         SignInOutcome::MfaRequired { mfa_required: true, mfa_token: self.keys.sign_mfa(&claims), methods: vec!["totp"] }
-    }
-
-    /// Start the session a second-factor token stands for, once its code was accepted (`super::mfa`).
-    pub(crate) async fn start_session_after_mfa(
-        &self,
-        app: &App,
-        principal: Principal,
-        client: ClientInfo,
-        method: Option<SignInMethod>,
-    ) -> AuthResult<AuthTokens> {
-        self.start_session(app, principal, client, method, None).await
     }
 
     /// Mint tokens for `user` without credentials, e.g. from a test or an admin tool.

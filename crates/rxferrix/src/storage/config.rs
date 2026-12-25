@@ -286,8 +286,7 @@ impl StorageConfig {
         self
     }
 
-    /// Build the object store and the key prefix blobs live under.
-    /// The object store, the blobs' prefix in it, and what presigns direct download URLs (S3 itself; else
+    /// Build the object store, the blobs' prefix in it, and what presigns direct download URLs (S3 itself; else
     /// [`StorageConfig::signer`]). With `fsync`, a local directory syncs each blob (and its directory) to the disk
     /// before the write returns, so a blob is on disk before the commit that refers to it.
     pub(crate) fn build_store(&self, data_dir: &std::path::Path, fsync: bool) -> crate::Result<BuiltStore> {

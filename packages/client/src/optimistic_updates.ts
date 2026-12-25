@@ -79,16 +79,9 @@ export class OptimisticQueryResults {
     this.updates.push({ requestId, apply });
   }
 
-  dropUpdates(requestIds: Iterable<RequestId>): boolean {
+  dropUpdates(requestIds: Iterable<RequestId>): void {
     const drop = new Set(requestIds);
-    if (drop.size === 0) return false;
-    const before = this.updates.length;
-    this.updates = this.updates.filter((u) => !drop.has(u.requestId));
-    return this.updates.length !== before;
-  }
-
-  hasUpdates(): boolean {
-    return this.updates.length > 0;
+    if (drop.size > 0) this.updates = this.updates.filter((u) => !drop.has(u.requestId));
   }
 
   /** Rebuilds the view from `server` plus all optimistic updates; returns the tokens whose visible state changed. */

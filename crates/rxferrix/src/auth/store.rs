@@ -346,7 +346,6 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
 /// sign-ins (apps can do that from the claims they receive through their own functions).
 ///
 /// Returns the user id; looks up first in a snapshot so that known subjects cost no write.
-/// The user (and its `_accounts` row) of an external token's `(issuer, subject)`, provisioned on first sight.
 pub(crate) async fn external_user(
     app: &App,
     claims: &super::jwt::ExternalClaims,

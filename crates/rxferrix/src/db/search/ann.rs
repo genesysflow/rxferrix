@@ -63,10 +63,6 @@ use crate::writelog::WriteLog;
 
 /// Filtered searches whose matching documents number at most this many are computed exactly.
 pub const BRUTE_FORCE_MAX: usize = 4096;
-/// Default search width on layer 0 (at least the number of candidates asked for; per index:
-/// `#[vector_index(.., ef_search = N)]`, per search: `VectorSearchOpts::ef`). At 200k × 384 with a low intrinsic
-/// dimension, 128 gives recall@10 ≈ 0.95 in about 0.5 ms (see `search::perf_hnsw`).
-pub const EF_SEARCH: usize = crate::schema::HnswParams::DEFAULT.ef_search;
 /// Rebuild once tombstones exceed this fraction of the nodes...
 const REBUILD_RATIO: f64 = 0.25;
 /// ...and this many.

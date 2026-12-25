@@ -359,13 +359,13 @@ impl Default for AppOptions {
     }
 }
 
-/// The result of running a query: its value or error, what it read, the ts it ran at, and its log lines.
 /// [`App::query_or_cached`]'s answer.
 pub(crate) enum QueryOutcome {
     Cached(crate::sync::subscriptions::CacheHit),
     Ran(QueryRun),
 }
 
+/// The result of running a query: its value or error, what it read, the ts it ran at, and its log lines.
 pub struct QueryRun {
     pub result: crate::Result<Value>,
     pub read_set: ReadSet,
@@ -734,7 +734,6 @@ impl App {
         &self.inner.scheduler
     }
 
-    /// Auth state and operations (token validation, sign-in, admins).
     /// The `backups` setting in effect (destination and schedule; `crate::settings::backups`).
     pub(crate) fn backup_settings(&self) -> Option<crate::settings::backups::StoredBackups> {
         self.inner.backup_settings.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -806,6 +805,7 @@ impl App {
         self.auth().keys.secret_box().clone()
     }
 
+    /// Auth state and operations (token validation, sign-in, admins).
     pub fn auth(&self) -> &crate::auth::AuthService {
         &self.inner.auth
     }

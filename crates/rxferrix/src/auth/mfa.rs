@@ -475,7 +475,7 @@ impl AuthService {
             self.apply_reset(app, user, hash).await?;
         }
         let method = claims.mth.as_deref().and_then(SignInMethod::parse);
-        self.start_session_after_mfa(app, principal, client, method).await
+        self.start_session(app, principal, client, method, None).await
     }
 
     /// Turn two-factor authentication off for the account of `access_token`. A confirmed factor needs a TOTP or

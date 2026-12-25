@@ -72,7 +72,6 @@ struct Arg {
     json: String,
 }
 
-/// Returns the `T` of a `...::Result<T, ...>` return type.
 /// Is `ty` written as `Option<T>` (or `std::option::Option<T>`, ...)?
 fn is_option(ty: &syn::Type) -> bool {
     match ty {

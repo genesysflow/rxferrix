@@ -207,10 +207,6 @@ export class RequestManager {
     for (const request of all) request.reject(error);
   }
 
-  hasInflight(): boolean {
-    return this.requests.size > 0;
-  }
-
   hasInflightMutations(): boolean {
     for (const request of this.requests.values()) if (request.kind === "mutation") return true;
     return false;

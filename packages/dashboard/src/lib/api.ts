@@ -170,7 +170,6 @@ export const dashboard = {
   searchDocuments: q<SearchArgs, PaginationResult<JsonObject>>("search_documents"),
   document: q<{ id: string }, TableDocument | null>("document"),
   insertDocument: m<{ table: string; document: JsonObject }, string>("insert_document"),
-  patchDocument: m<{ id: string; patch: JsonObject }, null>("patch_document"),
   replaceDocument: m<{ id: string; document: JsonObject }, null>("replace_document"),
   deleteDocuments: m<{ ids: string[] }, number>("delete_documents"),
   functions: q<Record<string, never>, FunctionSummary[]>("functions"),
@@ -1015,7 +1014,6 @@ export interface PhaseSeries {
   points: PhasePoint[];
 }
 
-/** `GET /api/admin/stats/writer`: one function's mutations, by the time they held the writer. */
 /** `CommitReruns` (crates/rxferrix/src/sync/subscriptions/reruns.rs): the subscription queries one commit made run
  *  again, as far as the subscription manager could tell (a query already in flight is credited to the commit that put
  *  it there). */
@@ -1056,6 +1054,7 @@ export interface QueryHistory {
   changed: number;
 }
 
+/** `GET /api/admin/stats/writer`: one function's mutations, by the time they held the writer. */
 export interface WriterHolder {
   path: string;
   calls: number;

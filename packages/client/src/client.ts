@@ -792,7 +792,6 @@ export class RxFerrixClient {
       }
       throw e;
     }
-    this.ws.markHealthy();
     for (const { queryId, lines } of result.logLines) {
       this.logger.logLines("query", this.localQueries.getById(queryId)?.udfPath ?? "?", lines);
     }

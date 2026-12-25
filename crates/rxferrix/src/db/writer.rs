@@ -285,7 +285,6 @@ impl WriterShared {
                 }
                 for member in &mut batch.members {
                     member.result = Err(format!("commit failed: {e:#}"));
-                    member.on_commit.clear();
                 }
             }
         }
@@ -293,14 +292,9 @@ impl WriterShared {
     }
 }
 
-/// Run committed members' `on_commit` hooks and wake every member's caller.
+/// Wake every member's caller with its result ([`WriterShared::commit_batch`] ran their `on_commit` hooks).
 pub(super) fn finish_members(members: Vec<Member>) {
     for member in members {
-        if member.result.is_ok() {
-            for hook in member.on_commit {
-                hook();
-            }
-        }
         // The caller may be gone (its future dropped while waiting); its writes are committed regardless.
         let _ = member.done.send(member.result);
     }
@@ -384,7 +378,6 @@ impl WriterGuard {
                     if let Some(batch) = batch {
                         for mut member in batch.members {
                             member.result = Err(format!("rolled back: {e:#}"));
-                            member.on_commit.clear();
                             finish_members(vec![member]);
                         }
                     }

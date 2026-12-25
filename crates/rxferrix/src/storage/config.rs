@@ -376,7 +376,8 @@ mod tests {
         assert_eq!(prefix, "uploads");
         assert!(store.to_string().contains("my-bucket"), "{store}");
         assert!(signer.is_some(), "S3 presigns download URLs by itself");
-        let local = StorageConfig::local("/tmp/x").build_store(std::path::Path::new("/nonexistent"), true);
+        let dir = tempfile::tempdir().unwrap();
+        let local = StorageConfig::local(dir.path()).build_store(std::path::Path::new("/nonexistent"), true);
         assert!(local.is_ok_and(|(_, _, signer)| signer.is_none()), "local storage doesn't");
     }
 }

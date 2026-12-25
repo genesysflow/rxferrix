@@ -15,7 +15,7 @@
   let status = $state<OlapStatus | null | undefined>(undefined);
   let loadError = $state<string | null>(null);
   let sql = $state(readStored(STORE) ?? "");
-  let result = $state<OlapResult | null>(null);
+  let result = $state.raw<OlapResult | null>(null);
   let error = $state<string | null>(null);
   let running = $state<string | null>(null);
   let took = $state<number | null>(null);

@@ -14,7 +14,7 @@
   let { job }: { job: ScheduledJob } = $props();
   const ctx = dashboardContext();
 
-  let runs = $state<LogEntry[] | null>(null);
+  let runs = $state.raw<LogEntry[] | null>(null);
   let scheduler = $state<LogEntry | null | undefined>(undefined);
   let error = $state<string | null>(null);
   let open = $state<number | null>(null);

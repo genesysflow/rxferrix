@@ -4,12 +4,13 @@
  * for a moment, next to the row they followed).
  */
 
+import { jsonEqual } from "@rxferrix/client";
 import type { JsonObject } from "./api.js";
 
-/** One snapshot: the documents in order, each with its serialized form (to compare cheaply). */
+/** One snapshot: the documents in order, and by id. An unchanged document is the same object in the next result. */
 export interface Snapshot {
   ids: string[];
-  docs: Map<string, { doc: JsonObject; json: string }>;
+  docs: Map<string, JsonObject>;
   /** More could be loaded after the last document (so documents appearing at the end are a page, not inserts). */
   canLoadMore: boolean;
 }
@@ -29,9 +30,7 @@ export interface Changes {
 }
 
 export function snapshot(docs: JsonObject[], canLoadMore: boolean): Snapshot {
-  const map = new Map<string, { doc: JsonObject; json: string }>();
-  for (const doc of docs) map.set(doc._id as string, { doc, json: JSON.stringify(doc) });
-  return { ids: docs.map((d) => d._id as string), docs: map, canLoadMore };
+  return { ids: docs.map((d) => d._id as string), docs: new Map(docs.map((d) => [d._id as string, d])), canLoadMore };
 }
 
 /**
@@ -56,18 +55,18 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): Changes {
       return;
     }
     const after = next.docs.get(id)!;
-    if (before.json !== after.json) changed.set(id, changedFields(before.doc, after.doc));
+    if (!jsonEqual(before, after)) changed.set(id, changedFields(before, after));
   });
   prev.ids.forEach((id, i) => {
     if (next.docs.has(id)) return;
-    removed.push({ id, doc: prev.docs.get(id)!.doc, after: i === 0 ? null : prev.ids[i - 1]! });
+    removed.push({ id, doc: prev.docs.get(id)!, after: i === 0 ? null : prev.ids[i - 1]! });
   });
   return { inserted, changed, removed };
 }
 
 function changedFields(a: JsonObject, b: JsonObject): string[] {
   const fields = new Set([...Object.keys(a), ...Object.keys(b)]);
-  return [...fields].filter((f) => JSON.stringify(a[f]) !== JSON.stringify(b[f]));
+  return [...fields].filter((f) => !(f in a && f in b && jsonEqual(a[f], b[f])));
 }
 
 /**

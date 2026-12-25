@@ -44,7 +44,7 @@
   /** A filter that changes while being typed restarts the tail once typing pauses. */
   const RESTART_DEBOUNCE_MS = 250;
 
-  let entries = $state<LogEntry[]>([]);
+  let entries = $state.raw<LogEntry[]>([]);
   let expanded = $state<Set<number>>(new Set());
   let olderDone = $state(false);
   /** Entries kept: `MAX`, plus a page per "Load older". */

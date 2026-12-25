@@ -22,7 +22,7 @@
    */
   let series = $state<Timeseries | null>(null);
   /** Recent samples of the live counters (one per poll, 5 minutes' worth), for the live charts. */
-  let history = $state<Sample[]>([]);
+  let history = $state.raw<Sample[]>([]);
   let previous: Stats | null = null;
 
   interface Sample {

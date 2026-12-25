@@ -1,4 +1,4 @@
-import { applyDiff, DiffMismatch } from "./diff.js";
+import { applyDiff, DiffMismatch, setOwn } from "./diff.js";
 import { RxFerrixError } from "./errors.js";
 import {
   formatVersion,
@@ -28,6 +28,52 @@ export function deepFreeze<T>(value: T): T {
   Object.freeze(value);
   for (const child of Object.values(value)) deepFreeze(child);
   return value;
+}
+
+/**
+ * `next` with every part of it that equals the same part of `previous` replaced by that one; `previous` itself if they
+ * are equal. Changes `next` (parsed from a message, held by nobody else yet). After a reconnect the server sends whole
+ * results again: without this, each of their documents would be a new object, and everything that compares by
+ * reference (a memoized list row, the comparison of each later update) would take all of them for changed. Documents
+ * in a list are matched by `_id`, so one that was added or removed doesn't shift the others.
+ */
+export function reuseEqualParts(previous: unknown, next: unknown): unknown {
+  if (previous === next || !isContainer(previous) || !isContainer(next)) return next;
+  if (Array.isArray(previous) !== Array.isArray(next)) return next;
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    let byId: Map<unknown, unknown> | null = null;
+    let same = previous.length === next.length;
+    for (let i = 0; i < next.length; i++) {
+      let old: unknown = previous[i];
+      const id = documentId(next[i]);
+      if (id !== undefined && documentId(old) !== id) {
+        byId ??= new Map(previous.map((item) => [documentId(item), item]));
+        old = byId.get(id);
+      }
+      next[i] = reuseEqualParts(old, next[i]);
+      same &&= next[i] === previous[i];
+    }
+    return same ? previous : next;
+  }
+  const keys = Object.keys(next);
+  let same = keys.length === Object.keys(previous).length;
+  for (const key of keys) {
+    const own = Object.prototype.hasOwnProperty.call(previous, key);
+    const value = next[key];
+    const reused = own ? reuseEqualParts(previous[key], value) : value;
+    if (reused !== value) setOwn(next, key, reused);
+    same &&= own && reused === previous[key];
+  }
+  return same ? previous : next;
+}
+
+function isContainer(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !ArrayBuffer.isView(value);
+}
+
+function documentId(value: unknown): string | undefined {
+  const id = isContainer(value) ? value._id : undefined;
+  return typeof id === "string" ? id : undefined;
 }
 
 export interface TransitionResult {
@@ -77,12 +123,17 @@ export class RemoteQuerySet {
       const queryId = modification.queryId;
       if (!isKnown(queryId)) continue;
       switch (modification.type) {
-        case "QueryUpdated":
-          this.results.set(queryId, {
-            status: "success",
-            value: deepFreeze("diff" in modification ? diffed.get(modification) : modification.value),
-          });
+        case "QueryUpdated": {
+          let value: unknown;
+          if ("diff" in modification) {
+            value = diffed.get(modification);
+          } else {
+            const current = this.results.get(queryId);
+            value = current?.status === "success" ? reuseEqualParts(current.value, modification.value) : modification.value;
+          }
+          this.results.set(queryId, { status: "success", value: deepFreeze(value) });
           break;
+        }
         case "QueryFailed":
           this.results.set(queryId, {
             status: "error",

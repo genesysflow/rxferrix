@@ -108,7 +108,7 @@
   ];
   const historyPage = 50;
   let historyState = $state<HistoryState | null>(null);
-  let history = $state<ScheduledJob[]>([]);
+  let history = $state.raw<ScheduledJob[]>([]);
   let historyMore = $state(false);
   let historyLoading = $state(false);
   let historyError = $state<string | null>(null);

@@ -8,6 +8,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - **Document ids are written and read faster**: about 4 and 2 times as fast. Every document read, write and id in an argument takes at least one. Queries also no longer copy their index's description. Together, a query for one row runs 8% fewer instructions, a scan of 1 KB documents 5% fewer.
 - **`count()` with a `filter` keeps no documents in memory.** It collected every match to count them.
+- **The client reuses what did not change after a reconnect.** It compares the full results the server sends again with the ones it has, so unchanged documents keep their identity and nothing is drawn again for them. After a reconnect with 10,000 documents, an update of another query took 2.9 ms each time and now takes 0.004 ms.
+- **The dashboard's logs and data grid do less per change**: a log line about 20 times less, a change in a table of 5,000 rows about 7 times less.
 
 ### Fixed
 

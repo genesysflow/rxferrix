@@ -4,6 +4,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Performance
+
+- **Document ids are written and read faster**: about 4 and 2 times as fast. Every document read, write and id in an argument takes at least one. Queries also no longer copy their index's description. Together, a query for one row runs 8% fewer instructions, a scan of 1 KB documents 5% fewer.
+
 ### Fixed
 
 - **SMTP passwords with `+`, `&` or `%` work.** In the dashboard's SMTP settings, a password written inside the URL was read as a form field (`a+b` became `a b`, `a&b` became `a`), and a `%` in the password field reached the mail server decoded (`a%41` as `aA`). If you typed `%25` in the password field to work around it, enter the password as it is.

@@ -13,9 +13,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
-use data_encoding::{Encoding, Specification};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::schema::Table;
@@ -23,12 +21,17 @@ use crate::schema::Table;
 /// Length of the string form of an id.
 pub const ID_STR_LEN: usize = 26;
 
-static BASE32: LazyLock<Encoding> = LazyLock::new(|| {
-    let mut spec = Specification::new();
-    spec.symbols.push_str("0123456789abcdefghjkmnpqrstvwxyz");
-    spec.check_trailing_bits = true;
-    spec.encoding().expect("valid base32 spec")
-});
+const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+/// The value of each symbol; 0xFF for a byte that isn't one.
+const DIGIT: [u8; 256] = {
+    let mut t = [0xFF; 256];
+    let mut i = 0;
+    while i < 32 {
+        t[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
 
 /// An untyped document id (16 raw bytes).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,16 +68,34 @@ impl DocId {
     }
 
     pub fn encode(&self) -> String {
-        BASE32.encode(&self.0)
+        self.with_str(str::to_string)
+    }
+
+    fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        let n = u128::from_be_bytes(self.0);
+        let mut out = [0; ID_STR_LEN];
+        for (i, c) in out[..25].iter_mut().enumerate() {
+            *c = ALPHABET[(n >> (123 - 5 * i)) as usize & 31];
+        }
+        out[25] = ALPHABET[(n as usize & 7) << 2];
+        f(std::str::from_utf8(&out).expect("ASCII"))
     }
 
     pub fn decode(s: &str) -> Result<Self, InvalidId> {
-        if s.len() != ID_STR_LEN {
-            return Err(InvalidId(s.to_string()));
+        let invalid = || InvalidId(s.to_string());
+        let b: &[u8; ID_STR_LEN] = s.as_bytes().try_into().map_err(|_| invalid())?;
+        let (mut n, mut bad) = (0u128, 0u8);
+        for &c in &b[..25] {
+            let d = DIGIT[c as usize];
+            bad |= d;
+            n = n << 5 | u128::from(d & 31);
         }
-        let bytes = BASE32.decode(s.as_bytes()).map_err(|_| InvalidId(s.to_string()))?;
-        let raw: [u8; 16] = bytes.try_into().map_err(|_| InvalidId(s.to_string()))?;
-        Ok(DocId(raw))
+        let last = DIGIT[b[25] as usize];
+        // The last symbol has two bits more than the id: zero, so that every id has exactly one string form.
+        if (bad | last) & 0x80 != 0 || last & 3 != 0 {
+            return Err(invalid());
+        }
+        Ok(DocId((n << 3 | u128::from(last >> 2)).to_be_bytes()))
     }
 }
 
@@ -180,7 +201,7 @@ impl<T> FromStr for Id<T> {
 
 impl<T> Serialize for Id<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.raw.encode())
+        self.raw.with_str(|s| serializer.serialize_str(s))
     }
 }
 

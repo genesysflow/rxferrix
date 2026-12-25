@@ -167,7 +167,10 @@ impl WriterShared {
     fn record_duration(&self, label: &str, took: Duration) {
         let mut durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
         let micros = took.as_secs_f64() * 1e6;
-        let entry = durations.entry(label.to_string()).or_insert((micros, None));
+        let entry = match durations.get_mut(label) {
+            Some(entry) => entry,
+            None => durations.entry(label.to_string()).or_insert((micros, None)),
+        };
         // Weighted towards recent runs, so a function that got slow (or fast) is noticed within a few calls.
         entry.0 += (micros - entry.0) / 4.0;
         // Once a minute per label, or sooner for a hold at least twice as long as the one reported.

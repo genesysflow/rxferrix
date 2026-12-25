@@ -117,23 +117,17 @@ pub(crate) fn stored_tables(conn: &Connection) -> crate::Result<Vec<StoredTable>
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Call `f` with every document of a table (stored JSON), in id order.
+/// Call `f` with the id and JSON of every document of a table, in id order. Returns how many there are.
 pub(crate) fn for_each_document(
     conn: &Connection,
     number: u32,
-    mut f: impl FnMut(&[u8], &str) -> crate::Result<()>,
+    mut f: impl FnMut([u8; 16], &str) -> crate::Result<()>,
 ) -> crate::Result<u64> {
-    let start = number.to_be_bytes().to_vec();
-    let end = crate::keys::prefix_successor(&start).unwrap_or_else(|| vec![0xff; 17]);
-    let mut stmt = conn.prepare("SELECT id, json FROM documents WHERE id >= ?1 AND id < ?2 ORDER BY id")?;
-    let mut rows = stmt.query(params![start, end])?;
     let mut n = 0;
-    while let Some(row) = rows.next()? {
-        let id: Vec<u8> = row.get(0)?;
-        let json: String = row.get(1)?;
-        f(&id, &json)?;
+    crate::db::storage::for_each_document(conn, number, |id, json| {
         n += 1;
-    }
+        f(id, json)
+    })?;
     Ok(n)
 }
 
@@ -903,7 +897,7 @@ async fn write_checked(
             let mut replaced = 0;
             for doc in pending.drain(..) {
                 let existed = s.put_imported(&table, doc.id, doc.fields, doc.creation_time, overwrite, |full| {
-                    validate(&Value::Object(full.clone())).map_err(|e| {
+                    validate(full).map_err(|e| {
                         anyhow::anyhow!("imported document {} does not match table `{}`: {e}", doc.id, table.name)
                     })
                 })?;

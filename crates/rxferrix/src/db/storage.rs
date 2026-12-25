@@ -411,8 +411,7 @@ fn scan_table(
 
 /// The id in column `i` of `row`.
 fn row_id(row: &rusqlite::Row<'_>, i: usize) -> anyhow::Result<[u8; 16]> {
-    let id: Vec<u8> = row.get(i)?;
-    id.try_into().map_err(|_| anyhow::anyhow!("corrupt document id"))
+    row.get(i).context("corrupt document id")
 }
 
 /// The number of documents in a table (a range count over the `documents_by_table` index; the same documents as the

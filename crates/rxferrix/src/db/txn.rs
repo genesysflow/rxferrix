@@ -195,10 +195,15 @@ impl WriteState {
     }
 
     fn load(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Map<String, Value>> {
+        self.load_opt(table, id)?.with_context(|| format!("document {id} not found"))
+    }
+
+    /// The stored document, if there is one.
+    fn load_opt(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Option<Map<String, Value>>> {
         check_table(table, id)?;
-        let json = storage::get_document(&self.conn, &id.0)?.with_context(|| format!("document {id} not found"))?;
+        let Some(json) = storage::get_document(&self.conn, &id.0)? else { return Ok(None) };
         match serde_json::from_str(&json)? {
-            Value::Object(m) => Ok(m),
+            Value::Object(m) => Ok(Some(m)),
             _ => bail!("stored document {id} is not an object"),
         }
     }
@@ -307,11 +312,7 @@ impl WriteState {
         id: DocId,
         doc: Option<&Map<String, Value>>,
     ) -> anyhow::Result<()> {
-        check_table(table, id)?;
-        let old = match storage::get_document(&self.conn, &id.0)? {
-            Some(_) => Some(self.load(table, id)?),
-            None => None,
-        };
+        let old = self.load_opt(table, id)?;
         if let Some(t) = doc.and_then(|d| d.get(CREATION_TIME_FIELD)).and_then(Value::as_f64) {
             self.last_creation_time = self.last_creation_time.max(t);
         }
@@ -452,15 +453,13 @@ impl WriteState {
         mut fields: Map<String, Value>,
         creation_time: Option<f64>,
         overwrite: bool,
-        validate: impl FnOnce(&Map<String, Value>) -> anyhow::Result<()>,
+        validate: impl FnOnce(&Value) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         reject_system_fields(&fields)?;
-        check_table(table, id)?;
-        let old = match storage::get_document(&self.conn, &id.0)? {
-            None => None,
-            Some(_) if !overwrite => bail!("document {id} already exists in `{}`", table.name),
-            Some(_) => Some(self.load(table, id)?),
-        };
+        let old = self.load_opt(table, id)?;
+        if old.is_some() && !overwrite {
+            bail!("document {id} already exists in `{}`", table.name);
+        }
         let ct = match (creation_time, &old) {
             (Some(t), _) => {
                 check_imported_creation_time(t)?;
@@ -474,8 +473,9 @@ impl WriteState {
         fields.insert(ID_FIELD.into(), Value::String(id.encode()));
         fields.insert(CREATION_TIME_FIELD.into(), serde_json::Number::from_f64(ct).context("bad time")?.into());
         table.floats_as_floats(&mut fields);
-        validate(&fields)?;
-        self.write(table, id, old.as_ref(), Some(&fields))?;
+        let doc = Value::Object(fields);
+        validate(&doc)?;
+        self.write(table, id, old.as_ref(), doc.as_object())?;
         Ok(old.is_some())
     }
 }

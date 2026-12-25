@@ -10,6 +10,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Backups are listed newest first.** The list was sorted by file name, so every scheduled backup came before every manual one.
 - **A canceled backup upload leaves no parts in the bucket.** They were deleted only when the upload failed by itself.
 - **Temporary files of vector indexes are deleted** at the next start when a process stopped while writing one, and when writing one fails. A failed save is also tried again sooner, and a save no longer makes index updates wait for the disk.
+- **An index named `_id` or `_creation_time` gets a clear error** from `#[table]`, as search indexes and aggregates already did.
 
 ## 0.26.0 - 2026-12-25
 

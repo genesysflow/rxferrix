@@ -41,6 +41,7 @@ pub mod restore;
 pub mod takeover;
 #[doc(hidden)]
 pub mod tls;
+pub(crate) mod upload;
 #[doc(hidden)]
 pub mod web;
 

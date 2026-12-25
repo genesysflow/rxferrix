@@ -288,8 +288,7 @@ pub async fn list_generations(target: &BackupTarget) -> crate::Result<Vec<Genera
 
 /// The time in a snapshot name (`rxferrix-auto-<time>-ts<N>.tar.zst`).
 fn snapshot_time(name: &str) -> Option<f64> {
-    let rest = name.strip_prefix("rxferrix-auto-").or_else(|| name.strip_prefix(backup::NAME_PREFIX))?;
-    super::parse_file_timestamp(rest.get(..20)?)
+    super::parse_file_timestamp(backup::name_after_prefix(name)?.get(..20)?)
 }
 
 async fn put(target: &BackupTarget, rel: &str, bytes: Vec<u8>) -> crate::Result<()> {

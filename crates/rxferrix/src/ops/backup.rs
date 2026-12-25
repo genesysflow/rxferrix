@@ -37,7 +37,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{ObjectStore, ObjectStoreExt};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -465,31 +465,7 @@ impl BackupTarget {
 
     /// Upload a finished archive file as `name`.
     pub async fn upload_file(&self, file: &Path, name: &str) -> crate::Result<()> {
-        let upload = self.store.put_multipart(&self.path(name)).await.context("starting the backup upload")?;
-        let mut writer = WriteMultipart::new_with_chunk_size(upload, 8 << 20);
-        let mut f = tokio::fs::File::open(file).await?;
-        let mut buf = vec![0u8; 1 << 20];
-        let result: crate::Result<()> = async {
-            loop {
-                let n = tokio::io::AsyncReadExt::read(&mut f, &mut buf).await?;
-                if n == 0 {
-                    return Ok(());
-                }
-                writer.wait_for_capacity(4).await?;
-                writer.write(&buf[..n]);
-            }
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                writer.finish().await.context("finishing the backup upload")?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = writer.abort().await;
-                Err(e)
-            }
-        }
+        super::upload::put_parts(&self.store, &self.path(name), file).await.context("uploading the backup")
     }
 
     /// Every archive in the target, newest first.
@@ -511,8 +487,8 @@ impl BackupTarget {
                 ts: ts_from_name(name),
             });
         }
-        // Names embed the UTC time, so they sort chronologically.
-        out.sort_by(|a, b| b.name.cmp(&a.name));
+        // Names embed the UTC time, so without their prefix they sort chronologically.
+        out.sort_by(|a, b| name_after_prefix(&b.name).cmp(&name_after_prefix(&a.name)));
         Ok(out)
     }
 
@@ -635,6 +611,12 @@ pub fn archive_name(now_ms: f64, scheduled: bool) -> String {
 pub fn archive_name_with_ts(now_ms: f64, scheduled: bool, ts: u64) -> String {
     let base = archive_name(now_ms, scheduled);
     format!("{}-ts{ts}{EXTENSION}", base.trim_end_matches(EXTENSION))
+}
+
+/// A backup's name from its time on (`<time>-ts<ts>.tar.zst`), whether it is a scheduled one or not. `None` if it isn't
+/// a backup's name.
+pub(crate) fn name_after_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix(AUTO_PREFIX).or_else(|| name.strip_prefix(NAME_PREFIX))
 }
 
 /// The snapshot ts embedded in a backup name by [`archive_name_with_ts`], if any (older names have none).
@@ -1311,6 +1293,20 @@ mod tests {
             store.delete(&target.path(name)).await.unwrap();
             assert!(target.open_unchanged(name, &meta).await.unwrap().is_none(), "{store}");
         }
+    }
+
+    #[tokio::test]
+    async fn backups_are_listed_newest_first_whichever_way_they_were_made() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let target = BackupTarget::object_store(store.clone(), "b");
+        let t = 1_760_011_200_000.0;
+        let names: Vec<String> =
+            (0..4).map(|n| archive_name_with_ts(t + n as f64 * 60_000.0, n % 2 == 0, n)).rev().collect();
+        for name in &names {
+            store.put(&target.path(name), b"x".to_vec().into()).await.unwrap();
+        }
+        let listed: Vec<String> = target.list().await.unwrap().into_iter().map(|b| b.name).collect();
+        assert_eq!(listed, names);
     }
 
     #[test]

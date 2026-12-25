@@ -1633,12 +1633,13 @@ async fn restart_needs_an_exit_code() {
     assert_eq!(r.json::<Value>().await.unwrap()["errorData"]["code"], "restart_unavailable");
 }
 
-/// A store whose multipart uploads never get a part through, and whose single puts fail once a multipart upload is
-/// open: an import of a large file and a small one fails with the large one's upload in flight.
+/// A store whose multipart uploads never get a part through, and whose single puts fail once two parts are being sent:
+/// an import of a large file and a small one fails with the large one's upload in flight.
 #[derive(Debug, Default)]
 struct StallingStore {
     inner: object_store::memory::InMemory,
     opened: Arc<std::sync::atomic::AtomicUsize>,
+    parts: Arc<std::sync::atomic::AtomicUsize>,
     completed: Arc<std::sync::atomic::AtomicUsize>,
     aborted: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1651,6 +1652,7 @@ impl std::fmt::Display for StallingStore {
 
 #[derive(Debug)]
 struct StallingUpload {
+    parts: Arc<std::sync::atomic::AtomicUsize>,
     completed: Arc<std::sync::atomic::AtomicUsize>,
     aborted: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1658,6 +1660,7 @@ struct StallingUpload {
 #[async_trait::async_trait]
 impl object_store::MultipartUpload for StallingUpload {
     fn put_part(&mut self, _: object_store::PutPayload) -> object_store::UploadPart {
+        self.parts.fetch_add(1, Ordering::SeqCst);
         Box::pin(futures::future::pending())
     }
     async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
@@ -1679,11 +1682,13 @@ impl object_store::ObjectStore for StallingStore {
         _: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
         for _ in 0..500 {
-            if self.opened.load(Ordering::SeqCst) > 0 {
+            if self.parts.load(Ordering::SeqCst) >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // The upload goes on until it waits for its parts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         Err(object_store::Error::Generic { store: "stalling", source: Box::new(std::io::Error::other("down")) })
     }
     async fn put_multipart_opts(
@@ -1692,7 +1697,11 @@ impl object_store::ObjectStore for StallingStore {
         _: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(StallingUpload { completed: self.completed.clone(), aborted: self.aborted.clone() }))
+        Ok(Box::new(StallingUpload {
+            parts: self.parts.clone(),
+            completed: self.completed.clone(),
+            aborted: self.aborted.clone(),
+        }))
     }
     async fn get_opts(
         &self,
@@ -1740,21 +1749,25 @@ async fn a_failed_import_aborts_the_uploads_it_leaves() {
     let options =
         ExportOptions { tables: Some(vec!["_storage".into()]), format: ExportFormat::Jsonl, include_files: true };
     export::export_to_dir(a.dir(), Some(export::BlobStore::of_app(a.app())), out.path(), &options).await.unwrap();
-    std::fs::write(out.path().join("files").join(large.to_string()), vec![b'x'; 20 << 20]).unwrap();
+    // Stopped while parts are still being read (three), and while it waits for the last ones (two).
+    for size in [20 << 20, 10 << 20] {
+        std::fs::write(out.path().join("files").join(large.to_string()), vec![b'x'; size]).unwrap();
 
-    let store = Arc::new(StallingStore::default());
-    let storage = rxferrix::storage::StorageConfig::object_store(store.clone(), "");
-    let b = TestApp::with_options(AppOptions { storage, ..Default::default() }).await.unwrap();
-    let import = ImportOptions { mode: ImportMode::Insert, batch_size: 500, allow_system_tables: true, format: None };
-    let err = export::import_path(b.app(), out.path(), None, &import).await.unwrap_err();
-    assert!(format!("{err:#}").contains("down"), "{err:#}");
-    // The abort runs in a task of its own.
-    for _ in 0..100 {
-        if store.aborted.load(Ordering::SeqCst) > 0 {
-            break;
+        let store = Arc::new(StallingStore::default());
+        let storage = rxferrix::storage::StorageConfig::object_store(store.clone(), "");
+        let b = TestApp::with_options(AppOptions { storage, ..Default::default() }).await.unwrap();
+        let import =
+            ImportOptions { mode: ImportMode::Insert, batch_size: 500, allow_system_tables: true, format: None };
+        let err = export::import_path(b.app(), out.path(), None, &import).await.unwrap_err();
+        assert!(format!("{err:#}").contains("down"), "{err:#}");
+        // The abort runs in a task of its own.
+        for _ in 0..100 {
+            if store.aborted.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let counts = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(Ordering::SeqCst);
+        assert_eq!((counts(&store.opened), counts(&store.completed), counts(&store.aborted)), (1, 0, 1));
     }
-    let counts = |c: &Arc<std::sync::atomic::AtomicUsize>| c.load(Ordering::SeqCst);
-    assert_eq!((counts(&store.opened), counts(&store.completed), counts(&store.aborted)), (1, 0, 1));
 }

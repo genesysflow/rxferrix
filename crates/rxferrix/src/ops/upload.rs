@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
+use tokio::task::JoinSet;
 
 /// The size of an upload's parts.
 pub(crate) const PART_SIZE: usize = 8 << 20;
@@ -18,7 +19,7 @@ pub(crate) const PART_SIZE: usize = 8 << 20;
 pub(crate) async fn put_parts(store: &Arc<dyn ObjectStore>, path: &ObjectPath, source: &Path) -> crate::Result<()> {
     let mut file = tokio::fs::File::open(source).await?;
     let upload = store.put_multipart(path).await.context("starting an upload")?;
-    let mut upload = AbortUnlessFinished(Some(WriteMultipart::new_with_chunk_size(upload, PART_SIZE)));
+    let mut upload = AbortUnlessFinished(Some(Upload { store: upload, parts: JoinSet::new() }));
     let sent = async {
         loop {
             let mut part = vec![0u8; PART_SIZE];
@@ -30,28 +31,51 @@ pub(crate) async fn put_parts(store: &Arc<dyn ObjectStore>, path: &ObjectPath, s
                 }
             }
             if filled == 0 {
-                return Ok::<_, crate::Error>(());
+                break;
             }
             part.truncate(filled);
             let upload = upload.0.as_mut().expect("taken only below");
             // At most two parts in flight besides the one being read.
-            upload.wait_for_capacity(2).await.context("uploading a part")?;
-            upload.put(part.into());
+            upload.wait_until_in_flight(1).await?;
+            upload.parts.spawn(upload.store.put_part(part.into()));
         }
+        let upload = upload.0.as_mut().expect("taken only below");
+        upload.wait_until_in_flight(0).await?;
+        upload.store.complete().await.context("finishing an upload")?;
+        Ok::<_, crate::Error>(())
     }
     .await;
+    // Only taken out here: until the store has answered, a canceled upload is still aborted.
     let upload = upload.0.take().expect("taken only here");
-    match sent {
-        Ok(()) => upload.finish().await.context("finishing an upload").map(drop),
-        Err(e) => {
-            let _ = upload.abort().await;
-            Err(e)
+    if sent.is_err() {
+        upload.abort().await;
+    }
+    sent
+}
+
+struct Upload {
+    store: Box<dyn MultipartUpload>,
+    parts: JoinSet<object_store::Result<()>>,
+}
+
+impl Upload {
+    async fn wait_until_in_flight(&mut self, parts: usize) -> crate::Result<()> {
+        while self.parts.len() > parts {
+            if let Some(sent) = self.parts.join_next().await {
+                sent.context("uploading a part")?.context("uploading a part")?;
+            }
         }
+        Ok(())
+    }
+
+    async fn abort(mut self) {
+        self.parts.shutdown().await;
+        let _ = self.store.abort().await;
     }
 }
 
 /// A multipart upload that is aborted (in a task of its own) if it is dropped before being taken out.
-struct AbortUnlessFinished(Option<WriteMultipart>);
+struct AbortUnlessFinished(Option<Upload>);
 
 /// The abort tasks still running ([`AbortUnlessFinished`]), for a caller that is about to drop the runtime
 /// ([`finish_aborts`]).
@@ -62,9 +86,7 @@ impl Drop for AbortUnlessFinished {
         if let Some(upload) = self.0.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let abort = runtime.spawn(async move {
-                let _ = upload.abort().await;
-            });
+            let abort = runtime.spawn(upload.abort());
             let mut aborts = ABORTS.lock().unwrap_or_else(|e| e.into_inner());
             aborts.retain(|task| !task.is_finished());
             aborts.push(abort);

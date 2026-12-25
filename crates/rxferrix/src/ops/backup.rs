@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Table as _;
+use crate::auth::tokens::SECRET_FILE;
 use crate::id::DocId;
 use crate::prelude::*;
 use crate::runtime::App;
@@ -59,7 +60,6 @@ const AUTO_PREFIX: &str = "rxferrix-auto-";
 pub const EXTENSION: &str = ".tar.zst";
 /// Name of the cron that runs scheduled backups.
 pub const CRON_NAME: &str = "rxferrix-backup";
-const SECRET_FILE: &str = "auth_secret.key";
 
 /// What a backup contains besides `data.db`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]

@@ -183,7 +183,7 @@ pub async fn stage_point_in_time(
     point: &super::replicate::PointInTime,
     staged_by: Option<String>,
 ) -> crate::Result<PendingRestore> {
-    let scratch = tempfile::Builder::new().prefix(".rxferrix-pitr-").tempdir_in(dir)?;
+    let scratch = tempfile::Builder::new().prefix(super::backup::PITR_SCRATCH_PREFIX).tempdir_in(dir)?;
     let (target, point, scratch_path) = (target.clone(), point.clone(), scratch.path().to_path_buf());
     let marker = stage_with(dir, "point in time", staged_by, |work| async move {
         let (manifest, info) = super::replicate::prepare_point_in_time(&target, &scratch_path, &work, &point, false)

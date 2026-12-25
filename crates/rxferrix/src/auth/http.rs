@@ -97,15 +97,9 @@ fn no_store() -> [(header::HeaderName, &'static str); 2] {
     [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")]
 }
 
-fn ok(value: impl serde::Serialize) -> Response {
-    (no_store(), axum::Json(value)).into_response()
-}
-
-fn reply<T: serde::Serialize>(result: AuthResult<T>) -> Response {
-    match result {
-        Ok(v) => ok(v),
-        Err(e) => e.into_response(),
-    }
+/// `value` as the answer of a handler: JSON that isn't cached.
+pub(crate) fn reply(value: impl serde::Serialize) -> AuthResult<Response> {
+    Ok((no_store(), axum::Json(value)).into_response())
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> AuthResult<T> {
@@ -251,10 +245,10 @@ struct Credentials {
 // Handlers
 // ---------------------------------------------------------------------------------------------------------------------
 
-async fn providers(State(app): State<App>) -> Response {
+async fn providers(State(app): State<App>) -> AuthResult<Response> {
     let auth = app.auth();
     let c = auth.config();
-    ok(json!({
+    reply(json!({
         "password": c.password,
         "magicLink": c.magic_link,
         "signups": auth.signups_allowed(),
@@ -262,7 +256,7 @@ async fn providers(State(app): State<App>) -> Response {
     }))
 }
 
-async fn sign_up(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn sign_up(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
@@ -271,73 +265,58 @@ async fn sign_up(State(app): State<App>, caller: Caller, body: Bytes) -> Respons
         name: Option<String>,
         redirect_to: Option<String>,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        let redirect_to = b.redirect_to.as_deref();
-        match app.auth().sign_up(&app, &b.email, b.password, b.name, redirect_to, caller.client()).await? {
-            SignUpResult::SignedIn(tokens) => Ok(serde_json::to_value(tokens).unwrap_or_default()),
-            SignUpResult::VerificationRequired => Ok(json!({ "verificationRequired": true })),
-        }
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    let redirect_to = b.redirect_to.as_deref();
+    match app.auth().sign_up(&app, &b.email, b.password, b.name, redirect_to, caller.client()).await? {
+        SignUpResult::SignedIn(tokens) => reply(tokens),
+        SignUpResult::VerificationRequired => reply(json!({ "verificationRequired": true })),
     }
-    .await;
-    reply(result)
 }
 
-async fn sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Credentials = parse(&body)?;
-        app.auth().sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
-    }
-    .await;
-    reply(result)
+async fn sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Credentials = parse(&body)?;
+    reply(app.auth().sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await?)
 }
 
-async fn refresh(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn refresh(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
         refresh_token: String,
     }
-    let result = async {
-        app.auth().limit(Limit::Refresh, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        app.auth().refresh(&app, &b.refresh_token, caller.client()).await
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Refresh, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    reply(app.auth().refresh(&app, &b.refresh_token, caller.client()).await?)
 }
 
-async fn sign_out(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+async fn sign_out(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize, Default)]
     #[serde(rename_all = "camelCase")]
     struct Body {
         refresh_token: Option<String>,
     }
-    let result = async {
-        // Unauthenticated and it can end in a write: budgeted like refreshes.
-        app.auth().limit(Limit::Refresh, &caller.rate_limit_key())?;
-        let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
-        app.auth().sign_out(&app, b.refresh_token.as_deref(), bearer_token(&headers)).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+    // Unauthenticated and it can end in a write: budgeted like refreshes.
+    app.auth().limit(Limit::Refresh, &caller.rate_limit_key())?;
+    let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
+    app.auth().sign_out(&app, b.refresh_token.as_deref(), bearer_token(&headers)).await?;
+    reply(json!({}))
 }
 
-async fn verify_email_request(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
-        let b: EmailBody = parse(&body)?;
-        app.auth().request_email_verification(&app, &b.email, b.redirect_to.as_deref()).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+async fn verify_email_request(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
+    let b: EmailBody = parse(&body)?;
+    app.auth().request_email_verification(&app, &b.email, b.redirect_to.as_deref()).await?;
+    reply(json!({}))
 }
 
-async fn verify_email_confirm(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+async fn verify_email_confirm(
+    State(app): State<App>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
@@ -347,46 +326,39 @@ async fn verify_email_confirm(State(app): State<App>, caller: Caller, headers: H
         /// `AuthService::confirm_email_verification`).
         password: Option<String>,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        app.auth().confirm_email_verification(&app, b.proof.proof()?, b.password, bearer_token(&headers)).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    app.auth().confirm_email_verification(&app, b.proof.proof()?, b.password, bearer_token(&headers)).await?;
+    reply(json!({}))
 }
 
-async fn change_password(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+async fn change_password(
+    State(app): State<App>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
         current_password: String,
         new_password: String,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        let token = require_bearer(&headers)?;
-        app.auth().change_password(&app, token, b.current_password, b.new_password).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    let token = require_bearer(&headers)?;
+    app.auth().change_password(&app, token, b.current_password, b.new_password).await?;
+    reply(json!({}))
 }
 
-async fn reset_request(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
-        let b: EmailBody = parse(&body)?;
-        app.auth().request_password_reset(&app, &b.email, b.redirect_to.as_deref()).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+async fn reset_request(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
+    let b: EmailBody = parse(&body)?;
+    app.auth().request_password_reset(&app, &b.email, b.redirect_to.as_deref()).await?;
+    reply(json!({}))
 }
 
-async fn reset_confirm(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn reset_confirm(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
@@ -394,64 +366,44 @@ async fn reset_confirm(State(app): State<App>, caller: Caller, body: Bytes) -> R
         proof: CodeBody,
         password: String,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        app.auth().confirm_password_reset(&app, b.proof.proof()?, b.password, caller.client()).await
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    reply(app.auth().confirm_password_reset(&app, b.proof.proof()?, b.password, caller.client()).await?)
 }
 
-async fn magic_request(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
-        let b: EmailBody = parse(&body)?;
-        app.auth().request_magic_link_from(&app, &b.email, b.redirect_to.as_deref(), caller.client()).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+async fn magic_request(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Email, &caller.rate_limit_key())?;
+    let b: EmailBody = parse(&body)?;
+    app.auth().request_magic_link_from(&app, &b.email, b.redirect_to.as_deref(), caller.client()).await?;
+    reply(json!({}))
 }
 
-async fn magic_verify(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: CodeBody = parse(&body)?;
-        app.auth().verify_magic_link(&app, b.proof()?, caller.client()).await
-    }
-    .await;
-    reply(result)
+async fn magic_verify(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: CodeBody = parse(&body)?;
+    reply(app.auth().verify_magic_link(&app, b.proof()?, caller.client()).await?)
 }
 
-async fn admin_sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Credentials = parse(&body)?;
-        app.auth().admin_sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await
-    }
-    .await;
-    reply(result)
+async fn admin_sign_in(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Credentials = parse(&body)?;
+    reply(app.auth().admin_sign_in_from(&app, &b.email, b.password, b.device_token.as_deref(), caller.client()).await?)
 }
 
-async fn admin_setup_status(State(app): State<App>) -> Response {
-    reply(app.auth().needs_setup(&app).await.map(|n| json!({ "needsSetup": n })).map_err(AuthFailure::from))
+async fn admin_setup_status(State(app): State<App>) -> AuthResult<Response> {
+    reply(json!({ "needsSetup": app.auth().needs_setup(&app).await? }))
 }
 
-async fn admin_setup(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn admin_setup(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize)]
     struct Body {
         token: String,
         email: String,
         password: String,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        app.auth().complete_setup(&app, &b.token, &b.email, b.password, caller.client()).await
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    reply(app.auth().complete_setup(&app, &b.token, &b.email, b.password, caller.client()).await?)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -463,74 +415,68 @@ struct MfaCode {
     code: String,
 }
 
-async fn mfa_status(State(app): State<App>, headers: HeaderMap) -> Response {
-    let result = async { app.auth().mfa_status(&app, require_bearer(&headers)?).await }.await;
-    reply(result)
+async fn mfa_status(State(app): State<App>, headers: HeaderMap) -> AuthResult<Response> {
+    reply(app.auth().mfa_status(&app, require_bearer(&headers)?).await?)
 }
 
-async fn mfa_verify(State(app): State<App>, caller: Caller, body: Bytes) -> Response {
+async fn mfa_verify(State(app): State<App>, caller: Caller, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Body {
         mfa_token: String,
         code: String,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = parse(&body)?;
-        app.auth().mfa_verify(&app, &b.mfa_token, &b.code, caller.client()).await
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = parse(&body)?;
+    reply(app.auth().mfa_verify(&app, &b.mfa_token, &b.code, caller.client()).await?)
 }
 
-async fn mfa_totp_setup(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+async fn mfa_totp_setup(
+    State(app): State<App>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AuthResult<Response> {
     #[derive(Deserialize, Default)]
     struct Body {
         password: Option<String>,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
-        app.auth().mfa_setup(&app, require_bearer(&headers)?, b.password).await
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
+    reply(app.auth().mfa_setup(&app, require_bearer(&headers)?, b.password).await?)
 }
 
-async fn mfa_totp_confirm(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: MfaCode = parse(&body)?;
-        app.auth().mfa_confirm(&app, require_bearer(&headers)?, &b.code).await
-    }
-    .await;
-    reply(result)
+async fn mfa_totp_confirm(
+    State(app): State<App>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: MfaCode = parse(&body)?;
+    reply(app.auth().mfa_confirm(&app, require_bearer(&headers)?, &b.code).await?)
 }
 
-async fn mfa_disable(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
+async fn mfa_disable(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> AuthResult<Response> {
     #[derive(Deserialize, Default)]
     struct Body {
         code: Option<String>,
     }
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
-        app.auth().mfa_disable(&app, require_bearer(&headers)?, b.code.as_deref()).await?;
-        Ok(json!({}))
-    }
-    .await;
-    reply(result)
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: Body = if body.is_empty() { Body::default() } else { parse(&body)? };
+    app.auth().mfa_disable(&app, require_bearer(&headers)?, b.code.as_deref()).await?;
+    reply(json!({}))
 }
 
-async fn mfa_recovery_codes(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> Response {
-    let result = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let b: MfaCode = parse(&body)?;
-        app.auth().mfa_regenerate_recovery_codes(&app, require_bearer(&headers)?, &b.code).await
-    }
-    .await;
-    reply(result)
+async fn mfa_recovery_codes(
+    State(app): State<App>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let b: MfaCode = parse(&body)?;
+    reply(app.auth().mfa_regenerate_recovery_codes(&app, require_bearer(&headers)?, &b.code).await?)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -564,40 +510,28 @@ async fn oauth_start(
     headers: HeaderMap,
     Path(provider_id): Path<String>,
     Query(q): Query<StartQuery>,
-) -> Response {
-    let result: AuthResult<(String, String)> = async {
-        app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
-        let auth = app.auth();
-        let provider =
-            auth.oauth_provider(&provider_id).ok_or_else(|| AuthFailure::not_found("This OAuth provider"))?;
-        let redirect = auth
-            .resolve_redirect(q.redirect_to.as_deref())?
-            .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
-        let client_state = q.client_state.filter(|s| !s.is_empty());
-        if client_state.as_deref().is_some_and(|s| !super::oauth::valid_client_state(s)) {
-            return Err(AuthFailure::new(
-                400,
-                "invalid_request",
-                "client_state must be 16 to 128 base64url characters",
-            ));
-        }
-        let callback = callback_url(&app, &headers, &provider_id);
-        let (url, sealed) = auth.oauth.start(&provider, redirect, client_state, &callback).await?;
-        let https = callback.starts_with("https://");
-        // A provider that posts the callback cross-site needs `SameSite=None` (https only); see `super::oauth`.
-        let same_site = if provider.kind.form_post() && https { "None" } else { "Lax" };
-        let secure = if https { "; Secure" } else { "" };
-        let cookie = format!(
-            "{STATE_COOKIE}={sealed}; Path=/api/auth/oauth; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
-            STATE_TTL.as_secs()
-        );
-        Ok((url, cookie))
+) -> AuthResult<Response> {
+    app.auth().limit(Limit::Credentials, &caller.rate_limit_key())?;
+    let auth = app.auth();
+    let provider = auth.oauth_provider(&provider_id).ok_or_else(|| AuthFailure::not_found("This OAuth provider"))?;
+    let redirect = auth
+        .resolve_redirect(q.redirect_to.as_deref())?
+        .ok_or_else(|| AuthFailure::new(400, "invalid_redirect", "No redirect URL given and none configured"))?;
+    let client_state = q.client_state.filter(|s| !s.is_empty());
+    if client_state.as_deref().is_some_and(|s| !super::oauth::valid_client_state(s)) {
+        return Err(AuthFailure::new(400, "invalid_request", "client_state must be 16 to 128 base64url characters"));
     }
-    .await;
-    match result {
-        Ok((url, cookie)) => redirect_response(&url, Some(&cookie)),
-        Err(e) => e.into_response(),
-    }
+    let callback = callback_url(&app, &headers, &provider_id);
+    let (url, sealed) = auth.oauth.start(&provider, redirect, client_state, &callback).await?;
+    let https = callback.starts_with("https://");
+    // A provider that posts the callback cross-site needs `SameSite=None` (https only); see `super::oauth`.
+    let same_site = if provider.kind.form_post() && https { "None" } else { "Lax" };
+    let secure = if https { "; Secure" } else { "" };
+    let cookie = format!(
+        "{STATE_COOKIE}={sealed}; Path=/api/auth/oauth; HttpOnly; SameSite={same_site}; Max-Age={}{secure}",
+        STATE_TTL.as_secs()
+    );
+    Ok(redirect_response(&url, Some(&cookie)))
 }
 
 fn redirect_response(location: &str, cookie: Option<&str>) -> Response {

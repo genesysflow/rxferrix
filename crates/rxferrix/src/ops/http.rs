@@ -39,7 +39,7 @@ use super::export::{self, ExportFormat, ImportMode, ImportOptions};
 use super::restore;
 use crate::audit;
 use crate::auth::{Admin, AuthFailure};
-use crate::dashboard::http::require_admin;
+use crate::dashboard::http::AsAdmin;
 use crate::id::Id;
 use crate::runtime::App;
 
@@ -69,9 +69,31 @@ fn no_store() -> [(header::HeaderName, &'static str); 1] {
     [(header::CACHE_CONTROL, "no-store")]
 }
 
-/// A failure as a response: user errors are 400 with their code, anything else 500 with the full message (only
-/// admins reach these endpoints).
-fn failure(e: crate::Error) -> Response {
+/// What an endpoint answers when it fails.
+struct Failure(AuthFailure);
+
+type Reply = Result<Response, Failure>;
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        self.0.into_response()
+    }
+}
+
+impl From<AuthFailure> for Failure {
+    fn from(f: AuthFailure) -> Self {
+        Failure(f)
+    }
+}
+
+impl<E: Into<crate::Error>> From<E> for Failure {
+    fn from(e: E) -> Self {
+        Failure(failure(e.into()))
+    }
+}
+
+/// User errors are 400 with their code, anything else 500 with the full message (only admins reach these endpoints).
+fn failure(e: crate::Error) -> AuthFailure {
     if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<crate::UserError>()) {
         let status = match u.code.as_str() {
             "not_found" => 404,
@@ -79,14 +101,14 @@ fn failure(e: crate::Error) -> Response {
             "replication_off" | "olap_off" => 404,
             _ => 400,
         };
-        return AuthFailure::new(status, &u.code, u.message.clone()).into_response();
+        return AuthFailure::new(status, &u.code, u.message.clone());
     }
     tracing::error!("admin operation failed: {e:#}");
-    AuthFailure::new(500, "server_error", format!("{e:#}")).into_response()
+    AuthFailure::new(500, "server_error", format!("{e:#}"))
 }
 
-fn not_found(what: impl Into<String>) -> Response {
-    AuthFailure::new(404, "not_found", what).into_response()
+fn not_found(what: impl Into<String>) -> AuthFailure {
+    AuthFailure::new(404, "not_found", what)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -121,23 +143,6 @@ async fn metrics(State(app): State<App>, headers: HeaderMap) -> Response {
 // Backups
 // ---------------------------------------------------------------------------------------------------------------------
 
-macro_rules! admin {
-    ($app:expr, $headers:expr) => {
-        if let Err(f) = require_admin(&$app, &$headers).await {
-            return f.into_response();
-        }
-    };
-}
-
-macro_rules! try_or {
-    ($e:expr) => {
-        match $e {
-            Ok(v) => v,
-            Err(e) => return failure(e.into()),
-        }
-    };
-}
-
 /// The pending restore and whether the server can restart itself, as `GET /api/admin/backups` and
 /// `GET /api/admin/restore` report them.
 fn restore_state(app: &App) -> crate::Result<serde_json::Value> {
@@ -148,55 +153,51 @@ fn restore_state(app: &App) -> crate::Result<serde_json::Value> {
     }))
 }
 
-async fn list_backups(State(app): State<App>, headers: HeaderMap) -> Response {
-    admin!(app, headers);
-    let target = try_or!(BackupTarget::for_app(&app));
-    let backups = try_or!(target.list().await);
-    let mut body = try_or!(restore_state(&app));
+async fn list_backups(State(app): State<App>, _: AsAdmin) -> Reply {
+    let target = BackupTarget::for_app(&app)?;
+    let backups = target.list().await?;
+    let mut body = restore_state(&app)?;
     body["target"] = json!(target.location);
     body["backups"] = json!(backups);
     body["replication"] = match app.replication() {
         Some(r) => json!(r.status(&app).await),
         None => serde_json::Value::Null,
     };
-    (no_store(), axum::Json(body)).into_response()
+    Ok((no_store(), axum::Json(body)).into_response())
 }
 
-async fn create_backup(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    admin!(app, headers);
+async fn create_backup(State(app): State<App>, _: AsAdmin, body: Bytes) -> Reply {
     let spec: BackupSpec = if body.is_empty() {
         BackupSpec::default()
     } else {
         match serde_json::from_slice(&body) {
             Ok(s) => s,
-            Err(e) => return AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")).into_response(),
+            Err(e) => return Err(AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")).into()),
         }
     };
     if spec.include_secret {
-        return AuthFailure::new(
+        return Err(AuthFailure::new(
             400,
             "invalid_request",
             "auth_secret.key is never included in backups made over HTTP; use the app's `backup --include-secret` command",
-        )
-        .into_response();
+        ).into());
     }
-    let target = try_or!(BackupTarget::for_app(&app));
-    let info = try_or!(backup::create(&app, &spec, &target, false).await);
-    (StatusCode::CREATED, no_store(), axum::Json(info)).into_response()
+    let target = BackupTarget::for_app(&app)?;
+    let info = backup::create(&app, &spec, &target, false).await?;
+    Ok((StatusCode::CREATED, no_store(), axum::Json(info)).into_response())
 }
 
-async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    admin!(app, headers);
-    let target = try_or!(BackupTarget::for_app(&app));
-    let Some((checked, mut stream)) = try_or!(target.open_with_meta(&name).await) else {
-        return not_found(format!("Backup {name} does not exist"));
+async fn download_backup(State(app): State<App>, _: AsAdmin, Path(name): Path<String>) -> Reply {
+    let target = BackupTarget::for_app(&app)?;
+    let Some((checked, mut stream)) = target.open_with_meta(&name).await? else {
+        return Err(not_found(format!("Backup {name} does not exist")).into());
     };
     // The archive is read through once before it is served: one written with `backup --include-secret` holds
     // auth_secret.key, which never leaves the server over HTTP. Nothing is staged on disk for it.
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     let scan = tokio::task::spawn_blocking(move || backup::holds_secret(ChannelReader { rx, chunk: Bytes::new() }));
     while let Some(chunk) = stream.next().await {
-        let chunk = try_or!(chunk.map_err(crate::Error::from));
+        let chunk = chunk.map_err(crate::Error::from)?;
         // The scan stops reading once it has its answer.
         if tx.send(chunk).await.is_err() {
             break;
@@ -206,19 +207,19 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
     match scan.await {
         Ok(Ok(false)) => {}
         Ok(Ok(true)) => {
-            return AuthFailure::new(
+            return Err(AuthFailure::new(
                 403,
                 "secret_in_backup",
                 format!("{name} holds auth_secret.key: it can only be copied from the server's disk"),
             )
-            .into_response();
+            .into());
         }
-        Ok(Err(e)) => return failure(e),
-        Err(e) => return failure(anyhow::anyhow!("checking the archive: {e}")),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(e) => return Err(anyhow::anyhow!("checking the archive: {e}").into()),
     }
     // The same version is served: if the archive changed meanwhile, nothing is.
-    let Some(stream) = try_or!(target.open_unchanged(&name, &checked).await) else {
-        return failure(anyhow::anyhow!("backup {name} changed while it was being checked; try again"));
+    let Some(stream) = target.open_unchanged(&name, &checked).await? else {
+        return Err(anyhow::anyhow!("backup {name} changed while it was being checked; try again").into());
     };
     let size = checked.size;
     let body = stream.map(|r| r.map_err(std::io::Error::other));
@@ -230,7 +231,7 @@ async fn download_backup(State(app): State<App>, headers: HeaderMap, Path(name):
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
-    response
+    Ok(response)
 }
 
 /// A blocking reader over chunks sent from async code.
@@ -253,14 +254,12 @@ impl std::io::Read for ChannelReader {
     }
 }
 
-async fn delete_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    admin!(app, headers);
-    let target = try_or!(BackupTarget::for_app(&app));
-    if try_or!(target.delete(&name).await) {
-        (no_store(), axum::Json(json!({ "deleted": true }))).into_response()
-    } else {
-        not_found(format!("Backup {name} does not exist"))
+async fn delete_backup(State(app): State<App>, _: AsAdmin, Path(name): Path<String>) -> Reply {
+    let target = BackupTarget::for_app(&app)?;
+    if !target.delete(&name).await? {
+        return Err(not_found(format!("Backup {name} does not exist")).into());
     }
+    Ok((no_store(), axum::Json(json!({ "deleted": true }))).into_response())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -270,37 +269,21 @@ async fn delete_backup(State(app): State<App>, headers: HeaderMap, Path(name): P
 /// Largest archive accepted by `POST /api/admin/restore`.
 pub const MAX_RESTORE_UPLOAD_BYTES: u64 = 64 << 30;
 
-/// The administrator behind `headers`, or the refusal.
-async fn admin_of(app: &App, headers: &HeaderMap) -> Result<Option<Id<Admin>>, Box<AuthFailure>> {
-    match require_admin(app, headers).await {
-        Ok(a) => Ok(a.identity.admin_id.as_deref().and_then(|id| id.parse().ok())),
-        Err(f) => Err(f),
-    }
-}
-
 /// Record an operations action in the audit log (best effort: the action already happened).
 async fn audit_ops(app: &App, admin: Option<Id<Admin>>, action: &'static str, details: serde_json::Value) {
     let rec = audit::Record::new(action).details(details);
-    if let Err(e) = app.write(move |db| async move { audit::record(&db, admin, rec).await }).await
-    {
+    if let Err(e) = app.write(move |db| async move { audit::record(&db, admin, rec).await }).await {
         tracing::warn!("recording `{action}` in the audit log failed: {e:#}");
     }
 }
 
-async fn staged(app: &App, admin: Option<Id<Admin>>, archive: &std::path::Path, source: &str) -> Response {
+async fn staged(app: &App, admin: Option<Id<Admin>>, archive: &std::path::Path, source: &str) -> Reply {
     let marker = restore::stage(app.dir(), archive, source, admin.map(|a| a.to_string())).await;
     staged_marker(app, admin, marker).await
 }
 
-async fn staged_marker(
-    app: &App,
-    admin: Option<Id<Admin>>,
-    marker: crate::Result<restore::PendingRestore>,
-) -> Response {
-    let marker = match marker {
-        Ok(m) => m,
-        Err(e) => return failure(e),
-    };
+async fn staged_marker(app: &App, admin: Option<Id<Admin>>, marker: crate::Result<restore::PendingRestore>) -> Reply {
+    let marker = marker?;
     let details = json!({
         "source": marker.source,
         "ts": marker.ts,
@@ -308,26 +291,47 @@ async fn staged_marker(
         "pointInTime": marker.point_in_time,
     });
     audit_ops(app, admin, "restore_stage", details).await;
-    let mut body = try_or!(restore_state(app));
+    let mut body = restore_state(app)?;
     body["pendingRestore"] = json!(marker.public());
-    (no_store(), axum::Json(body)).into_response()
+    Ok((no_store(), axum::Json(body)).into_response())
 }
 
 /// `POST /api/admin/backups/{name}/restore`: stage a backup of the target.
-async fn stage_backup(State(app): State<App>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    try_or!(backup::validate_name(&name));
-    let target = try_or!(BackupTarget::for_app(&app));
-    let work = try_or!(tempfile::Builder::new().prefix(".rxferrix-download-").tempdir_in(app.dir()));
+async fn stage_backup(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
+    backup::validate_name(&name)?;
+    let target = BackupTarget::for_app(&app)?;
+    let work = tempfile::Builder::new().prefix(".rxferrix-download-").tempdir_in(app.dir())?;
     let local = work.path().join(&name);
-    if try_or!(target.open(&name).await).is_none() {
-        return not_found(format!("Backup {name} does not exist"));
+    if target.open(&name).await?.is_none() {
+        return Err(not_found(format!("Backup {name} does not exist")).into());
     }
-    try_or!(target.download(&name, &local).await);
+    target.download(&name, &local).await?;
     staged(&app, admin, &local, &name).await
+}
+
+/// A request's body in a temporary file (deleted when dropped) in the data directory, and its size.
+async fn spooled(
+    app: &App,
+    prefix: &str,
+    body: Body,
+    max: u64,
+    too_large: impl Fn() -> String,
+) -> Result<(tempfile::NamedTempFile, u64), Failure> {
+    let spool = tempfile::Builder::new().prefix(prefix).tempfile_in(app.dir())?;
+    let mut file = tokio::fs::File::create(spool.path()).await?;
+    let mut stream = body.into_data_stream();
+    let mut size = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| AuthFailure::new(400, "invalid_request", format!("reading the body failed: {e}")))?;
+        size += chunk.len() as u64;
+        if size > max {
+            return Err(AuthFailure::new(413, "too_large", too_large()).into());
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
+    Ok((spool, size))
 }
 
 #[derive(Deserialize, Default)]
@@ -339,14 +343,10 @@ struct UploadQuery {
 /// `POST /api/admin/restore?name=<file name>` with a backup archive as the body: stage it.
 async fn stage_upload(
     State(app): State<App>,
-    headers: HeaderMap,
+    AsAdmin(admin): AsAdmin,
     q: Result<Query<UploadQuery>, axum::extract::rejection::QueryRejection>,
     body: Body,
-) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
+) -> Reply {
     let name = q.ok().and_then(|Query(q)| q.name).unwrap_or_default();
     let mut source: String =
         name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(200).collect();
@@ -354,36 +354,17 @@ async fn stage_upload(
         source = "uploaded archive".into();
     }
     if restore::pending(app.dir()).ok().flatten().is_some() {
-        return failure(
-            crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into(),
-        );
+        return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }
-    let spool = try_or!(tempfile::Builder::new().prefix(".rxferrix-upload-").tempfile_in(app.dir()));
-    let mut file = try_or!(tokio::fs::File::create(spool.path()).await);
-    let mut stream = body.into_data_stream();
-    let mut size = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                return AuthFailure::new(400, "invalid_request", format!("reading the body failed: {e}"))
-                    .into_response();
-            }
-        };
-        size += chunk.len() as u64;
-        if size > MAX_RESTORE_UPLOAD_BYTES {
-            let message = format!(
-                "uploaded archives are limited to {} GiB; use the app's `restore` command",
-                MAX_RESTORE_UPLOAD_BYTES >> 30
-            );
-            return AuthFailure::new(413, "too_large", message).into_response();
-        }
-        try_or!(tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await);
-    }
-    try_or!(tokio::io::AsyncWriteExt::flush(&mut file).await);
-    drop(file);
+    let too_large = || {
+        format!(
+            "uploaded archives are limited to {} GiB; use the app's `restore` command",
+            MAX_RESTORE_UPLOAD_BYTES >> 30
+        )
+    };
+    let (spool, size) = spooled(&app, ".rxferrix-upload-", body, MAX_RESTORE_UPLOAD_BYTES, too_large).await?;
     if size == 0 {
-        return AuthFailure::new(400, "invalid_request", "send the backup archive as the request body").into_response();
+        return Err(AuthFailure::new(400, "invalid_request", "send the backup archive as the request body").into());
     }
     staged(&app, admin, spool.path(), &source).await
 }
@@ -397,24 +378,20 @@ struct PointInTimeBody {
     generation: Option<String>,
 }
 
-fn replication_off() -> Response {
+fn replication_off() -> AuthFailure {
     let message = "Replication is off: start the server with --replicate-to <directory | s3://bucket/prefix>";
-    AuthFailure::new(404, "replication_off", message).into_response()
+    AuthFailure::new(404, "replication_off", message)
 }
 
 /// `POST /api/admin/restore/point-in-time`: stage the state of a past commit (or time) from the replication target.
-async fn stage_point_in_time(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    let Some(replicator) = app.replication().cloned() else { return replication_off() };
+async fn stage_point_in_time(State(app): State<App>, AsAdmin(admin): AsAdmin, body: Bytes) -> Reply {
+    let replicator = app.replication().cloned().ok_or_else(replication_off)?;
     let body: PointInTimeBody = if body.is_empty() {
         PointInTimeBody::default()
     } else {
         match serde_json::from_slice(&body) {
             Ok(b) => b,
-            Err(e) => return AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")).into_response(),
+            Err(e) => return Err(AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")).into()),
         }
     };
     let to_time = match &body.to_time {
@@ -422,16 +399,14 @@ async fn stage_point_in_time(State(app): State<App>, headers: HeaderMap, body: B
         Some(serde_json::Value::Number(n)) => n.as_f64(),
         Some(serde_json::Value::String(s)) => match super::parse_time(s) {
             Ok(t) => Some(t),
-            Err(e) => return AuthFailure::new(400, "invalid_request", e).into_response(),
+            Err(e) => return Err(AuthFailure::new(400, "invalid_request", e).into()),
         },
         Some(_) => {
-            return AuthFailure::new(400, "invalid_request", "toTime must be an RFC 3339 string or ms").into_response();
+            return Err(AuthFailure::new(400, "invalid_request", "toTime must be an RFC 3339 string or ms").into());
         }
     };
     if restore::pending(app.dir()).ok().flatten().is_some() {
-        return failure(
-            crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into(),
-        );
+        return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }
     // The newest commits first, so "the newest point" includes them (best effort: the target may be down).
     if let Err(e) = replicator.flush(&app).await {
@@ -443,45 +418,41 @@ async fn stage_point_in_time(State(app): State<App>, headers: HeaderMap, body: B
     staged_marker(&app, admin, marker).await
 }
 
-/// `GET /api/admin/replication`.
-async fn replication_status(State(app): State<App>, headers: HeaderMap) -> Response {
-    admin!(app, headers);
-    let body = match app.replication() {
-        Some(r) => {
-            let mut v = json!(r.status(&app).await);
-            v["enabled"] = json!(true);
-            v
-        }
-        None => json!({ "enabled": false }),
-    };
+/// The status of an optional feature: `{ enabled: false }`, or `enabled: true` with its own fields.
+fn status_of(status: Option<serde_json::Value>) -> Response {
+    let enabled = status.is_some();
+    let mut body = status.unwrap_or_else(|| json!({}));
+    body["enabled"] = json!(enabled);
     (no_store(), axum::Json(body)).into_response()
 }
 
-async fn olap_status(State(app): State<App>, headers: HeaderMap) -> Response {
-    admin!(app, headers);
-    let body = match app.olap() {
-        Some(o) => {
-            let mut v = json!(o.status(&app).await);
-            v["enabled"] = json!(true);
-            v
-        }
-        None => json!({ "enabled": false }),
+/// `GET /api/admin/replication`.
+async fn replication_status(State(app): State<App>, _: AsAdmin) -> Reply {
+    let status = match app.replication() {
+        Some(r) => Some(json!(r.status(&app).await)),
+        None => None,
     };
-    (no_store(), axum::Json(body)).into_response()
+    Ok(status_of(status))
+}
+
+async fn olap_status(State(app): State<App>, _: AsAdmin) -> Reply {
+    let status = match app.olap() {
+        Some(o) => Some(json!(o.status(&app).await)),
+        None => None,
+    };
+    Ok(status_of(status))
+}
+
+fn olap_off() -> AuthFailure {
+    AuthFailure::new(404, "olap_off", "Analytics are off: start the server with --olap")
 }
 
 /// `POST /api/admin/olap/rebuild`: rebuild the analytics copy from a snapshot, in the background (202).
-async fn olap_rebuild(State(app): State<App>, headers: HeaderMap) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    let Some(olap) = app.olap().cloned() else {
-        return AuthFailure::new(404, "olap_off", "Analytics are off: start the server with --olap").into_response();
-    };
+async fn olap_rebuild(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
+    let olap = app.olap().cloned().ok_or_else(olap_off)?;
     olap.request_rebuild("an administrator asked for it");
     audit_ops(&app, admin, "olap_rebuild", json!({})).await;
-    (StatusCode::ACCEPTED, no_store(), axum::Json(json!({ "rebuilding": true }))).into_response()
+    Ok((StatusCode::ACCEPTED, no_store(), axum::Json(json!({ "rebuilding": true }))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -494,20 +465,15 @@ struct OlapQueryBody {
 }
 
 /// `POST /api/admin/olap/query`: one SELECT over the analytics copy, as JSON or as a CSV / Parquet download.
-async fn olap_query(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+async fn olap_query(State(app): State<App>, AsAdmin(admin): AsAdmin, body: Bytes) -> Reply {
     use crate::olap::{OlapExportFormat, OlapValue};
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    let Some(olap) = app.olap().cloned() else {
-        return AuthFailure::new(404, "olap_off", "Analytics are off: start the server with --olap").into_response();
-    };
+    let olap = app.olap().cloned().ok_or_else(olap_off)?;
     let req: OlapQueryBody = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return AuthFailure::new(400, "invalid_request", format!("Expected {{ sql, params?, format? }}: {e}"))
-                .into_response();
+            return Err(
+                AuthFailure::new(400, "invalid_request", format!("Expected {{ sql, params?, format? }}: {e}")).into()
+            );
         }
     };
     let params: Vec<OlapValue> = req.params.into_iter().map(OlapValue::from_json).collect();
@@ -517,32 +483,29 @@ async fn olap_query(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
         "csv" => Some(OlapExportFormat::Csv),
         "parquet" => Some(OlapExportFormat::Parquet),
         other => {
-            return AuthFailure::new(
+            return Err(AuthFailure::new(
                 400,
                 "invalid_request",
                 format!("Unknown format `{other}` (json, csv or parquet)"),
             )
-            .into_response();
+            .into());
         }
     };
     let Some(format) = format else {
-        let result = try_or!(olap.admin_query(&req.sql, params).await);
+        let result = olap.admin_query(&req.sql, params).await?;
         audit_ops(&app, admin, "olap_query", json!({ "sql": logged, "rows": result.rows.len() })).await;
-        return (no_store(), axum::Json(result)).into_response();
+        return Ok((no_store(), axum::Json(result)).into_response());
     };
     // Written to a temporary file next to the data (deleted once sent), then streamed.
-    let file = try_or!(
-        tempfile::Builder::new()
-            .prefix(".olap-export-")
-            .suffix(&format!(".{}", format.extension()))
-            .tempfile_in(app.dir())
-            .map_err(anyhow::Error::from)
-    );
-    let export = try_or!(olap.export(&req.sql, params, format, file.path()).await);
+    let file = tempfile::Builder::new()
+        .prefix(".olap-export-")
+        .suffix(&format!(".{}", format.extension()))
+        .tempfile_in(app.dir())?;
+    let export = olap.export(&req.sql, params, format, file.path()).await?;
     audit_ops(&app, admin, "olap_export", json!({ "sql": logged, "rows": export.rows, "format": format.extension() }))
         .await;
-    let reader = try_or!(tokio::fs::File::open(file.path()).await.map_err(anyhow::Error::from));
-    let size = try_or!(reader.metadata().await.map_err(anyhow::Error::from)).len();
+    let reader = tokio::fs::File::open(file.path()).await?;
+    let size = reader.metadata().await?.len();
     let stream = futures::stream::unfold((reader, file, false), |(mut reader, file, done)| async move {
         use tokio::io::AsyncReadExt;
         if done {
@@ -569,59 +532,47 @@ async fn olap_query(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     }
     h.insert("x-rxferrix-rows", HeaderValue::from(export.rows));
     h.insert("x-rxferrix-as-of-ts", HeaderValue::from(export.as_of_ts));
-    response
+    Ok(response)
 }
 
 /// `POST /api/admin/replication/snapshot`: take a snapshot of the current generation now.
-async fn replication_snapshot(State(app): State<App>, headers: HeaderMap) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    let Some(replicator) = app.replication().cloned() else { return replication_off() };
-    let snapshot = try_or!(replicator.snapshot_now(&app).await);
+async fn replication_snapshot(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
+    let replicator = app.replication().cloned().ok_or_else(replication_off)?;
+    let snapshot = replicator.snapshot_now(&app).await?;
     audit_ops(&app, admin, "replication_snapshot", json!({ "name": snapshot.name, "ts": snapshot.ts })).await;
-    (StatusCode::CREATED, no_store(), axum::Json(snapshot)).into_response()
+    Ok((StatusCode::CREATED, no_store(), axum::Json(snapshot)).into_response())
 }
 
 /// `GET /api/admin/restore`: `{ pendingRestore, restart }`.
-async fn get_restore(State(app): State<App>, headers: HeaderMap) -> Response {
-    admin!(app, headers);
-    (no_store(), axum::Json(try_or!(restore_state(&app)))).into_response()
+async fn get_restore(State(app): State<App>, _: AsAdmin) -> Reply {
+    Ok((no_store(), axum::Json(restore_state(&app)?)).into_response())
 }
 
 /// `DELETE /api/admin/restore`: cancel the pending restore.
-async fn cancel_restore(State(app): State<App>, headers: HeaderMap) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
-    let before = try_or!(restore::pending(app.dir()));
-    if !try_or!(restore::cancel(app.dir())) {
-        return not_found("No restore is staged");
+async fn cancel_restore(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
+    let before = restore::pending(app.dir())?;
+    if !restore::cancel(app.dir())? {
+        return Err(not_found("No restore is staged").into());
     }
     audit_ops(&app, admin, "restore_cancel", json!({ "source": before.map(|p| p.source) })).await;
-    (no_store(), axum::Json(json!({ "canceled": true }))).into_response()
+    Ok((no_store(), axum::Json(json!({ "canceled": true }))).into_response())
 }
 
 /// `POST /api/admin/restore/restart`: shut down gracefully and exit with `--restart-exit-code`, so the supervisor
 /// starts the server again and the staged restore is applied.
-async fn restart(State(app): State<App>, headers: HeaderMap) -> Response {
-    let admin = match admin_of(&app, &headers).await {
-        Ok(a) => a,
-        Err(f) => return f.into_response(),
-    };
+async fn restart(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
     let handle = app.options().ops.restart.clone();
     let Some(code) = handle.exit_code() else {
         let message = "This server can't restart itself (start it with --restart-exit-code under systemd or Docker); \
                        restart it by hand to apply the restore";
-        return AuthFailure::new(400, "restart_unavailable", message).into_response();
+        return Err(AuthFailure::new(400, "restart_unavailable", message).into());
     };
-    match try_or!(restore::pending(app.dir())) {
-        None => return failure(crate::UserError::new("no_pending_restore", "No restore is staged").into()),
+    match restore::pending(app.dir())? {
+        None => return Err(crate::UserError::new("no_pending_restore", "No restore is staged").into()),
         Some(p) if p.error.is_some() => {
-            return AuthFailure::new(400, "invalid_backup", "The staged restore can't be applied; cancel it")
-                .into_response();
+            return Err(
+                AuthFailure::new(400, "invalid_backup", "The staged restore can't be applied; cancel it").into()
+            );
         }
         Some(_) => {}
     }
@@ -634,7 +585,7 @@ async fn restart(State(app): State<App>, headers: HeaderMap) -> Response {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         handle.request();
     });
-    response
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -675,22 +626,21 @@ impl Write for ChannelWriter {
 
 async fn export_table(
     State(app): State<App>,
-    headers: HeaderMap,
+    _: AsAdmin,
     Path(table): Path<String>,
     q: Result<Query<ExportQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    admin!(app, headers);
+) -> Reply {
     let Ok(Query(q)) = q else {
         let message = "format must be jsonl or csv, and spreadsheet true or false";
-        return AuthFailure::new(400, "invalid_request", message).into_response();
+        return Err(AuthFailure::new(400, "invalid_request", message).into());
     };
     let format = q.format.unwrap_or_default();
     let spreadsheet = q.spreadsheet;
     if spreadsheet && format != ExportFormat::Csv {
-        return AuthFailure::new(400, "invalid_request", "spreadsheet applies to format=csv").into_response();
+        return Err(AuthFailure::new(400, "invalid_request", "spreadsheet applies to format=csv").into());
     }
     let Ok(info) = app.db().catalog().table(&table).cloned() else {
-        return not_found(format!("Table `{table}` does not exist"));
+        return Err(not_found(format!("Table `{table}` does not exist")).into());
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let dir = app.dir().to_path_buf();
@@ -725,7 +675,7 @@ async fn export_table(
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
-    response
+    Ok(response)
 }
 
 #[derive(Deserialize, Default)]
@@ -737,59 +687,38 @@ struct ImportQuery {
 
 async fn import_table(
     State(app): State<App>,
-    headers: HeaderMap,
+    _: AsAdmin,
     Path(table): Path<String>,
     q: Result<Query<ImportQuery>, axum::extract::rejection::QueryRejection>,
     body: Body,
-) -> Response {
-    admin!(app, headers);
+) -> Reply {
     let Ok(Query(q)) = q else {
-        return AuthFailure::new(400, "invalid_request", "mode must be insert, upsert or replace; format jsonl or csv")
-            .into_response();
+        return Err(AuthFailure::new(
+            400,
+            "invalid_request",
+            "mode must be insert, upsert or replace; format jsonl or csv",
+        )
+        .into());
     };
     if table.starts_with('_') {
-        return AuthFailure::new(400, "read_only_table", format!("`{table}` is a system table; it can't be imported"))
-            .into_response();
+        return Err(AuthFailure::new(
+            400,
+            "read_only_table",
+            format!("`{table}` is a system table; it can't be imported"),
+        )
+        .into());
     }
     if app.db().catalog().table(&table).is_err() {
-        return not_found(format!("Table `{table}` does not exist"));
+        return Err(not_found(format!("Table `{table}` does not exist")).into());
     }
     // Spool the body to a file (the import reads it twice: validation, then writes).
-    let spool = try_or!(tempfile::Builder::new().prefix(".rxferrix-import-").tempfile_in(app.dir()));
-    let mut file = try_or!(tokio::fs::File::create(spool.path()).await);
-    let mut stream = body.into_data_stream();
-    let mut size = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
-            Err(e) => {
-                return AuthFailure::new(400, "invalid_request", format!("reading the body failed: {e}"))
-                    .into_response();
-            }
-        };
-        size += chunk.len() as u64;
-        if size > MAX_IMPORT_BYTES {
-            return AuthFailure::new(
-                413,
-                "too_large",
-                format!("imports over HTTP are limited to {} MiB", MAX_IMPORT_BYTES >> 20),
-            )
-            .into_response();
-        }
-        try_or!(tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await);
-    }
-    try_or!(tokio::io::AsyncWriteExt::flush(&mut file).await);
-    drop(file);
+    let too_large = || format!("imports over HTTP are limited to {} MiB", MAX_IMPORT_BYTES >> 20);
+    let (spool, _) = spooled(&app, ".rxferrix-import-", body, MAX_IMPORT_BYTES, too_large).await?;
     let format = q.format.unwrap_or_default();
     let options = ImportOptions { mode: q.mode.unwrap_or_default(), format: Some(format), ..Default::default() };
     let mut report = export::ImportReport::default();
     let result =
         export::import_file(&app, &table, spool.path(), None, &export::IdRemap::default(), &options, &mut report).await;
-    match result {
-        Ok(done) => {
-            report.tables.push(done);
-            (no_store(), axum::Json(report)).into_response()
-        }
-        Err(e) => AuthFailure::new(400, "import_failed", format!("{e:#}")).into_response(),
-    }
+    report.tables.push(result.map_err(|e| AuthFailure::new(400, "import_failed", format!("{e:#}")))?);
+    Ok((no_store(), axum::Json(report)).into_response())
 }

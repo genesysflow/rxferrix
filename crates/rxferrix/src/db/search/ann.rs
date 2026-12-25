@@ -239,7 +239,7 @@ pub struct AnnIndex {
     catch_up: Mutex<()>,
     /// While a rebuild runs: the changes applied to the old graph since its live nodes were copied.
     journal: Mutex<Option<Vec<Op>>>,
-    /// Changes since the last save.
+    /// Changes of `state` since the last save, counted while holding its lock.
     unsaved: AtomicUsize,
     rebuilding: AtomicBool,
 }
@@ -457,9 +457,9 @@ impl AnnIndex {
         {
             journal.extend(ops.iter().cloned());
         }
-        self.unsaved.fetch_add(ops.len(), Ordering::Relaxed);
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = state.as_mut() {
+            self.unsaved.fetch_add(ops.len(), Ordering::Relaxed);
             state.apply(self, ops);
             state.applied = ts;
         }
@@ -558,53 +558,53 @@ impl AnnIndex {
         static SAVES: AtomicUsize = AtomicUsize::new(0);
         let n = SAVES.fetch_add(1, Ordering::Relaxed);
         let tmp = self.file.with_extension(format!("hnsw.tmp{}-{n}", std::process::id()));
-        let unsaved = self.unsaved.load(Ordering::Relaxed);
-        let saved = self.write_file(&tmp).and_then(|written| {
-            if written {
-                std::fs::rename(&tmp, &self.file).with_context(|| format!("renaming {}", tmp.display()))?;
+        let (saved, changes) = match self.write_file(&tmp) {
+            Ok(None) => return Ok(()),
+            Ok(Some((file, changes))) => {
+                // Without the lock: updates of the graph don't wait for the disk.
+                let synced = file.sync_all();
+                drop(file);
+                let saved = synced.and_then(|()| std::fs::rename(&tmp, &self.file));
+                (saved.with_context(|| format!("saving {}", self.file.display())), changes)
             }
-            Ok(())
-        });
+            Err(e) => (Err(e), 0),
+        };
         if saved.is_err() {
-            // Still to be saved, whatever was counted since.
-            self.unsaved.fetch_max(unsaved, Ordering::Relaxed);
+            // Still to be saved, besides what was counted since.
+            let _ = self.unsaved.try_update(Ordering::Relaxed, Ordering::Relaxed, |since| {
+                Some(since.saturating_add(changes).min(usize::MAX / 2))
+            });
             let _ = std::fs::remove_file(&tmp);
         }
         saved
     }
 
-    /// Write the graph to `path`; false if there is none.
-    fn write_file(&self, path: &Path) -> anyhow::Result<bool> {
-        let file = {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let Some(state) = state.as_ref() else { return Ok(false) };
-            let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-            let mut w = HashingWriter { inner: BufWriter::new(file), hasher: blake3::Hasher::new() };
-            w.write_all(MAGIC)?;
-            w.write_all(&self.id.to_le_bytes())?;
-            w.write_all(&(self.dims as u32).to_le_bytes())?;
-            w.write_all(&(self.filter_count as u32).to_le_bytes())?;
-            w.write_all(&state.applied.to_le_bytes())?;
-            w.write_all(&(state.nodes.len() as u64).to_le_bytes())?;
-            for meta in &state.nodes {
-                w.write_all(&meta.doc.0)?;
-                w.write_all(&[u8::from(meta.live)])?;
-                w.write_all(&meta.hash.to_le_bytes())?;
-                for f in &meta.filters {
-                    w.write_all(&(f.len() as u32).to_le_bytes())?;
-                    w.write_all(f.as_bytes())?;
-                }
+    /// Write the graph to `path` and take the count of its unsaved changes; `None` if there is no graph.
+    fn write_file(&self, path: &Path) -> anyhow::Result<Option<(std::fs::File, usize)>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = state.as_ref() else { return Ok(None) };
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut w = HashingWriter { inner: BufWriter::new(file), hasher: blake3::Hasher::new() };
+        w.write_all(MAGIC)?;
+        w.write_all(&self.id.to_le_bytes())?;
+        w.write_all(&(self.dims as u32).to_le_bytes())?;
+        w.write_all(&(self.filter_count as u32).to_le_bytes())?;
+        w.write_all(&state.applied.to_le_bytes())?;
+        w.write_all(&(state.nodes.len() as u64).to_le_bytes())?;
+        for meta in &state.nodes {
+            w.write_all(&meta.doc.0)?;
+            w.write_all(&[u8::from(meta.live)])?;
+            w.write_all(&meta.hash.to_le_bytes())?;
+            for f in &meta.filters {
+                w.write_all(&(f.len() as u32).to_le_bytes())?;
+                w.write_all(f.as_bytes())?;
             }
-            state.graph.write_to(&mut w)?;
-            let digest = w.hasher.finalize();
-            w.inner.write_all(digest.as_bytes())?;
-            let file = w.inner.into_inner().map_err(|e| e.into_error())?;
-            self.unsaved.store(0, Ordering::Relaxed);
-            file
-        };
-        // Without the lock: updates of the graph don't wait for the disk.
-        file.sync_all()?;
-        Ok(true)
+        }
+        state.graph.write_to(&mut w)?;
+        let digest = w.hasher.finalize();
+        w.inner.write_all(digest.as_bytes())?;
+        let file = w.inner.into_inner().map_err(|e| e.into_error())?;
+        Ok(Some((file, self.unsaved.swap(0, Ordering::Relaxed))))
     }
 
     fn load_file(&self) -> anyhow::Result<State> {
@@ -972,6 +972,7 @@ impl<R: Read> Read for HashingReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::VectorIndexKind;
 
     #[test]
     fn unfinished_and_stale_files_are_removed() {
@@ -984,5 +985,40 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["data.db", "vector_index_x.hnsw"]);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_count_of_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = SearchIndexInfo {
+            id: crate::db::search::SPECIAL_INDEX_BASE + 7,
+            name: "by_embedding".into(),
+            kind: SpecialIndexKind::Vector {
+                vector_field: "embedding".into(),
+                dimensions: 2,
+                filter_fields: Vec::new(),
+                version: 1,
+                method: VectorIndexKind::Hnsw,
+                hnsw: HnswParams::default(),
+            },
+        };
+        let index = AnnIndex::new(dir.path(), "docs", &info);
+        let row = Row { doc: DocId([1; 16]), vector: vec![1.0, 0.0], filters: Vec::new(), hash: 1 };
+        *index.state.write().unwrap() = Some(State::build(&index, vec![row]));
+        let unsaved = || index.unsaved.load(Ordering::Relaxed);
+
+        // A directory in its place: the file is written, but can't be renamed.
+        std::fs::create_dir(&index.file).unwrap();
+        for count in [5, usize::MAX / 2] {
+            index.unsaved.store(count, Ordering::Relaxed);
+            index.save().unwrap_err();
+            assert_eq!(unsaved(), count);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the temporary files are deleted");
+
+        std::fs::remove_dir(&index.file).unwrap();
+        index.save().unwrap();
+        assert_eq!(unsaved(), 0);
+        assert!(index.file.is_file());
     }
 }

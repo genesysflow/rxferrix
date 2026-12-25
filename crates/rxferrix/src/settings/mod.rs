@@ -229,7 +229,7 @@ pub async fn update(
     let app2 = app.clone();
     let stored = app
         .write(|db| async move {
-            let before = StoredSettings::load(&db, &sbox).await?;
+            let before = StoredSettings::load(&db, sbox).await?;
             let after = changes.apply(&before, dev)?;
             // Build the effective config now: anything that can't be used (an SMTP URL lettre rejects) fails here.
             Effective::build(&app2.auth().config, dev, app2.auth().config_mailer.clone(), &after, 0)
@@ -346,7 +346,7 @@ pub async fn send_test_email(ctx: &ActionCtx, to: String, smtp: Option<SmtpInput
 /// Read and decrypt the stored settings.
 pub(crate) async fn load(app: &App) -> Result<StoredSettings> {
     let sbox = app.auth().keys.secret_box();
-    app.read(|db| async move { StoredSettings::load(&db, &sbox).await }).await
+    app.read(|db| async move { StoredSettings::load(&db, sbox).await }).await
 }
 
 fn mask_secret(s: &Option<String>) -> Option<String> {

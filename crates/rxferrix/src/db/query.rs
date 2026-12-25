@@ -1082,21 +1082,25 @@ impl<'a> RawQuery<'a> {
 
     /// The number of matching documents; see [`Query::count`].
     pub async fn count(self) -> crate::Result<u64> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
-        match self.filter {
-            Some(filter) => count_matching(plan, parse_value, &*filter).await,
+        let plan = self.plan()?;
+        match self.filter.as_deref() {
+            Some(filter) => count_matching(plan, parse_value, filter).await,
             None => count_range(plan).await,
         }
     }
 
     /// One page of results; see [`Query::paginate`].
     pub async fn paginate(self, opts: PaginationOpts) -> crate::Result<PaginationResult<Value>> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
+        let plan = self.plan()?;
         crate::db::pagination::paginate(plan, opts, parse_value, self.filter.as_deref()).await
     }
 
+    fn plan(&self) -> crate::Result<ScanPlan<'_>> {
+        ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)
+    }
+
     async fn run(self, limit: Option<usize>) -> crate::Result<Vec<Value>> {
-        let plan = ScanPlan::new(self.db, &self.table, &self.index, &self.range, self.order)?;
+        let plan = self.plan()?;
         scan(plan, limit, parse_value, self.filter.as_deref()).await
     }
 }

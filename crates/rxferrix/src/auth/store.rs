@@ -112,11 +112,7 @@ pub(crate) async fn set_password_keeping(
                 db.insert(Credential { user, password_hash }).await?;
             }
         }
-        let sessions =
-            db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(user))).collect().await?;
-        for s in sessions.into_iter().filter(|s| Some(s.id) != keep) {
-            delete_session_in(&db, s.id).await?;
-        }
+        end_sessions_in(&db, Principal::User(user), keep).await?;
         Ok(())
     })
     .await
@@ -377,11 +373,7 @@ async fn strip_unverified_account(db: &MutationDb, user: Id<User>) -> crate::Res
     if let Some(c) = credential_of(db, user).await? {
         db.delete(c.id).await?;
     }
-    let sessions =
-        db.query::<Session>().with_index(Session::by_user, |q| q.eq(Session::user, Some(user))).collect().await?;
-    for s in sessions {
-        delete_session_in(db, s.id).await?;
-    }
+    end_sessions_in(db, Principal::User(user), None).await?;
     unlink_accounts(db, user).await?;
     Ok(())
 }
@@ -516,6 +508,25 @@ pub(crate) async fn delete_session_in(db: &MutationDb, session: Id<Session>) -> 
         db.delete(session).await?;
     }
     Ok(())
+}
+
+/// End every session of `principal` but `keep`. Returns how many there were.
+pub(crate) async fn end_sessions_in(
+    db: &MutationDb,
+    principal: Principal,
+    keep: Option<Id<Session>>,
+) -> crate::Result<u32> {
+    let sessions = db.query::<Session>();
+    let sessions = match principal {
+        Principal::User(user) => sessions.with_index(Session::by_user, |q| q.eq(Session::user, Some(user))),
+        Principal::Admin(admin) => sessions.with_index(Session::by_admin, |q| q.eq(Session::admin, Some(admin))),
+    };
+    let mut ended = 0;
+    for s in sessions.collect().await?.into_iter().filter(|s| Some(s.id) != keep) {
+        delete_session_in(db, s.id).await?;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 pub(crate) async fn delete_session(app: &App, session: Id<Session>) -> crate::Result<()> {
@@ -910,14 +921,7 @@ pub(crate) async fn set_admin_password(app: &App, email: String, password_hash: 
             return Ok(false);
         };
         db.replace(admin.id, Admin { email, password_hash }).await?;
-        let sessions = db
-            .query::<Session>()
-            .with_index(Session::by_admin, |q| q.eq(Session::admin, Some(admin.id)))
-            .collect()
-            .await?;
-        for s in sessions {
-            delete_session_in(&db, s.id).await?;
-        }
+        end_sessions_in(&db, Principal::Admin(admin.id), None).await?;
         Ok(true)
     })
     .await

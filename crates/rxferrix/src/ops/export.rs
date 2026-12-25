@@ -415,7 +415,6 @@ pub async fn export_to_dir(
             w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             if t.name == crate::storage::StoredFile::NAME && opts.include_files {
                 for_each_document(txn.conn(), t.number, |id, _| {
-                    let id: [u8; 16] = id.try_into().map_err(|_| anyhow::anyhow!("corrupt document id"))?;
                     storage_ids.push(DocId(id).encode());
                     Ok(())
                 })?;

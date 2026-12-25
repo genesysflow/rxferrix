@@ -396,10 +396,7 @@ impl StorageService {
         }
         cached.sort();
         for (_, path) in cached.into_iter().take(excess) {
-            match self.store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting a thumbnail of {id}")),
-            }
+            self.delete_object(&path).await.with_context(|| format!("deleting a thumbnail of {id}"))?;
         }
         Ok(())
     }
@@ -410,10 +407,7 @@ impl StorageService {
         let mut listing = self.store.list(Some(&dir));
         while let Some(meta) = listing.next().await {
             let meta = meta.with_context(|| format!("listing the thumbnails of {id}"))?;
-            match self.store.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting a thumbnail of {id}")),
-            }
+            self.delete_object(&meta.location).await.with_context(|| format!("deleting a thumbnail of {id}"))?;
         }
         Ok(())
     }
@@ -566,12 +560,17 @@ impl StorageService {
         self.store.get_opts(&self.blob_path(id), options).await
     }
 
+    /// Delete an object; a missing one is fine.
+    async fn delete_object(&self, path: &object_store::path::Path) -> object_store::Result<()> {
+        match self.store.delete(path).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(()),
+            result => result,
+        }
+    }
+
     /// Delete a blob and its cached thumbnails (missing ones are fine).
     pub(crate) async fn delete_blob(&self, id: &str) -> crate::Result<()> {
-        match self.store.delete(&self.blob_path(id)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e).with_context(|| format!("deleting the blob of file {id}")),
-        }
+        self.delete_object(&self.blob_path(id)).await.with_context(|| format!("deleting the blob of file {id}"))?;
         self.delete_thumbnails(id).await
     }
 
@@ -740,9 +739,9 @@ impl StorageService {
                 if self.blobs_in_flight.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
                     continue;
                 }
-                match self.store.delete(path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) if *thumbnail => stats.thumbnails += 1,
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => stats.deleted += 1,
+                match self.delete_object(path).await {
+                    Ok(()) if *thumbnail => stats.thumbnails += 1,
+                    Ok(()) => stats.deleted += 1,
                     Err(e) => tracing::warn!("storage sweep: deleting {path} failed: {e}"),
                 }
             }

@@ -4,7 +4,6 @@ expression: "table(quote!(name = \"messages\"), quote!\n{\n    #[index(by_channe
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
     ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
@@ -19,6 +18,38 @@ pub struct Message {
     #[serde(rename = "author")]
     pub author_name: Option<String>,
     pub embedding: Option<Vec<f32>>,
+}
+#[cfg(feature = "x")]
+impl ::rxferrix::__private::Named for Message {
+    const NAME: &'static ::core::primitive::str = "Message";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "channel",
+        "body",
+        "title",
+        "author",
+        "embedding",
+    ];
+}
+#[cfg(feature = "x")]
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Message {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            Self,
+            (String, String, Option<String>, Option<String>, Option<Vec<f32>>),
+            __D,
+        >(deserializer)
+            .map(|fields| Self {
+                channel: fields.0,
+                body: fields.1,
+                title: fields.2,
+                author_name: fields.3,
+                embedding: fields.4,
+            })
+    }
 }
 #[cfg(feature = "x")]
 impl ::rxferrix::Table for Message {
@@ -46,67 +77,31 @@ impl ::rxferrix::Table for Message {
             ts: || ::rxferrix::__private::ts_inline::<Message>(),
             validate: ::rxferrix::__private::validate_doc::<Message>,
             shape: || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
                 s.field(
                     "channel",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "body",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "title",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<String>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<String>>::new())
+                        .probe_shape(),
                 );
                 s.field(
                     "author",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<String>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<String>>::new())
+                        .probe_shape(),
                 );
                 s.field(
                     "embedding",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<Vec<f32>>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<Vec<f32>>>::new())
+                        .probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

@@ -4,7 +4,6 @@ expression: "table(quote!(name = \"orders\"), quote!\n{\n    #[index(by_customer
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize,
     ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
@@ -17,6 +16,34 @@ pub struct Order {
     pub amount: f64,
     #[serde(rename = "qty")]
     pub quantity: Option<i64>,
+}
+impl ::rxferrix::__private::Named for Order {
+    const NAME: &'static ::core::primitive::str = "Order";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "customer",
+        "day",
+        "amount",
+        "qty",
+    ];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Order {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            Self,
+            (String, String, f64, Option<i64>),
+            __D,
+        >(deserializer)
+            .map(|fields| Self {
+                customer: fields.0,
+                day: fields.1,
+                amount: fields.2,
+                quantity: fields.3,
+            })
+    }
 }
 impl ::rxferrix::Table for Order {
     const NAME: &'static str = "orders";
@@ -32,52 +59,24 @@ impl ::rxferrix::Table for Order {
             ts: || ::rxferrix::__private::ts_inline::<Order>(),
             validate: ::rxferrix::__private::validate_doc::<Order>,
             shape: || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
                 s.field(
                     "customer",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "day",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "amount",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<f64>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<f64>::new()).probe_shape(),
                 );
                 s.field(
                     "qty",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<i64>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<i64>>::new()).probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

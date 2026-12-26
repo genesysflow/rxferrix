@@ -720,3 +720,189 @@ fn shapes_follow_serde() {
     assert_eq!(tree.fields[0].1, Shape::List(Box::new(Shape::Json)), "recursion stops");
     assert_eq!(get("raw"), Shape::List(Box::new(Shape::Int)));
 }
+
+/// The same types with the macro's `Deserialize` and with serde's derive: every JSON reads the same way in both, down
+/// to the error text.
+mod like_the_derive {
+    use std::fmt::Debug;
+
+    use rxferrix::__private::serde::de::DeserializeOwned;
+    use rxferrix_macros::object;
+    use serde_json::{Value, json};
+
+    macro_rules! twins {
+        ($($(#[$attr:meta])* $kind:ident $name:ident { $($body:tt)* })*) => {
+            mod ours {
+                use super::object;
+                $(#[object] #[derive(Debug)] $(#[$attr])* pub $kind $name { $($body)* })*
+            }
+            #[allow(dead_code)]
+            mod derived {
+                $(
+                    #[derive(Debug, rxferrix::__private::serde::Deserialize)]
+                    #[serde(crate = "::rxferrix::__private::serde")]
+                    $(#[$attr])*
+                    pub $kind $name { $($body)* }
+                )*
+            }
+        };
+    }
+
+    twins! {
+        #[serde(rename_all = "camelCase")]
+        struct Defaults {
+            pub first_name: String,
+            #[serde(default)]
+            pub tag_list: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub nick_name: Option<String>,
+            #[serde(rename = "TOTAL", default)]
+            pub total: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub r#type: Option<u8>,
+        }
+        #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+        struct Shouted {
+            pub some_field: u8,
+            #[serde(rename = "other")]
+            pub other_field: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Many {
+            #[serde(default)] pub f_1: u8, #[serde(default)] pub f_2: u8, #[serde(default)] pub f_3: u8,
+            #[serde(default)] pub f_4: u8, #[serde(default)] pub f_5: u8, #[serde(default)] pub f_6: u8,
+            #[serde(default)] pub f_7: u8, #[serde(default)] pub f_8: u8, #[serde(default)] pub f_9: u8,
+            #[serde(default)] pub f_10: u8, #[serde(default)] pub f_11: u8, #[serde(default)] pub f_12: u8,
+            #[serde(default)] pub f_13: u8, #[serde(default)] pub f_14: u8, #[serde(default)] pub f_15: u8,
+            #[serde(default)] pub f_16: u8, #[serde(default)] pub f_17: u8, pub f_18: String,
+        }
+        // Left to the derive.
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Strict {
+            pub some_field: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Aliased {
+            #[serde(alias = "old")]
+            pub new_name: u8,
+            #[serde(default = "crate::seven")]
+            pub count: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        enum Camel { Open, InProgress, HTTPError, #[serde(rename = "x y")] Renamed }
+        #[serde(rename_all = "snake_case")]
+        enum Snake { Open, InProgress, HTTPError, V2Beta, #[serde(rename = "x y")] Renamed }
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        enum ScreamingSnake { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "kebab-case")]
+        enum Kebab { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+        enum ScreamingKebab { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "PascalCase")]
+        enum Pascal { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "lowercase")]
+        enum Lower { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "UPPERCASE")]
+        enum Upper { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "camelCase")]
+        enum One { Only }
+        #[serde(rename_all = "camelCase")]
+        enum WithData { Unit, Text(String) }
+    }
+
+    fn read<T: DeserializeOwned + Debug>(json: &str) -> [String; 2] {
+        let show = |r: Result<T, serde_json::Error>| match r {
+            Ok(v) => format!("{v:?}"),
+            Err(e) => format!("error: {e}"),
+        };
+        [show(serde_json::from_str(json)), show(serde_json::from_str::<Value>(json).and_then(serde_json::from_value))]
+    }
+
+    macro_rules! same {
+        ($($name:ident)*, $jsons:expr) => {
+            for json in $jsons {
+                let json = json.to_string();
+                $(assert_eq!(read::<ours::$name>(&json), read::<derived::$name>(&json), "{}: {json}", stringify!($name));)*
+            }
+        };
+    }
+
+    #[test]
+    fn structs() {
+        same!(Defaults Shouted Many Strict Aliased, [
+            json!({}),
+            json!(null),
+            json!("text"),
+            json!([]),
+            json!(["a"]),
+            json!(["a", ["b"], "c", 4, 5]),
+            json!(["a", ["b"], "c", 4, 5, 6]),
+            json!({ "firstName": "a" }),
+            json!({ "first_name": "a" }),
+            json!({ "firstName": "a", "tagList": ["b"], "nickName": "c", "TOTAL": 4, "type": 5, "more": {} }),
+            json!({ "firstName": "a", "tagList": null }),
+            json!({ "firstName": "a", "nickName": null, "type": null }),
+            json!({ "firstName": "a", "total": 4 }),
+            json!({ "firstName": 1 }),
+            json!({ "SOME-FIELD": 1 }),
+            json!({ "SOME-FIELD": 1, "other": 2 }),
+            json!({ "SOME-FIELD": 1, "OTHER-FIELD": 2 }),
+            json!({ "f18": "a" }),
+            json!({ "f1": 1, "f17": 17, "f18": "a" }),
+            json!({ "f1": 1, "f17": 1700, "f18": "a" }),
+            json!({ "someField": 1 }),
+            json!({ "someField": 1, "more": 2 }),
+            json!({ "old": 1 }),
+            json!({ "newName": 1, "count": 2 }),
+        ]);
+        let twice = r#"{ "firstName": "a", "TOTAL": 1, "TOTAL": 2 }"#;
+        assert_eq!(read::<ours::Defaults>(twice), read::<derived::Defaults>(twice));
+    }
+
+    #[test]
+    fn enums() {
+        let names = [
+            "open",
+            "Open",
+            "OPEN",
+            "inProgress",
+            "in_progress",
+            "IN_PROGRESS",
+            "in-progress",
+            "IN-PROGRESS",
+            "InProgress",
+            "inprogress",
+            "INPROGRESS",
+            "hTTPError",
+            "h_t_t_p_error",
+            "H_T_T_P_ERROR",
+            "h-t-t-p-error",
+            "H-T-T-P-ERROR",
+            "HTTPError",
+            "httperror",
+            "HTTPERROR",
+            "v2Beta",
+            "v2_beta",
+            "V2_BETA",
+            "v2-beta",
+            "V2-BETA",
+            "V2Beta",
+            "v2beta",
+            "V2BETA",
+            "x y",
+            "renamed",
+            "only",
+            "unit",
+            "",
+        ];
+        let jsons = names
+            .iter()
+            .flat_map(|name| [json!(name), json!({ *name: null }), json!({ *name: 1 }), json!([name])])
+            .chain([json!(null), json!(0), json!({}), json!({ "open": null, "x": 1 }), json!({ "text": "a" })]);
+        same!(Camel Snake ScreamingSnake Kebab ScreamingKebab Pascal Lower Upper One WithData, jsons);
+    }
+}
+
+fn seven() -> u8 {
+    7
+}

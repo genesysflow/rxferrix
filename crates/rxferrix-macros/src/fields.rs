@@ -1,37 +1,70 @@
-//! `Deserialize` impls that only name a struct's fields and leave the decoding to `__private::deserialize_fields`,
-//! instead of `#[derive(Deserialize)]`: the derive's output is most of the code of an args struct, and what it takes
-//! rustc to compile adds up to gigabytes in an app with hundreds of functions.
+//! `Deserialize` impls that only name a type's fields or variants and leave the decoding to
+//! `__private::deserialize_fields` and `deserialize_unit_enum`, instead of `#[derive(Deserialize)]`: the derive's output
+//! is most of the code of such a type, and what it takes rustc to compile adds up to gigabytes in an app with hundreds
+//! of them.
 
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::ext::IdentExt;
 
-use crate::util::{camel_case, is_cfg};
+use crate::shape::RenameAll;
+use crate::util::{attr_items, is_cfg};
 
-/// The most fields `__private::Fields` is implemented for.
-pub const MAX_FIELDS: usize = 16;
+/// The most fields `__private::Fields` and `TsFields` are implemented for.
+pub const MAX_FIELDS: usize = 32;
 
-/// Whether an attribute can change how a field or struct is decoded or declared in TypeScript, in a way that only the
-/// derives implement.
-pub fn needs_derive(attr: &syn::Attribute) -> bool {
-    ["serde", "ts", "cfg_attr"].iter().any(|name| attr.path().is_ident(name)) || is_cfg(attr)
+/// How a struct's field is decoded.
+pub struct Field<'a> {
+    pub ident: &'a syn::Ident,
+    pub ty: &'a syn::Type,
+    pub json: String,
+    /// `#[serde(default)]`.
+    pub default: bool,
 }
 
-/// The `Deserialize` impl of the struct `ident` with these fields, named `names` in JSON.
-pub fn deserialize_impl(
-    cfgs: &[syn::Attribute],
-    ident: &syn::Ident,
-    names: &[String],
-    fields: &[(&syn::Ident, &syn::Type)],
-) -> TokenStream {
+impl<'a> Field<'a> {
+    /// `None` when an attribute changes how the field is decoded in a way that only the derive implements.
+    pub fn read(ident: &'a syn::Ident, ty: &'a syn::Type, attrs: &[syn::Attribute], json: String) -> Option<Field<'a>> {
+        let mut field = Field { ident, ty, json, default: false };
+        for attr in attrs {
+            if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
+                return None;
+            }
+            if !attr.path().is_ident("serde") {
+                continue;
+            }
+            for item in attr_items(attr)? {
+                match item.key()?.to_string().as_str() {
+                    "default" if item.is_flag() => field.default = true,
+                    // Another name for reading than for writing isn't a string here.
+                    "rename" => field.json = item.str_value()?.value(),
+                    "skip_serializing_if" => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(field)
+    }
+}
+
+/// The `Deserialize` impl of the struct `ident` with these fields, or `None` when there are too many.
+pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Field]) -> Option<TokenStream> {
+    if fields.len() > MAX_FIELDS {
+        return None;
+    }
     let name = ident.unraw().to_string();
-    let types = fields.iter().map(|(_, ty)| ty);
-    let tuple = syn::Ident::new(if fields.is_empty() { "_" } else { "fields" }, Span::mixed_site());
-    let inits = fields.iter().enumerate().map(|(i, (ident, _))| {
-        let index = syn::Index::from(i);
-        quote!(#ident: #tuple.#index)
+    let names = fields.iter().map(|f| &f.json);
+    let types = fields.iter().map(|Field { ty, default, .. }| match default {
+        true => quote!(::rxferrix::__private::OrDefault<#ty>),
+        false => quote!(#ty),
     });
-    quote! {
+    let tuple = syn::Ident::new(if fields.is_empty() { "_" } else { "fields" }, Span::mixed_site());
+    let inits = fields.iter().enumerate().map(|(i, Field { ident, default, .. })| {
+        let index = syn::Index::from(i);
+        let inner = default.then(|| quote!(.0));
+        quote!(#ident: #tuple.#index #inner)
+    });
+    Some(quote! {
         #(#cfgs)*
         impl ::rxferrix::__private::Named for #ident {
             const NAME: &'static ::core::primitive::str = #name;
@@ -49,21 +82,87 @@ pub fn deserialize_impl(
                     .map(|#tuple| Self { #(#inits),* })
             }
         }
-    }
+    })
 }
 
-/// [`deserialize_impl`] for a struct decoded with camelCase names, or `None` when it needs the derive.
-pub fn plain_struct(strukt: &syn::ItemStruct) -> Option<TokenStream> {
-    let syn::Fields::Named(named) = &strukt.fields else { return None };
-    let attrs = strukt.attrs.iter().chain(named.named.iter().flat_map(|f| &f.attrs));
-    // `#[cfg]` on the struct itself goes on the impl too.
-    let container_cfgs: Vec<_> = strukt.attrs.iter().filter(|a| is_cfg(a)).cloned().collect();
-    let needs = attrs.filter(|a| needs_derive(a)).count() > container_cfgs.len();
-    let generic = !strukt.generics.params.is_empty() || strukt.generics.where_clause.is_some();
-    if needs || generic || named.named.len() > MAX_FIELDS {
+/// The `#[cfg]`s and the `rename_all` rule of a type (camelCase without one), or `None` when it has generics or an
+/// attribute that only the derive implements.
+fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<(Vec<syn::Attribute>, RenameAll)> {
+    if !generics.params.is_empty() || generics.where_clause.is_some() {
         return None;
     }
-    let fields: Vec<_> = named.named.iter().map(|f| (f.ident.as_ref().expect("a named field"), &f.ty)).collect();
-    let names: Vec<_> = fields.iter().map(|(ident, _)| camel_case(&ident.unraw().to_string())).collect();
-    Some(deserialize_impl(&container_cfgs, &strukt.ident, &names, &fields))
+    let mut rule = RenameAll::Camel;
+    for attr in attrs {
+        if attr.path().is_ident("cfg_attr") {
+            return None;
+        }
+        if attr.path().is_ident("serde") {
+            for item in attr_items(attr)? {
+                match item.key()?.to_string().as_str() {
+                    "rename_all" => rule = RenameAll::parse(&item.str_value()?.value())?,
+                    _ => return None,
+                }
+            }
+        }
+    }
+    // `#[cfg]` on the type itself goes on the impl too.
+    Some((attrs.iter().filter(|a| is_cfg(a)).cloned().collect(), rule))
+}
+
+/// The impl for a struct with named fields, or `None` when it needs the derive.
+pub fn plain_struct(strukt: &syn::ItemStruct) -> Option<TokenStream> {
+    let syn::Fields::Named(named) = &strukt.fields else { return None };
+    let (cfgs, rule) = container(&strukt.attrs, &strukt.generics)?;
+    let fields = named.named.iter().map(|f| {
+        let ident = f.ident.as_ref().expect("a named field");
+        Field::read(ident, &f.ty, &f.attrs, rule.field(&ident.unraw().to_string()))
+    });
+    deserialize_impl(&cfgs, &strukt.ident, &fields.collect::<Option<Vec<_>>>()?)
+}
+
+/// The impl for an enum whose variants are all units, or `None` when it needs the derive.
+pub fn unit_enum(item: &syn::ItemEnum) -> Option<TokenStream> {
+    let (cfgs, rule) = container(&item.attrs, &item.generics)?;
+    let mut names = Vec::new();
+    for variant in &item.variants {
+        let syn::Fields::Unit = variant.fields else { return None };
+        let mut name = rule.variant(&variant.ident.unraw().to_string());
+        for attr in &variant.attrs {
+            if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
+                return None;
+            }
+            if attr.path().is_ident("serde") {
+                for item in attr_items(attr)? {
+                    match item.key()?.to_string().as_str() {
+                        "rename" => name = item.str_value()?.value(),
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        names.push(name);
+    }
+    let (last, others) = item.variants.len().checked_sub(1).map(|last| (&item.variants[last], last))?;
+    let arms = item.variants.iter().take(others).enumerate().map(|(i, variant)| {
+        let ident = &variant.ident;
+        quote!(#i => Self::#ident,)
+    });
+    let (ident, last, name) = (&item.ident, &last.ident, item.ident.unraw().to_string());
+    Some(quote! {
+        #(#cfgs)*
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for #ident {
+            fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+                deserializer: __D,
+            ) -> ::core::result::Result<Self, __D::Error> {
+                ::rxferrix::__private::deserialize_unit_enum(#name, &[#(#names),*], deserializer).map(|variant| {
+                    match variant {
+                        #(#arms)*
+                        _ => Self::#last,
+                    }
+                })
+            }
+        }
+    })
 }

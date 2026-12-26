@@ -4,12 +4,14 @@
 //! that rustc has to type-check and keep in memory in the app's crate. Args structs, one per function, were most of what
 //! compiling a large app took. Here that code is written once per number of fields, and an app's structs only name
 //! their fields. It decodes exactly as the derive does, errors included; a struct with attributes that change how
-//! (`#[serde(..)]` on a field, ...) still derives.
+//! (`#[serde(flatten)]` on a field, ...) still derives. Enums of unit variants have [`deserialize_unit_enum`].
 
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeSeed, EnumAccess, Error, IgnoredAny, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
+};
 use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
 
 /// The struct a tuple of fields belongs to.
@@ -21,7 +23,7 @@ pub trait Named {
     const FIELDS: &'static [&'static str];
 }
 
-/// A tuple of field types, in declaration order.
+/// A tuple of field types, in declaration order; a field with `#[serde(default)]` is an [`OrDefault`].
 #[doc(hidden)]
 pub trait Fields<'de>: Sized {
     /// The index of the field `key` in `S::FIELDS`, or `usize::MAX`.
@@ -98,10 +100,53 @@ impl<I: Fn(&[u8]) -> usize> Visitor<'_> for Key<I> {
     }
 }
 
-// One field's steps are functions of their own, generic in its type only: structs share them.
+/// One element of the tuple. Its steps are generic in the field's type only: structs share them.
+#[doc(hidden)]
+pub trait Field<'de>: Sized {
+    fn read<A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error>;
+    /// The value when an object leaves the field `name` out.
+    fn missing<E: Error>(name: &'static str) -> Result<Self, E>;
+    /// The value at `index` of an array, which may be too short to have one.
+    fn element<A: SeqAccess<'de>>(seq: &mut A, index: usize, expected: Expected) -> Result<Self, A::Error>;
+}
+
+impl<'de, T: Deserialize<'de>> Field<'de> for T {
+    #[inline]
+    fn read<A: MapAccess<'de>>(map: &mut A) -> Result<T, A::Error> {
+        map.next_value()
+    }
+
+    #[inline]
+    fn missing<E: Error>(name: &'static str) -> Result<T, E> {
+        missing(name)
+    }
+
+    fn element<A: SeqAccess<'de>>(seq: &mut A, index: usize, expected: Expected) -> Result<T, A::Error> {
+        seq.next_element()?.ok_or_else(|| A::Error::invalid_length(index, &expected))
+    }
+}
+
+/// A field with `#[serde(default)]`.
+pub struct OrDefault<T>(pub T);
+
+impl<'de, T: Deserialize<'de> + Default> Field<'de> for OrDefault<T> {
+    #[inline]
+    fn read<A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        map.next_value().map(OrDefault)
+    }
+
+    #[inline]
+    fn missing<E: Error>(_: &'static str) -> Result<Self, E> {
+        Ok(OrDefault(T::default()))
+    }
+
+    fn element<A: SeqAccess<'de>>(seq: &mut A, _: usize, _: Expected) -> Result<Self, A::Error> {
+        Ok(OrDefault(seq.next_element()?.unwrap_or_default()))
+    }
+}
 
 #[inline]
-fn read<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
+fn read<'de, T: Field<'de>, A: MapAccess<'de>>(
     value: &mut Option<T>,
     name: &'static str,
     map: &mut A,
@@ -109,23 +154,15 @@ fn read<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
     if value.is_some() {
         return Err(A::Error::duplicate_field(name));
     }
-    *value = Some(map.next_value()?);
+    *value = Some(T::read(map)?);
     Ok(())
 }
 
-fn element<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
-    seq: &mut A,
-    index: usize,
-    expected: Expected,
-) -> Result<T, A::Error> {
-    seq.next_element()?.ok_or_else(|| A::Error::invalid_length(index, &expected))
-}
-
 #[inline]
-fn or_missing<'de, T: Deserialize<'de>, E: Error>(value: Option<T>, name: &'static str) -> Result<T, E> {
+fn or_missing<'de, T: Field<'de>, E: Error>(value: Option<T>, name: &'static str) -> Result<T, E> {
     match value {
         Some(value) => Ok(value),
-        None => missing(name),
+        None => T::missing(name),
     }
 }
 
@@ -155,7 +192,7 @@ fn missing<'de, T: Deserialize<'de>, E: Error>(name: &'static str) -> Result<T, 
 
 macro_rules! fields {
     ($($t:ident $value:ident $index:tt),*) => {
-        impl<'de, $($t: Deserialize<'de>),*> Fields<'de> for ($($t,)*) {
+        impl<'de, $($t: Field<'de>),*> Fields<'de> for ($($t,)*) {
             // Unused for a struct without fields.
             #[allow(unused_variables, clippy::unused_unit)]
             fn index<S: Named>(key: &[u8]) -> usize {
@@ -181,17 +218,20 @@ macro_rules! fields {
 
             #[allow(unused_variables, unused_mut, clippy::unused_unit)]
             fn from_seq<A: SeqAccess<'de>>(expected: Expected, mut seq: A) -> Result<Self, A::Error> {
-                Ok(($(element::<$t, A>(&mut seq, $index, expected)?,)*))
+                Ok(($($t::element(&mut seq, $index, expected)?,)*))
             }
         }
     };
 }
 
-/// `$m!(T0 v0 0, T1 v1 1, ..)` for each number of fields, up to 16 (`MAX_FIELDS` in rxferrix-macros).
+/// `$m!(T0 v0 0, T1 v1 1, ..)` for each number of fields, up to 32 (`MAX_FIELDS` in rxferrix-macros).
 macro_rules! each_arity {
     ($m:ident) => {
-        each_arity!($m: [] T0 v0 0, T1 v1 1, T2 v2 2, T3 v3 3, T4 v4 4, T5 v5 5, T6 v6 6,
-            T7 v7 7, T8 v8 8, T9 v9 9, T10 v10 10, T11 v11 11, T12 v12 12, T13 v13 13, T14 v14 14, T15 v15 15,);
+        each_arity!($m: []
+            T0 v0 0, T1 v1 1, T2 v2 2, T3 v3 3, T4 v4 4, T5 v5 5, T6 v6 6, T7 v7 7,
+            T8 v8 8, T9 v9 9, T10 v10 10, T11 v11 11, T12 v12 12, T13 v13 13, T14 v14 14, T15 v15 15,
+            T16 v16 16, T17 v17 17, T18 v18 18, T19 v19 19, T20 v20 20, T21 v21 21, T22 v22 22, T23 v23 23,
+            T24 v24 24, T25 v25 25, T26 v26 26, T27 v27 27, T28 v28 28, T29 v29 29, T30 v30 30, T31 v31 31,);
     };
     ($m:ident: [$($done:tt)*]) => {
         $m!($($done)*);
@@ -207,6 +247,69 @@ macro_rules! each_arity {
 }
 
 each_arity!(fields);
+
+/// Decodes an enum whose variants are all units, as `#[derive(Deserialize)]` would: the index in `variants`, their JSON
+/// names. Not generic in the enum.
+pub fn deserialize_unit_enum<'de, D: Deserializer<'de>>(
+    name: &'static str,
+    variants: &'static [&'static str],
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    deserializer.deserialize_enum(name, variants, UnitEnum { name, variants })
+}
+
+struct UnitEnum {
+    name: &'static str,
+    variants: &'static [&'static str],
+}
+
+impl<'de> Visitor<'de> for UnitEnum {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "enum {}", self.name)
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<usize, A::Error> {
+        let (index, variant) = data.variant_seed(Variant(self.variants))?;
+        variant.unit_variant()?;
+        Ok(index)
+    }
+}
+
+/// Reads the name of a variant as its index.
+struct Variant(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Variant {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl Visitor<'_> for Variant {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("variant identifier")
+    }
+
+    fn visit_u64<E: Error>(self, index: u64) -> Result<usize, E> {
+        usize::try_from(index).ok().filter(|i| *i < self.0.len()).ok_or_else(|| {
+            let expected = format!("variant index 0 <= i < {}", self.0.len());
+            E::invalid_value(Unexpected::Unsigned(index), &expected.as_str())
+        })
+    }
+
+    fn visit_str<E: Error>(self, name: &str) -> Result<usize, E> {
+        self.0.iter().position(|v| *v == name).ok_or_else(|| E::unknown_variant(name, self.0))
+    }
+
+    fn visit_bytes<E: Error>(self, name: &[u8]) -> Result<usize, E> {
+        self.visit_str(&String::from_utf8_lossy(name))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -243,13 +346,118 @@ mod tests {
     both!(Many0 Many1 { text "text": String, page_size "pageSize": u32, limit "limit": Option<i64>,
         any "any": Value, unit "unit": (), nested "nested": Option<One1>, list "list": Vec<One1> });
 
+    /// The same with defaults: derived with `#[serde(default)]`, and through [`OrDefault`].
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[allow(dead_code)]
+    struct Defaults0 {
+        first: String,
+        #[serde(default)]
+        count: u32,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        nested: Vec<Defaults0>,
+        last: Option<bool>,
+        #[serde(default)]
+        kind: Kind0,
+    }
+
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct Defaults1 {
+        first: String,
+        count: u32,
+        note: Option<String>,
+        nested: Vec<Defaults1>,
+        last: Option<bool>,
+        kind: Kind1,
+    }
+
+    impl Named for Defaults1 {
+        const NAME: &'static str = "Defaults1";
+        const FIELDS: &'static [&'static str] = &["first", "count", "note", "nested", "last", "kind"];
+    }
+
+    impl<'de> Deserialize<'de> for Defaults1 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            type Types = (
+                String,
+                OrDefault<u32>,
+                OrDefault<Option<String>>,
+                OrDefault<Vec<Defaults1>>,
+                Option<bool>,
+                OrDefault<Kind1>,
+            );
+            deserialize_fields::<Self, Types, D>(deserializer).map(|f| Defaults1 {
+                first: f.0,
+                count: f.1.0,
+                note: f.2.0,
+                nested: f.3.0,
+                last: f.4,
+                kind: f.5.0,
+            })
+        }
+    }
+
+    /// An enum of units, derived and through [`deserialize_unit_enum`].
+    #[derive(Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+    enum Kind0 {
+        #[default]
+        #[serde(rename = "open")]
+        Open,
+        #[serde(rename = "in progress")]
+        InProgress,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq, Hash)]
+    enum Kind1 {
+        #[default]
+        Open,
+        InProgress,
+    }
+
+    impl<'de> Deserialize<'de> for Kind1 {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserialize_unit_enum("Kind1", &["open", "in progress"], deserializer)
+                .map(|i| if i == 0 { Kind1::Open } else { Kind1::InProgress })
+        }
+    }
+
+    /// `T` where serde buffers it first: in an internally tagged enum, an untagged one, and under `flatten`.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "tag")]
+    #[allow(dead_code)]
+    enum Tagged<T> {
+        A(T),
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(untagged)]
+    #[allow(dead_code)]
+    enum Untagged<T> {
+        A(T),
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct Flattened<T> {
+        extra: Option<u32>,
+        #[serde(flatten)]
+        value: T,
+    }
+
     /// The outcome of decoding `json` as `T`, from text and from a [`Value`], by value and by reference.
     fn outcomes<T: DeserializeOwned + fmt::Debug>(json: &str) -> Vec<String> {
         // The two versions of a struct differ in their names only.
-        let name = std::any::type_name::<T>().rsplit("::").next().unwrap();
+        let same = |s: String| {
+            ["None", "One", "Many", "Defaults", "Kind"]
+                .iter()
+                .fold(s, |s, name| s.replace(&format!("{name}0"), name).replace(&format!("{name}1"), name))
+        };
         let show = |r: Result<T, serde_json::Error>| match r {
-            Ok(v) => format!("{v:?}").replacen(name, "S", 1),
-            Err(e) => format!("error: {e}").replace(name, "S"),
+            Ok(v) => same(format!("{v:?}")),
+            Err(e) => same(format!("error: {e}")),
         };
         let mut outcomes = vec![show(serde_json::from_str(json))];
         if let Ok(value) = serde_json::from_str::<Value>(json) {
@@ -289,7 +497,143 @@ mod tests {
             assert_eq!(outcomes::<One1>(json), outcomes::<One0>(json), "{json}");
             assert_eq!(outcomes::<Many1>(json), outcomes::<Many0>(json), "{json}");
         }
-        assert!(outcomes::<Many1>(&valid.to_string()).iter().all(|o| o.starts_with("S {")));
+        assert!(outcomes::<Many1>(&valid.to_string()).iter().all(|o| o.starts_with("Many {")));
+    }
+
+    #[test]
+    fn defaults_and_enums_decode_as_the_derive_does() {
+        let valid = json!({ "first": "f", "count": 1, "note": "n", "nested": [{ "first": "x", "last": true }],
+            "last": false, "kind": "in progress" });
+        let mut cases = vec![valid.to_string(), "{}".into(), "null".into(), "[]".into(), "{\"first\": \"f\"".into()];
+        let names: Vec<&String> = valid.as_object().unwrap().keys().collect();
+        // Every combination of fields left out.
+        for left_out in 0..1 << names.len() {
+            let mut value = valid.clone();
+            for (i, name) in names.iter().enumerate() {
+                if left_out & (1 << i) != 0 {
+                    value.as_object_mut().unwrap().remove(*name);
+                }
+            }
+            cases.push(value.to_string());
+        }
+        for (name, field) in valid.as_object().unwrap() {
+            for bad in [json!(null), json!(-1), json!("s"), json!([{}]), json!({ "open": null }), json!({ "open": 1 })]
+            {
+                let mut value = valid.clone();
+                value[name] = bad;
+                value["tag"] = json!("A");
+                cases.push(value.to_string());
+            }
+            cases.push(format!("{{\"tag\": \"A\", \"{name}\": {field}, \"{name}\": {field}}}"));
+        }
+        let positional = [json!("f"), json!(1), json!(null), json!([["x"]]), json!(true), json!("open"), json!(0)];
+        for n in 0..=positional.len() {
+            cases.push(json!(positional[..n]).to_string());
+        }
+        for json in &cases {
+            assert_eq!(outcomes::<Defaults1>(json), outcomes::<Defaults0>(json), "{json}");
+            assert_eq!(outcomes::<Tagged<Defaults1>>(json), outcomes::<Tagged<Defaults0>>(json), "tagged: {json}");
+            assert_eq!(
+                outcomes::<Untagged<Defaults1>>(json),
+                outcomes::<Untagged<Defaults0>>(json),
+                "untagged: {json}"
+            );
+            assert_eq!(outcomes::<Flattened<Defaults1>>(json), outcomes::<Flattened<Defaults0>>(json), "flat: {json}");
+        }
+        assert!(outcomes::<Defaults1>("{\"first\": \"f\"}").iter().all(|o| o.starts_with("Defaults {")));
+
+        for json in [
+            "\"open\"",
+            "\"in progress\"",
+            "\"Open\"",
+            "\"\"",
+            "null",
+            "1",
+            "[]",
+            "[\"open\"]",
+            "{}",
+            "{\"open\": null}",
+            "{\"open\": 1}",
+            "{\"open\": null, \"x\": 1}",
+            "{\"x\": null}",
+            "true",
+            "\"open",
+        ] {
+            assert_eq!(outcomes::<Kind1>(json), outcomes::<Kind0>(json), "{json}");
+            assert_eq!(outcomes::<Vec<Option<Kind1>>>(json), outcomes::<Vec<Option<Kind0>>>(json), "list: {json}");
+            assert_eq!(outcomes::<Untagged<Kind1>>(json), outcomes::<Untagged<Kind0>>(json), "untagged: {json}");
+            // As the key of a map.
+            let map = format!("{{{json}: 1}}");
+            type Map<K> = std::collections::HashMap<K, u32>;
+            assert_eq!(keys::<Kind1>(&map), keys::<Kind0>(&map), "{map}");
+            fn keys<K: DeserializeOwned + Eq + std::hash::Hash>(json: &str) -> Option<usize> {
+                serde_json::from_str::<Map<K>>(json).ok().map(|m| m.len())
+            }
+        }
+    }
+
+    /// Formats that name a variant by its index, or in bytes.
+    #[test]
+    fn decodes_variant_indexes() {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{BytesDeserializer, Error as ValueError, U64Deserializer};
+        let index = |i: u64| -> [Result<usize, String>; 2] {
+            let one: U64Deserializer<ValueError> = i.into_deserializer();
+            let derived = Kind0::deserialize(serde::de::value::EnumAccessDeserializer::new(Units(one)));
+            let one: U64Deserializer<ValueError> = i.into_deserializer();
+            let shared = Kind1::deserialize(serde::de::value::EnumAccessDeserializer::new(Units(one)));
+            [
+                derived.map(|k| k as usize).map_err(|e| e.to_string()),
+                shared.map(|k| k as usize).map_err(|e| e.to_string()),
+            ]
+        };
+        let bytes = |b: &[u8]| -> [Result<usize, String>; 2] {
+            let one = || Units(BytesDeserializer::<ValueError>::new(b));
+            let derived = Kind0::deserialize(serde::de::value::EnumAccessDeserializer::new(one()));
+            let shared = Kind1::deserialize(serde::de::value::EnumAccessDeserializer::new(one()));
+            [
+                derived.map(|k| k as usize).map_err(|e| e.to_string()),
+                shared.map(|k| k as usize).map_err(|e| e.to_string()),
+            ]
+        };
+        for i in 0..4 {
+            let [derived, shared] = index(i);
+            assert_eq!(shared, derived);
+            assert_eq!(shared.is_ok(), i < 2);
+        }
+        for b in [&b"open"[..], b"nope", b"\xff"] {
+            let [derived, shared] = bytes(b);
+            assert_eq!(shared, derived);
+        }
+    }
+
+    /// A variant without a value, named by the deserializer `D`.
+    struct Units<D>(D);
+
+    impl<'de, D: Deserializer<'de>> EnumAccess<'de> for Units<D> {
+        type Error = D::Error;
+        type Variant = Unit<D::Error>;
+        fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Unit<D::Error>), D::Error> {
+            Ok((seed.deserialize(self.0)?, Unit(PhantomData)))
+        }
+    }
+
+    struct Unit<E>(PhantomData<E>);
+
+    impl<'de, E: Error> VariantAccess<'de> for Unit<E> {
+        type Error = E;
+        fn unit_variant(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _: T) -> Result<T::Value, E> {
+            Err(E::custom("a unit"))
+        }
+        fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, E> {
+            Err(E::custom("a unit"))
+        }
+        fn struct_variant<V: Visitor<'de>>(self, _: &'static [&'static str], _: V) -> Result<V::Value, E> {
+            Err(E::custom("a unit"))
+        }
     }
 
     /// Formats that write a struct's fields without their names, or name them by index.

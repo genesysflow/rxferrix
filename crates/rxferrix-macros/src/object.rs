@@ -110,6 +110,7 @@ pub fn expand_object(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     };
     let deserialize = match &item {
         syn::Item::Struct(s) => crate::fields::plain_struct(s),
+        syn::Item::Enum(e) => crate::fields::unit_enum(e),
         _ => None,
     };
     let derive_deserialize = deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));

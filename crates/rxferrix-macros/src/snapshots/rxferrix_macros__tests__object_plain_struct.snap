@@ -39,30 +39,17 @@ impl ::rxferrix::shape::HasShape for Label {
         ::rxferrix::shape::guard(
             ::core::any::type_name::<Self>(),
             || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
                 s.field(
                     "displayName",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "type",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<Color>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<Color>>::new())
+                        .probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

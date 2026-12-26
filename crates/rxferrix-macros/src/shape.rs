@@ -22,7 +22,7 @@ pub enum RenameAll {
 }
 
 impl RenameAll {
-    fn parse(rule: &str) -> Option<RenameAll> {
+    pub fn parse(rule: &str) -> Option<RenameAll> {
         Some(match rule {
             "lowercase" => RenameAll::Lower,
             "UPPERCASE" => RenameAll::Upper,
@@ -37,7 +37,7 @@ impl RenameAll {
     }
 
     /// serde's rule for a field (a snake_case Rust name).
-    fn field(self, name: &str) -> String {
+    pub fn field(self, name: &str) -> String {
         match self {
             RenameAll::Snake | RenameAll::Lower => name.to_string(),
             RenameAll::Upper | RenameAll::ScreamingSnake => name.to_ascii_uppercase(),
@@ -49,6 +49,32 @@ impl RenameAll {
             }
             RenameAll::Kebab => name.replace('_', "-"),
             RenameAll::ScreamingKebab => name.replace('_', "-").to_ascii_uppercase(),
+        }
+    }
+
+    /// serde's rule for a variant (a PascalCase Rust name).
+    pub fn variant(self, name: &str) -> String {
+        match self {
+            RenameAll::Pascal => name.to_string(),
+            RenameAll::Lower => name.to_ascii_lowercase(),
+            RenameAll::Upper => name.to_ascii_uppercase(),
+            RenameAll::Camel => {
+                let mut chars = name.chars();
+                chars.next().map(|c| c.to_ascii_lowercase().to_string() + chars.as_str()).unwrap_or_default()
+            }
+            RenameAll::Snake => {
+                let mut snake = String::new();
+                for (i, c) in name.char_indices() {
+                    if i > 0 && c.is_uppercase() {
+                        snake.push('_');
+                    }
+                    snake.push(c.to_ascii_lowercase());
+                }
+                snake
+            }
+            RenameAll::ScreamingSnake => RenameAll::Snake.variant(name).to_ascii_uppercase(),
+            RenameAll::Kebab => RenameAll::Snake.variant(name).replace('_', "-"),
+            RenameAll::ScreamingKebab => RenameAll::ScreamingSnake.variant(name).replace('_', "-"),
         }
     }
 }
@@ -126,31 +152,45 @@ fn field<'a>(f: &'a syn::Field, rule: Option<RenameAll>) -> Field<'a> {
 
 /// `rxferrix::shape::Shape` of `ty`: its `HasShape`, else `Json`.
 pub fn shape_of(ty: &syn::Type) -> TokenStream {
+    let (traits, probe) = (probe_traits(), probe(ty));
     quote! {{
-        #[allow(unused_imports)]
-        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-        // The double borrow picks `HasShape` when the type has it, else the fallback.
+        #traits
         #[allow(clippy::needless_borrow)]
-        let shape = (&&::rxferrix::shape::ShapeProbe::<#ty>::new()).probe_shape();
+        let shape = #probe;
         shape
     }}
+}
+
+/// What [`probe`] needs in scope, once for all the fields of a struct: each `use` in its own block costs rustc a module.
+fn probe_traits() -> TokenStream {
+    quote! {
+        #[allow(unused_imports)]
+        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
+    }
+}
+
+/// The double borrow picks `HasShape` when the type has it, else the fallback.
+fn probe(ty: &syn::Type) -> TokenStream {
+    quote!((&&::rxferrix::shape::ShapeProbe::<#ty>::new()).probe_shape())
 }
 
 /// A `Shape::Struct` of named fields.
 pub fn struct_shape(fields: &syn::FieldsNamed, rule: Option<RenameAll>) -> TokenStream {
     let steps = fields.named.iter().map(|f| match field(f, rule) {
         Field::Named { name, ty, maybe_absent, json } => {
-            let shape = if json { quote!(::rxferrix::shape::Shape::Json) } else { shape_of(ty) };
+            let shape = if json { quote!(::rxferrix::shape::Shape::Json) } else { probe(ty) };
             if maybe_absent { quote!(s.optional_field(#name, #shape);) } else { quote!(s.field(#name, #shape);) }
         }
         Field::Flatten(ty) => {
-            let shape = shape_of(ty);
+            let shape = probe(ty);
             quote!(s.flatten(#shape);)
         }
         Field::Unknown => quote!(s.open();),
         Field::Skipped => quote!(),
     });
+    let traits = probe_traits();
     quote! {{
+        #traits
         let mut s = ::rxferrix::shape::StructShape::default();
         #(#steps)*
         ::rxferrix::shape::Shape::Struct(s)

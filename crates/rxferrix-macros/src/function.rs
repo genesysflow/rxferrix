@@ -529,16 +529,16 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             ::rxferrix::__private::encode_output(#out_var)
         })
     };
-    // The args struct only derives `Deserialize` and `TS` if a parameter has an attribute for them (see `fields`).
-    let few = args.len() <= fields::MAX_FIELDS;
-    let args_deserialize = (few && !args.iter().flat_map(|a| &a.field_attrs).any(fields::needs_derive)).then(|| {
-        let names: Vec<_> = args.iter().map(|a| a.json.clone()).collect();
-        let types: Vec<_> = args.iter().map(|a| (&a.ident, &a.ty)).collect();
-        fields::deserialize_impl(&cfgs, &args_ident, &names, &types)
-    });
+    // The args struct only derives `Deserialize` if a parameter has an attribute that needs it (see `fields`), and `TS`
+    // if one has an attribute.
+    let args_deserialize = args
+        .iter()
+        .map(|a| fields::Field::read(&a.ident, &a.ty, &a.field_attrs, a.json.clone()))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|fields| fields::deserialize_impl(&cfgs, &args_ident, &fields));
     let derive_deserialize = args_deserialize.is_none().then(|| quote!(, ::rxferrix::__private::serde::Deserialize));
     // Doc comments become JSDoc.
-    let (derive_ts, args_ts) = if few && args.iter().all(|a| a.field_attrs.is_empty()) {
+    let (derive_ts, args_ts) = if args.len() <= fields::MAX_FIELDS && args.iter().all(|a| a.field_attrs.is_empty()) {
         let names = args.iter().map(|a| &a.json);
         (None, quote!(::rxferrix::__private::ts_fields::<(#(#arg_types,)*)>(&[#(#names),*])))
     } else {

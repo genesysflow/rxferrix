@@ -4,7 +4,7 @@
 //! of them.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::Token;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
@@ -253,10 +253,15 @@ pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[F
             DefaultTo::OfStruct => quote!(#ident: #tuple.#index.0.unwrap_or(#default_var.#ident)),
         }
     });
-    let own_default = fields
-        .iter()
-        .any(|f| matches!(f.default, DefaultTo::OfStruct))
-        .then(|| quote!(let #default_var = <Self as ::core::default::Default>::default();));
+    let body = if fields.iter().any(|f| matches!(f.default, DefaultTo::OfStruct)) {
+        // Only once the fields are read, as the derive does: it may have side effects.
+        quote!({
+            let #default_var = <Self as ::core::default::Default>::default();
+            Self { #(#inits),* }
+        })
+    } else {
+        quote!(Self { #(#inits),* })
+    };
     Some(quote! {
         #(#cfgs)*
         impl ::rxferrix::__private::Named for #ident {
@@ -271,9 +276,8 @@ pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[F
             fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
                 deserializer: __D,
             ) -> ::core::result::Result<Self, __D::Error> {
-                #own_default
                 ::rxferrix::__private::deserialize_fields::<Self, (#(#types,)*), __D>(deserializer)
-                    .map(|#tuple| Self { #(#inits),* })
+                    .map(|#tuple| #body)
             }
         }
     })
@@ -347,7 +351,9 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
     let mut ts = true;
     let mut default = false;
     for attr in attrs {
-        if !is_built_in(attr) {
+        // The derive copies the fields of a packed struct, which can't be borrowed.
+        let packed = attr.path().is_ident("repr") && attr.to_token_stream().to_string().contains("packed");
+        if packed || !is_built_in(attr) {
             return None;
         }
         let rename_all = |item: &AttrItem| match item.key()?.to_string().as_str() {

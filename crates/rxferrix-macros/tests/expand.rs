@@ -967,6 +967,42 @@ mod like_the_derive {
         by_fields::<ours::Called>();
     }
 
+    /// A packed struct's fields can't be borrowed: it derives.
+    #[test]
+    fn packed_struct() {
+        #[rxferrix_macros::object]
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        struct Packed {
+            small: u8,
+            large: u32,
+        }
+        let packed: Packed = serde_json::from_str(r#"{"small":1,"large":2}"#).unwrap();
+        assert_eq!(serde_json::to_string(&packed).unwrap(), r#"{"small":1,"large":2}"#);
+    }
+
+    #[test]
+    fn struct_default_only_for_a_valid_value() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        #[rxferrix_macros::object]
+        #[serde(default)]
+        struct Counted {
+            number: u8,
+        }
+        impl Default for Counted {
+            fn default() -> Self {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                Self { number: 7 }
+            }
+        }
+        for json in ["null", r#"{"number":"text"}"#] {
+            assert!(serde_json::from_str::<Counted>(json).is_err());
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(serde_json::from_str::<Counted>("{}").unwrap().number, 7);
+    }
+
     #[test]
     fn structs() {
         same!(Defaults Shouted Many Defaulted Called Strict Aliased, [

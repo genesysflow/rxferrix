@@ -2490,7 +2490,7 @@ pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<Strin
 // field with `#[serde(default)]` is an `OrDefault<T>` (`fields.0.0`), and one with `#[serde(default = "..")]` or in a
 // struct with `#[serde(default)]` an `OrElse<T>`. In the tuple that is written, a field with `skip_serializing_if` is
 // `Unless(&self.f, path(&self.f))`. A struct derives `Serialize` and `Deserialize` after all if it has more than 64
-// fields or generics, it or a field has a `#[cfg_attr]`, a field a `#[cfg]`, there is an attribute on the struct that
+// fields or generics, is `#[repr(packed)]`, it or a field has a `#[cfg_attr]`, a field a `#[cfg]`, there is an attribute on the struct that
 // the compiler doesn't know (a macro that runs later and may read the `#[serde]` ones), or there is a `#[serde]`
 // attribute other than these: `rename_all = ".."` (an `#[object]`) and `default` on the struct, and `default`,
 // `default = ".."`, `rename = ".."` and `skip_serializing_if = ".."` on a field. It derives `Serialize` alone, with

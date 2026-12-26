@@ -2,13 +2,25 @@
 source: crates/rxferrix-macros/src/tests.rs
 expression: "pretty(expand_object(quote!(), quote!\n{\n    #[doc = r\" A label.\"] pub struct Label\n    {\n        #[doc = r\" Its text.\"] pub display_name: String, pub r#type:\n        Option<Color>,\n    }\n}).unwrap())"
 ---
-#[derive(::rxferrix::__private::serde::Serialize)]
-#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 /// A label.
 pub struct Label {
     /// Its text.
     pub display_name: String,
     pub r#type: Option<Color>,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::serde::Serialize for Label {
+    fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+        &self,
+        serializer: __S,
+    ) -> ::core::result::Result<__S::Ok, __S::Error> {
+        ::rxferrix::__private::serialize_fields(
+            self,
+            serializer,
+            (&self.display_name, &self.r#type),
+        )
+    }
 }
 impl ::rxferrix::__private::Named for Label {
     const NAME: &'static ::core::primitive::str = "Label";

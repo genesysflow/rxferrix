@@ -419,7 +419,7 @@ fn object_plain_struct() {
     ));
 }
 
-/// No derive of `Deserialize` or `TS`: large apps compile with far less memory without them.
+/// No derive of `Serialize`, `Deserialize` or `TS`: large apps compile with far less memory without them.
 #[test]
 fn object_defaults_and_renames() {
     let out = object(
@@ -438,14 +438,25 @@ fn object_defaults_and_renames() {
             }
         },
     );
-    assert!(!out.contains("ts_rs::TS,") && !out.contains("serde::Deserialize,"), "{out}");
+    assert!(!out.contains("#[derive(") && !out.contains("#[serde("), "{out}");
     insta::assert_snapshot!(out);
+}
+
+/// Another macro, or a derive that may read them, still finds the `#[serde]` attributes.
+#[test]
+fn object_keeps_serde_attributes_for_other_macros() {
+    let field = quote! { #[serde(rename = "n")] pub name: String };
+    let out = object(quote!(), quote! { #[serde_as] pub struct Label { #field } });
+    assert!(out.contains("serde::Serialize,") && out.contains("serde::Deserialize,"), "{out}");
+    let out = object(quote!(), quote! { #[derive(Clone, JsonSchema)] pub struct Label { #field } });
+    assert!(out.contains("serde::Serialize") && !out.contains("serde::Deserialize,"), "{out}");
+    assert!(out.contains("rename = \"n\""), "{out}");
 }
 
 #[test]
 fn object_unit_enum() {
     let out = object(quote!(), quote! { pub enum Status { Open, InProgress, #[serde(rename = "x")] Other } });
-    assert!(!out.contains("ts_rs::TS,") && !out.contains("serde::Deserialize,"), "{out}");
+    assert!(!out.contains("#[derive(") && !out.contains("#[serde("), "{out}");
     insta::assert_snapshot!(out);
 }
 

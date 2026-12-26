@@ -12,12 +12,29 @@ pub async fn onboard(
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(::rxferrix::__private::serde::Serialize)]
-#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 pub struct __rxferrix_args_onboard {
     pub user: Id<User>,
-    #[serde(skip_serializing_if = "::core::option::Option::is_none")]
     pub delay_days: Option<u32>,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::serde::Serialize for __rxferrix_args_onboard {
+    fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+        &self,
+        serializer: __S,
+    ) -> ::core::result::Result<__S::Ok, __S::Error> {
+        ::rxferrix::__private::serialize_fields(
+            self,
+            serializer,
+            (
+                &self.user,
+                ::rxferrix::__private::Unless(
+                    &self.delay_days,
+                    ::core::option::Option::is_none(&self.delay_days),
+                ),
+            ),
+        )
+    }
 }
 impl ::rxferrix::__private::Named for __rxferrix_args_onboard {
     const NAME: &'static ::core::primitive::str = "__rxferrix_args_onboard";

@@ -64,9 +64,14 @@ macro_rules! write_fields {
 }
 each_arity!(write_fields);
 
-/// Encodes the struct `N` from its fields, as `#[derive(Serialize)]` would.
+/// Encodes the struct `N` from its fields, as `#[derive(Serialize)]` would. The struct itself only says which one it is:
+/// without type arguments in the call, the compiler reports a field that isn't `Serialize` at that field.
 #[inline]
-pub fn serialize_fields<N: Named, F: WriteFields, S: Serializer>(serializer: S, fields: F) -> Result<S::Ok, S::Error> {
+pub fn serialize_fields<N: Named, F: WriteFields, S: Serializer>(
+    _: &N,
+    serializer: S,
+    fields: F,
+) -> Result<S::Ok, S::Error> {
     let mut out = serializer.serialize_struct(N::NAME, fields.count())?;
     fields.write_all::<N, S::SerializeStruct>(&mut out)?;
     out.end()

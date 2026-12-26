@@ -1,0 +1,122 @@
+error[E0277]: the trait bound `Inner: serde::Serialize` is not satisfied
+  --> tests/ui/object_missing_object.rs:11:16
+   |
+ 8 | #[object]
+   | ---------
+   | |
+   | required by a bound introduced by this call
+   | in this attribute macro expansion
+...
+11 |     pub inner: Inner,
+   |                ^^^^^ unsatisfied trait bound
+   |
+help: the trait `rxferrix_mock::__private::serde::Serialize` is not implemented for `Inner`
+  --> tests/ui/object_missing_object.rs:6:1
+   |
+ 6 | pub struct Inner;
+   | ^^^^^^^^^^^^^^^^
+   = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Inner` type
+   = note: for types from other crates check whether the crate offers a `serde` feature flag
+   = help: the following other types implement trait `rxferrix_mock::__private::serde::Serialize`:
+             &'a T
+             &'a mut T
+             ()
+             (T,)
+             (T0, T1)
+             (T0, T1, T2)
+             (T0, T1, T2, T3)
+             (T0, T1, T2, T3, T4)
+           and $N others
+   = note: required for `&Inner` to implement `rxferrix_mock::__private::WriteField`
+   = note: required for `(&u32, &Inner)` to implement `rxferrix_mock::__private::WriteFields`
+note: required by a bound in `rxferrix_mock::__private::serialize_fields`
+  --> tests/mock/src/../../../../rxferrix/src/private/ser.rs
+   |
+   | pub fn serialize_fields<N: Named, F: WriteFields, S: Serializer>(
+   |                                      ^^^^^^^^^^^ required by this bound in `serialize_fields`
+   = note: this error originates in the attribute macro `object` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Inner: serde::Deserialize<'de>` is not satisfied
+ --> tests/ui/object_missing_object.rs:8:1
+  |
+8 | #[object]
+  | ^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rxferrix_mock::__private::serde::Deserialize<'_>` is not implemented for `Inner`
+ --> tests/ui/object_missing_object.rs:6:1
+  |
+6 | pub struct Inner;
+  | ^^^^^^^^^^^^^^^^
+  = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `Inner` type
+  = note: for types from other crates check whether the crate offers a `serde` feature flag
+  = help: the following other types implement trait `rxferrix_mock::__private::serde::Deserialize<'de>`:
+            &'a Path
+            &'a [u8]
+            &'a str
+            ()
+            (T,)
+            (T0, T1)
+            (T0, T1, T2)
+            (T0, T1, T2, T3)
+          and $N others
+  = note: required for `Inner` to implement `rxferrix_mock::fields::Field<'_>`
+  = note: required for `(u32, Inner)` to implement `rxferrix_mock::__private::Fields<'_>`
+note: required by a bound in `rxferrix_mock::__private::deserialize_fields`
+ --> tests/mock/src/../../../../rxferrix/src/private/fields.rs
+  |
+  | pub fn deserialize_fields<'de, S: Named, F: Fields<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<F, D::Error> {
+  |                                             ^^^^^^^^^^^ required by this bound in `deserialize_fields`
+  = note: this error originates in the attribute macro `object` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Inner: rxferrix_mock::__private::ts_rs::TS` is not satisfied
+ --> tests/ui/object_missing_object.rs:8:1
+  |
+8 | #[object]
+  | ^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rxferrix_mock::__private::ts_rs::TS` is not implemented for `Inner`
+ --> tests/ui/object_missing_object.rs:6:1
+  |
+6 | pub struct Inner;
+  | ^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `rxferrix_mock::__private::ts_rs::TS`:
+            &T
+            ()
+            (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)
+            (T10,)
+            (T2, T3, T4, T5, T6, T7, T8, T9, T10)
+            (T3, T4, T5, T6, T7, T8, T9, T10)
+            (T4, T5, T6, T7, T8, T9, T10)
+            (T5, T6, T7, T8, T9, T10)
+          and $N others
+  = note: required for `(u32, Inner)` to implement `rxferrix_mock::__private::TsTypes`
+note: required by a bound in `rxferrix_mock::__private::ts_struct`
+ --> tests/mock/src/../../../../rxferrix/src/private/ts.rs
+  |
+  | pub fn ts_struct<F: TsTypes>(cfg: &Config, fields: &[TsStructField]) -> String {
+  |                     ^^^^^^^ required by this bound in `ts_struct`
+  = note: this error originates in the attribute macro `object` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Inner: rxferrix_mock::__private::ts_rs::TS` is not satisfied
+ --> tests/ui/object_missing_object.rs:8:1
+  |
+8 | #[object]
+  | ^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `rxferrix_mock::__private::ts_rs::TS` is not implemented for `Inner`
+ --> tests/ui/object_missing_object.rs:6:1
+  |
+6 | pub struct Inner;
+  | ^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `rxferrix_mock::__private::ts_rs::TS`:
+            &T
+            ()
+            (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)
+            (T10,)
+            (T2, T3, T4, T5, T6, T7, T8, T9, T10)
+            (T3, T4, T5, T6, T7, T8, T9, T10)
+            (T4, T5, T6, T7, T8, T9, T10)
+            (T5, T6, T7, T8, T9, T10)
+          and $N others
+  = note: required for `(u32, Inner)` to implement `rxferrix_mock::__private::TsTypes`
+  = note: this error originates in the attribute macro `object` (in Nightly builds, run with -Z macro-backtrace for more info)

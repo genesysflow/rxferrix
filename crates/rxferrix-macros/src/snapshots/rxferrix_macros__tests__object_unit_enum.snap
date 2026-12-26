@@ -2,13 +2,30 @@
 source: crates/rxferrix-macros/src/tests.rs
 expression: out
 ---
-#[derive(::rxferrix::__private::serde::Serialize)]
-#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 pub enum Status {
     Open,
     InProgress,
-    #[serde(rename = "x")]
     Other,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::serde::Serialize for Status {
+    fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+        &self,
+        serializer: __S,
+    ) -> ::core::result::Result<__S::Ok, __S::Error> {
+        let index = match self {
+            Self::Open => 0u32,
+            Self::InProgress => 1u32,
+            Self::Other => 2u32,
+        };
+        ::rxferrix::__private::serialize_unit_enum(
+            serializer,
+            "Status",
+            &["open", "inProgress", "x"],
+            index,
+        )
+    }
 }
 #[automatically_derived]
 #[allow(deprecated)]

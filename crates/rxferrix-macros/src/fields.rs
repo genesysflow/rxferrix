@@ -224,7 +224,7 @@ pub fn serialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Fie
                 &self,
                 serializer: __S,
             ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                ::rxferrix::__private::serialize_fields::<Self, _, __S>(serializer, (#(#values,)*))
+                ::rxferrix::__private::serialize_fields(self, serializer, (#(#values,)*))
             }
         }
     }
@@ -293,6 +293,34 @@ struct Container {
     std_derives: bool,
 }
 
+/// Whether the compiler knows the attribute. Another one is a macro that runs after ours and may expect the derives and
+/// the `#[serde]` attributes, as `#[serde_as]` does.
+fn is_built_in(attr: &syn::Attribute) -> bool {
+    const KNOWN: &[&str] = &[
+        "allow",
+        "cfg",
+        "cold",
+        "deny",
+        "deprecated",
+        "derive",
+        "doc",
+        "expect",
+        "forbid",
+        "must_use",
+        "non_exhaustive",
+        "repr",
+        "serde",
+        "ts",
+        "warn",
+    ];
+    const TOOLS: &[&str] = &["clippy", "diagnostic", "rustfmt"];
+    let path = attr.path();
+    match path.get_ident() {
+        Some(ident) => KNOWN.iter().any(|k| ident == k),
+        None => path.segments.first().is_some_and(|s| TOOLS.iter().any(|t| s.ident == t)),
+    }
+}
+
 fn std_derives(attrs: &[syn::Attribute]) -> bool {
     const STD: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];
     attrs.iter().filter(|a| a.path().is_ident("derive")).all(|a| {
@@ -319,7 +347,7 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
     let mut ts = true;
     let mut default = false;
     for attr in attrs {
-        if attr.path().is_ident("cfg_attr") {
+        if !is_built_in(attr) {
             return None;
         }
         let rename_all = |item: &AttrItem| match item.key()?.to_string().as_str() {

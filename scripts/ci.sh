@@ -141,7 +141,7 @@ step_ci_olap() {
 
 step_lib_tests() { run_tests -p rxferrix --lib --test sqlite_allocator; }
 
-step_build_memory() { bun scripts/build-memory.ts --test --max-mb "${BUILD_MEMORY_MAX_MB:-2850}"; }
+step_build_memory() { bun scripts/build-memory.ts --test --max-mb "${BUILD_MEMORY_MAX_MB:-2650}"; }
 
 step_semver() {
   cargo semver-checks --version > /dev/null 2>&1 \

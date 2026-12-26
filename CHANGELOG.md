@@ -4,7 +4,9 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
-The macros use new hidden items of `rxferrix`, so the next release is a minor version (0.27.0).
+## 0.27.0 - 2026-12-26
+
+Nothing breaks in this release: apps raise the version (`rxferrix = "0.27"`, and the `@rxferrix/*` npm packages) and change nothing else. It is a minor version because `rxferrix` 0.26.0 would accept the macros of a 0.26.2, whose output it can't compile. One detail to know: a function given with `#[serde(default = "..")]` now runs only after all fields have been read, which matters only if it has side effects.
 
 ### Performance
 

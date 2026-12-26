@@ -656,19 +656,24 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
 
     let mut item = syn::Item::Struct(strukt.clone());
     let impls = crate::fields::impls(&item);
-    impls.strip_ts(&mut item);
+    impls.strip_attrs(&mut item);
     let (derives, ts_attr) = impls.derives(quote!(, rename_all = "camelCase"));
-    let crate::fields::Impls { deserialize, ts } = impls;
+    let serde_attr = impls
+        .serialize
+        .is_none()
+        .then(|| quote!(#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]));
+    let crate::fields::Impls { serialize, deserialize, ts } = impls;
     Ok(quote! {
         #[derive(
-            ::rxferrix::__private::serde::Serialize,
             #derives
             ::core::clone::Clone,
             ::core::fmt::Debug
         )]
-        #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+        #serde_attr
         #ts_attr
         #item
+
+        #serialize
 
         #deserialize
 

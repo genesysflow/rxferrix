@@ -446,17 +446,6 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let ref_doc = format!(" Function reference for [`{name_str}`](fn@{name}).");
 
     // --- args struct
-    let field_defs = args.iter().map(|a| {
-        let Arg { ident, ty, field_attrs, .. } = a;
-        // `None` is left out rather than sent as `null` (reading treats a missing `Option` as `None` anyway), so a
-        // typed call (`ctx.run_query`, the scheduler) sends the same args as a client that omits the field, and both
-        // share one subscription and query cache entry, which compare args as JSON.
-        let own_skip = field_attrs.iter().any(|attr| attr.to_token_stream().to_string().contains("skip_serializing"));
-        let skip_none = (is_option(ty) && !own_skip)
-            .then(|| quote!(#[serde(skip_serializing_if = "::core::option::Option::is_none")]));
-        // Spanned on the type so that trait errors from the derives (e.g. a missing `Serialize`) point at it.
-        quote_spanned! {ty.span()=> #skip_none #(#field_attrs)* pub #ident: #ty }
-    });
     let arg_types: Vec<_> = args.iter().map(|a| &a.ty).collect();
     // One parameter: the value itself converts too (`t.mutation::<add>("hi".to_string())`, not only `(x,)`). It can't
     // overlap the tuple impl: `A` and `(A,)` are different types.
@@ -531,12 +520,12 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     };
     // The args struct only derives `Deserialize` if a parameter has an attribute that needs it (see `fields`), and `TS`
     // if one has an attribute.
-    let args_deserialize = args
+    let plain = args
         .iter()
         .map(|a| fields::Field::read(&a.ident, &a.ty, &a.field_attrs, a.json.clone()))
-        .collect::<Option<Vec<_>>>()
-        .and_then(|fields| fields::deserialize_impl(&cfgs, &args_ident, &fields));
-    let derive_deserialize = args_deserialize.is_none().then(|| quote!(, ::rxferrix::__private::serde::Deserialize));
+        .collect::<Option<Vec<_>>>();
+    let args_deserialize = plain.as_ref().and_then(|fields| fields::deserialize_impl(&cfgs, &args_ident, fields));
+    let derive_deserialize = args_deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize));
     // Doc comments become JSDoc.
     let (derive_ts, args_ts) = if args.len() <= fields::MAX_FIELDS && args.iter().all(|a| a.field_attrs.is_empty()) {
         let names = args.iter().map(|a| &a.json);
@@ -548,6 +537,30 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         };
         (Some(derive), quote!(::rxferrix::__private::ts_inline::<#args_ident>()))
     };
+    let args_serialize = plain.filter(|_| args_deserialize.is_some() && derive_ts.is_none()).map(|mut fields| {
+        for field in &mut fields {
+            field.skip_if = is_option(field.ty).then(|| syn::parse_quote!(::core::option::Option::is_none));
+        }
+        fields::serialize_impl(&cfgs, &args_ident, &fields)
+    });
+    let derive_serde = args_serialize.is_none().then(|| {
+        quote! {
+            #[derive(::rxferrix::__private::serde::Serialize, #derive_deserialize)]
+            #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+        }
+    });
+    let derived = args_serialize.is_none();
+    let field_defs = args.iter().map(|a| {
+        let Arg { ident, ty, field_attrs, .. } = a;
+        // `None` is left out rather than sent as `null` (reading treats a missing `Option` as `None` anyway), so a
+        // typed call (`ctx.run_query`, the scheduler) sends the same args as a client that omits the field, and both
+        // share one subscription and query cache entry, which compare args as JSON.
+        let own_skip = field_attrs.iter().any(|attr| attr.to_token_stream().to_string().contains("skip_serializing"));
+        let skip_none = (derived && is_option(ty) && !own_skip)
+            .then(|| quote!(#[serde(skip_serializing_if = "::core::option::Option::is_none")]));
+        // Spanned on the type so that trait errors from the derives (e.g. a missing `Serialize`) point at it.
+        quote_spanned! {ty.span()=> #skip_none #(#field_attrs)* pub #ident: #ty }
+    });
     let ts = quote! {
         || (
             #args_ts,
@@ -595,10 +608,11 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
         #(#cfgs)*
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
-        #[derive(::rxferrix::__private::serde::Serialize #derive_deserialize)]
-        #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+        #derive_serde
         #derive_ts
         pub struct #args_ident { #(#field_defs),* }
+
+        #args_serialize
 
         #args_deserialize
 

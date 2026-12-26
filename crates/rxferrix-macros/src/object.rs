@@ -104,14 +104,19 @@ pub fn expand_object(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     let rename_all = (!custom_rename_all).then(|| quote!(, rename_all = "camelCase"));
     let impls = crate::fields::impls(&item);
     let shape_impl = crate::shape::object_impl(&item);
-    impls.strip_ts(&mut item);
+    impls.strip_attrs(&mut item);
+    let serde_attr =
+        impls.serialize.is_none().then(|| quote!(#[serde(crate = "::rxferrix::__private::serde" #rename_all)]));
     let (derives, ts_attr) = impls.derives(quote!(#rename_all));
-    let Impls { deserialize, ts } = impls;
+    let Impls { serialize, deserialize, ts } = impls;
+    let derives = (!derives.is_empty()).then(|| quote!(#[derive(#derives)]));
     Ok(quote! {
-        #[derive(::rxferrix::__private::serde::Serialize, #derives)]
-        #[serde(crate = "::rxferrix::__private::serde" #rename_all)]
+        #derives
+        #serde_attr
         #ts_attr
         #item
+
+        #serialize
 
         #deserialize
 

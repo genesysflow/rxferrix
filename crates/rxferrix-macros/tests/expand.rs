@@ -721,11 +721,12 @@ fn shapes_follow_serde() {
     assert_eq!(get("raw"), Shape::List(Box::new(Shape::Int)));
 }
 
-/// The same types with the macros' `Deserialize` and `TS` and with the derives: every JSON reads the same way in both,
-/// down to the error text, and the TypeScript is the same.
+/// The same types with the macros' `Serialize`, `Deserialize` and `TS` and with the derives: every JSON reads the same way in both,
+/// down to the error text, and is written the same way, and the TypeScript is the same.
 mod like_the_derive {
     use std::fmt::Debug;
 
+    use rxferrix::__private::serde::Serialize;
     use rxferrix::__private::serde::de::DeserializeOwned;
     use rxferrix::__private::ts_rs::{Config, TS};
     use rxferrix_macros::object;
@@ -741,7 +742,12 @@ mod like_the_derive {
             mod derived {
                 use super::Named;
                 $(
-                    #[derive(Debug, rxferrix::__private::serde::Deserialize, rxferrix::__private::ts_rs::TS)]
+                    #[derive(
+                        Debug,
+                        rxferrix::__private::serde::Serialize,
+                        rxferrix::__private::serde::Deserialize,
+                        rxferrix::__private::ts_rs::TS,
+                    )]
                     #[serde(crate = "::rxferrix::__private::serde")]
                     #[ts(crate = "::rxferrix::__private::ts_rs")]
                     $(#[$attr])*
@@ -866,9 +872,10 @@ mod like_the_derive {
         enum WithData { Unit, Text(String) }
     }
 
-    fn read<T: DeserializeOwned + Debug>(json: &str) -> [String; 2] {
+    /// What `T` makes of `json`, as text and as a value: what it writes for it, or the error.
+    fn read<T: Serialize + DeserializeOwned + Debug>(json: &str) -> [String; 2] {
         let show = |r: Result<T, serde_json::Error>| match r {
-            Ok(v) => format!("{v:?}"),
+            Ok(v) => format!("{v:?} {} {}", serde_json::to_string(&v).unwrap(), serde_json::to_value(&v).unwrap()),
             Err(e) => format!("error: {e}"),
         };
         [show(serde_json::from_str(json)), show(serde_json::from_str::<Value>(json).and_then(serde_json::from_value))]

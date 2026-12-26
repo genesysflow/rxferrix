@@ -10,10 +10,12 @@ pub use ::ts_rs;
 mod args;
 #[macro_use]
 mod fields;
+mod ser;
 mod ts;
 pub mod validate;
 
 pub use fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
+pub use ser::{Unless, WriteField, WriteFields, serialize_fields, serialize_unit_enum};
 pub use ts::{TsStructField, TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 
 use serde::Serialize;

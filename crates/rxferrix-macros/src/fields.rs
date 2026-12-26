@@ -1,11 +1,14 @@
-//! `Deserialize` and `TS` impls that only name a type's fields or variants and leave the decoding to
+//! `Serialize`, `Deserialize` and `TS` impls that only name a type's fields or variants and leave the decoding to
 //! `__private::deserialize_fields` and `deserialize_unit_enum`, instead of `#[derive(Deserialize)]`: the derive's output
 //! is most of the code of such a type, and what it takes rustc to compile adds up to gigabytes in an app with hundreds
 //! of them.
 
 use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use quote::{quote, quote_spanned};
+use syn::Token;
 use syn::ext::IdentExt;
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 
 use crate::shape::RenameAll;
 use crate::util::{AttrItem, attr_items, is_cfg};
@@ -20,6 +23,8 @@ pub struct Field<'a> {
     pub json: String,
     /// `#[serde(default)]`.
     pub default: bool,
+    /// `#[serde(skip_serializing_if = "..")]`.
+    pub skip_if: Option<syn::ExprPath>,
     /// The doc comment's lines and whether the field may be missing in TypeScript, or `None` when a `#[ts]` attribute
     /// changes more than that.
     pub ts: Option<(Vec<syn::Expr>, bool)>,
@@ -28,8 +33,7 @@ pub struct Field<'a> {
 impl<'a> Field<'a> {
     /// `None` when an attribute changes how the field is decoded in a way that only the derive implements.
     pub fn read(ident: &'a syn::Ident, ty: &'a syn::Type, attrs: &[syn::Attribute], json: String) -> Option<Field<'a>> {
-        let mut field = Field { ident, ty, json, default: false, ts: None };
-        let mut maybe_absent = false;
+        let mut field = Field { ident, ty, json, default: false, skip_if: None, ts: None };
         for attr in attrs {
             if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
                 return None;
@@ -42,13 +46,14 @@ impl<'a> Field<'a> {
                     "default" if item.is_flag() => field.default = true,
                     // Another name for reading than for writing isn't a string here.
                     "rename" => field.json = item.str_value()?.value(),
-                    "skip_serializing_if" => maybe_absent = true,
+                    "skip_serializing_if" => field.skip_if = Some(item.str_value()?.parse().ok()?),
                     _ => return None,
                 }
             }
         }
         // ts-rs makes a field optional that serde may leave out and can do without.
-        field.ts = ts_optional(attrs).map(|optional| (docs(attrs), optional || (maybe_absent && field.default)));
+        field.ts =
+            ts_optional(attrs).map(|optional| (docs(attrs), optional || (field.skip_if.is_some() && field.default)));
         Some(field)
     }
 }
@@ -76,6 +81,7 @@ fn docs(attrs: &[syn::Attribute]) -> Vec<syn::Expr> {
 /// The impls written instead of the derives of a type.
 #[derive(Default)]
 pub struct Impls {
+    pub serialize: Option<TokenStream>,
     pub deserialize: Option<TokenStream>,
     pub ts: Option<TokenStream>,
 }
@@ -83,17 +89,22 @@ pub struct Impls {
 impl Impls {
     /// The derives still needed, for `#[derive(..)]`, and the `#[ts]` attribute with `rename_all` if `TS` is one.
     pub fn derives(&self, rename_all: TokenStream) -> (TokenStream, TokenStream) {
+        let serialize = self.serialize.is_none().then(|| quote!(::rxferrix::__private::serde::Serialize,));
         let deserialize = self.deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
         let ts = self.ts.is_none().then(|| quote!(::rxferrix::__private::ts_rs::TS,));
         let ts_attr = ts.is_some().then(|| quote!(#[ts(crate = "::rxferrix::__private::ts_rs" #rename_all)]));
-        (quote!(#deserialize #ts), quote!(#ts_attr))
+        (quote!(#serialize #deserialize #ts), quote!(#ts_attr))
     }
 
-    /// Without the `TS` derive nothing declares the `#[ts]` attributes.
-    pub fn strip_ts(&self, item: &mut syn::Item) {
-        let strip = |attrs: &mut Vec<syn::Attribute>| attrs.retain(|a| !a.path().is_ident("ts"));
+    /// Removes the attributes that no derive declares anymore.
+    pub fn strip_attrs(&self, item: &mut syn::Item) {
+        let strip = |attrs: &mut Vec<syn::Attribute>| {
+            attrs.retain(|a| {
+                !(self.ts.is_some() && a.path().is_ident("ts")
+                    || self.serialize.is_some() && a.path().is_ident("serde"))
+            })
+        };
         match item {
-            _ if self.ts.is_none() => {}
             syn::Item::Struct(s) => {
                 strip(&mut s.attrs);
                 s.fields.iter_mut().for_each(|f| strip(&mut f.attrs));
@@ -181,6 +192,31 @@ fn struct_ts(container: &Container, ident: &syn::Ident, fields: &[Field]) -> Opt
     Some(ts_impl(container, ident, false, inline, Some(visit)))
 }
 
+/// The `Serialize` impl of the struct `ident` with these fields, which has a `Named` impl.
+pub fn serialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Field]) -> TokenStream {
+    let values = fields.iter().map(|Field { ident, ty, skip_if, .. }| {
+        // Located at the type, so that a missing `Serialize` is reported there.
+        let span = Span::call_site().located_at(ty.span());
+        match skip_if {
+            None => quote_spanned!(span=> &self.#ident),
+            Some(skip) => quote_spanned!(span=> ::rxferrix::__private::Unless(&self.#ident, #skip(&self.#ident))),
+        }
+    });
+    quote! {
+        #(#cfgs)*
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl ::rxferrix::__private::serde::Serialize for #ident {
+            fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+                &self,
+                serializer: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::rxferrix::__private::serialize_fields::<Self, _, __S>(serializer, (#(#values,)*))
+            }
+        }
+    }
+}
+
 /// The `Deserialize` impl of the struct `ident` with these fields, or `None` when there are too many.
 pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Field]) -> Option<TokenStream> {
     if fields.len() > MAX_FIELDS {
@@ -227,6 +263,24 @@ struct Container {
     rule: RenameAll,
     /// There is no `#[ts]` attribute that only the derive implements.
     ts: bool,
+    /// Every other derive is one of the standard library's: none reads `#[serde]` attributes.
+    std_derives: bool,
+}
+
+fn std_derives(attrs: &[syn::Attribute]) -> bool {
+    const STD: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];
+    attrs.iter().filter(|a| a.path().is_ident("derive")).all(|a| {
+        a.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated).is_ok_and(|paths| {
+            paths.iter().all(|p| p.segments.last().is_some_and(|s| STD.iter().any(|d| s.ident == d)))
+        })
+    })
+}
+
+impl Container {
+    /// Whether nothing is left that needs serde's attributes, which its derives declare. ts-rs reads them too.
+    fn keeps_no_derive(&self, ts: &Option<TokenStream>) -> bool {
+        ts.is_some() && self.std_derives
+    }
 }
 
 /// `None` when a type has generics or an attribute that only the derives implement. The rule is camelCase without a
@@ -258,7 +312,13 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
     }
     let rule = rule.unwrap_or(RenameAll::Camel);
     let cfgs = attrs.iter().filter(|a| is_cfg(a)).cloned().collect();
-    Some(Container { cfgs, docs: docs(attrs), rule, ts: ts && ts_rule.is_none_or(|r| r == rule) })
+    Some(Container {
+        cfgs,
+        docs: docs(attrs),
+        rule,
+        ts: ts && ts_rule.is_none_or(|r| r == rule),
+        std_derives: std_derives(attrs),
+    })
 }
 
 /// The impls for a type; the default if it needs the derives.
@@ -280,7 +340,9 @@ fn struct_impls(strukt: &syn::ItemStruct) -> Option<Impls> {
     });
     let fields = fields.collect::<Option<Vec<_>>>()?;
     let deserialize = deserialize_impl(&container.cfgs, &strukt.ident, &fields)?;
-    Some(Impls { deserialize: Some(deserialize), ts: struct_ts(&container, &strukt.ident, &fields) })
+    let ts = struct_ts(&container, &strukt.ident, &fields);
+    let serialize = container.keeps_no_derive(&ts).then(|| serialize_impl(&container.cfgs, &strukt.ident, &fields));
+    Some(Impls { serialize, deserialize: Some(deserialize), ts })
 }
 
 /// For an enum whose variants are all units.
@@ -332,5 +394,23 @@ fn unit_enum_impls(item: &syn::ItemEnum) -> Option<Impls> {
             }
         }
     };
-    Some(Impls { deserialize: Some(deserialize), ts })
+    let indexes = item.variants.iter().enumerate().map(|(i, variant)| {
+        let (i, ident) = (i as u32, &variant.ident);
+        quote!(Self::#ident => #i,)
+    });
+    let serialize = quote! {
+        #(#cfgs)*
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl ::rxferrix::__private::serde::Serialize for #ident {
+            fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+                &self,
+                serializer: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                let index = match self { #(#indexes)* };
+                ::rxferrix::__private::serialize_unit_enum(serializer, #name, &[#(#names),*], index)
+            }
+        }
+    };
+    Some(Impls { serialize: container.keeps_no_derive(&ts).then_some(serialize), deserialize: Some(deserialize), ts })
 }

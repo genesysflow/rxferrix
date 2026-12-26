@@ -177,6 +177,10 @@ pub mod shape;
 #[macro_use]
 #[path = "../../../../rxferrix/src/private/fields.rs"]
 mod fields;
+// `ser.rs` reads it from its parent module.
+use fields::Named;
+#[path = "../../../../rxferrix/src/private/ser.rs"]
+mod ser;
 #[path = "../../../../rxferrix/src/private/ts.rs"]
 mod ts;
 impl PartialEq for TableDef {
@@ -602,6 +606,7 @@ pub mod __private {
     }
 
     pub use crate::fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
+    pub use crate::ser::{Unless, WriteField, WriteFields, serialize_fields, serialize_unit_enum};
     pub use crate::ts::{TsStructField, TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 
     pub trait TsFields {

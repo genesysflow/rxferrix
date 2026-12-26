@@ -4,12 +4,10 @@ expression: "table(quote!(name = \"todos\"), quote!\n{\n    #[index(by_done = [d
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
 )]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 pub struct Todo {
     pub text: String,
     pub done: bool,
@@ -39,6 +37,50 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Todo {
                 done: fields.1,
                 created_by: fields.2,
             })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Todo {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = false;
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Todo")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Todo",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Todo",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_struct::<
+            (String, bool, Option<String>),
+        >(cfg, &[("text", false, &[]), ("done", false, &[]), ("createdBy", false, &[])])
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)
+    }
+    fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+        <(
+            String,
+            bool,
+            Option<String>,
+        ) as ::rxferrix::__private::TsTypes>::visit(visitor)
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Todo")
     }
 }
 impl ::rxferrix::Table for Todo {

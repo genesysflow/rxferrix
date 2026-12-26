@@ -5,7 +5,7 @@ expression: "object(quote!(), quote!\n{\n    #[serde(rename_all = \"snake_case\"
 #[derive(
     ::rxferrix::__private::serde::Serialize,
     ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
+    ::rxferrix::__private::ts_rs::TS,
 )]
 #[serde(crate = "::rxferrix::__private::serde")]
 #[ts(crate = "::rxferrix::__private::ts_rs")]

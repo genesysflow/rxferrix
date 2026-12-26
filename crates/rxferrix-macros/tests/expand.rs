@@ -721,26 +721,29 @@ fn shapes_follow_serde() {
     assert_eq!(get("raw"), Shape::List(Box::new(Shape::Int)));
 }
 
-/// The same types with the macro's `Deserialize` and with serde's derive: every JSON reads the same way in both, down
-/// to the error text.
+/// The same types with the macros' `Deserialize` and `TS` and with the derives: every JSON reads the same way in both,
+/// down to the error text, and the TypeScript is the same.
 mod like_the_derive {
     use std::fmt::Debug;
 
     use rxferrix::__private::serde::de::DeserializeOwned;
+    use rxferrix::__private::ts_rs::{Config, TS};
     use rxferrix_macros::object;
     use serde_json::{Value, json};
 
     macro_rules! twins {
         ($($(#[$attr:meta])* $kind:ident $name:ident { $($body:tt)* })*) => {
             mod ours {
-                use super::object;
+                use super::{Named, object};
                 $(#[object] #[derive(Debug)] $(#[$attr])* pub $kind $name { $($body)* })*
             }
             #[allow(dead_code)]
             mod derived {
+                use super::Named;
                 $(
-                    #[derive(Debug, rxferrix::__private::serde::Deserialize)]
+                    #[derive(Debug, rxferrix::__private::serde::Deserialize, rxferrix::__private::ts_rs::TS)]
                     #[serde(crate = "::rxferrix::__private::serde")]
+                    #[ts(crate = "::rxferrix::__private::ts_rs")]
                     $(#[$attr])*
                     pub $kind $name { $($body)* }
                 )*
@@ -748,7 +751,59 @@ mod like_the_derive {
         };
     }
 
+    /// Used by both.
+    #[object]
+    #[derive(Debug)]
+    pub struct Named {
+        pub n: u8,
+    }
+
     twins! {
+        /// About the type.
+        ///
+        /// More.
+        #[serde(rename_all = "camelCase")]
+        struct Documented {
+            /// One line.
+            pub first_line: Named,
+            /** A block. */
+            pub block: Option<Named>,
+            /** A block
+             * of two. */
+            pub in_lists: Vec<Option<Named>>,
+            /// Two
+            /// lines.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub maybe: Vec<Named>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            pub nullable: Option<Named>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            pub nullable_only: Option<std::collections::HashMap<String, Named>>,
+            #[serde(rename = "with space")]
+            pub quoted: (u8, Status),
+            #[serde(rename = "1st")]
+            pub digit: [Named; 2],
+            #[doc(hidden)]
+            pub big: u64,
+        }
+        /// An enum.
+        #[serde(rename_all = "camelCase")]
+        #[ts(rename_all = "camelCase")]
+        enum Status { /** Open. */ Open, InProgress, #[serde(rename = "x-y")] Other }
+        #[serde(rename_all = "camelCase")]
+        struct OnlyOne { pub r#type: Status }
+        // Left to the derives.
+        #[serde(rename_all = "camelCase")]
+        struct Overridden { #[ts(type = "string | 5")] pub a_b: u8, pub c: Named }
+        #[serde(rename_all = "camelCase")]
+        struct Flat { #[serde(flatten)] pub one: OnlyOne, #[serde(flatten)] pub named: Named, pub c: u8 }
+        #[serde(rename_all = "camelCase")]
+        #[ts(rename = "Other")]
+        struct Renamed { pub a_b: u8 }
+        #[serde(rename_all = "camelCase")]
+        struct Nothing {}
         #[serde(rename_all = "camelCase")]
         struct Defaults {
             pub first_name: String,
@@ -759,6 +814,7 @@ mod like_the_derive {
             #[serde(rename = "TOTAL", default)]
             pub total: i64,
             #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
             pub r#type: Option<u8>,
         }
         #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
@@ -825,6 +881,40 @@ mod like_the_derive {
                 $(assert_eq!(read::<ours::$name>(&json), read::<derived::$name>(&json), "{}: {json}", stringify!($name));)*
             }
         };
+    }
+
+    /// Everything a `TS` impl says about a type.
+    fn ts<T: TS + 'static>() -> Vec<String> {
+        let cfg = Config::default();
+        let mut dependencies: Vec<_> =
+            T::dependencies(&cfg).iter().map(|d| format!("{} {}", d.ts_name, d.output_path.display())).collect();
+        dependencies.sort();
+        dependencies.dedup();
+        let flattened = std::panic::catch_unwind(|| T::inline_flattened(&Config::default())).unwrap_or_default();
+        let output = T::output_path().unwrap().display().to_string();
+        let (docs, is) = (format!("{:?}", T::docs()), format!("{} {}", T::IS_ENUM, T::IS_OPTION));
+        let decls = [T::decl(&cfg), T::decl_concrete(&cfg), T::inline(&cfg), flattened];
+        let same = <T::WithoutGenerics as TS>::name(&cfg);
+        let inner = <Option<T> as TS>::name(&cfg);
+        [T::name(&cfg), T::ident(&cfg), docs, is, output, same, inner]
+            .into_iter()
+            .chain(decls)
+            .chain(dependencies)
+            .collect()
+    }
+
+    #[test]
+    fn typescript() {
+        macro_rules! same_ts {
+            ($($name:ident)*) => {
+                $(assert_eq!(ts::<ours::$name>(), ts::<derived::$name>(), "{}", stringify!($name));)*
+            };
+        }
+        same_ts!(Documented Status OnlyOne Overridden Flat Renamed Nothing);
+        same_ts!(Defaults Shouted Many Strict Aliased);
+        same_ts!(Camel Snake ScreamingSnake Kebab ScreamingKebab Pascal Lower Upper One WithData);
+        let documented = <ours::Documented as TS>::inline(&Config::default());
+        assert!(documented.contains("maybe?: Array<Named>, nullable?: Named | null, "), "{documented}");
     }
 
     #[test]

@@ -2,11 +2,8 @@
 source: crates/rxferrix-macros/src/tests.rs
 expression: "pretty(expand_object(quote!(), quote!\n{\n    #[doc = r\" A label.\"] pub struct Label\n    {\n        #[doc = r\" Its text.\"] pub display_name: String, pub r#type:\n        Option<Color>,\n    }\n}).unwrap())"
 ---
-#[derive(::rxferrix::__private::serde::Serialize, ::rxferrix::__private::ts_rs::TS)]
-#[serde(crate = "::rxferrix::__private::serde")]
-#[ts(crate = "::rxferrix::__private::ts_rs")]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
+#[derive(::rxferrix::__private::serde::Serialize)]
+#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 /// A label.
 pub struct Label {
     /// Its text.
@@ -32,6 +29,49 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Label {
                 display_name: fields.0,
                 r#type: fields.1,
             })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Label {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = false;
+    fn docs() -> ::core::option::Option<::std::string::String> {
+        ::rxferrix::__private::ts_docs(&[r" A label."])
+    }
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Label")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Label",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Label",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_struct::<
+            (String, Option<Color>),
+        >(cfg, &[("displayName", false, &[r" Its text."]), ("type", false, &[])])
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)
+    }
+    fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+        <(String, Option<Color>) as ::rxferrix::__private::TsTypes>::visit(visitor)
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Label")
     }
 }
 impl ::rxferrix::shape::HasShape for Label {

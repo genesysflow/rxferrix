@@ -10,9 +10,11 @@ pub use ::ts_rs;
 mod args;
 #[macro_use]
 mod fields;
+mod ts;
 pub mod validate;
 
 pub use fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
+pub use ts::{TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -544,12 +546,8 @@ fn ts_object(names: &[&str], fields: &[TsField]) -> String {
     }
     let mut out = String::from("{ ");
     for (name, field) in names.iter().zip(fields) {
-        // ts-rs quotes names that aren't plain identifiers.
-        let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            && !name.starts_with(|c: char| c.is_numeric());
-        let quote = if plain { "" } else { "\"" };
         let optional = if field.optional { "?" } else { "" };
-        out += &format!("{quote}{name}{quote}{optional}: {}, ", (field.name)(ts_config()));
+        out += &format!("{}{optional}: {}, ", ts::field_name(name), (field.name)(ts_config()));
     }
     out.push('}');
     out.replace(" } & { ", " ")

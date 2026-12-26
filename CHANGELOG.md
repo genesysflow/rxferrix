@@ -8,7 +8,7 @@ The macros use new hidden items of `rxferrix`, so the next release is a minor ve
 
 ### Performance
 
-- **Large apps take less memory and time to compile.** The code that decodes JSON is shared by more types: those with `#[serde(default)]`, `#[serde(rename = "..")]` or `skip_serializing_if` on a field, with 17 to 32 fields, `#[object]`s with a `rename_all`, and enums without data. A typed query's output is decoded by one decoder instead of two, and a table's or object's shape takes less code. An app of 60 modules now builds with 2.2 GB of compiler memory at the peak instead of 2.6 GB, and 2.6 GB instead of 3.0 GB with its tests.
+- **Large apps take less memory and time to compile.** The code that decodes JSON is shared by more types: those with `#[serde(default)]`, `#[serde(rename = "..")]` or `skip_serializing_if` on a field, with 17 to 32 fields, `#[object]`s with a `rename_all`, and enums without data. A typed query's output is decoded by one decoder instead of two, a table's or object's shape takes less code, and most types' TypeScript is written by shared code instead of the output of ts-rs's derive (the generated files stay the same). An app of 60 modules now builds with 2.1 GB of compiler memory at the peak instead of 2.6 GB, and 2.5 GB instead of 3.0 GB with its tests.
 
 ## 0.26.1 - 2026-12-25
 

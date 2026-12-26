@@ -1,4 +1,4 @@
-//! `Deserialize` impls that only name a type's fields or variants and leave the decoding to
+//! `Deserialize` and `TS` impls that only name a type's fields or variants and leave the decoding to
 //! `__private::deserialize_fields` and `deserialize_unit_enum`, instead of `#[derive(Deserialize)]`: the derive's output
 //! is most of the code of such a type, and what it takes rustc to compile adds up to gigabytes in an app with hundreds
 //! of them.
@@ -8,7 +8,7 @@ use quote::quote;
 use syn::ext::IdentExt;
 
 use crate::shape::RenameAll;
-use crate::util::{attr_items, is_cfg};
+use crate::util::{AttrItem, attr_items, is_cfg};
 
 /// The most fields `__private::Fields` and `TsFields` are implemented for.
 pub const MAX_FIELDS: usize = 32;
@@ -20,12 +20,16 @@ pub struct Field<'a> {
     pub json: String,
     /// `#[serde(default)]`.
     pub default: bool,
+    /// The doc comment's lines and whether the field may be missing in TypeScript, or `None` when a `#[ts]` attribute
+    /// changes more than that.
+    pub ts: Option<(Vec<syn::Expr>, bool)>,
 }
 
 impl<'a> Field<'a> {
     /// `None` when an attribute changes how the field is decoded in a way that only the derive implements.
     pub fn read(ident: &'a syn::Ident, ty: &'a syn::Type, attrs: &[syn::Attribute], json: String) -> Option<Field<'a>> {
-        let mut field = Field { ident, ty, json, default: false };
+        let mut field = Field { ident, ty, json, default: false, ts: None };
+        let mut maybe_absent = false;
         for attr in attrs {
             if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
                 return None;
@@ -38,13 +42,143 @@ impl<'a> Field<'a> {
                     "default" if item.is_flag() => field.default = true,
                     // Another name for reading than for writing isn't a string here.
                     "rename" => field.json = item.str_value()?.value(),
-                    "skip_serializing_if" => {}
+                    "skip_serializing_if" => maybe_absent = true,
                     _ => return None,
                 }
             }
         }
+        // ts-rs makes a field optional that serde may leave out and can do without.
+        field.ts = ts_optional(attrs).map(|optional| (docs(attrs), optional || (maybe_absent && field.default)));
         Some(field)
     }
+}
+
+/// Whether `#[ts(optional = nullable)]` is among a field's attributes, or `None` if there is another `#[ts]` one.
+fn ts_optional(attrs: &[syn::Attribute]) -> Option<bool> {
+    let mut optional = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("ts")) {
+        for item in attr_items(attr)? {
+            if item.tokens.to_string() != "optional = nullable" {
+                return None;
+            }
+            optional = true;
+        }
+    }
+    Some(optional)
+}
+
+/// The lines of a doc comment.
+fn docs(attrs: &[syn::Attribute]) -> Vec<syn::Expr> {
+    let docs = attrs.iter().filter(|a| a.path().is_ident("doc"));
+    docs.filter_map(|a| a.meta.require_name_value().ok().map(|doc| doc.value.clone())).collect()
+}
+
+/// The impls written instead of the derives of a type.
+#[derive(Default)]
+pub struct Impls {
+    pub deserialize: Option<TokenStream>,
+    pub ts: Option<TokenStream>,
+}
+
+impl Impls {
+    /// The derives still needed, for `#[derive(..)]`, and the `#[ts]` attribute with `rename_all` if `TS` is one.
+    pub fn derives(&self, rename_all: TokenStream) -> (TokenStream, TokenStream) {
+        let deserialize = self.deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
+        let ts = self.ts.is_none().then(|| quote!(::rxferrix::__private::ts_rs::TS,));
+        let ts_attr = ts.is_some().then(|| quote!(#[ts(crate = "::rxferrix::__private::ts_rs" #rename_all)]));
+        (quote!(#deserialize #ts), quote!(#ts_attr))
+    }
+
+    /// Without the `TS` derive nothing declares the `#[ts]` attributes.
+    pub fn strip_ts(&self, item: &mut syn::Item) {
+        let strip = |attrs: &mut Vec<syn::Attribute>| attrs.retain(|a| !a.path().is_ident("ts"));
+        match item {
+            _ if self.ts.is_none() => {}
+            syn::Item::Struct(s) => {
+                strip(&mut s.attrs);
+                s.fields.iter_mut().for_each(|f| strip(&mut f.attrs));
+            }
+            syn::Item::Enum(e) => {
+                strip(&mut e.attrs);
+                e.variants.iter_mut().for_each(|v| strip(&mut v.attrs));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `TS` impl of the type `ident`, as `#[derive(TS)]` writes it for a type without generics.
+fn ts_impl(
+    Container { cfgs, docs, .. }: &Container,
+    ident: &syn::Ident,
+    is_enum: bool,
+    inline: TokenStream,
+    visit_dependencies: Option<TokenStream>,
+) -> TokenStream {
+    let name = ident.unraw().to_string();
+    let docs = (!docs.is_empty()).then(|| {
+        quote! {
+            fn docs() -> ::core::option::Option<::std::string::String> {
+                ::rxferrix::__private::ts_docs(&[#(#docs),*])
+            }
+        }
+    });
+    let flattened = match is_enum {
+        true => quote!(::std::format!("({})", <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg))),
+        false => quote!(<Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)),
+    };
+    let decl = quote!(::rxferrix::__private::ts_decl(#name, <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)));
+    quote! {
+        #(#cfgs)*
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl ::rxferrix::__private::ts_rs::TS for #ident {
+            type WithoutGenerics = Self;
+            type OptionInnerType = Self;
+            const IS_ENUM: ::core::primitive::bool = #is_enum;
+            #docs
+            fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+                ::std::string::String::from(#name)
+            }
+            fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+                #decl
+            }
+            fn decl_concrete(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+                #decl
+            }
+            fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+                #inline
+            }
+            fn inline_flattened(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+                #flattened
+            }
+            #visit_dependencies
+            fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+                ::rxferrix::__private::ts_path(#name)
+            }
+        }
+    }
+}
+
+/// The `TS` impl of a struct with these fields, or `None` when it needs the derive.
+fn struct_ts(container: &Container, ident: &syn::Ident, fields: &[Field]) -> Option<TokenStream> {
+    if !container.ts || fields.is_empty() {
+        return None;
+    }
+    let types = fields.iter().map(|f| f.ty);
+    let types = quote!((#(#types,)*));
+    let rows = fields.iter().map(|Field { json, ts, .. }| {
+        let (docs, optional) = ts.as_ref()?;
+        Some(quote!((#json, #optional, &[#(#docs),*])))
+    });
+    let rows = rows.collect::<Option<Vec<_>>>()?;
+    let inline = quote!(::rxferrix::__private::ts_struct::<#types>(cfg, &[#(#rows),*]));
+    let visit = quote! {
+        fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+            <#types as ::rxferrix::__private::TsTypes>::visit(visitor)
+        }
+    };
+    Some(ts_impl(container, ident, false, inline, Some(visit)))
 }
 
 /// The `Deserialize` impl of the struct `ident` with these fields, or `None` when there are too many.
@@ -85,44 +219,74 @@ pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[F
     })
 }
 
-/// The `#[cfg]`s and the `rename_all` rule of a type (camelCase without one), or `None` when it has generics or an
-/// attribute that only the derive implements.
-fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<(Vec<syn::Attribute>, RenameAll)> {
+/// What the attributes of a type say.
+struct Container {
+    /// `#[cfg]` on the type itself goes on the impls too.
+    cfgs: Vec<syn::Attribute>,
+    docs: Vec<syn::Expr>,
+    rule: RenameAll,
+    /// There is no `#[ts]` attribute that only the derive implements.
+    ts: bool,
+}
+
+/// `None` when a type has generics or an attribute that only the derives implement. The rule is camelCase without a
+/// `rename_all`.
+fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Container> {
     if !generics.params.is_empty() || generics.where_clause.is_some() {
         return None;
     }
-    let mut rule = RenameAll::Camel;
+    let (mut rule, mut ts_rule) = (None, None);
+    let mut ts = true;
     for attr in attrs {
         if attr.path().is_ident("cfg_attr") {
             return None;
         }
+        let rename_all = |item: &AttrItem| match item.key()?.to_string().as_str() {
+            "rename_all" => RenameAll::parse(&item.str_value()?.value()),
+            _ => None,
+        };
         if attr.path().is_ident("serde") {
             for item in attr_items(attr)? {
-                match item.key()?.to_string().as_str() {
-                    "rename_all" => rule = RenameAll::parse(&item.str_value()?.value())?,
-                    _ => return None,
-                }
+                rule = Some(rename_all(&item)?);
+            }
+        } else if attr.path().is_ident("ts") {
+            for item in attr_items(attr)? {
+                ts_rule = rename_all(&item);
+                ts &= ts_rule.is_some();
             }
         }
     }
-    // `#[cfg]` on the type itself goes on the impl too.
-    Some((attrs.iter().filter(|a| is_cfg(a)).cloned().collect(), rule))
+    let rule = rule.unwrap_or(RenameAll::Camel);
+    let cfgs = attrs.iter().filter(|a| is_cfg(a)).cloned().collect();
+    Some(Container { cfgs, docs: docs(attrs), rule, ts: ts && ts_rule.is_none_or(|r| r == rule) })
 }
 
-/// The impl for a struct with named fields, or `None` when it needs the derive.
-pub fn plain_struct(strukt: &syn::ItemStruct) -> Option<TokenStream> {
+/// The impls for a type; the default if it needs the derives.
+pub fn impls(item: &syn::Item) -> Impls {
+    match item {
+        syn::Item::Struct(s) => struct_impls(s),
+        syn::Item::Enum(e) => unit_enum_impls(e),
+        _ => None,
+    }
+    .unwrap_or_default()
+}
+
+fn struct_impls(strukt: &syn::ItemStruct) -> Option<Impls> {
     let syn::Fields::Named(named) = &strukt.fields else { return None };
-    let (cfgs, rule) = container(&strukt.attrs, &strukt.generics)?;
+    let container = container(&strukt.attrs, &strukt.generics)?;
     let fields = named.named.iter().map(|f| {
         let ident = f.ident.as_ref().expect("a named field");
-        Field::read(ident, &f.ty, &f.attrs, rule.field(&ident.unraw().to_string()))
+        Field::read(ident, &f.ty, &f.attrs, container.rule.field(&ident.unraw().to_string()))
     });
-    deserialize_impl(&cfgs, &strukt.ident, &fields.collect::<Option<Vec<_>>>()?)
+    let fields = fields.collect::<Option<Vec<_>>>()?;
+    let deserialize = deserialize_impl(&container.cfgs, &strukt.ident, &fields)?;
+    Some(Impls { deserialize: Some(deserialize), ts: struct_ts(&container, &strukt.ident, &fields) })
 }
 
-/// The impl for an enum whose variants are all units, or `None` when it needs the derive.
-pub fn unit_enum(item: &syn::ItemEnum) -> Option<TokenStream> {
-    let (cfgs, rule) = container(&item.attrs, &item.generics)?;
+/// For an enum whose variants are all units.
+fn unit_enum_impls(item: &syn::ItemEnum) -> Option<Impls> {
+    let container = container(&item.attrs, &item.generics)?;
+    let Container { cfgs, rule, .. } = &container;
     let mut names = Vec::new();
     for variant in &item.variants {
         let syn::Fields::Unit = variant.fields else { return None };
@@ -148,7 +312,10 @@ pub fn unit_enum(item: &syn::ItemEnum) -> Option<TokenStream> {
         quote!(#i => Self::#ident,)
     });
     let (ident, last, name) = (&item.ident, &last.ident, item.ident.unraw().to_string());
-    Some(quote! {
+    let plain_ts = container.ts && !item.variants.iter().flat_map(|v| &v.attrs).any(|a| a.path().is_ident("ts"));
+    let ts = plain_ts
+        .then(|| ts_impl(&container, ident, true, quote!(::rxferrix::__private::ts_literals(&[#(#names),*])), None));
+    let deserialize = quote! {
         #(#cfgs)*
         #[automatically_derived]
         #[allow(deprecated)]
@@ -164,5 +331,6 @@ pub fn unit_enum(item: &syn::ItemEnum) -> Option<TokenStream> {
                 })
             }
         }
-    })
+    };
+    Some(Impls { deserialize: Some(deserialize), ts })
 }

@@ -4,12 +4,10 @@ expression: "table(quote!(name = \"orders\"), quote!\n{\n    #[index(by_customer
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
 )]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 pub struct Order {
     pub customer: String,
     pub day: String,
@@ -43,6 +41,59 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Order {
                 amount: fields.2,
                 quantity: fields.3,
             })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Order {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = false;
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Order")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Order",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Order",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_struct::<
+            (String, String, f64, Option<i64>),
+        >(
+            cfg,
+            &[
+                ("customer", false, &[]),
+                ("day", false, &[]),
+                ("amount", false, &[]),
+                ("qty", false, &[]),
+            ],
+        )
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)
+    }
+    fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+        <(
+            String,
+            String,
+            f64,
+            Option<i64>,
+        ) as ::rxferrix::__private::TsTypes>::visit(visitor)
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Order")
     }
 }
 impl ::rxferrix::Table for Order {

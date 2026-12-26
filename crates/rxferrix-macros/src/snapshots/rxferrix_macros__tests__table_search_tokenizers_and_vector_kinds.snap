@@ -4,12 +4,10 @@ expression: "table(quote!(), quote!\n{\n    #[search_index(s_porter, search = bo
 ---
 #[derive(
     ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::ts_rs::TS,
     ::core::clone::Clone,
     ::core::fmt::Debug
 )]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 struct Doc {
     channel: String,
     body: String,
@@ -42,6 +40,59 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Doc {
                 title: fields.2,
                 embedding: fields.3,
             })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Doc {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = false;
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Doc")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Doc",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Doc",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_struct::<
+            (String, String, Option<String>, Vec<f32>),
+        >(
+            cfg,
+            &[
+                ("channel", false, &[]),
+                ("body", false, &[]),
+                ("title", false, &[]),
+                ("embedding", false, &[]),
+            ],
+        )
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)
+    }
+    fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+        <(
+            String,
+            String,
+            Option<String>,
+            Vec<f32>,
+        ) as ::rxferrix::__private::TsTypes>::visit(visitor)
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Doc")
     }
 }
 impl ::rxferrix::Table for Doc {

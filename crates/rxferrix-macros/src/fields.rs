@@ -14,7 +14,7 @@ use crate::shape::RenameAll;
 use crate::util::{AttrItem, attr_items, is_cfg};
 
 /// The most fields `__private::Fields` and `TsFields` are implemented for.
-pub const MAX_FIELDS: usize = 64;
+pub const MAX_FIELDS: usize = 32;
 
 /// What a field is when the JSON leaves it out.
 pub enum DefaultTo {

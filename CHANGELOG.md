@@ -8,7 +8,7 @@ The macros use new hidden items of `rxferrix`, so the next release is a minor ve
 
 ### Performance
 
-- **Large apps take less memory to compile.** Most tables, `#[object]`s and argument structs no longer use the derives of serde and ts-rs: short impls call code that all types share. This now also covers types with `#[serde(default)]` (on a field or the struct), `#[serde(default = "..")]`, `#[serde(rename = "..")]` or `skip_serializing_if`, with up to 64 fields, with a `rename_all`, and enums without data. A typed query's output is decoded by one decoder instead of two. JSON and the generated TypeScript stay the same. An app of 60 modules builds with 2.0 GB of compiler memory at the peak instead of 2.6 GB, and with 2.3 GB instead of 3.0 GB with its tests. "Build a large app with less memory" in docs/operations/deploying.md says what else helps.
+- **Large apps take less memory to compile.** Most tables, `#[object]`s and argument structs no longer use the derives of serde and ts-rs: short impls call code that all types share. This now also covers types with `#[serde(default)]` (on a field or the struct), `#[serde(default = "..")]`, `#[serde(rename = "..")]` or `skip_serializing_if`, with up to 32 fields (16 before), with a `rename_all`, and enums without data. A typed query's output is decoded by one decoder instead of two. JSON and the generated TypeScript stay the same. An app of 60 modules builds with 2.0 GB of compiler memory at the peak instead of 2.6 GB, and with 2.3 GB instead of 3.0 GB with its tests. "Build a large app with less memory" in docs/operations/deploying.md says what else helps.
 
 ## 0.26.1 - 2026-12-25
 

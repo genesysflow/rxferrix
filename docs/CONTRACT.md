@@ -2390,14 +2390,14 @@ pub fn ts_inline<T: ts_rs::TS + ?Sized + 'static>() -> String;   // T::inline(cf
 /// The same for an args struct that doesn't derive `TS`: its fields' JSON names and the tuple of their types.
 pub fn ts_fields<F: TsFields>(names: &[&str]) -> String;
 /// Decodes the struct `S` as `#[derive(Deserialize)]` would, errors included, into the tuple `F` of its fields' types
-/// (§3.1). `Fields` and `TsFields` are implemented for tuples of up to 64 types.
+/// (§3.1). `Fields` and `TsFields` are implemented for tuples of up to 32 types.
 /// A field with `#[serde(default)]` is `OrDefault<T>` in `F`, one with another default `OrElse<T>` (`None`: missing).
 pub fn deserialize_fields<'de, S: Named, F: Fields<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<F, D::Error>;
 /// The struct's name and its fields' JSON names.
 pub trait Named { const NAME: &'static str; const FIELDS: &'static [&'static str]; }
 pub struct OrDefault<T>(pub T);
 pub struct OrElse<T>(pub Option<T>);
-/// Encodes the struct `N` as `#[derive(Serialize)]` would (§3.1). `F` is a tuple of up to 64 references to fields, or
+/// Encodes the struct `N` as `#[derive(Serialize)]` would (§3.1). `F` is a tuple of up to 32 references to fields, or
 /// `Unless`es for those with `skip_serializing_if`: the reference and whether to skip it.
 pub fn serialize_fields<N: Named, F: WriteFields, S: Serializer>(_: &N, serializer: S, fields: F)
     -> Result<S::Ok, S::Error>;
@@ -2409,7 +2409,7 @@ pub fn serialize_unit_enum<S: Serializer>(
 /// `#[derive(Deserialize)]` would decode it, errors included (§3.4).
 pub fn deserialize_unit_enum<'de, D: Deserializer<'de>>(
     name: &'static str, variants: &'static [&'static str], deserializer: D) -> Result<usize, D::Error>;
-/// What the `TS` impls written instead of the derive call (§3.1, §3.4). `TsTypes` is implemented for tuples of up to 64
+/// What the `TS` impls written instead of the derive call (§3.1, §3.4). `TsTypes` is implemented for tuples of up to 32
 /// types: `visit` is `TS::visit_dependencies` of a struct with these fields.
 pub trait TsTypes { fn visit(visitor: &mut impl ts_rs::TypeVisitor); /* hidden items */ }
 /// A field: its JSON name, whether it may be missing, its doc comment's lines.
@@ -2490,7 +2490,7 @@ pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<Strin
 // read, a field with `#[serde(default)]` is an `OrDefault<T>` (`fields.0.0`), and one with `#[serde(default =
 // "..")]` or in a struct with `#[serde(default)]` an `OrElse<T>`. In the tuple that is written, a field with
 // `skip_serializing_if` is `Unless(&self.f, path(&self.f))`. A default's function runs only once all fields are
-// read. A struct derives `Serialize` and `Deserialize` after all if it has more than 64 fields or generics, is
+// read. A struct derives `Serialize` and `Deserialize` after all if it has more than 32 fields or generics, is
 // `#[repr(packed)]`, it or a field has a `#[cfg_attr]`, a field a `#[cfg]`, there is an attribute on the struct that
 // the compiler doesn't know (a macro that runs later and may read the `#[serde]` ones), or there is a `#[serde]`
 // attribute other than these: `rename_all = ".."` (an `#[object]`) and `default` on the struct, and `default`,
@@ -2714,7 +2714,7 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
 - `Option<T>` args are optional in TS (`done?: boolean | null`); decoding treats a missing `Option` field as `None`.
 - The args struct derives `Serialize` and `Deserialize` instead when a table with those fields would (§3.1), and `TS` (with
   `#[ts(crate = .., rename_all = "camelCase", optional_fields = nullable)]`, and `ts_inline::<__rxferrix_args_list>()`
-  in `ts`) if a parameter has an attribute or doc comment or there are more than 64. The result is the same.
+  in `ts`) if a parameter has an attribute or doc comment or there are more than 32. The result is the same.
 - `skip_serializing_if` on every field written as `Option<T>`, with the derive as an attribute (unless the param sets
   its own `skip_serializing*`): a typed call with `None` (`ctx.run_query`, the scheduler) sends the args without the field, as clients that omit it
   do, so both share one subscription and query cache entry (args are compared as canonical JSON).

@@ -245,18 +245,15 @@ macro_rules! fields {
     };
 }
 
-/// `$m!(T0 v0 0, T1 v1 1, ..)` for each number of fields, up to 64 (`MAX_FIELDS` in rxferrix-macros).
+/// `$m!(T0 v0 0, T1 v1 1, ..)` for each number of fields, up to 32 (`MAX_FIELDS` in rxferrix-macros). More
+/// would make this crate itself, which every app compiles, take much more memory: up to 64 took 0.4 GB.
 macro_rules! each_arity {
     ($m:ident) => {
         each_arity!($m: []
             T0 v0 0, T1 v1 1, T2 v2 2, T3 v3 3, T4 v4 4, T5 v5 5, T6 v6 6, T7 v7 7,
             T8 v8 8, T9 v9 9, T10 v10 10, T11 v11 11, T12 v12 12, T13 v13 13, T14 v14 14, T15 v15 15,
             T16 v16 16, T17 v17 17, T18 v18 18, T19 v19 19, T20 v20 20, T21 v21 21, T22 v22 22, T23 v23 23,
-            T24 v24 24, T25 v25 25, T26 v26 26, T27 v27 27, T28 v28 28, T29 v29 29, T30 v30 30, T31 v31 31,
-            T32 v32 32, T33 v33 33, T34 v34 34, T35 v35 35, T36 v36 36, T37 v37 37, T38 v38 38, T39 v39 39,
-            T40 v40 40, T41 v41 41, T42 v42 42, T43 v43 43, T44 v44 44, T45 v45 45, T46 v46 46, T47 v47 47,
-            T48 v48 48, T49 v49 49, T50 v50 50, T51 v51 51, T52 v52 52, T53 v53 53, T54 v54 54, T55 v55 55,
-            T56 v56 56, T57 v57 57, T58 v58 58, T59 v59 59, T60 v60 60, T61 v61 61, T62 v62 62, T63 v63 63,);
+            T24 v24 24, T25 v25 25, T26 v26 26, T27 v27 27, T28 v28 28, T29 v29 29, T30 v30 30, T31 v31 31,);
     };
     ($m:ident: [$($done:tt)*]) => {
         $m!($($done)*);

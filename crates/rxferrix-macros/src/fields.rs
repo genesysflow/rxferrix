@@ -45,6 +45,7 @@ impl<'a> Field<'a> {
     /// `None` when an attribute changes how the field is decoded in a way that only the derive implements.
     pub fn read(ident: &'a syn::Ident, ty: &'a syn::Type, attrs: &[syn::Attribute], json: String) -> Option<Field<'a>> {
         let mut field = Field { ident, ty, json, default: DefaultTo::Nothing, skip_if: None, ts: None };
+        let mut seen = Vec::new();
         for attr in attrs {
             if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
                 return None;
@@ -53,6 +54,9 @@ impl<'a> Field<'a> {
                 continue;
             }
             for item in attr_items(attr)? {
+                if is_repeated(&item, &mut seen)? {
+                    return None;
+                }
                 match item.key()?.to_string().as_str() {
                     "default" if item.is_flag() => field.default = DefaultTo::Default,
                     "default" => field.default = DefaultTo::Call(item.str_value()?.parse().ok()?),
@@ -83,6 +87,14 @@ fn ts_optional(attrs: &[syn::Attribute]) -> Option<bool> {
         }
     }
     Some(optional)
+}
+
+/// Whether a type, field or variant has this `#[serde]` setting twice, which is an error of the derive's.
+fn is_repeated(item: &AttrItem, seen: &mut Vec<String>) -> Option<bool> {
+    let key = item.key()?.to_string();
+    let repeated = seen.contains(&key);
+    seen.push(key);
+    Some(repeated)
 }
 
 /// The lines of a doc comment.
@@ -350,6 +362,7 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
     let (mut rule, mut ts_rule) = (None, None);
     let mut ts = true;
     let mut default = false;
+    let mut seen = Vec::new();
     for attr in attrs {
         // The derive copies the fields of a packed struct, which can't be borrowed.
         let packed = attr.path().is_ident("repr") && attr.to_token_stream().to_string().contains("packed");
@@ -362,6 +375,9 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
         };
         if attr.path().is_ident("serde") {
             for item in attr_items(attr)? {
+                if is_repeated(&item, &mut seen)? {
+                    return None;
+                }
                 match item.key()?.to_string().as_str() {
                     "default" if item.is_flag() => default = true,
                     _ => rule = Some(rename_all(&item)?),
@@ -421,12 +437,16 @@ fn unit_enum_impls(item: &syn::ItemEnum) -> Option<Impls> {
     for variant in &item.variants {
         let syn::Fields::Unit = variant.fields else { return None };
         let mut name = rule.variant(&variant.ident.unraw().to_string());
+        let mut seen = Vec::new();
         for attr in &variant.attrs {
             if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
                 return None;
             }
             if attr.path().is_ident("serde") {
                 for item in attr_items(attr)? {
+                    if is_repeated(&item, &mut seen)? {
+                        return None;
+                    }
                     match item.key()?.to_string().as_str() {
                         "rename" => name = item.str_value()?.value(),
                         _ => return None,

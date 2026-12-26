@@ -453,6 +453,19 @@ fn object_keeps_serde_attributes_for_other_macros() {
     assert!(out.contains("rename = \"n\""), "{out}");
 }
 
+/// The derive reports a setting given twice, instead of the last one winning.
+#[test]
+fn object_repeated_serde_attributes() {
+    for item in [
+        quote! { pub struct Label { #[serde(rename = "a")] #[serde(rename = "b")] pub name: String } },
+        quote! { #[serde(default, default)] pub struct Label { pub name: String } },
+        quote! { pub enum Label { #[serde(rename = "a", rename = "b")] Name } },
+    ] {
+        let out = object(quote!(), item);
+        assert!(out.contains("serde::Serialize,") && out.contains("serde::Deserialize,"), "{out}");
+    }
+}
+
 #[test]
 fn object_unit_enum() {
     let out = object(quote!(), quote! { pub enum Status { Open, InProgress, #[serde(rename = "x")] Other } });

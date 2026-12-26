@@ -2486,16 +2486,18 @@ Output (the `#[index]` attributes are consumed; any other user attributes and do
 #[derive(::core::clone::Clone, ::core::fmt::Debug)]
 pub struct Todo { pub text: String, pub done: bool, pub created_by: Option<String> }
 
-// Instead of serde's derives, whose output is most of what such a struct costs to compile. In the tuple that is read, a
-// field with `#[serde(default)]` is an `OrDefault<T>` (`fields.0.0`), and one with `#[serde(default = "..")]` or in a
-// struct with `#[serde(default)]` an `OrElse<T>`. In the tuple that is written, a field with `skip_serializing_if` is
-// `Unless(&self.f, path(&self.f))`. A default's function runs only once all fields are read. A struct derives `Serialize` and `Deserialize` after all if it has more than 64
-// fields or generics, is `#[repr(packed)]`, it or a field has a `#[cfg_attr]`, a field a `#[cfg]`, there is an attribute on the struct that
+// Instead of serde's derives, whose output is most of what such a struct costs to compile. In the tuple that is
+// read, a field with `#[serde(default)]` is an `OrDefault<T>` (`fields.0.0`), and one with `#[serde(default =
+// "..")]` or in a struct with `#[serde(default)]` an `OrElse<T>`. In the tuple that is written, a field with
+// `skip_serializing_if` is `Unless(&self.f, path(&self.f))`. A default's function runs only once all fields are
+// read. A struct derives `Serialize` and `Deserialize` after all if it has more than 64 fields or generics, is
+// `#[repr(packed)]`, it or a field has a `#[cfg_attr]`, a field a `#[cfg]`, there is an attribute on the struct that
 // the compiler doesn't know (a macro that runs later and may read the `#[serde]` ones), or there is a `#[serde]`
 // attribute other than these: `rename_all = ".."` (an `#[object]`) and `default` on the struct, and `default`,
-// `default = ".."`, `rename = ".."` and `skip_serializing_if = ".."` on a field, each once. It derives `Serialize` alone, with
-// `#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]`, if it derives `TS` or something that is
-// not in the standard library, which may read the `#[serde]` attributes; otherwise those are removed.
+// `default = ".."`, `rename = ".."` and `skip_serializing_if = ".."` on a field, each once. It derives `Serialize`
+// alone, with `#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]`, if it derives `TS` or
+// something that is not in the standard library, which may read the `#[serde]` attributes; otherwise those are
+// removed.
 impl ::rxferrix::__private::Named for Todo {
     const NAME: &'static str = "Todo";
     const FIELDS: &'static [&'static str] = &["text", "done", "createdBy"];

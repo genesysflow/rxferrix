@@ -981,6 +981,21 @@ mod like_the_derive {
         assert_eq!(serde_json::to_string(&packed).unwrap(), r#"{"small":1,"large":2}"#);
     }
 
+    /// A function of the app may have the name of the generated method's parameter.
+    #[test]
+    fn skip_function_named_like_the_parameter() {
+        fn serializer(n: &u8) -> bool {
+            *n == 0
+        }
+        #[rxferrix_macros::object]
+        struct Skipped {
+            #[serde(default, skip_serializing_if = "serializer")]
+            n: u8,
+        }
+        assert_eq!(serde_json::to_string(&Skipped { n: 0 }).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&Skipped { n: 1 }).unwrap(), r#"{"n":1}"#);
+    }
+
     #[test]
     fn struct_default_only_for_a_valid_value() {
         use std::sync::atomic::{AtomicU32, Ordering};

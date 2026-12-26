@@ -227,6 +227,8 @@ pub fn serialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Fie
             Some(skip) => quote_spanned!(span=> ::rxferrix::__private::Unless(&self.#ident, #skip(&self.#ident))),
         }
     });
+    // Hygienic: a `skip_serializing_if` function may have the same name.
+    let serializer = syn::Ident::new("serializer", Span::mixed_site());
     quote! {
         #(#cfgs)*
         #[automatically_derived]
@@ -234,9 +236,9 @@ pub fn serialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[Fie
         impl ::rxferrix::__private::serde::Serialize for #ident {
             fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
                 &self,
-                serializer: __S,
+                #serializer: __S,
             ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                ::rxferrix::__private::serialize_fields(self, serializer, (#(#values,)*))
+                ::rxferrix::__private::serialize_fields(self, #serializer, (#(#values,)*))
             }
         }
     }

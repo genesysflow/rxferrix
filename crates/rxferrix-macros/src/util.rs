@@ -66,6 +66,11 @@ impl AttrItem {
         }
     }
 
+    /// Whether this is the key alone, without a value (`default`).
+    pub fn is_flag(&self) -> bool {
+        self.tokens.clone().into_iter().count() == 1
+    }
+
     /// For `key = "lit"`, the string literal.
     pub fn str_value(&self) -> Option<syn::LitStr> {
         let mut it = self.tokens.clone().into_iter().skip(1);

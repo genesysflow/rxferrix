@@ -2,19 +2,26 @@
 source: crates/rxferrix-macros/src/tests.rs
 expression: "table(quote!(), quote!\n{\n    #[search_index(s_porter, search = body, tokenizer = \"porter\", language =\n    \"english\")]\n    #[search_index(s_porter_keep, search = body, tokenizer = \"porter\",\n    diacritics = \"keep\")]\n    #[search_index(s_trigram, search = body, filter = [channel], tokenizer =\n    \"trigram\")]\n    #[search_index(s_plain, search = title, tokenizer = \"unicode61\",\n    diacritics = \"remove\")]\n    #[search_index(s_ro, search = body, tokenizer = \"snowball\", language =\n    \"romanian\")]\n    #[search_index(s_fr_keep, search = body, language = \"french\", tokenizer =\n    \"snowball\", diacritics = \"keep\")]\n    #[vector_index(v_hnsw, field = embedding, dims = 4, kind = \"hnsw\")]\n    #[vector_index(v_tuned, field = embedding, dims = 4, kind = \"hnsw\", m =\n    32, ef_construction = 400, ef_search = 64)]\n    #[vector_index(v_ef, field = embedding, dims = 4, ef_search = 20, kind =\n    \"hnsw\")]\n    #[vector_index(v_exact, field = embedding, dims = 4, filter = [channel],\n    kind = \"exact\")] struct Doc\n    {\n        channel: String, body: String, title: Option<String>, embedding:\n        Vec<f32>\n    }\n})"
 ---
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::ts_rs::TS,
-    ::core::clone::Clone,
-    ::core::fmt::Debug
-)]
-#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+#[derive(::core::clone::Clone, ::core::fmt::Debug)]
 struct Doc {
     channel: String,
     body: String,
     title: Option<String>,
     embedding: Vec<f32>,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::serde::Serialize for Doc {
+    fn serialize<__S: ::rxferrix::__private::serde::Serializer>(
+        &self,
+        serializer: __S,
+    ) -> ::core::result::Result<__S::Ok, __S::Error> {
+        ::rxferrix::__private::serialize_fields(
+            self,
+            serializer,
+            (&self.channel, &self.body, &self.title, &self.embedding),
+        )
+    }
 }
 impl ::rxferrix::__private::Named for Doc {
     const NAME: &'static ::core::primitive::str = "Doc";
@@ -42,6 +49,59 @@ impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Doc {
                 title: fields.2,
                 embedding: fields.3,
             })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Doc {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = false;
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Doc")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Doc",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Doc",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_struct::<
+            (String, String, Option<String>, Vec<f32>),
+        >(
+            cfg,
+            &[
+                ("channel", false, &[]),
+                ("body", false, &[]),
+                ("title", false, &[]),
+                ("embedding", false, &[]),
+            ],
+        )
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg)
+    }
+    fn visit_dependencies(visitor: &mut impl ::rxferrix::__private::ts_rs::TypeVisitor) {
+        <(
+            String,
+            String,
+            Option<String>,
+            Vec<f32>,
+        ) as ::rxferrix::__private::TsTypes>::visit(visitor)
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Doc")
     }
 }
 impl ::rxferrix::Table for Doc {
@@ -88,52 +148,25 @@ impl ::rxferrix::Table for Doc {
             ts: || ::rxferrix::__private::ts_inline::<Doc>(),
             validate: ::rxferrix::__private::validate_doc::<Doc>,
             shape: || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
                 s.field(
                     "channel",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "body",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "title",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Option<String>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Option<String>>::new())
+                        .probe_shape(),
                 );
                 s.field(
                     "embedding",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<Vec<f32>>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Vec<f32>>::new()).probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

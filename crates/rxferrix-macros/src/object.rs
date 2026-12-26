@@ -8,6 +8,7 @@ use quote::quote;
 use syn::Token;
 use syn::punctuated::Punctuated;
 
+use crate::fields::Impls;
 use crate::util::{Errors, attr_items, rebuild_attr};
 
 /// Derives `#[object]` adds itself; users must not derive them again.
@@ -100,32 +101,26 @@ pub fn expand_object(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         _ => {}
     }
 
-    let rename_all = if custom_rename_all {
-        quote!()
-    } else {
-        quote! {
-            #[serde(rename_all = "camelCase")]
-            #[ts(rename_all = "camelCase")]
-        }
-    };
-    let deserialize = match &item {
-        syn::Item::Struct(s) => crate::fields::plain_struct(s),
-        _ => None,
-    };
-    let derive_deserialize = deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
+    let rename_all = (!custom_rename_all).then(|| quote!(, rename_all = "camelCase"));
+    let impls = crate::fields::impls(&item);
     let shape_impl = crate::shape::object_impl(&item);
+    impls.strip_attrs(&mut item);
+    let serde_attr =
+        impls.serialize.is_none().then(|| quote!(#[serde(crate = "::rxferrix::__private::serde" #rename_all)]));
+    let (derives, ts_attr) = impls.derives(quote!(#rename_all));
+    let Impls { serialize, deserialize, ts } = impls;
+    let derives = (!derives.is_empty()).then(|| quote!(#[derive(#derives)]));
     Ok(quote! {
-        #[derive(
-            ::rxferrix::__private::serde::Serialize,
-            #derive_deserialize
-            ::rxferrix::__private::ts_rs::TS
-        )]
-        #[serde(crate = "::rxferrix::__private::serde")]
-        #[ts(crate = "::rxferrix::__private::ts_rs")]
-        #rename_all
+        #derives
+        #serde_attr
+        #ts_attr
         #item
 
+        #serialize
+
         #deserialize
+
+        #ts
 
         #shape_impl
     })

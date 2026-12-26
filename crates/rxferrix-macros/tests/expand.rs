@@ -720,3 +720,396 @@ fn shapes_follow_serde() {
     assert_eq!(tree.fields[0].1, Shape::List(Box::new(Shape::Json)), "recursion stops");
     assert_eq!(get("raw"), Shape::List(Box::new(Shape::Int)));
 }
+
+/// The same types with the macros' `Serialize`, `Deserialize` and `TS` and with the derives: every JSON reads the same way in both,
+/// down to the error text, and is written the same way, and the TypeScript is the same.
+mod like_the_derive {
+    use std::fmt::Debug;
+
+    use rxferrix::__private::serde::Serialize;
+    use rxferrix::__private::serde::de::DeserializeOwned;
+    use rxferrix::__private::ts_rs::{Config, TS};
+    use rxferrix_macros::object;
+    use serde_json::{Value, json};
+
+    macro_rules! twins {
+        ($($(#[$attr:meta])* $kind:ident $name:ident { $($body:tt)* })*) => {
+            mod ours {
+                use super::{Named, object};
+                $(#[object] #[derive(Debug)] $(#[$attr])* pub $kind $name { $($body)* })*
+            }
+            #[allow(dead_code)]
+            mod derived {
+                use super::Named;
+                $(
+                    #[derive(
+                        Debug,
+                        rxferrix::__private::serde::Serialize,
+                        rxferrix::__private::serde::Deserialize,
+                        rxferrix::__private::ts_rs::TS,
+                    )]
+                    #[serde(crate = "::rxferrix::__private::serde")]
+                    #[ts(crate = "::rxferrix::__private::ts_rs")]
+                    $(#[$attr])*
+                    pub $kind $name { $($body)* }
+                )*
+            }
+        };
+    }
+
+    /// Used by both.
+    #[object]
+    #[derive(Debug)]
+    pub struct Named {
+        pub n: u8,
+    }
+
+    twins! {
+        /// About the type.
+        ///
+        /// More.
+        #[serde(rename_all = "camelCase")]
+        struct Documented {
+            /// One line.
+            pub first_line: Named,
+            /** A block. */
+            pub block: Option<Named>,
+            /** A block
+             * of two. */
+            pub in_lists: Vec<Option<Named>>,
+            /// Two
+            /// lines.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub maybe: Vec<Named>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            pub nullable: Option<Named>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            pub nullable_only: Option<std::collections::HashMap<String, Named>>,
+            #[serde(rename = "with space")]
+            pub quoted: (u8, Status),
+            #[serde(rename = "1st")]
+            pub digit: [Named; 2],
+            #[doc(hidden)]
+            pub big: u64,
+        }
+        /// An enum.
+        #[serde(rename_all = "camelCase")]
+        #[ts(rename_all = "camelCase")]
+        enum Status { /** Open. */ Open, InProgress, #[serde(rename = "x-y")] Other }
+        #[serde(rename_all = "camelCase")]
+        struct OnlyOne { pub r#type: Status }
+        // Left to the derives.
+        #[serde(rename_all = "camelCase")]
+        struct Overridden { #[ts(type = "string | 5")] pub a_b: u8, pub c: Named }
+        #[serde(rename_all = "camelCase")]
+        struct Flat { #[serde(flatten)] pub one: OnlyOne, #[serde(flatten)] pub named: Named, pub c: u8 }
+        #[serde(rename_all = "camelCase")]
+        #[ts(rename = "Other")]
+        struct Renamed { pub a_b: u8 }
+        #[serde(rename_all = "camelCase")]
+        struct Nothing {}
+        #[serde(rename_all = "camelCase")]
+        struct Defaults {
+            pub first_name: String,
+            #[serde(default)]
+            pub tag_list: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub nick_name: Option<String>,
+            #[serde(rename = "TOTAL", default)]
+            pub total: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            pub r#type: Option<u8>,
+        }
+        #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+        struct Shouted {
+            pub some_field: u8,
+            #[serde(rename = "other")]
+            pub other_field: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Many {
+            #[serde(default)] pub f_1: u8, #[serde(default)] pub f_2: u8, #[serde(default)] pub f_3: u8,
+            #[serde(default)] pub f_4: u8, #[serde(default)] pub f_5: u8, #[serde(default)] pub f_6: u8,
+            #[serde(default)] pub f_7: u8, #[serde(default)] pub f_8: u8, #[serde(default)] pub f_9: u8,
+            #[serde(default)] pub f_10: u8, #[serde(default)] pub f_11: u8, #[serde(default)] pub f_12: u8,
+            #[serde(default)] pub f_13: u8, #[serde(default)] pub f_14: u8, #[serde(default)] pub f_15: u8,
+            #[serde(default)] pub f_16: u8, #[serde(default)] pub f_17: u8, pub f_18: String,
+        }
+        /// All of them.
+        #[serde(rename_all = "camelCase", default)]
+        struct Defaulted {
+            pub first_name: String,
+            pub count: Option<u8>,
+            #[serde(default = "crate::seven")]
+            pub seven: u8,
+            #[serde(default)]
+            pub list: Vec<u8>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            pub rest: Vec<u8>,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Called {
+            #[serde(default = "crate::seven")]
+            pub count: u8,
+            #[serde(default = "crate::seven", skip_serializing_if = "crate::is_seven")]
+            pub other_count: u8,
+            #[serde(default = "crate::some_seven")]
+            pub maybe: Option<u8>,
+        }
+        // Left to the derive.
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Strict {
+            pub some_field: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Aliased {
+            #[serde(alias = "old")]
+            pub new_name: u8,
+            #[serde(default = "crate::seven")]
+            pub count: u8,
+        }
+        #[serde(rename_all = "camelCase")]
+        enum Camel { Open, InProgress, HTTPError, #[serde(rename = "x y")] Renamed }
+        #[serde(rename_all = "snake_case")]
+        enum Snake { Open, InProgress, HTTPError, V2Beta, #[serde(rename = "x y")] Renamed }
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        enum ScreamingSnake { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "kebab-case")]
+        enum Kebab { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+        enum ScreamingKebab { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "PascalCase")]
+        enum Pascal { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "lowercase")]
+        enum Lower { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "UPPERCASE")]
+        enum Upper { Open, InProgress, HTTPError, V2Beta }
+        #[serde(rename_all = "camelCase")]
+        enum One { Only }
+        #[serde(rename_all = "camelCase")]
+        enum WithData { Unit, Text(String) }
+    }
+
+    macro_rules! own_default {
+        ($($name:path)*) => {
+            $(impl Default for $name {
+                fn default() -> Self {
+                    Self { first_name: "none".into(), count: Some(3), seven: 0, list: vec![1], rest: vec![2] }
+                }
+            })*
+        };
+    }
+    own_default!(ours::Defaulted derived::Defaulted);
+
+    /// What `T` makes of `json`, as text and as a value: what it writes for it, or the error.
+    fn read<T: Serialize + DeserializeOwned + Debug>(json: &str) -> [String; 2] {
+        let show = |r: Result<T, serde_json::Error>| match r {
+            Ok(v) => format!("{v:?} {} {}", serde_json::to_string(&v).unwrap(), serde_json::to_value(&v).unwrap()),
+            Err(e) => format!("error: {e}"),
+        };
+        [show(serde_json::from_str(json)), show(serde_json::from_str::<Value>(json).and_then(serde_json::from_value))]
+    }
+
+    macro_rules! same {
+        ($($name:ident)*, $jsons:expr) => {
+            for json in $jsons {
+                let json = json.to_string();
+                $(assert_eq!(read::<ours::$name>(&json), read::<derived::$name>(&json), "{}: {json}", stringify!($name));)*
+            }
+        };
+    }
+
+    /// Everything a `TS` impl says about a type.
+    fn ts<T: TS + 'static>() -> Vec<String> {
+        let cfg = Config::default();
+        let mut dependencies: Vec<_> =
+            T::dependencies(&cfg).iter().map(|d| format!("{} {}", d.ts_name, d.output_path.display())).collect();
+        dependencies.sort();
+        dependencies.dedup();
+        let flattened = std::panic::catch_unwind(|| T::inline_flattened(&Config::default())).unwrap_or_default();
+        let output = T::output_path().unwrap().display().to_string();
+        let (docs, is) = (format!("{:?}", T::docs()), format!("{} {}", T::IS_ENUM, T::IS_OPTION));
+        let decls = [T::decl(&cfg), T::decl_concrete(&cfg), T::inline(&cfg), flattened];
+        let same = <T::WithoutGenerics as TS>::name(&cfg);
+        let inner = <Option<T> as TS>::name(&cfg);
+        [T::name(&cfg), T::ident(&cfg), docs, is, output, same, inner]
+            .into_iter()
+            .chain(decls)
+            .chain(dependencies)
+            .collect()
+    }
+
+    #[test]
+    fn typescript() {
+        macro_rules! same_ts {
+            ($($name:ident)*) => {
+                $(assert_eq!(ts::<ours::$name>(), ts::<derived::$name>(), "{}", stringify!($name));)*
+            };
+        }
+        same_ts!(Documented Status OnlyOne Overridden Flat Renamed Nothing);
+        same_ts!(Defaults Shouted Many Defaulted Called Strict Aliased);
+        same_ts!(Camel Snake ScreamingSnake Kebab ScreamingKebab Pascal Lower Upper One WithData);
+        let documented = <ours::Documented as TS>::inline(&Config::default());
+        assert!(documented.contains("maybe?: Array<Named>, nullable?: Named | null, "), "{documented}");
+    }
+
+    /// These types are the ones to compare: they don't derive.
+    #[test]
+    fn structs_without_derives() {
+        fn by_fields<T: rxferrix::__private::Named>() {}
+        by_fields::<ours::Defaults>();
+        by_fields::<ours::Shouted>();
+        by_fields::<ours::Many>();
+        by_fields::<ours::Defaulted>();
+        by_fields::<ours::Called>();
+    }
+
+    /// A packed struct's fields can't be borrowed: it derives.
+    #[test]
+    fn packed_struct() {
+        #[rxferrix_macros::object]
+        #[repr(C, packed)]
+        #[derive(Clone, Copy)]
+        struct Packed {
+            small: u8,
+            large: u32,
+        }
+        let packed: Packed = serde_json::from_str(r#"{"small":1,"large":2}"#).unwrap();
+        assert_eq!(serde_json::to_string(&packed).unwrap(), r#"{"small":1,"large":2}"#);
+    }
+
+    /// A function of the app may have the name of the generated method's parameter.
+    #[test]
+    fn skip_function_named_like_the_parameter() {
+        fn serializer(n: &u8) -> bool {
+            *n == 0
+        }
+        #[rxferrix_macros::object]
+        struct Skipped {
+            #[serde(default, skip_serializing_if = "serializer")]
+            n: u8,
+        }
+        assert_eq!(serde_json::to_string(&Skipped { n: 0 }).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&Skipped { n: 1 }).unwrap(), r#"{"n":1}"#);
+    }
+
+    #[test]
+    fn struct_default_only_for_a_valid_value() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        #[rxferrix_macros::object]
+        #[serde(default)]
+        struct Counted {
+            number: u8,
+        }
+        impl Default for Counted {
+            fn default() -> Self {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                Self { number: 7 }
+            }
+        }
+        for json in ["null", r#"{"number":"text"}"#] {
+            assert!(serde_json::from_str::<Counted>(json).is_err());
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(serde_json::from_str::<Counted>("{}").unwrap().number, 7);
+    }
+
+    #[test]
+    fn structs() {
+        same!(Defaults Shouted Many Defaulted Called Strict Aliased, [
+            json!({}),
+            json!(null),
+            json!("text"),
+            json!([]),
+            json!(["a"]),
+            json!(["a", ["b"], "c", 4, 5]),
+            json!(["a", ["b"], "c", 4, 5, 6]),
+            json!({ "firstName": "a" }),
+            json!({ "first_name": "a" }),
+            json!({ "firstName": "a", "tagList": ["b"], "nickName": "c", "TOTAL": 4, "type": 5, "more": {} }),
+            json!({ "firstName": "a", "tagList": null }),
+            json!({ "firstName": "a", "nickName": null, "type": null }),
+            json!({ "firstName": "a", "total": 4 }),
+            json!({ "firstName": 1 }),
+            json!({ "SOME-FIELD": 1 }),
+            json!({ "SOME-FIELD": 1, "other": 2 }),
+            json!({ "SOME-FIELD": 1, "OTHER-FIELD": 2 }),
+            json!({ "f18": "a" }),
+            json!({ "f1": 1, "f17": 17, "f18": "a" }),
+            json!({ "f1": 1, "f17": 1700, "f18": "a" }),
+            json!({ "someField": 1 }),
+            json!({ "someField": 1, "more": 2 }),
+            json!({ "count": 1 }),
+            json!({ "count": null, "maybe": null }),
+            json!({ "count": 1, "otherCount": 7, "maybe": 2 }),
+            json!({ "otherCount": 8, "seven": 1, "list": [1], "rest": [2] }),
+            json!({ "otherCount": "a", "seven": "b" }),
+            json!([1, 2]),
+            json!(["a", 2]),
+            json!(["a", null, 3, [4], [5]]),
+            json!({ "old": 1 }),
+            json!({ "newName": 1, "count": 2 }),
+        ]);
+        let twice = r#"{ "firstName": "a", "TOTAL": 1, "TOTAL": 2 }"#;
+        assert_eq!(read::<ours::Defaults>(twice), read::<derived::Defaults>(twice));
+    }
+
+    #[test]
+    fn enums() {
+        let names = [
+            "open",
+            "Open",
+            "OPEN",
+            "inProgress",
+            "in_progress",
+            "IN_PROGRESS",
+            "in-progress",
+            "IN-PROGRESS",
+            "InProgress",
+            "inprogress",
+            "INPROGRESS",
+            "hTTPError",
+            "h_t_t_p_error",
+            "H_T_T_P_ERROR",
+            "h-t-t-p-error",
+            "H-T-T-P-ERROR",
+            "HTTPError",
+            "httperror",
+            "HTTPERROR",
+            "v2Beta",
+            "v2_beta",
+            "V2_BETA",
+            "v2-beta",
+            "V2-BETA",
+            "V2Beta",
+            "v2beta",
+            "V2BETA",
+            "x y",
+            "renamed",
+            "only",
+            "unit",
+            "",
+        ];
+        let jsons = names
+            .iter()
+            .flat_map(|name| [json!(name), json!({ *name: null }), json!({ *name: 1 }), json!([name])])
+            .chain([json!(null), json!(0), json!({}), json!({ "open": null, "x": 1 }), json!({ "text": "a" })]);
+        same!(Camel Snake ScreamingSnake Kebab ScreamingKebab Pascal Lower Upper One WithData, jsons);
+    }
+}
+
+fn seven() -> u8 {
+    7
+}
+
+fn is_seven(n: &u8) -> bool {
+    *n == 7
+}
+
+fn some_seven() -> Option<u8> {
+    Some(7)
+}

@@ -5,12 +5,10 @@ expression: "object(quote!(), quote!\n{\n    #[doc = r\" A message as the app sh
 #[derive(
     ::rxferrix::__private::serde::Serialize,
     ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
+    ::rxferrix::__private::ts_rs::TS,
 )]
-#[serde(crate = "::rxferrix::__private::serde")]
-#[ts(crate = "::rxferrix::__private::ts_rs")]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
+#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 /// A message as the app shows it.
 #[derive(Clone, Debug)]
 pub struct MessageView {
@@ -25,38 +23,21 @@ impl ::rxferrix::shape::HasShape for MessageView {
         ::rxferrix::shape::guard(
             ::core::any::type_name::<Self>(),
             || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
-                s.flatten({
-                    #[allow(unused_imports)]
-                    use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                    #[allow(clippy::needless_borrow)]
-                    let shape = (&&::rxferrix::shape::ShapeProbe::<Doc<Message>>::new())
-                        .probe_shape();
-                    shape
-                });
+                s.flatten(
+                    (&&::rxferrix::shape::ShapeProbe::<Doc<Message>>::new())
+                        .probe_shape(),
+                );
                 s.field(
                     "authorName",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 s.field(
                     "reactions",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<
-                            Vec<ReactionGroup>,
-                        >::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<Vec<ReactionGroup>>::new())
+                        .probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

@@ -26,6 +26,8 @@
 #   e2e-dashboard, e2e-todo, e2e-chat
 #                one browser suite each (`e2e` runs `examples` and the three)
 #   lib-tests    the library's unit tests, and that SQLite uses the global allocator (set up differently per platform)
+#   build-memory the compiler's peak memory for a generated app of 60 modules, against a limit
+#                (`scripts/build-memory.ts`)
 #   new-plain    a backend-only app from `rxferrix new` builds and passes its tests (no bun needed)
 #   semver       cargo-semver-checks: the `rxferrix` crate's public API (default features, chrono and uuid) against
 #                the newest version on crates.io. Fails on a break the version in Cargo.toml doesn't allow: between
@@ -138,6 +140,8 @@ step_ci_olap() {
 }
 
 step_lib_tests() { run_tests -p rxferrix --lib --test sqlite_allocator; }
+
+step_build_memory() { bun scripts/build-memory.ts --test --max-mb "${BUILD_MEMORY_MAX_MB:-2650}"; }
 
 step_semver() {
   cargo semver-checks --version > /dev/null 2>&1 \

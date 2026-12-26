@@ -13,10 +13,7 @@ pub async fn add_many(
 }
 #[doc(hidden)]
 #[allow(non_camel_case_types)]
-#[derive(
-    ::rxferrix::__private::serde::Serialize,
-    ::rxferrix::__private::serde::Deserialize
-)]
+#[derive(::rxferrix::__private::serde::Serialize)]
 #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
 #[derive(::rxferrix::__private::ts_rs::TS)]
 #[ts(
@@ -31,6 +28,34 @@ pub struct __rxferrix_args_add_many {
     #[serde(default)]
     pub dry_run: bool,
     pub r#type: String,
+}
+impl ::rxferrix::__private::Named for __rxferrix_args_add_many {
+    const NAME: &'static ::core::primitive::str = "__rxferrix_args_add_many";
+    const FIELDS: &'static [&'static ::core::primitive::str] = &[
+        "n",
+        "prefixText",
+        "dryRun",
+        "type",
+    ];
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for __rxferrix_args_add_many {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_fields::<
+            Self,
+            (u32, Option<String>, ::rxferrix::__private::OrDefault<bool>, String),
+            __D,
+        >(deserializer)
+            .map(|fields| Self {
+                n: fields.0,
+                prefix_text: fields.1,
+                dry_run: fields.2.0,
+                r#type: fields.3,
+            })
+    }
 }
 impl ::core::convert::From<(u32, Option<String>, bool, String)>
 for __rxferrix_args_add_many {

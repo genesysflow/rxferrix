@@ -654,21 +654,30 @@ pub fn expand_table(attr: TokenStream, item: TokenStream) -> syn::Result<TokenSt
         None => quote!(::rxferrix::shape::Shape::unknown()),
     };
 
-    let deserialize = crate::fields::plain_struct(&strukt);
-    let derive_deserialize = deserialize.is_none().then(|| quote!(::rxferrix::__private::serde::Deserialize,));
+    let mut item = syn::Item::Struct(strukt.clone());
+    let impls = crate::fields::impls(&item);
+    impls.strip_attrs(&mut item);
+    let (derives, ts_attr) = impls.derives(quote!(, rename_all = "camelCase"));
+    let serde_attr = impls
+        .serialize
+        .is_none()
+        .then(|| quote!(#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]));
+    let crate::fields::Impls { serialize, deserialize, ts } = impls;
     Ok(quote! {
         #[derive(
-            ::rxferrix::__private::serde::Serialize,
-            #derive_deserialize
-            ::rxferrix::__private::ts_rs::TS,
+            #derives
             ::core::clone::Clone,
             ::core::fmt::Debug
         )]
-        #[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
-        #[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
-        #strukt
+        #serde_attr
+        #ts_attr
+        #item
+
+        #serialize
 
         #deserialize
+
+        #ts
 
         #(#cfgs)*
         impl ::rxferrix::Table for #ident {

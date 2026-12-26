@@ -5,12 +5,10 @@ expression: "object(quote!(), quote!\n{ pub enum Status { Open, InProgress, Done
 #[derive(
     ::rxferrix::__private::serde::Serialize,
     ::rxferrix::__private::serde::Deserialize,
-    ::rxferrix::__private::ts_rs::TS
+    ::rxferrix::__private::ts_rs::TS,
 )]
-#[serde(crate = "::rxferrix::__private::serde")]
-#[ts(crate = "::rxferrix::__private::ts_rs")]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
+#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
 pub enum Status {
     Open,
     InProgress,

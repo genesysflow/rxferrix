@@ -419,6 +419,60 @@ fn object_plain_struct() {
     ));
 }
 
+/// No derive of `Serialize`, `Deserialize` or `TS`: large apps compile with far less memory without them.
+#[test]
+fn object_defaults_and_renames() {
+    let out = object(
+        quote!(),
+        quote! {
+            #[serde(rename_all = "snake_case")]
+            #[ts(rename_all = "snake_case")]
+            pub struct Filter {
+                #[serde(default)]
+                pub tag_list: Vec<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub nick_name: Option<String>,
+                #[serde(rename = "TOTAL")]
+                #[ts(optional = nullable)]
+                pub total: Option<i64>,
+            }
+        },
+    );
+    assert!(!out.contains("#[derive(") && !out.contains("#[serde("), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+/// Another macro, or a derive that may read them, still finds the `#[serde]` attributes.
+#[test]
+fn object_keeps_serde_attributes_for_other_macros() {
+    let field = quote! { #[serde(rename = "n")] pub name: String };
+    let out = object(quote!(), quote! { #[serde_as] pub struct Label { #field } });
+    assert!(out.contains("serde::Serialize,") && out.contains("serde::Deserialize,"), "{out}");
+    let out = object(quote!(), quote! { #[derive(Clone, JsonSchema)] pub struct Label { #field } });
+    assert!(out.contains("serde::Serialize") && !out.contains("serde::Deserialize,"), "{out}");
+    assert!(out.contains("rename = \"n\""), "{out}");
+}
+
+/// The derive reports a setting given twice, instead of the last one winning.
+#[test]
+fn object_repeated_serde_attributes() {
+    for item in [
+        quote! { pub struct Label { #[serde(rename = "a")] #[serde(rename = "b")] pub name: String } },
+        quote! { #[serde(default, default)] pub struct Label { pub name: String } },
+        quote! { pub enum Label { #[serde(rename = "a", rename = "b")] Name } },
+    ] {
+        let out = object(quote!(), item);
+        assert!(out.contains("serde::Serialize,") && out.contains("serde::Deserialize,"), "{out}");
+    }
+}
+
+#[test]
+fn object_unit_enum() {
+    let out = object(quote!(), quote! { pub enum Status { Open, InProgress, #[serde(rename = "x")] Other } });
+    assert!(!out.contains("#[derive(") && !out.contains("#[serde("), "{out}");
+    insta::assert_snapshot!(out);
+}
+
 #[test]
 fn object_struct_with_flattened_doc() {
     insta::assert_snapshot!(object(

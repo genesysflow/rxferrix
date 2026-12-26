@@ -5,7 +5,8 @@
 #                 (scripts/takeover-e2e.ts), Docker Compose behind Traefik (scripts/docker-rollout-e2e.ts), and k3s
 #                 (scripts/k3s-rollout-e2e.ts), all under write load.
 #   features      every feature of rxferrix on its own compiles (`cargo hack check --each-feature`), and the Rust
-#                 snippets of the documentation compile (scripts/check-doc-snippets.ts).
+#                 snippets of the documentation compile (scripts/check-doc-snippets.ts). Also what a large app takes to
+#                 compile (scripts/build-memory.ts).
 #   coverage      the workspace's tests under cargo-llvm-cov; the summary goes on the run's page, the lcov file is an
 #                 artifact.
 #
@@ -102,6 +103,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
+
+      - name: the compiler's memory for a large app
+        run: scripts/ci.sh build-memory
 
       - name: cargo-hack (a prebuilt binary)
         uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2

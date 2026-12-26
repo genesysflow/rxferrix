@@ -949,7 +949,8 @@ impl App {
         origin: Origin,
     ) -> crate::Result<F::Output> {
         match self.query_or_cached(&F::path(), serde_json::to_value(args)?, identity, origin).await {
-            QueryOutcome::Cached(hit) => Ok(serde_json::from_str(hit.value.json())?),
+            // From the value, not its JSON: a second format to decode would compile a second decoder of every output.
+            QueryOutcome::Cached(hit) => Ok(decode_output(hit.value.value())?),
             QueryOutcome::Ran(run) => Ok(decode_output(&run.result?)?),
         }
     }

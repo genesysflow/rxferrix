@@ -28,17 +28,12 @@ impl ::rxferrix::Table for User {
             ts: || ::rxferrix::__private::ts_inline::<User>(),
             validate: ::rxferrix::__private::validate_doc::<User>,
             shape: || {
+                #[allow(unused_imports)]
+                use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
                 let mut s = ::rxferrix::shape::StructShape::default();
                 s.field(
                     "name",
-                    {
-                        #[allow(unused_imports)]
-                        use ::rxferrix::shape::{ProbeFallback as _, ProbeHasShape as _};
-                        #[allow(clippy::needless_borrow)]
-                        let shape = (&&::rxferrix::shape::ShapeProbe::<String>::new())
-                            .probe_shape();
-                        shape
-                    },
+                    (&&::rxferrix::shape::ShapeProbe::<String>::new()).probe_shape(),
                 );
                 ::rxferrix::shape::Shape::Struct(s)
             },

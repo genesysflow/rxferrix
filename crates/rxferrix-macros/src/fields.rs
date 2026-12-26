@@ -14,15 +14,26 @@ use crate::shape::RenameAll;
 use crate::util::{AttrItem, attr_items, is_cfg};
 
 /// The most fields `__private::Fields` and `TsFields` are implemented for.
-pub const MAX_FIELDS: usize = 32;
+pub const MAX_FIELDS: usize = 64;
+
+/// What a field is when the JSON leaves it out.
+pub enum DefaultTo {
+    /// Its type decides: `None` for an `Option`, an error for others.
+    Nothing,
+    /// `#[serde(default)]`.
+    Default,
+    /// `#[serde(default = "..")]`.
+    Call(syn::ExprPath),
+    /// The field of the struct's own default: `#[serde(default)]` on the struct.
+    OfStruct,
+}
 
 /// How a struct's field is decoded.
 pub struct Field<'a> {
     pub ident: &'a syn::Ident,
     pub ty: &'a syn::Type,
     pub json: String,
-    /// `#[serde(default)]`.
-    pub default: bool,
+    pub default: DefaultTo,
     /// `#[serde(skip_serializing_if = "..")]`.
     pub skip_if: Option<syn::ExprPath>,
     /// The doc comment's lines and whether the field may be missing in TypeScript, or `None` when a `#[ts]` attribute
@@ -33,7 +44,7 @@ pub struct Field<'a> {
 impl<'a> Field<'a> {
     /// `None` when an attribute changes how the field is decoded in a way that only the derive implements.
     pub fn read(ident: &'a syn::Ident, ty: &'a syn::Type, attrs: &[syn::Attribute], json: String) -> Option<Field<'a>> {
-        let mut field = Field { ident, ty, json, default: false, skip_if: None, ts: None };
+        let mut field = Field { ident, ty, json, default: DefaultTo::Nothing, skip_if: None, ts: None };
         for attr in attrs {
             if is_cfg(attr) || attr.path().is_ident("cfg_attr") {
                 return None;
@@ -43,7 +54,8 @@ impl<'a> Field<'a> {
             }
             for item in attr_items(attr)? {
                 match item.key()?.to_string().as_str() {
-                    "default" if item.is_flag() => field.default = true,
+                    "default" if item.is_flag() => field.default = DefaultTo::Default,
+                    "default" => field.default = DefaultTo::Call(item.str_value()?.parse().ok()?),
                     // Another name for reading than for writing isn't a string here.
                     "rename" => field.json = item.str_value()?.value(),
                     "skip_serializing_if" => field.skip_if = Some(item.str_value()?.parse().ok()?),
@@ -51,9 +63,10 @@ impl<'a> Field<'a> {
                 }
             }
         }
+        let has_default = !matches!(field.default, DefaultTo::Nothing);
         // ts-rs makes a field optional that serde may leave out and can do without.
         field.ts =
-            ts_optional(attrs).map(|optional| (docs(attrs), optional || (field.skip_if.is_some() && field.default)));
+            ts_optional(attrs).map(|optional| (docs(attrs), optional || (field.skip_if.is_some() && has_default)));
         Some(field)
     }
 }
@@ -225,15 +238,25 @@ pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[F
     let name = ident.unraw().to_string();
     let names = fields.iter().map(|f| &f.json);
     let types = fields.iter().map(|Field { ty, default, .. }| match default {
-        true => quote!(::rxferrix::__private::OrDefault<#ty>),
-        false => quote!(#ty),
+        DefaultTo::Nothing => quote!(#ty),
+        DefaultTo::Default => quote!(::rxferrix::__private::OrDefault<#ty>),
+        DefaultTo::Call(_) | DefaultTo::OfStruct => quote!(::rxferrix::__private::OrElse<#ty>),
     });
     let tuple = syn::Ident::new(if fields.is_empty() { "_" } else { "fields" }, Span::mixed_site());
+    let default_var = syn::Ident::new("default", Span::mixed_site());
     let inits = fields.iter().enumerate().map(|(i, Field { ident, default, .. })| {
         let index = syn::Index::from(i);
-        let inner = default.then(|| quote!(.0));
-        quote!(#ident: #tuple.#index #inner)
+        match default {
+            DefaultTo::Nothing => quote!(#ident: #tuple.#index),
+            DefaultTo::Default => quote!(#ident: #tuple.#index.0),
+            DefaultTo::Call(path) => quote!(#ident: #tuple.#index.0.unwrap_or_else(#path)),
+            DefaultTo::OfStruct => quote!(#ident: #tuple.#index.0.unwrap_or(#default_var.#ident)),
+        }
     });
+    let own_default = fields
+        .iter()
+        .any(|f| matches!(f.default, DefaultTo::OfStruct))
+        .then(|| quote!(let #default_var = <Self as ::core::default::Default>::default();));
     Some(quote! {
         #(#cfgs)*
         impl ::rxferrix::__private::Named for #ident {
@@ -248,6 +271,7 @@ pub fn deserialize_impl(cfgs: &[syn::Attribute], ident: &syn::Ident, fields: &[F
             fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
                 deserializer: __D,
             ) -> ::core::result::Result<Self, __D::Error> {
+                #own_default
                 ::rxferrix::__private::deserialize_fields::<Self, (#(#types,)*), __D>(deserializer)
                     .map(|#tuple| Self { #(#inits),* })
             }
@@ -261,6 +285,8 @@ struct Container {
     cfgs: Vec<syn::Attribute>,
     docs: Vec<syn::Expr>,
     rule: RenameAll,
+    /// `#[serde(default)]`.
+    default: bool,
     /// There is no `#[ts]` attribute that only the derive implements.
     ts: bool,
     /// Every other derive is one of the standard library's: none reads `#[serde]` attributes.
@@ -291,6 +317,7 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
     }
     let (mut rule, mut ts_rule) = (None, None);
     let mut ts = true;
+    let mut default = false;
     for attr in attrs {
         if attr.path().is_ident("cfg_attr") {
             return None;
@@ -301,7 +328,10 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
         };
         if attr.path().is_ident("serde") {
             for item in attr_items(attr)? {
-                rule = Some(rename_all(&item)?);
+                match item.key()?.to_string().as_str() {
+                    "default" if item.is_flag() => default = true,
+                    _ => rule = Some(rename_all(&item)?),
+                }
             }
         } else if attr.path().is_ident("ts") {
             for item in attr_items(attr)? {
@@ -316,6 +346,7 @@ fn container(attrs: &[syn::Attribute], generics: &syn::Generics) -> Option<Conta
         cfgs,
         docs: docs(attrs),
         rule,
+        default,
         ts: ts && ts_rule.is_none_or(|r| r == rule),
         std_derives: std_derives(attrs),
     })
@@ -338,7 +369,10 @@ fn struct_impls(strukt: &syn::ItemStruct) -> Option<Impls> {
         let ident = f.ident.as_ref().expect("a named field");
         Field::read(ident, &f.ty, &f.attrs, container.rule.field(&ident.unraw().to_string()))
     });
-    let fields = fields.collect::<Option<Vec<_>>>()?;
+    let mut fields = fields.collect::<Option<Vec<_>>>()?;
+    for field in fields.iter_mut().filter(|f| container.default && matches!(f.default, DefaultTo::Nothing)) {
+        field.default = DefaultTo::OfStruct;
+    }
     let deserialize = deserialize_impl(&container.cfgs, &strukt.ident, &fields)?;
     let ts = struct_ts(&container, &strukt.ident, &fields);
     let serialize = container.keeps_no_derive(&ts).then(|| serialize_impl(&container.cfgs, &strukt.ident, &fields));
@@ -347,7 +381,7 @@ fn struct_impls(strukt: &syn::ItemStruct) -> Option<Impls> {
 
 /// For an enum whose variants are all units.
 fn unit_enum_impls(item: &syn::ItemEnum) -> Option<Impls> {
-    let container = container(&item.attrs, &item.generics)?;
+    let container = container(&item.attrs, &item.generics).filter(|c| !c.default)?;
     let Container { cfgs, rule, .. } = &container;
     let mut names = Vec::new();
     for variant in &item.variants {

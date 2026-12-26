@@ -838,6 +838,27 @@ mod like_the_derive {
             #[serde(default)] pub f_13: u8, #[serde(default)] pub f_14: u8, #[serde(default)] pub f_15: u8,
             #[serde(default)] pub f_16: u8, #[serde(default)] pub f_17: u8, pub f_18: String,
         }
+        /// All of them.
+        #[serde(rename_all = "camelCase", default)]
+        struct Defaulted {
+            pub first_name: String,
+            pub count: Option<u8>,
+            #[serde(default = "crate::seven")]
+            pub seven: u8,
+            #[serde(default)]
+            pub list: Vec<u8>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            pub rest: Vec<u8>,
+        }
+        #[serde(rename_all = "camelCase")]
+        struct Called {
+            #[serde(default = "crate::seven")]
+            pub count: u8,
+            #[serde(default = "crate::seven", skip_serializing_if = "crate::is_seven")]
+            pub other_count: u8,
+            #[serde(default = "crate::some_seven")]
+            pub maybe: Option<u8>,
+        }
         // Left to the derive.
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Strict {
@@ -871,6 +892,17 @@ mod like_the_derive {
         #[serde(rename_all = "camelCase")]
         enum WithData { Unit, Text(String) }
     }
+
+    macro_rules! own_default {
+        ($($name:path)*) => {
+            $(impl Default for $name {
+                fn default() -> Self {
+                    Self { first_name: "none".into(), count: Some(3), seven: 0, list: vec![1], rest: vec![2] }
+                }
+            })*
+        };
+    }
+    own_default!(ours::Defaulted derived::Defaulted);
 
     /// What `T` makes of `json`, as text and as a value: what it writes for it, or the error.
     fn read<T: Serialize + DeserializeOwned + Debug>(json: &str) -> [String; 2] {
@@ -918,15 +950,26 @@ mod like_the_derive {
             };
         }
         same_ts!(Documented Status OnlyOne Overridden Flat Renamed Nothing);
-        same_ts!(Defaults Shouted Many Strict Aliased);
+        same_ts!(Defaults Shouted Many Defaulted Called Strict Aliased);
         same_ts!(Camel Snake ScreamingSnake Kebab ScreamingKebab Pascal Lower Upper One WithData);
         let documented = <ours::Documented as TS>::inline(&Config::default());
         assert!(documented.contains("maybe?: Array<Named>, nullable?: Named | null, "), "{documented}");
     }
 
+    /// These types are the ones to compare: they don't derive.
+    #[test]
+    fn structs_without_derives() {
+        fn by_fields<T: rxferrix::__private::Named>() {}
+        by_fields::<ours::Defaults>();
+        by_fields::<ours::Shouted>();
+        by_fields::<ours::Many>();
+        by_fields::<ours::Defaulted>();
+        by_fields::<ours::Called>();
+    }
+
     #[test]
     fn structs() {
-        same!(Defaults Shouted Many Strict Aliased, [
+        same!(Defaults Shouted Many Defaulted Called Strict Aliased, [
             json!({}),
             json!(null),
             json!("text"),
@@ -949,6 +992,14 @@ mod like_the_derive {
             json!({ "f1": 1, "f17": 1700, "f18": "a" }),
             json!({ "someField": 1 }),
             json!({ "someField": 1, "more": 2 }),
+            json!({ "count": 1 }),
+            json!({ "count": null, "maybe": null }),
+            json!({ "count": 1, "otherCount": 7, "maybe": 2 }),
+            json!({ "otherCount": 8, "seven": 1, "list": [1], "rest": [2] }),
+            json!({ "otherCount": "a", "seven": "b" }),
+            json!([1, 2]),
+            json!(["a", 2]),
+            json!(["a", null, 3, [4], [5]]),
             json!({ "old": 1 }),
             json!({ "newName": 1, "count": 2 }),
         ]);
@@ -1002,4 +1053,12 @@ mod like_the_derive {
 
 fn seven() -> u8 {
     7
+}
+
+fn is_seven(n: &u8) -> bool {
+    *n == 7
+}
+
+fn some_seven() -> Option<u8> {
+    Some(7)
 }

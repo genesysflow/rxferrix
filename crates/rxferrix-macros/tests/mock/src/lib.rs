@@ -605,7 +605,7 @@ pub mod __private {
         T::inline(&ts_rs::Config::default())
     }
 
-    pub use crate::fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
+    pub use crate::fields::{Fields, Named, OrDefault, OrElse, deserialize_fields, deserialize_unit_enum};
     pub use crate::ser::{Unless, WriteField, WriteFields, serialize_fields, serialize_unit_enum};
     pub use crate::ts::{TsStructField, TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 

@@ -14,7 +14,7 @@ mod ts;
 pub mod validate;
 
 pub use fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
-pub use ts::{TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
+pub use ts::{TsStructField, TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

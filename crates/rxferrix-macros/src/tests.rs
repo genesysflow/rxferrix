@@ -419,6 +419,36 @@ fn object_plain_struct() {
     ));
 }
 
+/// No derive of `Deserialize` or `TS`: large apps compile with far less memory without them.
+#[test]
+fn object_defaults_and_renames() {
+    let out = object(
+        quote!(),
+        quote! {
+            #[serde(rename_all = "snake_case")]
+            #[ts(rename_all = "snake_case")]
+            pub struct Filter {
+                #[serde(default)]
+                pub tag_list: Vec<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub nick_name: Option<String>,
+                #[serde(rename = "TOTAL")]
+                #[ts(optional = nullable)]
+                pub total: Option<i64>,
+            }
+        },
+    );
+    assert!(!out.contains("ts_rs::TS,") && !out.contains("serde::Deserialize,"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
+#[test]
+fn object_unit_enum() {
+    let out = object(quote!(), quote! { pub enum Status { Open, InProgress, #[serde(rename = "x")] Other } });
+    assert!(!out.contains("ts_rs::TS,") && !out.contains("serde::Deserialize,"), "{out}");
+    insta::assert_snapshot!(out);
+}
+
 #[test]
 fn object_struct_with_flattened_doc() {
     insta::assert_snapshot!(object(

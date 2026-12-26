@@ -1,0 +1,77 @@
+---
+source: crates/rxferrix-macros/src/tests.rs
+expression: out
+---
+#[derive(::rxferrix::__private::serde::Serialize)]
+#[serde(crate = "::rxferrix::__private::serde", rename_all = "camelCase")]
+pub enum Status {
+    Open,
+    InProgress,
+    #[serde(rename = "x")]
+    Other,
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl<'de> ::rxferrix::__private::serde::Deserialize<'de> for Status {
+    fn deserialize<__D: ::rxferrix::__private::serde::Deserializer<'de>>(
+        deserializer: __D,
+    ) -> ::core::result::Result<Self, __D::Error> {
+        ::rxferrix::__private::deserialize_unit_enum(
+                "Status",
+                &["open", "inProgress", "x"],
+                deserializer,
+            )
+            .map(|variant| {
+                match variant {
+                    0usize => Self::Open,
+                    1usize => Self::InProgress,
+                    _ => Self::Other,
+                }
+            })
+    }
+}
+#[automatically_derived]
+#[allow(deprecated)]
+impl ::rxferrix::__private::ts_rs::TS for Status {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    const IS_ENUM: ::core::primitive::bool = true;
+    fn name(_: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::std::string::String::from("Status")
+    }
+    fn decl(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Status",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn decl_concrete(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::rxferrix::__private::ts_decl(
+            "Status",
+            <Self as ::rxferrix::__private::ts_rs::TS>::inline(cfg),
+        )
+    }
+    fn inline(cfg: &::rxferrix::__private::ts_rs::Config) -> ::std::string::String {
+        ::rxferrix::__private::ts_literals(&["open", "inProgress", "x"])
+    }
+    fn inline_flattened(
+        cfg: &::rxferrix::__private::ts_rs::Config,
+    ) -> ::std::string::String {
+        ::std::format!(
+            "({})", < Self as ::rxferrix::__private::ts_rs::TS > ::inline(cfg)
+        )
+    }
+    fn output_path() -> ::core::option::Option<::std::path::PathBuf> {
+        ::rxferrix::__private::ts_path("Status")
+    }
+}
+impl ::rxferrix::shape::HasShape for Status {
+    fn shape() -> ::rxferrix::shape::Shape {
+        ::rxferrix::shape::guard(
+            ::core::any::type_name::<Self>(),
+            || ::rxferrix::shape::Shape::Text,
+        )
+    }
+}

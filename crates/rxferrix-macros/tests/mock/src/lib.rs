@@ -602,7 +602,7 @@ pub mod __private {
     }
 
     pub use crate::fields::{Fields, Named, OrDefault, deserialize_fields, deserialize_unit_enum};
-    pub use crate::ts::{TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
+    pub use crate::ts::{TsStructField, TsTypes, ts_decl, ts_docs, ts_literals, ts_path, ts_struct};
 
     pub trait TsFields {
         /// `(IS_OPTION, name)` of each field's type.

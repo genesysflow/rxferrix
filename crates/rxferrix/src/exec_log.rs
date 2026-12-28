@@ -739,7 +739,7 @@ impl Logs {
             let (n, took) = self
                 .write_with(move |conn| {
                     let started = Instant::now();
-                    let n = clear_step(conn, &path, last)?;
+                    let n = clear_step(conn, &path, last, CLEAR_STEP)?;
                     Ok((n, started.elapsed()))
                 })
                 .await?;
@@ -980,8 +980,9 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> anyhow::Result
 }
 
 /// One step of [`Logs::clear`]: delete entries of the function `path` up to the id `last` for about
-/// [`CLEAR_STEP`], oldest first, in one transaction. Returns how many; 0 when none are left.
-fn clear_step(conn: &mut Connection, path: &str, last: i64) -> anyhow::Result<u64> {
+/// `budget`, oldest first, in one transaction. Returns how many; 0 only when none are left: however late it is, it
+/// deletes some.
+fn clear_step(conn: &mut Connection, path: &str, last: i64, budget: Duration) -> anyhow::Result<u64> {
     let started = Instant::now();
     let tx = conn.transaction()?;
     let mut deleted = 0;
@@ -989,10 +990,10 @@ fn clear_step(conn: &mut Connection, path: &str, last: i64) -> anyhow::Result<u6
         let mut stmt = tx.prepare_cached(
             "DELETE FROM _logs WHERE id IN (SELECT id FROM _logs WHERE path = ?1 AND id <= ?2 ORDER BY id LIMIT ?3)",
         )?;
-        while started.elapsed() < CLEAR_STEP {
+        loop {
             let n = stmt.execute(params![path, last, CLEAR_ROWS as i64])?;
             deleted += n as u64;
-            if n < CLEAR_ROWS {
+            if n < CLEAR_ROWS || started.elapsed() >= budget {
                 break;
             }
         }
@@ -1651,6 +1652,23 @@ mod tests {
         assert!(logs.query(first_half).await.unwrap().is_empty());
         let newest = logs.query(LogFilter { limit: Some(1), ..Default::default() }).await.unwrap();
         assert_eq!(newest[0].id, 4000);
+    }
+
+    /// A step that has no time left still deletes, so 0 always means that nothing is left; later entries stay.
+    #[tokio::test]
+    async fn a_clear_step_without_time_deletes_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        for _ in 0..CLEAR_ROWS + 20 {
+            logs.record(entry("a:list", FunctionKind::Query, LogOutcome::Success, 10, now));
+        }
+        logs.flush().await.unwrap();
+        let mut conn = Connection::open(dir.path().join("aux.db")).unwrap();
+        let last = CLEAR_ROWS as i64 + 10;
+        let mut step = || clear_step(&mut conn, "a:list", last, Duration::ZERO).unwrap();
+        assert_eq!([step(), step(), step()], [CLEAR_ROWS as u64, 10, 0]);
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap().len(), 10);
     }
 
     #[tokio::test]

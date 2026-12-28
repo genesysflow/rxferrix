@@ -733,11 +733,11 @@ impl Logs {
             // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
             return self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await;
         };
-        let _one_at_a_time = self.shared.clearing.lock().await;
         // Entries written from here on stay, so a busy log doesn't keep this going.
         let last: i64 = self
             .write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?))
             .await?;
+        let _one_at_a_time = self.shared.clearing.lock().await;
         let path: Arc<str> = path.into();
         let mut deleted = 0;
         loop {
@@ -1678,6 +1678,28 @@ mod tests {
         assert_eq!(clear_pause(ms(60_000), 0), CLEAR_MAX_PAUSE);
         // Quick, but much written (twice): as long as the rate allows for it.
         assert_eq!(clear_pause(ms(5), CLEAR_BYTES_PER_SEC / 4), ms(500));
+    }
+
+    /// A clear that waits for another one deletes what was recorded before it was asked for, not before its turn.
+    #[tokio::test]
+    async fn a_waiting_clear_keeps_what_is_recorded_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        let record = || logs.record(entry("a:list", FunctionKind::Query, LogOutcome::Success, 10, now));
+        record();
+        let other = logs.shared.clearing.lock().await;
+        let clear = tokio::spawn({
+            let logs = logs.clone();
+            async move { logs.clear(Some("a:list".into())).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!clear.is_finished());
+        record();
+        logs.flush().await.unwrap();
+        drop(other);
+        assert_eq!(clear.await.unwrap(), 1);
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap().len(), 1);
     }
 
     /// A step that has no time left still deletes, so 0 always means that nothing is left; later entries stay.

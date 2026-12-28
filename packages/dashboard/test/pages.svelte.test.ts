@@ -990,7 +990,7 @@ describe("Clearing the logs", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         if (init?.method === "DELETE") {
           deletes.push(url);
-          entries = [];
+          if (deleted !== null) entries = [];
           return new Response(JSON.stringify({ deleted }));
         }
         if (url.startsWith("/api/admin/logs/stream")) return new Response("event: ready\ndata: {}\n\n");
@@ -1031,13 +1031,21 @@ describe("Clearing the logs", () => {
     expect(deletes).toEqual(["/api/admin/logs?path=todos%3Aadd"]);
   });
 
-  it("says when the server is still deleting", async () => {
+  it("empties the list once the server has deleted in the background", async () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     await open("fn=todos:add");
     deleted = null;
     button("Clear function logs").click();
     await settle();
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("Still deleting in the background"));
+    expect(target.querySelectorAll("[data-testid=logs] tbody tr")).toHaveLength(1);
+    expect(button("Clearing…").disabled).toBe(true);
+
+    entries = [];
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Deleted the logged calls of todos:add"), { timeout: 4000 });
+    await settle();
+    expect(target.querySelector("[data-testid=logs]")).toBeNull();
+    expect(button("Clear function logs").disabled).toBe(false);
   });
 });
 

@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.28.0 - 2026-12-28
+
 ### Security
 
 - **Password hashing has a memory budget, and hanging up no longer gets around the limit.** Hashes ran one per core at about 19 MiB each, whatever the memory, and a client that hung up freed its place while its hash ran on. There is still at most one per core, and together they now take at most a quarter of the memory of the machine or container: `--password-hash-memory` (`RXFERRIX_PASSWORD_HASH_MEMORY`, `AuthConfig::password_hash_memory`) changes the memory, not the one per core. A sign-in waits up to 5 seconds for its turn, in a line of limited length of which one IP gets a quarter; past that it gets 503 `busy`, or 429 `rate_limited` for its own share, with `Retry-After`. The memory of a hash goes back to the system once it is done, instead of staying with the allocator.

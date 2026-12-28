@@ -4,7 +4,9 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
-## 0.28.1 - 2026-12-28
+## 0.28.2 - 2026-12-28
+
+0.28.1 was tagged but never published.
 
 ### Added
 

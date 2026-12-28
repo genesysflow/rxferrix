@@ -4,6 +4,17 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+### Performance
+
+- **The dashboard's Functions page stays fast with thousands of functions**: it draws only the ones in view, and the search box stays in place while the list scrolls. With 3,130 functions, opening the page took about 155 ms of the browser's time and now takes about 40 ms; clearing a search, 100 ms and now 10 ms.
+- **`GET /api/admin/stats` no longer generates every function's TypeScript types to count them.** The dashboard's Overview asks for it every 3 seconds.
+- **An open dashboard no longer makes the server count every table on every write.** Its table list, subscribed on every page, included each table's document count, and so did the migrations on the Data and Migrations pages. With a million documents and 50 writes per second, one open tab kept a CPU core busy (more than one on Data and Migrations); it now takes 4 to 11%. The counts come from the new `GET /api/admin/stats/table-documents`, asked for every 5 seconds on the pages that show them, so they can be a few seconds behind. `_system/dashboard:tables` still counts by default; pass `counts: false` to leave the counts out.
+
+### Fixed
+
+- **Dashboard: the Data page no longer breaks while scrolling a table that is being written to.** When new documents pushed others from one page of results to the next, the grid could try to show one twice and stopped updating.
+- **Dashboard: the Audit log searches on when the newest entries don't match the filters.** It said "No entries match these filters" though older entries did.
+
 ## 0.27.0 - 2026-12-26
 
 Nothing breaks in this release: apps raise the version (`rxferrix = "0.27"`, and the `@rxferrix/*` npm packages) and change nothing else. It is a minor version because `rxferrix` 0.26.0 would accept the macros of a 0.26.2, whose output it can't compile. One detail to know: a function given with `#[serde(default = "..")]` now runs only after all fields have been read, which matters only if it has side effects.

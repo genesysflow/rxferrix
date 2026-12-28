@@ -144,12 +144,15 @@
         recent = next;
       }
       if (changes.removed.length > 0) {
-        ghosts = [...ghosts.filter((g) => now - g.at < GHOST_MS), ...changes.removed.map((r) => ({ ...r, at: now }))];
+        const again = new Set(changes.removed.map((r) => r.id));
+        ghosts = [...ghosts.filter((g) => now - g.at < GHOST_MS && !again.has(g.id)), ...changes.removed.map((r) => ({ ...r, at: now }))];
         setTimeout(() => (ghosts = ghosts.filter((g) => performance.now() - g.at < GHOST_MS)), GHOST_MS + 20);
       }
     });
   });
   const display = $derived(withGhosts(rows, needle ? ghosts.filter((g) => documentMatches(g.doc, needle)) : ghosts));
+
+  const count = $derived(ctx.documents(table.name));
 
   // Virtualization: the window of rows to render, from the scroll position.
   let scroller: HTMLDivElement | undefined = $state();
@@ -164,7 +167,7 @@
     if (docs.status === "CanLoadMore" && !needle && nearEnd(win, display.length, 60)) docs.loadMore(PAGE);
   });
   // A new query starts at the top. Keyed by names, not the index objects: the table summary (and so every derived
-  // object) is re-sent on every write, and a primitive derived only notifies when its value changes.
+  // object) is new after a reconnect, and a primitive derived only notifies when its value changes.
   const queryKey = $derived(JSON.stringify([mode, applied, order, index?.name, searchIndex?.name, searchText]));
   $effect(() => {
     void queryKey;
@@ -280,7 +283,7 @@
 <div class="page" bind:clientWidth={gridWidth}>
   <header class="page-header">
     <h1>{table.name}</h1>
-    <span class="muted">{table.documents} document{table.documents === 1 ? "" : "s"}</span>
+    {#if count !== undefined}<span class="muted" title="Counted every few seconds">{count} document{count === 1 ? "" : "s"}</span>{/if}
     {#if table.access === "readOnly"}<span class="badge" title="System tables can't be edited here">read-only</span>{/if}
     {#if table.access === "limited"}<span class="badge" title="Only name, image and emailVerified are editable">limited edits</span>{/if}
     {#if !table.defined}<span class="badge" title="No longer defined in code">not in code</span>{/if}

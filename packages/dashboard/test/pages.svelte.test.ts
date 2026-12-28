@@ -12,9 +12,12 @@ import LineChart from "../src/components/LineChart.svelte";
 import TimeChart from "../src/components/TimeChart.svelte";
 import Account from "../src/pages/Account.svelte";
 import Analytics from "../src/pages/Analytics.svelte";
+import Audit from "../src/pages/Audit.svelte";
 import Backups from "../src/pages/Backups.svelte";
+import Functions from "../src/pages/Functions.svelte";
 import Login from "../src/pages/Login.svelte";
 import Logs from "../src/pages/Logs.svelte";
+import Migrations from "../src/pages/Migrations.svelte";
 import Overview from "../src/pages/Overview.svelte";
 import Settings from "../src/pages/Settings.svelte";
 import UserSessions from "../src/pages/UserSessions.svelte";
@@ -73,6 +76,7 @@ describe("Settings page", () => {
   const ctx: DashboardContext = {
     auth: {} as DashboardContext["auth"],
     tables: [],
+    documents: () => undefined,
     tableByNumber: () => undefined,
     toast,
   };
@@ -345,6 +349,7 @@ describe("Backups page", () => {
   const ctx: DashboardContext = {
     auth: { getAccessToken: async () => "token" } as unknown as DashboardContext["auth"],
     tables: [],
+    documents: () => undefined,
     tableByNumber: () => undefined,
     toast,
   };
@@ -465,6 +470,7 @@ describe("Workflows page", () => {
     const ctx: DashboardContext = {
       auth: { getAccessToken: async () => "token" } as unknown as DashboardContext["auth"],
       tables: [],
+      documents: () => undefined,
       tableByNumber: () => undefined,
       toast,
     };
@@ -667,7 +673,7 @@ describe("Overview page", () => {
           : new Response(JSON.stringify({ points: [] })),
       ),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     const card = target.querySelector("[data-testid=stat-olap]")?.textContent?.replace(/\s+/g, " ").trim() ?? "";
@@ -701,7 +707,7 @@ describe("Overview page", () => {
           : new Response(JSON.stringify({ points: [] })),
     );
     vi.stubGlobal("fetch", fetch);
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     // Read with the page, no button: it comes from an index.
@@ -734,7 +740,7 @@ describe("Overview page", () => {
           : new Response(JSON.stringify({ points: [] })),
       ),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     const live = target.querySelector("[data-testid=live-stats]")?.textContent?.replace(/\s+/g, " ") ?? "";
@@ -767,7 +773,7 @@ describe("Overview page", () => {
         return new Response(JSON.stringify({ since: 0, functions: [], overview }));
       }),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     const chart = target.querySelector("svg[aria-label='Failure rate']");
@@ -801,7 +807,7 @@ describe("Overview page", () => {
         return new Response(JSON.stringify({ since: 0, functions, overview }));
       }),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     const rate = target.querySelector("[data-testid=failure-rate]");
@@ -846,7 +852,7 @@ describe("Overview page", () => {
     );
     localStorage.clear();
     background.hidden = false;
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     expect(target.textContent).toContain("todos:cleanup");
@@ -889,7 +895,7 @@ describe("Overview page", () => {
           : new Response(JSON.stringify({ since: 0, functions, overview })),
       ),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Overview, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
     const table = target.querySelector("[data-testid=slowest-functions]")!;
@@ -919,7 +925,7 @@ describe("Logs page", () => {
         return new Response(JSON.stringify({ entries: [] }));
       }),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     const route = { page: "logs" as const, rest: [], params: new URLSearchParams("fn=todos:add&minUs=250000") };
     mounted = mount(Logs, { target, props: { route }, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
@@ -954,7 +960,7 @@ describe("Logs page", () => {
         return new Response(JSON.stringify({ entries: [] }));
       }),
     );
-    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     const route = { page: "logs" as const, rest: [], params: new URLSearchParams("fn=orders:pay&outcome=serverError") };
     mounted = mount(Logs, { target, props: { route }, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     await settle();
@@ -965,7 +971,7 @@ describe("Logs page", () => {
 });
 
 describe("Analytics page", () => {
-  const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+  const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
   const status = {
     enabled: true, state: "ready", detail: null, appliedTs: 9, latestTs: 9, appliedTime: 1, lagMs: 0, sizeBytes: 1 << 20, rowsApplied: 30, rebuilds: 1,
     tables: [{ name: "orders", rows: 30, columns: [{ name: "_id", typeName: "VARCHAR" }, { name: "amount", typeName: "DOUBLE" }], mismatches: { amount: 2 } }],
@@ -1032,7 +1038,7 @@ describe("Login page", () => {
     const verifyMfa = vi.fn(async (_token: string, code: string) => {
       if (code !== "123456") throw new RxFerrixError("The code is not valid", { code: "invalid_mfa_code" });
     });
-    const ctx = { auth: { signInAsAdmin, verifyMfa }, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: { signInAsAdmin, verifyMfa }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     mounted = mount(Login, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
     type(target.querySelector<HTMLInputElement>("input[type=email]")!, "admin@example.com");
     type(target.querySelector<HTMLInputElement>("input[type=password]")!, "pw");
@@ -1084,7 +1090,7 @@ describe("Account page", () => {
       regenerateRecoveryCodes: vi.fn(),
     };
     const toast = vi.fn();
-    const ctx = { auth, tables: [], tableByNumber: () => undefined, toast };
+    const ctx = { auth, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast };
     mounted = mount(Account, {
       target,
       context: new Map<unknown, unknown>([
@@ -1144,7 +1150,7 @@ describe("Account sessions", () => {
     const client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
     const toast = vi.fn();
     const auth = { getMfaStatus: vi.fn(async () => ({ enabled: false, pending: false, recoveryCodesLeft: 0, methods: [] })) };
-    const ctx = { auth, tables: [], tableByNumber: () => undefined, toast };
+    const ctx = { auth, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast };
     vi.stubGlobal("confirm", () => true);
     // The page's clock ticks with setInterval; fake it (and Date) but not setTimeout, which `settle` uses.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
@@ -1237,7 +1243,7 @@ describe("User sessions", () => {
   it("shows a session as expired once its expiry passes, without the query rerunning", async () => {
     const server = new FakeServer();
     const client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
-    const ctx = { auth: {}, tables: [], tableByNumber: () => undefined, toast: vi.fn() };
+    const ctx = { auth: {}, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
     // The clock ticks with setInterval; fake it (and Date) but not setTimeout, which `settle` uses.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     mounted = mount(UserSessions, {
@@ -1279,6 +1285,213 @@ describe("User sessions", () => {
     flushSync();
     expect(rows().map((r) => r.classList.contains("expired"))).toEqual([false, true]);
     expect(rows()[1]!.textContent).toContain("expired");
+    client.close();
+  });
+});
+
+describe("Functions page", () => {
+  const MODULES = 200;
+  const COUNT = 3000;
+  const summary = (path: string, system = false) => ({
+    path, kind: "query", visibility: "public", system, argsTs: `Args of ${path}`, outputTs: "null",
+  });
+  const pathOf = (i: number) => `mod${String(Math.floor(i / (COUNT / MODULES))).padStart(3, "0")}:fn${String(i).padStart(4, "0")}`;
+  let client: RxFerrixClient;
+
+  // jsdom has no layout: every element would be 0px high.
+  beforeEach(() => void vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    client.close();
+  });
+
+  /** The page with `COUNT` functions in `MODULES` modules and a system one; `fn` selected. */
+  async function open(fn?: string) {
+    const server = new FakeServer();
+    client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
+    const ctx = { auth: { getAccessToken: async () => "t" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
+    mounted = mount(Functions, {
+      target,
+      props: { route: { page: "functions", segments: [], params: new URLSearchParams(fn ? { fn } : {}) } as never },
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await settle();
+    const added = server.drain().flatMap((m) => (m.type === "ModifyQuerySet" ? m.modifications : []));
+    const query = added.find((m) => m.type === "Add" && m.udfPath === "_system/dashboard:functions")!;
+    const functions = [summary("_system/dashboard:me", true), ...Array.from({ length: COUNT }, (_, i) => summary(pathOf(i)))];
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: query.queryId, value: functions, logLines: [] }]);
+    await settle();
+  }
+
+  const names = () => [...target.querySelectorAll("aside li a .fname")].map((e) => e.textContent);
+  const scroller = () => target.querySelector<HTMLElement>("aside .scroller")!;
+  function scrollTo(top: number) {
+    scroller().scrollTop = top;
+    scroller().dispatchEvent(new Event("scroll"));
+    flushSync();
+  }
+
+  it("renders only the functions in view of a long list, and keeps the list's height", async () => {
+    await open();
+    expect(target.querySelector(".library-head .badge")!.textContent).toBe(String(COUNT));
+    const rows = () => target.querySelectorAll("aside li").length;
+    expect(rows()).toBeGreaterThan(800 / 36);
+    expect(rows()).toBeLessThan(60);
+    expect(names()[0]).toBe("fn0000");
+    expect(target.querySelector("aside h3")!.textContent).toBe("mod000");
+
+    const height = () => {
+      const ul = target.querySelector<HTMLElement>("aside ul")!;
+      return parseFloat(ul.style.paddingTop) + parseFloat(ul.style.paddingBottom) + rows() * 36;
+    };
+    expect(height()).toBe((COUNT + MODULES) * 36);
+    scrollTo((COUNT + MODULES) * 36);
+    expect(names().at(-1)).toBe("fn2999");
+    expect(names()).not.toContain("fn0000");
+    expect(rows()).toBeLessThan(60);
+    expect(height()).toBe((COUNT + MODULES) * 36);
+  });
+
+  it("finds a function far down the list, from its top", async () => {
+    await open();
+    scrollTo(50_000);
+    type(target.querySelector<HTMLInputElement>("aside input")!, "FN2500");
+    await settle();
+    expect(scroller().scrollTop).toBe(0);
+    expect(names()).toEqual(["fn2500"]);
+    expect(target.querySelector("aside h3")!.textContent).toBe("mod166");
+  });
+
+  it("shows the top of the list again after a search without matches", async () => {
+    await open();
+    scrollTo(50_000);
+    const search = target.querySelector<HTMLInputElement>("aside input")!;
+    type(search, "nothing like it");
+    await settle();
+    expect(target.textContent).toContain("Nothing matches the search.");
+    type(search, "");
+    await settle();
+    expect(names()[0]).toBe("fn0000");
+  });
+
+  it("opens a function that is not in view", async () => {
+    await open(pathOf(2500));
+    expect(names()).not.toContain("fn2500");
+    expect(target.querySelector("h1")!.textContent).toBe(pathOf(2500));
+    expect(target.querySelector("pre.ts")!.textContent).toBe(`Args of ${pathOf(2500)}`);
+  });
+});
+
+describe("Audit page", () => {
+  let server: FakeServer;
+  let client: RxFerrixClient;
+  let ts = 0;
+  let querySet = 0;
+
+  beforeEach(async () => {
+    server = new FakeServer();
+    ts = 0;
+    client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
+    const ctx = { auth: {}, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
+    mounted = mount(Audit, {
+      target,
+      props: { route: { page: "audit", rest: [], params: new URLSearchParams({ admin: "adm1", action: "settings_update" }) } as never },
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await settle();
+  });
+  afterEach(() => client.close());
+
+  /** Answer the audit queries sent since the last call with `page`; returns how many asked for a new page. */
+  async function answer(page: unknown[], isDone = false): Promise<number> {
+    let asked = 0;
+    const updates = [];
+    for (const m of server.drain()) {
+      if (m.type !== "ModifyQuerySet") continue;
+      querySet = m.newVersion;
+      for (const q of m.modifications) {
+        if (q.type !== "Add" || q.udfPath !== "_system/audit:list") continue;
+        const { cursor, endCursor } = (q.args as unknown as { paginationOpts: { cursor: string | null; endCursor?: string | null } }).paginationOpts;
+        // With an end: a page that is shown already, subscribed again up to where its successor starts.
+        const pinned = endCursor != null;
+        if (!pinned) asked++;
+        const value = { page: pinned ? [] : page, isDone: !pinned && isDone, continueCursor: endCursor ?? `after-${cursor ?? "start"}` };
+        updates.push({ type: "QueryUpdated" as const, queryId: q.queryId, value: value as never, logLines: [] });
+      }
+    }
+    if (updates.length > 0) server.transition({ querySet, ts: ++ts }, updates);
+    await settle();
+    return asked;
+  }
+  const rows = () => target.querySelectorAll("[data-testid=audit] tbody tr").length;
+  const entry = {
+    _id: "e1", _creationTime: 1, admin: "adm1", adminEmail: null, action: "settings_update", targetTable: null, targetId: null,
+    before: null, after: null, details: null, at: 1,
+  };
+
+  it("looks further back when a page has no match, and shows what it finds", async () => {
+    for (let i = 0; i < 3; i++) {
+      expect(await answer([])).toBe(1);
+      expect(target.textContent).toContain("Searching older entries…");
+      expect(target.textContent).not.toContain("No entries match");
+    }
+    expect(await answer([entry], true)).toBe(1);
+    expect(rows()).toBe(1);
+  });
+
+  it("says there is no match only at the end of the log", async () => {
+    await answer([]);
+    await answer([], true);
+    expect(target.textContent).toContain("No entries match these filters");
+  });
+
+  it("stops after a while and goes on when asked", async () => {
+    let asked = 0;
+    for (let n = await answer([]); n > 0; n = await answer([])) asked += n;
+    expect(asked).toBe(21); // the first page and 20 more
+    expect(target.textContent).toContain("No matches so far");
+    button("Keep searching").click();
+    await settle();
+    expect(await answer([entry], true)).toBe(1);
+    expect(rows()).toBe(1);
+  });
+});
+
+describe("Migrations page", () => {
+  it("shows progress against the polled document count, once there is one", async () => {
+    const server = new FakeServer();
+    const client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
+    const documents = (table: string) => (table === "todos" ? 200 : undefined);
+    const ctx = { auth: {}, tables: [], documents, tableByNumber: () => undefined, toast: vi.fn() };
+    mounted = mount(Migrations, {
+      target,
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await settle();
+    const added = server.drain().flatMap((m) => (m.type === "ModifyQuerySet" ? m.modifications : []));
+    const query = added.find((m) => m.type === "Add" && m.udfPath === "_system/dashboard:migrations")!;
+    const migration = (name: string, table: string) => ({
+      name, table, declared: true, batchSize: 50, after: [], state: "running", processed: 50, changed: 50, startedAt: 1, finishedAt: null,
+      error: null, failedDocument: null, schemaCheck: null, tableMigrating: false, onRead: false, validated: null,
+    });
+    const value = [migration("0001_a", "todos"), migration("0002_b", "uncounted")];
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: query.queryId, value, logLines: [] }]);
+    await settle();
+    const progress = [...target.querySelectorAll("tbody td.prog")].map((td) => td.textContent?.trim());
+    expect(progress).toEqual(["50 / 200 documents · 25%", "50 documents"]);
     client.close();
   });
 });

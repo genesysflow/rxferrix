@@ -39,4 +39,23 @@ describe("withGhosts", () => {
     ];
     expect(ids(withGhosts(rows, ghosts))).toEqual(["first*", "a", "b*", "b2*", "c"]);
   });
+
+  it("shows each document once when a removed one is back", () => {
+    // Two inserts pushed B, C and D off the page; the next page brought B and C back.
+    const rows = ["X", "Y", "A", "B", "C"].map((id) => doc(id));
+    const ghosts = [
+      { id: "B", doc: doc("B"), after: "A" },
+      { id: "C", doc: doc("C"), after: "B" },
+      { id: "D", doc: doc("D"), after: "C" },
+    ];
+    expect(ids(withGhosts(rows, ghosts))).toEqual(["X", "Y", "A", "B", "C", "D*"]);
+  });
+
+  it("shows a document removed twice once", () => {
+    const ghosts = [
+      { id: "b", doc: doc("b"), after: "a" },
+      { id: "b", doc: doc("b"), after: null },
+    ];
+    expect(ids(withGhosts([doc("a")], ghosts))).toEqual(["b*", "a"]);
+  });
 });

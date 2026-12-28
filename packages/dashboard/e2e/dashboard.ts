@@ -733,6 +733,8 @@ try {
     const tables = await call(base, "query", "_system/dashboard:tables", {}, admin);
     const total = (tables.body.value as { name: string; documents: number }[]).find((t) => t.name === "todos")!.documents;
     if (total < SEED) throw new Error(`only ${total} todos`);
+    // The count next to the table's name is polled.
+    await page.getByRole("link", { name: /^todos/ }).getByText(String(total), { exact: true }).waitFor({ timeout: 10_000 });
     const scroller = grid.locator("xpath=..");
     const status = page.getByTestId("grid-status");
     const started = Date.now();

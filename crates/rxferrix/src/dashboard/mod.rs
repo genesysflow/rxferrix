@@ -7,7 +7,8 @@
 //!
 //! | Function | Kind | What it does |
 //! |---|---|---|
-//! | `tables` | query | Every table (system tables included): document count, indexes, TS type, secret fields. |
+//! | `tables` | query | Every table (system tables included): indexes, TS type, secret fields and, unless `counts` is false, its document count. |
+//! | `migrations` | query | `_system/migrations:list` without the tables' document counts. |
 //! | `documents` | query | An untyped, paginated, live scan of a table by name, with an index, eq/range filters and order. |
 //! | `search_documents` | query | An untyped, paginated, live full-text search of a table through one of its search indexes. |
 //! | `document` | query | One document by id (any table), with its table name. |
@@ -135,7 +136,8 @@ pub struct TableSummary {
     pub system: bool,
     /// Defined in the code of this binary (otherwise only its stored documents remain).
     pub defined: bool,
-    pub documents: u64,
+    /// Null with `counts: false`.
+    pub documents: Option<u64>,
     pub indexes: Vec<IndexSummary>,
     /// Full-text search and vector indexes.
     pub search_indexes: Vec<crate::db::search::SearchIndexSummary>,
@@ -160,15 +162,19 @@ fn access(table: &TableInfo) -> TableAccess {
     }
 }
 
-/// Every table, app tables first (by name), then system tables. Live: document counts update with every write.
+/// Every table, app tables first (by name), then system tables. With the document counts (the default) it depends on
+/// every table, so a subscription reruns, counting them all again, on every write. The dashboard keeps it subscribed
+/// on every page and so asks for `counts: false`: the rest comes from the catalog, which only changes at startup, so
+/// it never reruns. It gets the counts from `GET /api/admin/stats/table-documents`.
 #[query]
-pub async fn tables(ctx: &QueryCtx) -> Result<Vec<TableSummary>> {
+pub async fn tables(ctx: &QueryCtx, counts: Option<bool>) -> Result<Vec<TableSummary>> {
     ctx.auth.require_admin()?;
+    let counts = counts.unwrap_or(true);
     let mut tables: Vec<_> = ctx.db.catalog().tables().cloned().collect();
     tables.sort_by(|a, b| (a.name.starts_with('_'), &a.name).cmp(&(b.name.starts_with('_'), &b.name)));
     let mut out = Vec::with_capacity(tables.len());
     for t in tables {
-        let documents = ctx.db.count(&t.name).await?;
+        let documents = if counts { Some(ctx.db.count(&t.name).await?) } else { None };
         let mut indexes: Vec<IndexSummary> = t
             .indexes
             .iter()
@@ -212,6 +218,22 @@ pub async fn tables(ctx: &QueryCtx) -> Result<Vec<TableSummary>> {
                 })
                 .collect(),
         });
+    }
+    Ok(out)
+}
+
+/// Every migration, as `_system/migrations:list` returns it but without `documents`: counting the tables would rerun
+/// a subscription on every write to a table that has a migration, long after the migration is done.
+#[query]
+pub async fn migrations(ctx: &QueryCtx) -> Result<Vec<Value>> {
+    ctx.auth.require_admin()?;
+    let mut out = Vec::new();
+    for summary in crate::migrations::summaries(&ctx.db, false).await? {
+        let mut summary = serde_json::to_value(summary)?;
+        if let Some(fields) = summary.as_object_mut() {
+            fields.remove("documents");
+        }
+        out.push(summary);
     }
     Ok(out)
 }

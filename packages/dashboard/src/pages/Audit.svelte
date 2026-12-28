@@ -57,6 +57,22 @@
     { initialNumItems: 50 },
   );
 
+  // The server applies all filters but one while it scans, a limited number of entries per page: a page can come back
+  // empty with matches further back. Look on by itself for a while, then ask.
+  const SEARCH_PAGES = 20;
+  let searched = $state(0);
+  $effect(() => {
+    void [admin, action, table, target, since, until];
+    searched = 0;
+  });
+  const searching = $derived(entries.results.length === 0 && entries.status !== "Exhausted" && searched < SEARCH_PAGES);
+  $effect(() => {
+    if (searching && entries.status === "CanLoadMore") {
+      searched++;
+      entries.loadMore(50);
+    }
+  });
+
   function setParams(next: Record<string, string | null>) {
     const params: Record<string, string | null> = {};
     for (const [k, v] of p.entries()) params[k] = v;
@@ -169,8 +185,12 @@
   <div class="body">
     {#if entries.error}
       <div class="alert" role="alert">{entries.error.message}</div>
-    {:else if entries.isLoading && entries.results.length === 0}
-      <Empty title="Loading…" />
+    {:else if entries.results.length === 0 && (searching || entries.isLoading)}
+      <Empty title={entries.status === "LoadingFirstPage" ? "Loading…" : "Searching older entries…"} />
+    {:else if entries.results.length === 0 && entries.status === "CanLoadMore"}
+      <Empty icon="audit" title="No matches so far" hint="The newest entries don't match these filters. Older ones haven't been searched yet.">
+        <button onclick={() => (searched = 0)}>Keep searching</button>
+      </Empty>
     {:else if entries.results.length === 0}
       <Empty
         icon="audit"

@@ -477,7 +477,7 @@
                   {#each appTables as t (t.name)}
                     <tr>
                       <td><a href={href("data", [t.name])} onclick={link}>{t.name}</a></td>
-                      <td>{t.documents}</td>
+                      <td>{ctx.documents(t.name)}</td>
                       <td class="muted">{t.indexes.filter((i) => !i.builtin).map((i) => i.name).join(", ") || "—"}</td>
                     </tr>
                   {/each}

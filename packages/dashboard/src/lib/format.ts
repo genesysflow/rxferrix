@@ -249,3 +249,8 @@ export function describeUserAgent(ua: string | null | undefined): string | null 
 export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/** `todos (12)`: a table with its document count, once that is known. */
+export function nameWithCount(table: string, documents: number | undefined): string {
+  return documents === undefined ? table : `${table} (${documents})`;
+}

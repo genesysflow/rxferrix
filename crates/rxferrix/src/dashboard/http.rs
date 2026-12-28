@@ -1,7 +1,8 @@
 //! Admin-only HTTP endpoints for data that lives outside the reactive database: the execution log and the job
 //! history (`aux.db`), and server stats.
 //!
-//! - `GET /api/admin/logs?<LogFilter>`: history, newest first. `{ "entries": [LogEntry] }`.
+//! - `GET /api/admin/logs?<LogFilter>`: history, newest first. `{ "entries": [LogEntry], "clearing": bool }`; `clearing`
+//!   while one function's executions are being deleted.
 //! - `DELETE /api/admin/logs?path=<fn>`: delete the executions recorded so far, of one function or (without `path`) all
 //!   of them, and with them the stats made from them: `{ "deleted": n }`, or `{ "deleted": null, "upTo": id }` after 20
 //!   seconds, when the rest is deleted in the background: the entries up to that id. Audited (`logs_clear`) once done.
@@ -174,8 +175,10 @@ fn failed(what: &str) -> impl FnOnce(crate::Error) -> AuthFailure {
 }
 
 async fn logs(State(app): State<App>, _: AsAdmin, Params(filter): Params<LogFilter>) -> AuthResult<Response> {
+    // Before the entries are read: once it is false, they are what a clear left.
+    let clearing = app.logs().is_clearing();
     let entries = app.logs().query(filter).await.map_err(failed("admin logs query"))?;
-    reply(json!({ "entries": entries }))
+    reply(json!({ "entries": entries, "clearing": clearing }))
 }
 
 #[derive(Deserialize)]
@@ -199,16 +202,18 @@ async fn clear_logs(
     // In a task of its own: it can take a while, and finishes (and is audited) even if the client goes away.
     let clear = tokio::spawn(async move {
         let deleted = match q.path.clone() {
-            Some(path) => app.logs().clear_function(path, up_to).await?,
-            None => app.logs().clear(None).await?,
+            Some(path) => app.logs().clear_function(path, up_to).await,
+            None => app.logs().clear(None).await,
         };
+        // Logged here: nobody may be waiting for the answer any more.
+        let deleted = deleted.map_err(failed("clearing the execution log"))?;
         crate::ops::http::audit_ops(&app, admin, "logs_clear", json!({ "path": q.path, "deleted": deleted })).await;
-        Ok(deleted)
+        AuthResult::Ok(deleted)
     });
     let Ok(done) = tokio::time::timeout(CLEAR_ANSWER, clear).await else {
         return reply(json!({ "deleted": null, "upTo": up_to }));
     };
-    let deleted = done.unwrap_or_else(|e| Err(e.into())).map_err(failed("clearing the execution log"))?;
+    let deleted = done.unwrap_or_else(|e| Err(failed("clearing the execution log")(e.into())))?;
     reply(json!({ "deleted": deleted }))
 }
 

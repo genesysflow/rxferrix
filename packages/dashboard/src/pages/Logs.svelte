@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import type { LogFilter } from "../lib/api.js";
-  import { clearLogs, fetchLogs } from "../lib/admin.js";
+  import { clearLogs, clearState } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
   import { dashboardContext } from "../lib/context.js";
   import { errorText, formatDuration } from "../lib/format.js";
@@ -87,10 +87,10 @@
         ctx.toast(`Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`);
       } else {
         ctx.toast("Still deleting in the background, slowly so that the app isn't held up. The audit log shows when it is done.");
-        if (path && upTo !== undefined && (await allGone(path, upTo))) {
-          showCleared();
-          ctx.toast(`Deleted the logged calls of ${path}`);
-        }
+        const end = path && upTo !== undefined ? await clearEnd(path, upTo) : null;
+        if (end) showCleared();
+        if (end === "done") ctx.toast(`Deleted the logged calls of ${path}`);
+        if (end === "failed") ctx.toast(`Not all logged calls of ${path} could be deleted. The server's own log says why; you can clear them again.`, "error");
       }
     } catch (e) {
       ctx.toast(`The logs could not be cleared: ${errorText(e)}`, "error");
@@ -105,15 +105,15 @@
 
   let left = false;
   onDestroy(() => (left = true));
-  /** Wait until `path` has no entries up to the id `upTo`; false when the page was left before. */
-  async function allGone(path: string, upTo: number): Promise<boolean> {
+  /** How the clear of `path` up to the id `upTo` ends in the background; null when the page was left before. */
+  async function clearEnd(path: string, upTo: number): Promise<"done" | "failed" | null> {
     for (;;) {
       await new Promise((r) => setTimeout(r, 2000));
-      if (left) return false;
-      // An answer that fails says nothing: ask again.
-      const rest = await fetchLogs(ctx.auth, { path, limit: 1, beforeId: upTo + 1 }).catch(() => null);
-      if (left) return false;
-      if (rest?.length === 0) return true;
+      if (left) return null;
+      // A request that fails says nothing about the clear: ask again.
+      const state = await clearState(ctx.auth, path, upTo).catch(() => "running" as const);
+      if (left) return null;
+      if (state !== "running") return state;
     }
   }
 

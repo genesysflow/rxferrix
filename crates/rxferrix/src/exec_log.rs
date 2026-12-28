@@ -719,15 +719,15 @@ impl Logs {
         self.round_trip(Msg::Trim).await
     }
 
-    /// Delete the executions recorded before this call: those of the function `path`, or all of them (rxferrix's own
-    /// functions included). Returns how many. Ids go on from where they were, the job history (also in `aux.db`)
+    /// Delete the executions of the function `path` recorded before this call, or all there are (rxferrix's own
+    /// functions included, and those recorded in the moment until it runs). Returns how many. Ids go on from where they were, the job history (also in `aux.db`)
     /// stays, and the file keeps its size: new entries fill the space.
     ///
     /// The app goes on meanwhile. Deleting everything is quick; one function's entries are deleted a few at a time, with
     /// pauses in which the log's writer records new ones and the disk serves the app's commits, which takes up to
     /// minutes in a large log. One such call runs at a time; others wait for it. Dropping the future stops it halfway.
     pub async fn clear(&self, path: Option<String>) -> anyhow::Result<u64> {
-        // Entries of the function written from here on stay, so a busy log doesn't keep this going.
+        // One function's entries written from here on stay, so a busy log doesn't keep this going.
         let last = self.last_id().await?;
         match path {
             Some(path) => self.clear_function(path, last).await,
@@ -741,6 +741,11 @@ impl Logs {
         // The writer may run work before the entries it has already taken from the queue are written: write them first.
         self.flush().await?;
         self.write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?)).await
+    }
+
+    /// Whether one function's entries are being deleted ([`Logs::clear`]), or a call waits for its turn to.
+    pub(crate) fn is_clearing(&self) -> bool {
+        self.shared.clearing.try_lock().is_err()
     }
 
     /// [`Logs::clear`] of one function: its entries up to the id `last`.
@@ -1702,11 +1707,12 @@ mod tests {
             async move { logs.clear(Some("a:list".into())).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!clear.is_finished());
+        assert!(!clear.is_finished() && logs.is_clearing());
         record();
         logs.flush().await.unwrap();
         drop(other);
         assert_eq!(clear.await.unwrap(), 1);
+        assert!(!logs.is_clearing());
         assert_eq!(logs.query(LogFilter::default()).await.unwrap().len(), 1);
     }
 

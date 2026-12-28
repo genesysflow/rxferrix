@@ -978,12 +978,14 @@ describe("Clearing the logs", () => {
   let entries: unknown[];
   let deletes: string[];
   let deleted: number | null;
+  let clearing: boolean;
   const toast = vi.fn();
 
   async function open(params: string) {
     entries = [entry];
     deletes = [];
     deleted = 1;
+    clearing = false;
     toast.mockClear();
     vi.stubGlobal(
       "fetch",
@@ -994,7 +996,7 @@ describe("Clearing the logs", () => {
           return new Response(JSON.stringify(deleted === null ? { deleted, upTo: 7 } : { deleted }));
         }
         if (url.startsWith("/api/admin/logs/stream")) return new Response("event: ready\ndata: {}\n\n");
-        return new Response(JSON.stringify({ entries }));
+        return new Response(JSON.stringify({ entries, clearing }));
       }),
     );
     const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast };
@@ -1035,6 +1037,7 @@ describe("Clearing the logs", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     await open("fn=todos:add");
     deleted = null;
+    clearing = true;
     button("Clear function logs").click();
     await settle();
     expect(toast).toHaveBeenCalledWith(expect.stringContaining("Still deleting in the background"));
@@ -1046,6 +1049,18 @@ describe("Clearing the logs", () => {
     await settle();
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("beforeId=8"))).toBe(true);
     expect(target.querySelector("[data-testid=logs]")).toBeNull();
+    expect(button("Clear function logs").disabled).toBe(false);
+  });
+
+  it("says when the server stopped deleting in the background", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await open("fn=todos:add");
+    deleted = null;
+    button("Clear function logs").click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("Not all logged calls of todos:add"), "error"), {
+      timeout: 4000,
+    });
+    await settle();
     expect(button("Clear function logs").disabled).toBe(false);
   });
 });

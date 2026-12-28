@@ -959,6 +959,7 @@ async fn the_execution_log_can_be_cleared() {
     let paths = async || -> Vec<String> {
         t.app().logs().flush().await.unwrap();
         let (_, b) = http.get("/api/admin/logs?excludeSystem=true&limit=1000", Some(&admin)).await;
+        assert_eq!(b["clearing"], false);
         b["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect()
     };
 

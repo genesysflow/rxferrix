@@ -696,6 +696,7 @@ export const AUDIT_ACTIONS = [
   "env_delete",
   "impersonate",
   "run_function",
+  "logs_clear",
 ] as const;
 
 export interface AuditEntry {

@@ -970,6 +970,101 @@ describe("Logs page", () => {
   });
 });
 
+describe("Clearing the logs", () => {
+  const entry = {
+    id: 1, timestamp: 1, path: "todos:add", kind: "mutation", identity: null, durationUs: 5, outcome: "success", error: null, logLines: [],
+    args: "{}", argsTruncated: false,
+  };
+  let entries: unknown[];
+  let deletes: string[];
+  let deleted: number | null;
+  let clearing: boolean;
+  const toast = vi.fn();
+
+  async function open(params: string) {
+    entries = [entry];
+    deletes = [];
+    deleted = 1;
+    clearing = false;
+    toast.mockClear();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "DELETE") {
+          deletes.push(url);
+          if (deleted !== null) entries = [];
+          return new Response(JSON.stringify(deleted === null ? { deleted, upTo: 7 } : { deleted }));
+        }
+        if (url.startsWith("/api/admin/logs/stream")) return new Response("event: ready\ndata: {}\n\n");
+        return new Response(JSON.stringify({ entries, clearing }));
+      }),
+    );
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast };
+    const route = { page: "logs" as const, rest: [], params: new URLSearchParams(params) };
+    mounted = mount(Logs, { target, props: { route }, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    expect(target.querySelectorAll("[data-testid=logs] tbody tr")).toHaveLength(1);
+  }
+
+  it("deletes everything once confirmed, and empties the list", async () => {
+    const confirm = vi.fn((_: string) => false);
+    vi.stubGlobal("confirm", confirm);
+    await open("outcome=success");
+    button("Clear logs").click();
+    await settle();
+    expect(deletes).toEqual([]);
+    expect(confirm.mock.calls[0]![0]).toContain("every function");
+
+    confirm.mockReturnValue(true);
+    button("Clear logs").click();
+    await settle();
+    expect(deletes).toEqual(["/api/admin/logs"]);
+    expect(target.querySelector("[data-testid=logs]")).toBeNull();
+    expect(toast).toHaveBeenCalledWith("Deleted 1 log entry");
+  });
+
+  it("deletes only the function shown", async () => {
+    const confirm = vi.fn((_: string) => true);
+    vi.stubGlobal("confirm", confirm);
+    await open("fn=todos:add");
+    button("Clear function logs").click();
+    await settle();
+    expect(confirm.mock.calls[0]![0]).toContain("every logged call of todos:add?");
+    expect(deletes).toEqual(["/api/admin/logs?path=todos%3Aadd"]);
+  });
+
+  it("empties the list once the server has deleted in the background", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await open("fn=todos:add");
+    deleted = null;
+    clearing = true;
+    button("Clear function logs").click();
+    await settle();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("Still deleting in the background"));
+    expect(target.querySelectorAll("[data-testid=logs] tbody tr")).toHaveLength(1);
+    expect(button("Clearing…").disabled).toBe(true);
+
+    entries = [];
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Deleted the logged calls of todos:add"), { timeout: 4000 });
+    await settle();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("beforeId=8"))).toBe(true);
+    expect(target.querySelector("[data-testid=logs]")).toBeNull();
+    expect(button("Clear function logs").disabled).toBe(false);
+  });
+
+  it("says when the server stopped deleting in the background", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await open("fn=todos:add");
+    deleted = null;
+    button("Clear function logs").click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining("Not all logged calls of todos:add"), "error"), {
+      timeout: 4000,
+    });
+    await settle();
+    expect(button("Clear function logs").disabled).toBe(false);
+  });
+});
+
 describe("Analytics page", () => {
   const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], documents: () => undefined, tableByNumber: () => undefined, toast: vi.fn() };
   const status = {

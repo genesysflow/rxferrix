@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import type { LogFilter } from "../lib/api.js";
+  import { clearLogs, clearState } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
-  import { formatDuration } from "../lib/format.js";
+  import { dashboardContext } from "../lib/context.js";
+  import { errorText, formatDuration } from "../lib/format.js";
   import { href, link, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
@@ -15,6 +18,7 @@
    * calls" is off; one function's view lists them all.
    */
   let { route }: { route: Route } = $props();
+  const ctx = dashboardContext();
   const fn = $derived(route.params.get("fn"));
   const minParam = $derived(route.params.get("minUs") ?? "");
   const outcomeParam = $derived(route.params.get("outcome") ?? "");
@@ -66,6 +70,53 @@
     topLevel: grouped && !narrowed,
   });
 
+  let clearing = $state(false);
+  /** Counts the clears: each starts the list again, without the entries it had. */
+  let cleared = $state(0);
+  /** Delete the executions of the function shown, or all of them (the other filters don't narrow it). */
+  async function clear() {
+    const path = fn;
+    const what = path ? `every logged call of ${path}` : "every logged call of every function, whatever the filters show";
+    const stats = path ? "its call counts and latency charts" : "the call counts and latency charts";
+    if (!confirm(`Delete ${what}? This also resets ${stats}, and can't be undone.`)) return;
+    clearing = true;
+    try {
+      const { deleted, upTo } = await clearLogs(ctx.auth, path);
+      showCleared();
+      if (deleted !== null) {
+        ctx.toast(`Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`);
+      } else {
+        ctx.toast("Still deleting in the background, slowly so that the app isn't held up. The audit log shows when it is done.");
+        const end = path && upTo !== undefined ? await clearEnd(path, upTo) : null;
+        if (end) showCleared();
+        if (end === "done") ctx.toast(`Deleted the logged calls of ${path}`);
+        if (end === "failed") ctx.toast(`Not all logged calls of ${path} could be deleted. The server's own log says why; you can clear them again.`, "error");
+      }
+    } catch (e) {
+      ctx.toast(`The logs could not be cleared: ${errorText(e)}`, "error");
+    } finally {
+      clearing = false;
+    }
+  }
+  function showCleared() {
+    cleared++;
+    lagged = 0;
+  }
+
+  let left = false;
+  onDestroy(() => (left = true));
+  /** How the clear of `path` up to the id `upTo` ends in the background; null when the page was left before. */
+  async function clearEnd(path: string, upTo: number): Promise<"done" | "failed" | null> {
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 2000));
+      if (left) return null;
+      // A request that fails says nothing about the clear: ask again.
+      const state = await clearState(ctx.auth, path, upTo).catch(() => "running" as const);
+      if (left) return null;
+      if (state !== "running") return state;
+    }
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "/" && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
       e.preventDefault();
@@ -84,6 +135,7 @@
     </span>
     {#if lagged > 0}<span class="badge userError" title="The tail fell behind; refresh to see everything">{lagged} skipped</span>{/if}
     <button onclick={() => (paused = !paused)}>{paused ? "▶ Resume" : "❚❚ Pause"}</button>
+    <button class="danger" onclick={clear} disabled={clearing}>{clearing ? "Clearing…" : fn ? "Clear function logs" : "Clear logs"}</button>
   </header>
   <div class="filters row" role="search" aria-label="Filter executions">
     {#if fn}
@@ -114,7 +166,11 @@
   </div>
 
   <div class="body">
-    <div class="collection log-surface"><LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged /></div>
+    <div class="collection log-surface">
+      {#key cleared}
+        <LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged />
+      {/key}
+    </div>
   </div>
 </div>
 

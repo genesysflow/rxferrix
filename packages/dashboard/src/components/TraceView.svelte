@@ -144,7 +144,7 @@
         {:else if othersError}
           <p class="error-text">{othersError}</p>
         {:else if others}
-          <p class="faint">Its log entry is gone (trimmed or dropped).</p>
+          <p class="faint">Its log entry is gone (cleared, trimmed or dropped).</p>
         {:else}
           <p class="faint">Loading its log entry…</p>
         {/if}

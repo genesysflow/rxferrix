@@ -941,6 +941,64 @@ async fn logs_history_and_live_tail() {
 }
 
 #[tokio::test]
+async fn the_execution_log_can_be_cleared() {
+    let (t, http, admin, user, _) = setup().await;
+    let clear = async |query: &str, token: Option<&str>| -> (u16, Value) {
+        let mut req = http.client.delete(format!("{}/api/admin/logs{query}", http.base));
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let res = req.send().await.unwrap();
+        (res.status().as_u16(), res.json().await.unwrap())
+    };
+    let (add, list) = (app::add_item::path(), app::all_items::path());
+    for i in 0..3 {
+        http.call("mutation", &add, json!({ "title": format!("c{i}"), "category": "logs", "rank": i }), None).await;
+        http.call("query", &list, json!({}), None).await;
+    }
+    let paths = async || -> Vec<String> {
+        t.app().logs().flush().await.unwrap();
+        let (_, b) = http.get("/api/admin/logs?excludeSystem=true&limit=1000", Some(&admin)).await;
+        assert_eq!(b["clearing"], false);
+        b["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect()
+    };
+
+    // Refused, and nothing is deleted: not an admin, or a parameter that would not narrow what is deleted.
+    let (s, b) = clear("", None).await;
+    assert_eq!((s, code_of(&b)), (401, "unauthenticated"));
+    let (s, b) = clear("", Some(&user)).await;
+    assert_eq!((s, code_of(&b)), (403, "forbidden"));
+    for query in ["?path=", "?pathPrefix=x", "?outcome=success"] {
+        let (s, b) = clear(query, Some(&admin)).await;
+        assert_eq!((s, code_of(&b)), (400, "invalid_request"), "{query}: {b}");
+    }
+    assert_eq!(paths().await.len(), 6);
+
+    // One function, then all of them: the stats go with the entries, the data stays.
+    let (s, b) = clear(&format!("?path={add}"), Some(&admin)).await;
+    assert_eq!((s, &b["deleted"]), (200, &json!(3)), "{b}");
+    assert_eq!(paths().await, vec![list.clone(); 3]);
+    let (s, b) = clear("", Some(&admin)).await;
+    assert_eq!(s, 200, "{b}");
+    assert!(b["deleted"].as_u64().unwrap() >= 3, "{b}");
+    assert!(paths().await.is_empty());
+    let (_, b) = http.get("/api/admin/stats", Some(&admin)).await;
+    assert!(!b["functions"].as_array().unwrap().iter().any(|f| f["path"] == add || f["path"] == list), "{b}");
+    let (_, b) = http.call("query", &list, json!({}), None).await;
+    assert_eq!(b["value"].as_array().unwrap().len(), 3, "{b}");
+    assert_eq!(paths().await, [list]);
+
+    // Who cleared what stays in the audit log.
+    let args = json!({ "action": "logs_clear", "paginationOpts": { "numItems": 10, "cursor": null } });
+    let audit = http.ok("query", "_system/audit:list", args, &admin).await;
+    let entries = audit["page"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{audit}");
+    assert_eq!(entries[0]["details"]["path"], Value::Null);
+    assert_eq!(entries[1]["details"], json!({ "path": add, "deleted": 3 }));
+    assert_eq!(entries[1]["adminEmail"], "admin@example.com");
+}
+
+#[tokio::test]
 async fn users_sessions_revoke_and_delete() {
     let (t, http, admin, user_token, user_id) = setup().await;
     let (_, second) =

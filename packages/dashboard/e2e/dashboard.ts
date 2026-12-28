@@ -1010,6 +1010,32 @@ try {
     await p2.close();
   });
 
+  // Clearing the logs: one function's from its view, then all of them (the confirm dialogs are accepted).
+  await step("clear one function's logs, then all", async () => {
+    await call(base, "mutation", "todos:add", { text: "logged, then cleared" });
+    await call(base, "query", "todos:list", {});
+    const logged = async (path: string) => {
+      const res = await page.request.get(`${base}/api/admin/logs?path=${path}`, { headers: { authorization: `Bearer ${admin}` } });
+      return ((await res.json()) as { entries: unknown[] }).entries.length;
+    };
+    await page.goto(`${base}/_/logs?fn=todos:add`);
+    await page.getByTestId("logs").getByText("todos:add").first().waitFor();
+    await page.getByRole("button", { name: "Clear function logs" }).click();
+    await page.getByText("No executions yet").waitFor({ timeout: 3000 });
+    if ((await logged("todos:add")) !== 0) throw new Error("todos:add still has log entries");
+    if ((await logged("todos:list")) === 0) throw new Error("clearing todos:add also cleared todos:list");
+    await page.getByRole("button", { name: "Show all functions" }).click();
+    await page.getByTestId("logs").getByText("todos:list").first().waitFor();
+    await page.getByRole("button", { name: "Clear logs" }).click();
+    await page.getByText("No executions yet").waitFor({ timeout: 3000 });
+    if ((await logged("todos:list")) !== 0) throw new Error("todos:list still has log entries");
+    // The live tail goes on.
+    await page.locator(".state", { hasText: "live" }).waitFor();
+    await call(base, "mutation", "todos:add", { text: "logged after the clear" });
+    await page.getByTestId("logs").getByText("todos:add").first().waitFor({ timeout: 3000 });
+    await shot(page, "logs-cleared");
+  });
+
   // 7. Non-admins can't call the system functions.
   await step("anonymous callers are refused", async () => {
     const q = await call(base, "query", "_system/dashboard:tables", {});

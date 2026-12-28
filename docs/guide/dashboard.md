@@ -30,6 +30,8 @@ You can run as a user through a short-lived, audited impersonation session, unle
 
 **Logs** shows live executions, errors, arguments, and captured function logs. Expand an entry for details, or filter by function, kind, or outcome. **Hide background jobs** excludes scheduler/workflow activity across overview charts, function activity, and logs.
 
+**Clear logs** deletes every logged call; with one function shown (**View in Logs** on its page), only that function's. The call counts and latency charts on Overview and Functions are made from the same log, so they start again too. The other filters don't narrow what is deleted, it can't be undone, and the audit log records who did it. The app keeps running meanwhile: one function's calls are deleted slowly, a few at a time, which can take minutes in a large log and then goes on in the background. Without it, entries are kept for 7 days by default.
+
 ## Find the right page
 
 | Page | Use it to |

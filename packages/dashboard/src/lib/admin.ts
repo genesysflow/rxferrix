@@ -88,6 +88,23 @@ export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<
   return (await getJson<{ entries: LogEntry[] }>(auth, `/api/admin/logs${filterQuery(filter)}`)).entries;
 }
 
+/**
+ * `DELETE /api/admin/logs`: delete the executions recorded so far, of one function or all of them. Returns
+ * how many (`deleted`), or null when it takes long: the server then goes on in the background, up to the id `upTo`.
+ */
+export async function clearLogs(auth: RxFerrixAuth, path?: string | null): Promise<{ deleted: number | null; upTo?: number }> {
+  const query = path ? `?path=${encodeURIComponent(path)}` : "";
+  const res = await adminFetch(auth, `/api/admin/logs${query}`, { method: "DELETE" });
+  return (await res.json()) as { deleted: number | null; upTo?: number };
+}
+
+/** How a clear of `path` up to the id `upTo` that goes on in the background is doing; `failed`: it ended before its end. */
+export async function clearState(auth: RxFerrixAuth, path: string, upTo: number): Promise<"running" | "done" | "failed"> {
+  const query = filterQuery({ path, limit: 1, beforeId: upTo + 1 });
+  const r = await getJson<{ entries: LogEntry[]; clearing: boolean }>(auth, `/api/admin/logs${query}`);
+  return r.entries.length === 0 ? "done" : r.clearing ? "running" : "failed";
+}
+
 /** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */
 export async function fetchTrace(auth: RxFerrixAuth, traceId: number, span?: number): Promise<LogEntry[]> {
   // Past 1000 executions, the root, `span` and the calls it made are the ones always returned.

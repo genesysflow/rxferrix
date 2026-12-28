@@ -57,6 +57,17 @@ const GATHER: Duration = Duration::from_millis(5);
 /// rows once a minute, and the disk was busy with that for 4 to 5 seconds: mutations, which wait for the same disk,
 /// fell from 50k/s to 2k/s meanwhile (`bench_transfer` run for 5 minutes, 2026-11-24).
 const TRIM_SHARE: u64 = 8;
+/// How [`Logs::clear`] deletes one function's entries without holding up the app: they lie among the others', so nearly
+/// every page of the log is rewritten, and the app's commits wait for the same disk. It deletes for about `CLEAR_STEP`,
+/// [`CLEAR_ROWS`] at a time, and has SQLite write the pages to the database at once rather than many steps' together.
+/// Then it pauses for `CLEAR_PAUSE` times what that took (a slow or busy disk gets longer pauses), and at least so
+/// long that it writes `CLEAR_BYTES_PER_SEC` or less. In one statement, deleting 500,000 entries kept the disk busy for
+/// 42 s, and the app's mutations waited for up to 32 s (`bench_clear_logs`, 2026-12-28).
+const CLEAR_STEP: Duration = Duration::from_millis(5);
+const CLEAR_PAUSE: u32 = 4;
+const CLEAR_MAX_PAUSE: Duration = Duration::from_secs(5);
+const CLEAR_BYTES_PER_SEC: u64 = 10 << 20;
+const CLEAR_ROWS: usize = 50;
 /// Capacity of the live-tail broadcast; slow subscribers see `RecvError::Lagged`.
 const BROADCAST_CAPACITY: usize = 1024;
 /// Default and maximum `LogFilter::limit`.
@@ -617,6 +628,8 @@ struct Shared {
     queued_bytes: AtomicUsize,
     /// Lazily opened read-only connection for queries.
     reader: Mutex<Option<Connection>>,
+    /// Held while one function's entries are deleted ([`Logs::clear`]): two at once would write twice as much.
+    clearing: tokio::sync::Mutex<()>,
 }
 
 /// Handle to the execution log. Cheap to clone. The writer thread stops when every handle is dropped.
@@ -656,6 +669,7 @@ impl Logs {
             dropped: AtomicU64::new(0),
             queued_bytes: AtomicUsize::new(0),
             reader: Mutex::new(None),
+            clearing: tokio::sync::Mutex::new(()),
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
         let thread_shared = shared.clone();
@@ -703,6 +717,60 @@ impl Logs {
     /// Apply the retention limits now (normally periodic), after writing what is queued.
     pub async fn trim_now(&self) -> anyhow::Result<()> {
         self.round_trip(Msg::Trim).await
+    }
+
+    /// Delete the executions of the function `path` recorded before this call, or all there are (rxferrix's own
+    /// functions included, and those recorded in the moment until it runs). Returns how many. Ids go on from where they were, the job history (also in `aux.db`)
+    /// stays, and the file keeps its size: new entries fill the space.
+    ///
+    /// The app goes on meanwhile. Deleting everything is quick; one function's entries are deleted a few at a time, with
+    /// pauses in which the log's writer records new ones and the disk serves the app's commits, which takes up to
+    /// minutes in a large log. One such call runs at a time; others wait for it. Dropping the future stops it halfway.
+    pub async fn clear(&self, path: Option<String>) -> anyhow::Result<u64> {
+        // One function's entries written from here on stay, so a busy log doesn't keep this going.
+        let last = self.last_id().await?;
+        match path {
+            Some(path) => self.clear_function(path, last).await,
+            // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
+            None => self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await,
+        }
+    }
+
+    /// The id of the newest entry, once every entry recorded before this call is written; 0 without any.
+    pub(crate) async fn last_id(&self) -> anyhow::Result<i64> {
+        // The writer may run work before the entries it has already taken from the queue are written: write them first.
+        self.flush().await?;
+        self.write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?)).await
+    }
+
+    /// Whether one function's entries are being deleted ([`Logs::clear`]), or a call waits for its turn to.
+    pub(crate) fn is_clearing(&self) -> bool {
+        self.shared.clearing.try_lock().is_err()
+    }
+
+    /// [`Logs::clear`] of one function: its entries up to the id `last`.
+    pub(crate) async fn clear_function(&self, path: String, last: i64) -> anyhow::Result<u64> {
+        let _one_at_a_time = self.shared.clearing.lock().await;
+        let path: Arc<str> = path.into();
+        let mut deleted = 0;
+        loop {
+            let path = path.clone();
+            let (n, pause) = self
+                .write_with(move |conn| {
+                    let started = Instant::now();
+                    let n = clear_step(conn, &path, last, CLEAR_STEP)?;
+                    // The pages in the WAL, all written to the database now unless a reader still needs some.
+                    let pages: i64 = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))?;
+                    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+                    Ok((n, clear_pause(started.elapsed(), (pages.max(0) * page_size) as u64)))
+                })
+                .await?;
+            if n == 0 {
+                return Ok(deleted);
+            }
+            deleted += n;
+            tokio::time::sleep(pause).await;
+        }
     }
 
     async fn round_trip(&self, msg: fn(oneshot::Sender<()>) -> Msg) -> anyhow::Result<()> {
@@ -931,6 +999,36 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> anyhow::Result
     }
     tx.commit()?;
     Ok(())
+}
+
+/// The pause after a step of [`Logs::clear`] that took `took` and left `bytes` in the WAL: written twice, to the WAL
+/// and to the database.
+fn clear_pause(took: Duration, bytes: u64) -> Duration {
+    let rate = Duration::from_secs_f64(2.0 * bytes as f64 / CLEAR_BYTES_PER_SEC as f64);
+    (took * CLEAR_PAUSE).max(rate).min(CLEAR_MAX_PAUSE)
+}
+
+/// One step of [`Logs::clear`]: delete entries of the function `path` up to the id `last` for about
+/// `budget`, oldest first, in one transaction. Returns how many; 0 only when none are left: however late it is, it
+/// deletes some.
+fn clear_step(conn: &mut Connection, path: &str, last: i64, budget: Duration) -> anyhow::Result<u64> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let mut deleted = 0;
+    {
+        let mut stmt = tx.prepare_cached(
+            "DELETE FROM _logs WHERE id IN (SELECT id FROM _logs WHERE path = ?1 AND id <= ?2 ORDER BY id LIMIT ?3)",
+        )?;
+        loop {
+            let n = stmt.execute(params![path, last, CLEAR_ROWS as i64])?;
+            deleted += n as u64;
+            if n < CLEAR_ROWS || started.elapsed() >= budget {
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
 }
 
 fn trim(conn: &Connection, retention: &LogRetention) -> anyhow::Result<()> {
@@ -1583,6 +1681,86 @@ mod tests {
         assert!(logs.query(first_half).await.unwrap().is_empty());
         let newest = logs.query(LogFilter { limit: Some(1), ..Default::default() }).await.unwrap();
         assert_eq!(newest[0].id, 4000);
+    }
+
+    #[test]
+    fn clearing_pauses_by_time_and_bytes() {
+        let ms = Duration::from_millis;
+        // Little written: a multiple of the time it took, so a slow disk gets longer pauses, up to a limit.
+        assert_eq!(clear_pause(ms(10), 0), ms(10) * CLEAR_PAUSE);
+        assert_eq!(clear_pause(ms(60_000), 0), CLEAR_MAX_PAUSE);
+        // Quick, but much written (twice): as long as the rate allows for it.
+        assert_eq!(clear_pause(ms(5), CLEAR_BYTES_PER_SEC / 4), ms(500));
+    }
+
+    /// A clear that waits for another one deletes what was recorded before it was asked for, not before its turn.
+    #[tokio::test]
+    async fn a_waiting_clear_keeps_what_is_recorded_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        let record = || logs.record(entry("a:list", FunctionKind::Query, LogOutcome::Success, 10, now));
+        record();
+        let other = logs.shared.clearing.lock().await;
+        let clear = tokio::spawn({
+            let logs = logs.clone();
+            async move { logs.clear(Some("a:list".into())).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!clear.is_finished() && logs.is_clearing());
+        record();
+        logs.flush().await.unwrap();
+        drop(other);
+        assert_eq!(clear.await.unwrap(), 1);
+        assert!(!logs.is_clearing());
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap().len(), 1);
+    }
+
+    /// A step that has no time left still deletes, so 0 always means that nothing is left; later entries stay.
+    #[tokio::test]
+    async fn a_clear_step_without_time_deletes_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        for _ in 0..CLEAR_ROWS + 20 {
+            logs.record(entry("a:list", FunctionKind::Query, LogOutcome::Success, 10, now));
+        }
+        logs.flush().await.unwrap();
+        let mut conn = Connection::open(dir.path().join("aux.db")).unwrap();
+        let last = CLEAR_ROWS as i64 + 10;
+        let mut step = || clear_step(&mut conn, "a:list", last, Duration::ZERO).unwrap();
+        assert_eq!([step(), step(), step()], [CLEAR_ROWS as u64, 10, 0]);
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn clear_deletes_one_function_or_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        let record = |path: &str, n: usize| {
+            for _ in 0..n {
+                logs.record(entry(path, FunctionKind::Query, LogOutcome::Success, 10, now));
+            }
+        };
+        // Not flushed: what is still queued when the log is cleared goes too.
+        record("a:list", 700);
+        record("a:list_all", 3);
+        assert_eq!(logs.clear(Some("a:list".into())).await.unwrap(), 700);
+        let left = logs.query(LogFilter::default()).await.unwrap();
+        assert_eq!(left.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a:list_all"; 3]);
+        let last = left[0].id;
+
+        record("b:get", 2);
+        assert_eq!(logs.clear(None).await.unwrap(), 5);
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap(), []);
+        assert_eq!(logs.stats(0, false).await.unwrap(), []);
+        assert_eq!(logs.clear(None).await.unwrap(), 0);
+
+        // Ids are never used again.
+        record("b:get", 1);
+        logs.flush().await.unwrap();
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap()[0].id, last + 3);
     }
 
     #[tokio::test]

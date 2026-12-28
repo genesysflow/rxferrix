@@ -116,6 +116,7 @@
     env_delete: "env: remove",
     impersonate: "impersonate",
     run_function: "run function",
+    logs_clear: "clear logs",
   };
 
   /** Inserts and deletes record the table and id only (earlier entries have the whole document). */
@@ -129,6 +130,7 @@
     if (e.action === "run_function") return `${d.path ?? ""}${d.asUser ? ` as ${d.asUser}` : ""} · ${d.outcome ?? ""}`;
     if (e.action === "settings_update" && Array.isArray(d.keys)) return (d.keys as string[]).join(", ");
     if (e.action.startsWith("env_") && typeof d.name === "string") return d.name;
+    if (e.action === "logs_clear") return `${d.path ?? "all functions"} · ${d.deleted ?? 0} deleted`;
     if (e.action === "impersonate") return `${d.purpose ?? ""}${d.expiresAt ? ` · until ${formatTime(d.expiresAt as number)}` : ""}`;
     return "";
   }

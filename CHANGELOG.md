@@ -9,11 +9,16 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Read an index without its documents:** `Query::scan_keys` passes each entry of an index range (`IndexKey`: the indexed fields, the creation time and the id) to a closure. To combine filters, test values or skip far into a list, and then `get` the few documents left. [Guide](docs/guide/functions.md#read-only-the-index).
 - **Search for text exactly as typed:** `q.contains(field, text)` instead of `q.search(..)`, spaces and punctuation included, on an index with `tokenizer = "trigram"`.
 - **The ids of all matches of a search,** without its documents or the limit of 1,024: `SearchQuery::ids`, most relevant first, and the faster `unranked_ids(limit)`.
-- **Dashboard: clear the logs.** **Clear logs** on the Logs page deletes every logged function call, or only one function's when the page shows one, and with them the call counts and latency charts made from them. Also `DELETE /api/admin/logs?path=<function>` and, in Rust, `app.logs().clear(path)`. The app goes on meanwhile: one function's calls are deleted a few at a time, which can take minutes in a large log and then finishes in the background. The audit log records it (`logs_clear`); the audit log itself and the job history are not touched.
 
 ### Performance
 
 - **Searches of trigram indexes with `eq` filters are faster**, most of all for a value that few documents have. With 20,000 texts of 1,200 characters, a search for text in all of them took 4.2 ms within a tenant of 100 documents and now takes 1.0 ms, and 28 ms and now 15 ms within one of 10,000; text in none of them, 0.27 ms and now 0.04 ms.
+
+## 0.28.1 - 2026-12-28
+
+### Added
+
+- **Dashboard: clear the logs.** **Clear logs** on the Logs page deletes every logged function call, or only one function's when the page shows one, and with them the call counts and latency charts made from them. Also `DELETE /api/admin/logs?path=<function>` and, in Rust, `app.logs().clear(path)`. The app goes on meanwhile: one function's calls are deleted a few at a time, which can take minutes in a large log and then finishes in the background. The audit log records it (`logs_clear`); the audit log itself and the job history are not touched.
 
 ## 0.28.0 - 2026-12-28
 

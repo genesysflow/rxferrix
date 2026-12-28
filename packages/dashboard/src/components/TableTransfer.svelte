@@ -2,7 +2,7 @@
   import type { ExportFormat, ImportMode, ImportReport } from "../lib/api.js";
   import { exportTable, importFormatOf, importTable, saveBlob } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
-  import { errorText, formatBytes } from "../lib/format.js";
+  import { errorText, formatBytes, nameWithCount } from "../lib/format.js";
   import { href, link } from "../lib/router.svelte.js";
 
   /** Export of a table and JSONL/CSV import into one (`/api/admin/export|import/{table}`). */
@@ -11,6 +11,7 @@
   // Export
   const tables = $derived(ctx.tables ?? []);
   const appTables = $derived(tables.filter((t) => !t.system));
+  const withCount = (table: string) => nameWithCount(table, ctx.documents(table));
   let exportName = $state("");
   let exportFormat = $state<ExportFormat>("jsonl");
   let exporting = $state(false);
@@ -42,11 +43,10 @@
   $effect(() => {
     if (!importName && appTables[0]) importName = appTables[0].name;
   });
-  const importTable_ = $derived(appTables.find((t) => t.name === importName));
 
   async function runImport() {
     if (!importName || !importFile) return;
-    if (importMode === "replace" && !confirm(`Replace mode deletes every document of ${importName} (${importTable_?.documents ?? "?"}) before importing. Continue?`)) return;
+    if (importMode === "replace" && !confirm(`Replace mode deletes every document of ${importName} (${ctx.documents(importName) ?? "?"}) before importing. Continue?`)) return;
     importing = true;
     importResult = null;
     try {
@@ -74,10 +74,10 @@
     <div class="row">
       <select aria-label="Table to export" bind:value={exportName}>
         <optgroup label="App tables">
-          {#each appTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
+          {#each appTables as t (t.name)}<option value={t.name}>{withCount(t.name)}</option>{/each}
         </optgroup>
         <optgroup label="System tables">
-          {#each tables.filter((t) => t.system) as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
+          {#each tables.filter((t) => t.system) as t (t.name)}<option value={t.name}>{withCount(t.name)}</option>{/each}
         </optgroup>
       </select>
       <select aria-label="Export format" bind:value={exportFormat}>
@@ -101,7 +101,7 @@
     <div class="form">
       <label for="import-table">Table</label>
       <select id="import-table" bind:value={importName}>
-        {#each appTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
+        {#each appTables as t (t.name)}<option value={t.name}>{withCount(t.name)}</option>{/each}
       </select>
       <label for="import-mode">Mode</label>
       <div>

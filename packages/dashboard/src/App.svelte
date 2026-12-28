@@ -1,7 +1,9 @@
 <script lang="ts">
   import { RxFerrixClient, getAuth } from "@rxferrix/client";
   import { setupRxFerrix, useAuth, useConnectionState, useQuery } from "@rxferrix/svelte";
+  import { fetchTableDocuments } from "./lib/admin.js";
   import { dashboard, type TableSummary } from "./lib/api.js";
+  import { poll } from "./lib/clock.svelte.js";
   import { setDashboard } from "./lib/context.js";
   import { href, link, router, type Page } from "./lib/router.svelte.js";
   import { theme } from "./lib/theme.svelte.js";
@@ -34,12 +36,28 @@
   const auth = useAuth();
   const connection = useConnectionState();
   const isAdmin = $derived(auth.isAuthenticated && auth.isAdmin);
-  const tables = useQuery(dashboard.tables, () => (isAdmin ? {} : "skip"));
+  const tables = useQuery(dashboard.tables, () => (isAdmin ? { counts: false } : "skip"));
   const me = useQuery(dashboard.me, () => (isAdmin ? {} : "skip"));
   // Keep the tables subscribed on every page: the command palette lists them the moment it opens (a fresh
   // subscription would have none until its first result, and a table typed quickly would open another match).
   $effect(() => {
     void tables.data;
+  });
+
+  /** The pages that show document counts (Backups: in its table export and import). */
+  const COUNT_PAGES: Page[] = ["overview", "data", "migrations", "backups"];
+  let documents = $state.raw<Record<string, number>>({});
+  const showsCounts = $derived(isAdmin && COUNT_PAGES.includes(router.route.page));
+  $effect(() => {
+    if (!showsCounts) return;
+    return poll(5000, async (stopped) => {
+      try {
+        const next = await fetchTableDocuments(rxferrixAuth);
+        if (!stopped() && next.documents) documents = next.documents;
+      } catch {
+        // The counts keep their last value; the connection dot shows a server that is gone.
+      }
+    });
   });
 
   let toasts = $state<{ id: number; message: string; kind: "info" | "error" }[]>([]);
@@ -50,6 +68,7 @@
     get tables() {
       return tables.data;
     },
+    documents: (table) => documents[table],
     tableByNumber(n: number): TableSummary | undefined {
       return tables.data?.find((t) => t.number === n);
     },

@@ -42,7 +42,8 @@ export interface TableSummary {
   number: number;
   system: boolean;
   defined: boolean;
-  documents: number;
+  /** Null when asked for without `counts` (the dashboard's list: see `DashboardContext.documents`). */
+  documents: number | null;
   indexes: IndexSummary[];
   searchIndexes: SearchIndexSummary[];
   ts: string | null;
@@ -165,7 +166,9 @@ const m = <Args, Out>(name: string) =>
   makeFunctionReference<"mutation", Args, Out>("mutation", `_system/dashboard:${name}`);
 
 export const dashboard = {
-  tables: q<Record<string, never>, TableSummary[]>("tables"),
+  tables: q<{ counts?: boolean | null }, TableSummary[]>("tables"),
+  /** `_system/migrations:list` without the tables' document counts, which would rerun it on every write to them. */
+  migrations: q<Record<string, never>, MigrationSummary[]>("migrations"),
   documents: q<DocumentsArgs, PaginationResult<JsonObject>>("documents"),
   searchDocuments: q<SearchArgs, PaginationResult<JsonObject>>("search_documents"),
   document: q<{ id: string }, TableDocument | null>("document"),
@@ -360,7 +363,7 @@ export const workflows = {
 } as const;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Migrations (`_system/migrations:*`, crates/rxferrix/src/migrations)
+// Migrations (`_system/migrations:*`, crates/rxferrix/src/migrations; listed by `dashboard.migrations`)
 
 export type MigrationState = "pending" | "running" | "done" | "failed" | "canceled";
 
@@ -375,8 +378,6 @@ export interface MigrationSummary {
   state: MigrationState;
   processed: number;
   changed: number;
-  /** The table's current document count, for a progress bar. */
-  documents: number;
   startedAt: number | null;
   finishedAt: number | null;
   error: string | null;
@@ -423,7 +424,6 @@ export interface MigrationReport {
 }
 
 export const migrations = {
-  list: makeFunctionReference<"query", Record<string, never>, MigrationSummary[]>("query", "_system/migrations:list"),
   run: makeFunctionReference<
     "action",
     { name?: string | null; dryRun?: boolean | null; restart?: boolean | null; force?: boolean | null },
@@ -938,6 +938,13 @@ export interface LargeDocuments {
   count: number;
   /** The largest, largest first. */
   largest: { table: string; id: string; bytes: number }[];
+}
+
+/** `GET /api/admin/stats/table-documents`: how many documents each table has, by table name. */
+export interface TableDocuments {
+  /** The snapshot they were counted at. */
+  ts: number;
+  documents: Record<string, number>;
 }
 
 /** `GET /api/admin/client-ip`: the caller's IP as the server resolves it. */

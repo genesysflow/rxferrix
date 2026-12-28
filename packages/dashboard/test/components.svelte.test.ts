@@ -73,6 +73,7 @@ describe("JsonValue", () => {
   const ctx: DashboardContext = {
     auth: {} as DashboardContext["auth"],
     tables: [todos, files],
+    documents: () => undefined,
     tableByNumber: (n) => (n === 8 ? todos : n === 9 ? files : undefined),
     toast: () => {},
   };

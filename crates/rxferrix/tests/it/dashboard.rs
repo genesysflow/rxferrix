@@ -141,6 +141,7 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
     let (_t, http, admin, user, user_id) = setup().await;
     let calls = [
         ("query", "tables", json!({})),
+        ("query", "migrations", json!({})),
         ("query", "documents", page("dash_items")),
         ("query", "document", json!({ "id": user_id })),
         ("query", "functions", json!({})),
@@ -173,6 +174,7 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
         "/api/admin/logs",
         "/api/admin/stats",
         "/api/admin/stats/large-documents",
+        "/api/admin/stats/table-documents",
         "/api/admin/logs/stream",
         "/api/admin/reruns?ts=1",
     ] {
@@ -432,6 +434,56 @@ async fn documents_subscription_is_live() {
     assert!(stats["overview"]["sockets"].as_u64().unwrap() >= 1);
     assert!(stats["overview"]["subscriptions"].as_u64().unwrap() >= 1);
     drop(t);
+}
+
+/// What the dashboard keeps subscribed on every page does not rerun on writes: with the document counts, each write
+/// would count every table again. The counts come from an endpoint.
+#[tokio::test]
+async fn the_table_and_migration_lists_without_counts_do_not_rerun_on_writes() {
+    let (_t, http, admin, _, _) = setup().await;
+    let addr: SocketAddr = http.base.trim_start_matches("http://").parse().unwrap();
+    let counts = async || {
+        let (s, b) = http.get("/api/admin/stats/table-documents", Some(&admin)).await;
+        assert_eq!(s, 200, "{b}");
+        b["documents"].clone()
+    };
+    let subscribe = async |udf: &str, args: Value| {
+        let mut ws = Ws::connect(addr, &admin).await;
+        ws.send(json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
+            { "type": "Add", "queryId": 0, "udfPath": udf, "args": args }
+        ] }))
+        .await;
+        let first = ws.next_value().await;
+        (ws, first)
+    };
+    let item =
+        |tables: &Value| tables.as_array().unwrap().iter().find(|t| t["name"] == "dash_items").expect("listed").clone();
+
+    let (mut tables, first) = subscribe(&path("tables"), json!({ "counts": false })).await;
+    assert_eq!(item(&first)["documents"], Value::Null);
+    let (mut migrations, first) = subscribe(&path("migrations"), json!({})).await;
+    let first = first.as_array().unwrap().clone();
+    assert!(!first.is_empty() && first.iter().all(|m| m.get("documents").is_none()), "{first:?}");
+    // With the counts, which these return, both are live.
+    let (mut counted, first) = subscribe(&path("tables"), json!({})).await;
+    assert_eq!(item(&first)["documents"], 0);
+    let slow = |list: &Value| list.as_array().unwrap().iter().find(|m| m["name"] == "slow").expect("listed").clone();
+    let (mut counted_migrations, first) = subscribe("_system/migrations:list", json!({})).await;
+    assert_eq!(slow(&first)["documents"], 0);
+
+    let before = counts().await;
+    assert_eq!((&before["dash_items"], &before["_users"], &before["_admins"]), (&json!(0), &json!(1), &json!(1)));
+    let new = json!({ "title": "x", "category": "c", "rank": 1 });
+    let (s, b) = http.call("mutation", &app::add_item::path(), new, None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(item(&counted.next_value().await)["documents"], 1);
+    assert_eq!(counts().await["dash_items"], 1);
+    // A table with a migration.
+    let (s, b) = http.call("mutation", &crate::migrations::m::add_slow::path(), json!({}), None).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(slow(&counted_migrations.next_value().await)["documents"], 1);
+    tables.quiet(300).await;
+    migrations.quiet(300).await;
 }
 
 /// A committed mutation's log entry carries its commit ts, under which the subscription reruns it caused are listed.

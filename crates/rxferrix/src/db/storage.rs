@@ -427,8 +427,16 @@ pub fn count_all_documents(conn: &Connection) -> anyhow::Result<u64> {
     Ok(n as u64)
 }
 
+/// The number of documents in each table that has any, by table number (one pass over the `documents_by_table` index).
+pub fn count_documents_by_table(conn: &Connection) -> anyhow::Result<Vec<(u32, u64)>> {
+    let mut stmt = conn.prepare_cached(COUNT_DOCUMENTS_BY_TABLE)?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 const COUNT_TABLE_DOCUMENTS: &str = "SELECT COUNT(*) FROM documents WHERE table_number = ?1";
 const COUNT_ALL_DOCUMENTS: &str = "SELECT COUNT(*) FROM documents";
+const COUNT_DOCUMENTS_BY_TABLE: &str = "SELECT table_number, COUNT(*) FROM documents GROUP BY table_number";
 
 /// A document over 64 KiB ([`large_documents`]): its table number, id and size in bytes of JSON.
 pub type LargeDocument = (u32, [u8; 16], u64);
@@ -532,6 +540,7 @@ mod tests {
             conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(3)).unwrap()
         };
         assert_eq!(plan(COUNT_ALL_DOCUMENTS, &[]), "SCAN documents USING COVERING INDEX documents_by_table");
+        assert_eq!(plan(COUNT_DOCUMENTS_BY_TABLE, &[]), "SCAN documents USING COVERING INDEX documents_by_table");
         assert_eq!(
             plan(COUNT_TABLE_DOCUMENTS, &[1]),
             "SEARCH documents USING COVERING INDEX documents_by_table (table_number=?)"
@@ -543,6 +552,7 @@ mod tests {
             insert_document(&conn, &id, table, "{}", 1).unwrap();
         }
         assert_eq!(count_all_documents(&conn).unwrap(), 4);
+        assert_eq!(count_documents_by_table(&conn).unwrap(), [(1, 2), (2, 1), (MAX_TABLE_NUMBER, 1)]);
         let counts: Vec<u64> = [0, 1, 2, MAX_TABLE_NUMBER].map(|t| count_documents(&conn, t).unwrap()).into();
         assert_eq!(counts, vec![0, 2, 1, 1]);
     }

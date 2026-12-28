@@ -1,7 +1,8 @@
 <script lang="ts">
   import { useQuery } from "@rxferrix/svelte";
-  import { migrations, type JsonObject } from "../lib/api.js";
+  import { dashboard, type JsonObject } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
+  import { nameWithCount } from "../lib/format.js";
   import { href, link, router, type Route } from "../lib/router.svelte.js";
   import Empty from "../components/Empty.svelte";
   import DocumentGrid from "./DocumentGrid.svelte";
@@ -19,7 +20,7 @@
   let inserting = $state<JsonObject | null>(null);
   let filter = $state("");
   // Tables opened in lenient "migrating" mode (documents that don't match their type, migrations pending).
-  const migrationList = useQuery(migrations.list, () => ({}));
+  const migrationList = useQuery(dashboard.migrations, () => ({}));
   const migrating = $derived(new Set((migrationList.data ?? []).filter((m) => m.tableMigrating).map((m) => m.table)));
 
   // /_/data opens the first app table (or the first table).
@@ -33,6 +34,8 @@
     void tableName;
     inserting = null;
   });
+
+  const withCount = (table: string) => nameWithCount(table, ctx.documents(table));
 
   function matches(name: string) {
     return !filter || name.toLowerCase().includes(filter.toLowerCase());
@@ -59,7 +62,7 @@
             <a href={href("data", [t.name])} onclick={link} class:active={t.name === tableName}>
               <span class="name">{t.name}</span>
               {#if migrating.has(t.name)}<span class="mig" title="Migrating: documents may not match the type until its migrations finish">⇄</span>{/if}
-              <span class="count">{t.documents}</span>
+              <span class="count">{ctx.documents(t.name)}</span>
             </a>
           </li>
         {/each}
@@ -69,7 +72,7 @@
         {#each systemTables.filter((t) => matches(t.name)) as t (t.name)}
           <li>
             <a href={href("data", [t.name])} onclick={link} class:active={t.name === tableName}>
-              <span class="name system">{t.name}</span><span class="count">{t.documents}</span>
+              <span class="name system">{t.name}</span><span class="count">{ctx.documents(t.name)}</span>
             </a>
           </li>
         {/each}
@@ -86,10 +89,10 @@
         onchange={(e) => router.navigate(href("data", [e.currentTarget.value]))}
       >
         <optgroup label="Tables">
-          {#each appTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
+          {#each appTables as t (t.name)}<option value={t.name}>{withCount(t.name)}</option>{/each}
         </optgroup>
         <optgroup label="System">
-          {#each systemTables as t (t.name)}<option value={t.name}>{t.name} ({t.documents})</option>{/each}
+          {#each systemTables as t (t.name)}<option value={t.name}>{withCount(t.name)}</option>{/each}
         </optgroup>
       </select>
     {/if}

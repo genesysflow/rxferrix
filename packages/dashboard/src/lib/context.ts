@@ -10,6 +10,11 @@ export interface DashboardContext {
   auth: RxFerrixAuth;
   /** The live table list (undefined while loading). */
   readonly tables: TableSummary[] | undefined;
+  /**
+   * How many documents a table has: polled, so up to a few seconds old, and only on the pages that show counts (a
+   * live count would make the server count every table again on every write). Undefined until the first answer.
+   */
+  documents(table: string): number | undefined;
   /** Table name for a table number (from an id). */
   tableByNumber(n: number): TableSummary | undefined;
   /** Show a transient message. */

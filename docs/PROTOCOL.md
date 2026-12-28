@@ -328,7 +328,9 @@ a budget of its own (the per-address size, per device) instead of the account's,
 the owner's devices out; a missing, invalid or other account's token is the account's budget, and so is one given before the account's
 password last changed (a change, reset or claim retires them). Confirming the current password while signed in
 (`password/change`, `mfa/totp/setup`) spends a budget of the same size per account, apart from sign-in's. Sign-out shares the refresh budget. `serve --dev` turns
-these limits off unless the app sets them (`AuthConfig::rate_limits`). `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId?, deviceToken? }`; `deviceToken` (on sessions a
+these limits off unless the app sets them (`AuthConfig::rate_limits`). Endpoints that take a password answer 503 `busy`, with
+`Retry-After` and `{ "retryAfterSecs": n }`, when the server has all the password hashing it can do
+(`--password-hash-memory`), and 429 `rate_limited` when one client IP has its share of it: the password was not checked. `Tokens` = `{ accessToken, refreshToken, expiresIn, userId? | adminId?, deviceToken? }`; `deviceToken` (on sessions a
 sign-in started, for accounts with an email; valid 180 days, a new one with every sign-in) is opaque, grants nothing
 by itself, and is kept by the client across sign-outs to send with its next password sign-in.
 

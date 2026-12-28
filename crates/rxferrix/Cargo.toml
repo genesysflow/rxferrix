@@ -99,7 +99,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 # Verifying imported bcrypt password hashes (`auth::password`).
 bcrypt = "0.19.3"
 # The QR code (as SVG) of a TOTP enrollment (`auth::totp`); no dependencies of its own.
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 [features]
 default = ["dashboard", "s3", "acme", "thumbnails"]

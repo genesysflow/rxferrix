@@ -460,16 +460,17 @@ async fn find_row(db: &crate::QueryDb, name: &str) -> crate::Result<Option<Doc<M
         .await
 }
 
-/// Every declared migration (in run order), then rows of migrations no longer declared.
-async fn summaries(db: &crate::QueryDb) -> crate::Result<Vec<MigrationSummary>> {
+/// Every declared migration (in run order), then rows of migrations no longer declared. Without `counts`, `documents`
+/// is 0 and the caller must leave it out: a count makes a live query depend on the whole table.
+pub(crate) async fn summaries(db: &crate::QueryDb, counts: bool) -> crate::Result<Vec<MigrationSummary>> {
     let mut rows: BTreeMap<String, Doc<MigrationRecord>> =
         db.query::<MigrationRecord>().collect().await?.into_iter().map(|r| (r.name.clone(), r)).collect();
     let catalog = db.catalog().clone();
     let mut out = Vec::new();
     let entry = async |name: &str, table: &str, def: Option<&MigrationDef>, row: Option<Doc<MigrationRecord>>| {
         let documents = match catalog.table(table) {
-            Ok(_) => db.count(table).await?,
-            Err(_) => 0,
+            Ok(_) if counts => db.count(table).await?,
+            _ => 0,
         };
         let row = row.map(|r| r.value);
         Ok::<_, Error>(MigrationSummary {
@@ -559,7 +560,7 @@ impl App {
 
     /// Every migration with its state, as `_system/migrations:list` returns it.
     pub async fn migration_summaries(&self) -> crate::Result<Vec<MigrationSummary>> {
-        summaries(&self.latest_db().await?).await
+        summaries(&self.latest_db().await?, true).await
     }
 }
 
@@ -732,14 +733,14 @@ pub async fn fail(ctx: &MutationCtx, name: String, error: String, document: Opti
 #[query]
 pub async fn list(ctx: &QueryCtx) -> Result<Vec<MigrationSummary>> {
     ctx.auth.require_admin()?;
-    summaries(&ctx.db).await
+    summaries(&ctx.db, true).await
 }
 
 /// One migration by name, or null. Admin only.
 #[query]
 pub async fn status(ctx: &QueryCtx, name: String) -> Result<Option<MigrationSummary>> {
     ctx.auth.require_admin()?;
-    Ok(summaries(&ctx.db).await?.into_iter().find(|m| m.name == name))
+    Ok(summaries(&ctx.db, true).await?.into_iter().find(|m| m.name == name))
 }
 
 /// The result of `run`.

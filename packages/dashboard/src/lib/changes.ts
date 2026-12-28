@@ -71,16 +71,21 @@ function changedFields(a: JsonObject, b: JsonObject): string[] {
 
 /**
  * `rows` with the removed documents put back right after the document they followed (or first), for as long as they
- * fade out. A ghost whose anchor is not shown (filtered out, or itself gone and not a ghost) is left out.
+ * fade out. A ghost whose anchor is not shown (filtered out, or itself gone and not a ghost) is left out, and so is
+ * one whose document is in `rows` again (the next page brought back what an insert pushed off the end of this one):
+ * the ghosts that followed it follow its row. Every document comes at most once, as the grid's keys require.
  */
 export function withGhosts(rows: JsonObject[], ghosts: Removed[]): { doc: JsonObject; ghost: boolean }[] {
   const out = rows.map((doc) => ({ doc, ghost: false }));
   if (ghosts.length === 0) return out;
   const byAnchor = new Map<string | null, Removed[]>();
+  const placed = new Set(rows.map((r) => r._id as string));
   for (const g of ghosts) byAnchor.set(g.after, [...(byAnchor.get(g.after) ?? []), g]);
   const result: { doc: JsonObject; ghost: boolean }[] = [];
   const place = (anchor: string | null) => {
     for (const g of byAnchor.get(anchor) ?? []) {
+      if (placed.has(g.id)) continue;
+      placed.add(g.id);
       result.push({ doc: g.doc, ghost: true });
       place(g.id); // a ghost that followed this ghost
     }

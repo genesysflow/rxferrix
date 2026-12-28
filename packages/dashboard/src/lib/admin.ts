@@ -25,6 +25,7 @@ import type {
   ReplicationStatus,
   ScheduledJob,
   Stats,
+  TableDocuments,
   Timeseries,
   WriterHolder,
 } from "./api.js";
@@ -117,6 +118,11 @@ export async function fetchStats(auth: RxFerrixAuth, opts: { excludeBackground?:
 /** `GET /api/admin/stats/large-documents`: the documents over 64 KiB, largest first (from an index: cheap to poll). */
 export function fetchLargeDocuments(auth: RxFerrixAuth, limit = 20): Promise<LargeDocuments> {
   return getJson(auth, `/api/admin/stats/large-documents?limit=${limit}`);
+}
+
+/** `GET /api/admin/stats/table-documents`: how many documents each table has. */
+export function fetchTableDocuments(auth: RxFerrixAuth): Promise<TableDocuments> {
+  return getJson(auth, "/api/admin/stats/table-documents");
 }
 
 /** `GET /api/admin/client-ip`: this request's client IP as the server resolves it, and the proxy headers it carried. */

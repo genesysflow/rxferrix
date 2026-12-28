@@ -28,6 +28,9 @@
 //!   uses), at one snapshot: `{ ts, warnBytes, count, largest: [{ table, id, bytes }] }` (`count` of them all; `largest`
 //!   largest first, at most `limit`, default 20, at most 200). Read from the `documents_large` index, so it is cheap
 //!   whatever the database's size.
+//! - `GET /api/admin/stats/table-documents`: how many documents each table has, at one snapshot: `{ ts, documents: {
+//!   [table]: count } }`, every table included. The dashboard asks for it every few seconds: a live query with these
+//!   counts would run again on every write.
 //! - `GET /api/admin/reruns?ts=<commit ts>`: the subscription queries the mutation that committed at `ts` made run
 //!   again, as far as the subscription manager could tell, kept in memory for the last 5000 reruns
 //!   (`crate::sync::subscriptions::Reruns`): `{ ts, total, partial, reruns: [Rerun] }`.
@@ -91,6 +94,7 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/stats/phases", get(phases))
         .route("/api/admin/stats/writer", get(writer_holders))
         .route("/api/admin/stats/large-documents", get(large_documents))
+        .route("/api/admin/stats/table-documents", get(table_documents))
         .route("/api/admin/reruns", get(reruns))
         .route("/api/admin/job-history", get(job_history))
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
@@ -376,7 +380,7 @@ async fn stats(State(app): State<App>, _: AsAdmin, Params(q): Params<StatsQuery>
                 "commitTime": commit_time,
                 "tables": app.db().catalog().tables().count(),
                 "documents": documents,
-                "registeredFunctions": app.registry().list().len(),
+                "registeredFunctions": app.registry().defs().count(),
                 "sockets": metrics.sockets(),
                 "subscriptions": metrics.subscriptions(),
                 "sharedQueries": metrics.shared_queries(),
@@ -437,6 +441,28 @@ async fn large_documents(
     }
     .await;
     let body = result.map_err(failed("admin large documents"))?;
+    reply(body)
+}
+
+async fn table_documents(State(app): State<App>, _: AsAdmin) -> AuthResult<Response> {
+    let result: crate::Result<serde_json::Value> = async {
+        let snapshot = app.db().snapshot().await?;
+        let ts = snapshot.ts;
+        let counts =
+            tokio::task::spawn_blocking(move || snapshot.with_conn(crate::db::storage::count_documents_by_table))
+                .await
+                .map_err(anyhow::Error::from)??;
+        let counts: std::collections::HashMap<u32, u64> = counts.into_iter().collect();
+        let documents: serde_json::Map<_, _> = app
+            .db()
+            .catalog()
+            .tables()
+            .map(|t| (t.name.clone(), counts.get(&t.number).copied().unwrap_or(0).into()))
+            .collect();
+        Ok(json!({ "ts": ts, "documents": documents }))
+    }
+    .await;
+    let body = result.map_err(failed("admin table documents"))?;
     reply(body)
 }
 

@@ -5,6 +5,7 @@
   import { background } from "../lib/background.svelte.js";
   import { parseJson, pretty } from "../lib/format.js";
   import { href, link, router, type Route } from "../lib/router.svelte.js";
+  import { rowWindow } from "../lib/virtual.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import LogTail from "../components/LogTail.svelte";
@@ -23,18 +24,45 @@
 
   const selectedPath = $derived(route.params.get("fn"));
   const selected = $derived(functions.data?.find((f) => f.path === selectedPath));
+  const needle = $derived(search.toLowerCase());
   const visible = $derived(
     (functions.data ?? []).filter(
-      (f) => (showSystem || !f.system || f.path === selectedPath) && f.path.toLowerCase().includes(search.toLowerCase()),
+      (f) => (showSystem || !f.system || f.path === selectedPath) && f.path.toLowerCase().includes(needle),
     ),
   );
-  const groups = $derived.by(() => {
-    const out = new Map<string, FunctionSummary[]>();
+
+  /** The library's rows: each module's heading, then its functions. */
+  type Row = { key: string; module: string; fn?: undefined } | { key: string; fn: FunctionSummary };
+  const rows = $derived.by(() => {
+    const groups = new Map<string, FunctionSummary[]>();
     for (const f of visible) {
       const module = f.path.includes(":") ? f.path.slice(0, f.path.lastIndexOf(":")) : "(root)";
-      out.set(module, [...(out.get(module) ?? []), f]);
+      const group = groups.get(module);
+      if (group) group.push(f);
+      else groups.set(module, [f]);
     }
-    return [...out.entries()];
+    const out: Row[] = [];
+    for (const [module, fns] of groups) {
+      out.push({ key: `module ${module}`, module });
+      for (const fn of fns) out.push({ key: fn.path, fn });
+    }
+    return out;
+  });
+
+  // Only the rows in view are rendered: an app can have thousands of functions. Every row is ROW px high (the CSS
+  // reads it too).
+  const ROW = 36;
+  let scroller: HTMLDivElement | undefined = $state();
+  let scrollTop = $state(0);
+  let viewport = $state(800);
+  const win = $derived(rowWindow({ scrollTop, viewportHeight: viewport, rowHeight: ROW, count: rows.length }));
+  // Another search starts at the top, and so does a new scroller (the old one goes when nothing matches), which sends
+  // no scroll event.
+  $effect(() => {
+    void needle;
+    void showSystem;
+    if (scroller) scroller.scrollTop = 0;
+    scrollTop = 0;
   });
 
   let args = $state("{}");
@@ -100,20 +128,24 @@
     {:else if visible.length === 0}
       <Empty icon="functions" compact title="No functions" hint={search ? "Nothing matches the search." : "Define #[query], #[mutation] or #[action] functions."} />
     {:else}
-      {#each groups as [module, fns] (module)}
-        <h3>{module}</h3>
-        <ul>
-          {#each fns as f (f.path)}
+      <div class="scroller" bind:this={scroller} bind:clientHeight={viewport} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+        <ul style:--row="{ROW}px" style:padding-top="{win.padTop}px" style:padding-bottom="{win.padBottom}px">
+          {#each rows.slice(win.start, win.end) as row (row.key)}
             <li>
-              <a href={href("functions", [], { fn: f.path })} onclick={link} class:active={f.path === selectedPath} aria-current={f.path === selectedPath ? "page" : undefined}>
-                <span class="badge {f.kind}">{f.kind[0]!.toUpperCase()}</span>
-                <span class="fname mono">{f.path.slice(f.path.lastIndexOf(":") + 1)}</span>
-                {#if f.visibility === "internal"}<span class="faint small">internal</span>{/if}
-              </a>
+              {#if row.fn}
+                {@const f = row.fn}
+                <a href={href("functions", [], { fn: f.path })} onclick={link} class:active={f.path === selectedPath} aria-current={f.path === selectedPath ? "page" : undefined}>
+                  <span class="badge {f.kind}">{f.kind[0]!.toUpperCase()}</span>
+                  <span class="fname mono">{f.path.slice(f.path.lastIndexOf(":") + 1)}</span>
+                  {#if f.visibility === "internal"}<span class="faint small">internal</span>{/if}
+                </a>
+              {:else}
+                <h3 title={row.module}>{row.module}</h3>
+              {/if}
             </li>
           {/each}
         </ul>
-      {/each}
+      </div>
     {/if}
   </aside>
 
@@ -257,8 +289,20 @@
     flex: none;
     border-right: 1px solid var(--border);
     background: var(--panel);
+    display: flex;
+    flex-direction: column;
+    padding: 20px 0 0;
+  }
+  .library-head,
+  .tools {
+    margin: 0 14px;
+  }
+  .scroller {
+    flex: 1;
+    min-height: 0;
     overflow: auto;
-    padding: 20px 14px;
+    margin-top: 8px;
+    padding: 0 14px;
   }
   .tools {
     display: flex;
@@ -269,8 +313,17 @@
   .pad {
     padding: 0 8px;
   }
-  h3 {
-    margin: 14px 8px 4px;
+  /* Rows are windowed, so none may be higher than the others: one line each. */
+  li {
+    height: var(--row);
+  }
+  li h3 {
+    margin: 0;
+    padding: 14px 8px 0;
+    line-height: 18px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .page-body h3 {
     margin: 16px 0 6px;
@@ -284,7 +337,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 10px;
+    height: 100%;
+    padding: 0 10px;
     border-radius: var(--radius);
     color: var(--text);
     text-decoration: none;
@@ -300,6 +354,7 @@
   .fname {
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .small {
     font-size: 12px;

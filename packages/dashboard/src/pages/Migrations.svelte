@@ -1,7 +1,7 @@
 <script lang="ts">
   import { RxFerrixError } from "@rxferrix/client";
   import { useAction, useMutation, useQuery } from "@rxferrix/svelte";
-  import { migrations, type MigrationReport, type MigrationState, type MigrationSummary } from "../lib/api.js";
+  import { dashboard, migrations, type MigrationReport, type MigrationState, type MigrationSummary } from "../lib/api.js";
   import { dashboardContext } from "../lib/context.js";
   import { diffFields } from "../lib/diff.js";
   import { formatRelative, formatTime } from "../lib/format.js";
@@ -15,7 +15,7 @@
 
   /** `#[migration]`s in run order: dependencies, live progress, run / cancel / restart, dry runs with before/after examples. */
   const ctx = dashboardContext();
-  const list = useQuery(migrations.list, () => ({}));
+  const list = useQuery(dashboard.migrations, () => ({}));
   const run = useAction(migrations.run);
   const cancel = useMutation(migrations.cancel);
 
@@ -44,8 +44,9 @@
 
   function progress(m: MigrationSummary): number {
     if (m.state === "done") return 1;
-    // Documents inserted during a run come after the cursor, so processed can exceed the count taken earlier.
-    return m.documents > 0 ? Math.min(1, m.processed / m.documents) : 0;
+    // The count is polled, and documents inserted during a run come after the cursor: processed can exceed it.
+    const documents = ctx.documents(m.table) ?? 0;
+    return documents > 0 ? Math.min(1, m.processed / documents) : 0;
   }
 
   async function start(m: MigrationSummary | null, options: { restart?: boolean } = {}) {
@@ -134,6 +135,7 @@
         <tbody>
           {#each rows as m (m.name)}
             {@const pct = progress(m)}
+            {@const documents = ctx.documents(m.table)}
             <tr class:migrating-row={m.tableMigrating} class:failed={m.state === "failed"}>
               <td>
                 <span class="mono name">{m.name}</span>
@@ -158,10 +160,10 @@
               </td>
               <td><span class="badge mstate {m.state}">{stateLabels[m.state]}</span></td>
               <td class="prog">
-                <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax={Math.max(m.documents, m.processed)} aria-valuenow={m.processed} aria-label={`${m.name} progress`}>
+                <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax={Math.max(documents ?? 0, m.processed)} aria-valuenow={m.processed} aria-label={`${m.name} progress`}>
                   <div class="fill {m.state}" style:width={`${(pct * 100).toFixed(1)}%`}></div>
                 </div>
-                <div class="tiny muted">{m.processed} / {m.documents} documents{m.state === "running" ? ` · ${Math.round(pct * 100)}%` : ""}</div>
+                <div class="tiny muted">{m.processed}{documents === undefined ? "" : ` / ${documents}`} documents{m.state === "running" && documents !== undefined ? ` · ${Math.round(pct * 100)}%` : ""}</div>
               </td>
               <td>{m.changed}</td>
               <td>

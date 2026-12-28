@@ -377,7 +377,7 @@ fn package_json(name: &str, web: Web, packed: Option<&Packed>) -> String {
             ],
             &[
                 ("@sveltejs/vite-plugin-svelte", "^7.3.3"),
-                ("svelte", "^5.61.1"),
+                ("svelte", "^5.63.0"),
                 ("svelte-check", "^4.8.1"),
                 ("typescript", "^6.0.3"),
                 ("vite", "^8.4.4"),

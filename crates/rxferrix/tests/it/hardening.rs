@@ -8,7 +8,7 @@ use rxferrix::testing::TestApp;
 use rxferrix::{App, AppOptions, FunctionRef, LogFilter, LogOutcome, MutationTimeout, TableDef};
 use serde_json::json;
 
-use crate::common::{items, todos};
+use crate::common::{items, todos, without_slow_write};
 
 /// Functions defined with the real macros.
 pub mod fns {
@@ -195,26 +195,26 @@ async fn execution_log_records_every_execution_with_log_lines() {
         "newest first; nested calls are logged as executions of their own"
     );
     let (fail, action, query, add) = (&all[0], &all[1], &all[2], &all[3]);
-    assert_eq!(add.log_lines, vec!["[INFO] adding hi"]);
+    assert_eq!(without_slow_write(&add.log_lines), json!(["[INFO] adding hi"]));
     assert_eq!(add.args, r#"{"text":"hi"}"#);
     assert!(!add.args_truncated);
     assert_eq!(query.log_lines, vec!["[INFO] querying n=7", "[DEBUG] details"]);
     assert_eq!(
-        action.log_lines,
-        vec![
+        without_slow_write(&action.log_lines),
+        json!([
             "[WARN] action start",
             "[INFO] adding hi",
             "[INFO] querying n=7",
             "[DEBUG] details",
             "[ERROR] action end code=42"
-        ],
+        ]),
         "an action's lines include those of the functions it called, in order"
     );
     assert!(action.duration_us >= query.duration_us && action.duration_us >= add.duration_us);
     assert_eq!(action.identity, None, "anonymous");
     assert_eq!(
-        (fail.error.as_deref(), fail.log_lines.clone()),
-        (Some("failed on purpose"), vec!["[WARN] about to fail".to_string()])
+        (fail.error.as_deref(), without_slow_write(&fail.log_lines)),
+        (Some("failed on purpose"), json!(["[WARN] about to fail"]))
     );
     assert!(all.iter().all(|e| e.timestamp > 0 && e.id > 0));
 

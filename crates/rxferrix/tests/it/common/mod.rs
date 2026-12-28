@@ -92,3 +92,12 @@ pub fn check_wire_diffs(
     }
     diffs
 }
+
+/// The log lines of a call, without the warning that a mutation held the database writer for long: on a busy machine
+/// or a slow disk any mutation can get it.
+pub fn without_slow_write(lines: impl serde::Serialize) -> serde_json::Value {
+    let mut lines = serde_json::to_value(lines).unwrap();
+    let list = lines.as_array_mut().expect("a list of log lines");
+    list.retain(|l| !l.as_str().unwrap().starts_with("[WARN] a mutation held the database writer for "));
+    lines
+}

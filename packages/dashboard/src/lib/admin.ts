@@ -90,12 +90,12 @@ export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<
 
 /**
  * `DELETE /api/admin/logs`: delete the executions recorded so far, of one function or all of them. Returns
- * how many, or null when it takes long: the server then goes on in the background.
+ * how many (`deleted`), or null when it takes long: the server then goes on in the background, up to the id `upTo`.
  */
-export async function clearLogs(auth: RxFerrixAuth, path?: string | null): Promise<number | null> {
+export async function clearLogs(auth: RxFerrixAuth, path?: string | null): Promise<{ deleted: number | null; upTo?: number }> {
   const query = path ? `?path=${encodeURIComponent(path)}` : "";
   const res = await adminFetch(auth, `/api/admin/logs${query}`, { method: "DELETE" });
-  return ((await res.json()) as { deleted: number | null }).deleted;
+  return (await res.json()) as { deleted: number | null; upTo?: number };
 }
 
 /** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */

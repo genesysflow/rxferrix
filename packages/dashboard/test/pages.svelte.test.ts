@@ -991,7 +991,7 @@ describe("Clearing the logs", () => {
         if (init?.method === "DELETE") {
           deletes.push(url);
           if (deleted !== null) entries = [];
-          return new Response(JSON.stringify({ deleted }));
+          return new Response(JSON.stringify(deleted === null ? { deleted, upTo: 7 } : { deleted }));
         }
         if (url.startsWith("/api/admin/logs/stream")) return new Response("event: ready\ndata: {}\n\n");
         return new Response(JSON.stringify({ entries }));
@@ -1044,6 +1044,7 @@ describe("Clearing the logs", () => {
     entries = [];
     await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Deleted the logged calls of todos:add"), { timeout: 4000 });
     await settle();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("beforeId=8"))).toBe(true);
     expect(target.querySelector("[data-testid=logs]")).toBeNull();
     expect(button("Clear function logs").disabled).toBe(false);
   });

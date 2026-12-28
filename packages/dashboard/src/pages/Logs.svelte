@@ -81,15 +81,13 @@
     if (!confirm(`Delete ${what}? This also resets ${stats}, and can't be undone.`)) return;
     clearing = true;
     try {
-      // The newest of the entries to go: once it and all before it are gone, a clear that goes on in the background is done.
-      const newest = path ? (await fetchLogs(ctx.auth, { path, limit: 1 }))[0]?.id : undefined;
-      const deleted = await clearLogs(ctx.auth, path);
+      const { deleted, upTo } = await clearLogs(ctx.auth, path);
       showCleared();
       if (deleted !== null) {
         ctx.toast(`Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`);
       } else {
         ctx.toast("Still deleting in the background, slowly so that the app isn't held up. The audit log shows when it is done.");
-        if (path && newest !== undefined && (await allGone(path, newest))) {
+        if (path && upTo !== undefined && (await allGone(path, upTo))) {
           showCleared();
           ctx.toast(`Deleted the logged calls of ${path}`);
         }
@@ -107,13 +105,13 @@
 
   let left = false;
   onDestroy(() => (left = true));
-  /** Wait until `path` has no entries up to the id `newest`; false when the page was left before. */
-  async function allGone(path: string, newest: number): Promise<boolean> {
+  /** Wait until `path` has no entries up to the id `upTo`; false when the page was left before. */
+  async function allGone(path: string, upTo: number): Promise<boolean> {
     for (;;) {
       await new Promise((r) => setTimeout(r, 2000));
       if (left) return false;
       // An answer that fails says nothing: ask again.
-      const rest = await fetchLogs(ctx.auth, { path, limit: 1, beforeId: newest + 1 }).catch(() => null);
+      const rest = await fetchLogs(ctx.auth, { path, limit: 1, beforeId: upTo + 1 }).catch(() => null);
       if (left) return false;
       if (rest?.length === 0) return true;
     }

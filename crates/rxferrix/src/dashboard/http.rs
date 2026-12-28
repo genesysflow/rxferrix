@@ -3,9 +3,10 @@
 //!
 //! - `GET /api/admin/logs?<LogFilter>`: history, newest first. `{ "entries": [LogEntry] }`.
 //! - `DELETE /api/admin/logs?path=<fn>`: delete the executions recorded so far, of one function or (without `path`) all
-//!   of them, and with them the stats made from them: `{ "deleted": n }`, or `{ "deleted": null }` after 20 seconds, when
-//!   the rest is deleted in the background. Audited (`logs_clear`) once done. Any other parameter is
-//!   refused (400 `invalid_request`), so a filter this doesn't know never deletes more than was asked.
+//!   of them, and with them the stats made from them: `{ "deleted": n }`, or `{ "deleted": null, "upTo": id }` after 20
+//!   seconds, when the rest is deleted in the background: the entries up to that id. Audited (`logs_clear`) once done.
+//!   Any other parameter is refused (400 `invalid_request`), so a filter this doesn't know never deletes more than was
+//!   asked.
 //! - `GET /api/admin/logs/stream?<LogFilter>`: live tail as Server-Sent Events (`event: ready`, then one
 //!   `event: log` per entry with the `LogEntry` as JSON, `event: lagged` with the number of skipped entries when the
 //!   client fell behind, `event: expired` right before the stream ends at the access token's expiry, and
@@ -194,14 +195,18 @@ async fn clear_logs(
     if q.path.as_deref() == Some("") {
         return Err(bad_query("`path` is empty; leave it out to clear every function's executions"));
     }
+    let up_to = app.logs().last_id().await.map_err(failed("clearing the execution log"))?;
     // In a task of its own: it can take a while, and finishes (and is audited) even if the client goes away.
     let clear = tokio::spawn(async move {
-        let deleted = app.logs().clear(q.path.clone()).await?;
+        let deleted = match q.path.clone() {
+            Some(path) => app.logs().clear_function(path, up_to).await?,
+            None => app.logs().clear(None).await?,
+        };
         crate::ops::http::audit_ops(&app, admin, "logs_clear", json!({ "path": q.path, "deleted": deleted })).await;
         Ok(deleted)
     });
     let Ok(done) = tokio::time::timeout(CLEAR_ANSWER, clear).await else {
-        return reply(json!({ "deleted": null }));
+        return reply(json!({ "deleted": null, "upTo": up_to }));
     };
     let deleted = done.unwrap_or_else(|e| Err(e.into())).map_err(failed("clearing the execution log"))?;
     reply(json!({ "deleted": deleted }))

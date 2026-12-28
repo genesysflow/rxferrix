@@ -727,16 +727,24 @@ impl Logs {
     /// pauses in which the log's writer records new ones and the disk serves the app's commits, which takes up to
     /// minutes in a large log. One such call runs at a time; others wait for it. Dropping the future stops it halfway.
     pub async fn clear(&self, path: Option<String>) -> anyhow::Result<u64> {
+        // Entries of the function written from here on stay, so a busy log doesn't keep this going.
+        let last = self.last_id().await?;
+        match path {
+            Some(path) => self.clear_function(path, last).await,
+            // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
+            None => self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await,
+        }
+    }
+
+    /// The id of the newest entry, once every entry recorded before this call is written; 0 without any.
+    pub(crate) async fn last_id(&self) -> anyhow::Result<i64> {
         // The writer may run work before the entries it has already taken from the queue are written: write them first.
         self.flush().await?;
-        let Some(path) = path else {
-            // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
-            return self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await;
-        };
-        // Entries written from here on stay, so a busy log doesn't keep this going.
-        let last: i64 = self
-            .write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?))
-            .await?;
+        self.write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?)).await
+    }
+
+    /// [`Logs::clear`] of one function: its entries up to the id `last`.
+    pub(crate) async fn clear_function(&self, path: String, last: i64) -> anyhow::Result<u64> {
         let _one_at_a_time = self.shared.clearing.lock().await;
         let path: Arc<str> = path.into();
         let mut deleted = 0;

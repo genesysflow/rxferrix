@@ -57,6 +57,15 @@ const GATHER: Duration = Duration::from_millis(5);
 /// rows once a minute, and the disk was busy with that for 4 to 5 seconds: mutations, which wait for the same disk,
 /// fell from 50k/s to 2k/s meanwhile (`bench_transfer` run for 5 minutes, 2026-11-24).
 const TRIM_SHARE: u64 = 8;
+/// How long [`Logs::clear`] deletes one function's entries before it lets the log's writer go on, about; how long it
+/// then pauses, as a multiple of what the step took (the commit and a checkpoint included), and at most; and how many
+/// rows it deletes between two looks at the clock. In one statement, deleting a function's 500,000 entries kept the
+/// disk busy for 42 s, and the app's mutations waited for it for up to 32 s; in steps it takes 12 s, and they wait
+/// for 0.2 s at most (`bench_clear_logs`, 2026-12-28).
+const CLEAR_STEP: Duration = Duration::from_millis(5);
+const CLEAR_PAUSE: u32 = 2;
+const CLEAR_MAX_PAUSE: Duration = Duration::from_secs(1);
+const CLEAR_ROWS: usize = 50;
 /// Capacity of the live-tail broadcast; slow subscribers see `RecvError::Lagged`.
 const BROADCAST_CAPACITY: usize = 1024;
 /// Default and maximum `LogFilter::limit`.
@@ -705,6 +714,43 @@ impl Logs {
         self.round_trip(Msg::Trim).await
     }
 
+    /// Delete the executions recorded before this call: those of the function `path`, or all of them (rxferrix's own
+    /// functions included). Returns how many. Ids go on from where they were, the job history (also in `aux.db`)
+    /// stays, and the file keeps its size: new entries fill the space.
+    ///
+    /// The app goes on meanwhile. Deleting everything is quick; one function's entries are deleted a few at a time, with
+    /// pauses in which the log's writer records new ones and the disk serves the app's commits: seconds for a large log.
+    /// Dropping the future stops that halfway.
+    pub async fn clear(&self, path: Option<String>) -> anyhow::Result<u64> {
+        // The writer may run work before the entries it has already taken from the queue are written: write them first.
+        self.flush().await?;
+        let Some(path) = path else {
+            // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
+            return self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await;
+        };
+        // Entries written from here on stay, so a busy log doesn't keep this going.
+        let last: i64 = self
+            .write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?))
+            .await?;
+        let path: Arc<str> = path.into();
+        let mut deleted = 0;
+        loop {
+            let path = path.clone();
+            let (n, took) = self
+                .write_with(move |conn| {
+                    let started = Instant::now();
+                    let n = clear_step(conn, &path, last)?;
+                    Ok((n, started.elapsed()))
+                })
+                .await?;
+            if n == 0 {
+                return Ok(deleted);
+            }
+            deleted += n;
+            tokio::time::sleep((took * CLEAR_PAUSE).min(CLEAR_MAX_PAUSE)).await;
+        }
+    }
+
     async fn round_trip(&self, msg: fn(oneshot::Sender<()>) -> Msg) -> anyhow::Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
         let tx = self.tx.clone();
@@ -931,6 +977,28 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> anyhow::Result
     }
     tx.commit()?;
     Ok(())
+}
+
+/// One step of [`Logs::clear`]: delete entries of the function `path` up to the id `last` for about
+/// [`CLEAR_STEP`], oldest first, in one transaction. Returns how many; 0 when none are left.
+fn clear_step(conn: &mut Connection, path: &str, last: i64) -> anyhow::Result<u64> {
+    let started = Instant::now();
+    let tx = conn.transaction()?;
+    let mut deleted = 0;
+    {
+        let mut stmt = tx.prepare_cached(
+            "DELETE FROM _logs WHERE id IN (SELECT id FROM _logs WHERE path = ?1 AND id <= ?2 ORDER BY id LIMIT ?3)",
+        )?;
+        while started.elapsed() < CLEAR_STEP {
+            let n = stmt.execute(params![path, last, CLEAR_ROWS as i64])?;
+            deleted += n as u64;
+            if n < CLEAR_ROWS {
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
 }
 
 fn trim(conn: &Connection, retention: &LogRetention) -> anyhow::Result<()> {
@@ -1583,6 +1651,36 @@ mod tests {
         assert!(logs.query(first_half).await.unwrap().is_empty());
         let newest = logs.query(LogFilter { limit: Some(1), ..Default::default() }).await.unwrap();
         assert_eq!(newest[0].id, 4000);
+    }
+
+    #[tokio::test]
+    async fn clear_deletes_one_function_or_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        let record = |path: &str, n: usize| {
+            for _ in 0..n {
+                logs.record(entry(path, FunctionKind::Query, LogOutcome::Success, 10, now));
+            }
+        };
+        // Not flushed: what is still queued when the log is cleared goes too.
+        record("a:list", 700);
+        record("a:list_all", 3);
+        assert_eq!(logs.clear(Some("a:list".into())).await.unwrap(), 700);
+        let left = logs.query(LogFilter::default()).await.unwrap();
+        assert_eq!(left.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a:list_all"; 3]);
+        let last = left[0].id;
+
+        record("b:get", 2);
+        assert_eq!(logs.clear(None).await.unwrap(), 5);
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap(), []);
+        assert_eq!(logs.stats(0, false).await.unwrap(), []);
+        assert_eq!(logs.clear(None).await.unwrap(), 0);
+
+        // Ids are never used again.
+        record("b:get", 1);
+        logs.flush().await.unwrap();
+        assert_eq!(logs.query(LogFilter::default()).await.unwrap()[0].id, last + 3);
     }
 
     #[tokio::test]

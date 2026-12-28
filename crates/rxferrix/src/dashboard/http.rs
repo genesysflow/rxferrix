@@ -2,6 +2,9 @@
 //! history (`aux.db`), and server stats.
 //!
 //! - `GET /api/admin/logs?<LogFilter>`: history, newest first. `{ "entries": [LogEntry] }`.
+//! - `DELETE /api/admin/logs?path=<fn>`: delete the executions recorded so far, of one function or (without `path`) all
+//!   of them, and with them the stats made from them: `{ "deleted": n }`. Audited (`logs_clear`). Any other parameter is
+//!   refused (400 `invalid_request`), so a filter this doesn't know never deletes more than was asked.
 //! - `GET /api/admin/logs/stream?<LogFilter>`: live tail as Server-Sent Events (`event: ready`, then one
 //!   `event: log` per entry with the `LogEntry` as JSON, `event: lagged` with the number of skipped entries when the
 //!   client fell behind, `event: expired` right before the stream ends at the access token's expiry, and
@@ -86,7 +89,7 @@ use crate::scheduler::{HistoryFilter, ScheduledJob};
 /// The `/api/admin/*` routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/api/admin/logs", get(logs))
+        .route("/api/admin/logs", get(logs).delete(clear_logs))
         .route("/api/admin/logs/stream", get(logs_stream))
         .route("/api/admin/logs/trace/{trace_id}", get(log_trace))
         .route("/api/admin/stats", get(stats))
@@ -171,6 +174,30 @@ fn failed(what: &str) -> impl FnOnce(crate::Error) -> AuthFailure {
 async fn logs(State(app): State<App>, _: AsAdmin, Params(filter): Params<LogFilter>) -> AuthResult<Response> {
     let entries = app.logs().query(filter).await.map_err(failed("admin logs query"))?;
     reply(json!({ "entries": entries }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearQuery {
+    path: Option<String>,
+}
+
+async fn clear_logs(
+    State(app): State<App>,
+    AsAdmin(admin): AsAdmin,
+    Params(q): Params<ClearQuery>,
+) -> AuthResult<Response> {
+    if q.path.as_deref() == Some("") {
+        return Err(bad_query("`path` is empty; leave it out to clear every function's executions"));
+    }
+    // In a task of its own: it can take a while, and finishes (and is audited) even if the client goes away.
+    let clear = tokio::spawn(async move {
+        let deleted = app.logs().clear(q.path.clone()).await?;
+        crate::ops::http::audit_ops(&app, admin, "logs_clear", json!({ "path": q.path, "deleted": deleted })).await;
+        Ok(deleted)
+    });
+    let deleted = clear.await.unwrap_or_else(|e| Err(e.into())).map_err(failed("clearing the execution log"))?;
+    reply(json!({ "deleted": deleted }))
 }
 
 #[derive(serde::Deserialize)]

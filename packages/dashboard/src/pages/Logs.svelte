@@ -1,7 +1,9 @@
 <script lang="ts">
   import type { LogFilter } from "../lib/api.js";
+  import { clearLogs } from "../lib/admin.js";
   import { background } from "../lib/background.svelte.js";
-  import { formatDuration } from "../lib/format.js";
+  import { dashboardContext } from "../lib/context.js";
+  import { errorText, formatDuration } from "../lib/format.js";
   import { href, link, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import BackgroundToggle from "../components/BackgroundToggle.svelte";
@@ -15,6 +17,7 @@
    * calls" is off; one function's view lists them all.
    */
   let { route }: { route: Route } = $props();
+  const ctx = dashboardContext();
   const fn = $derived(route.params.get("fn"));
   const minParam = $derived(route.params.get("minUs") ?? "");
   const outcomeParam = $derived(route.params.get("outcome") ?? "");
@@ -66,6 +69,28 @@
     topLevel: grouped && !narrowed,
   });
 
+  let clearing = $state(false);
+  /** Counts the clears: each starts the list again, without the entries it had. */
+  let cleared = $state(0);
+  /** Delete the executions of the function shown, or all of them (the other filters don't narrow it). */
+  async function clear() {
+    const path = fn;
+    const what = path ? `every logged call of ${path}` : "every logged call of every function, whatever the filters show";
+    const stats = path ? "its call counts and latency charts" : "the call counts and latency charts";
+    if (!confirm(`Delete ${what}? This also resets ${stats}, and can't be undone.`)) return;
+    clearing = true;
+    try {
+      const deleted = await clearLogs(ctx.auth, path);
+      cleared++;
+      lagged = 0;
+      ctx.toast(`Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`);
+    } catch (e) {
+      ctx.toast(`The logs could not be cleared: ${errorText(e)}`, "error");
+    } finally {
+      clearing = false;
+    }
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "/" && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
       e.preventDefault();
@@ -84,6 +109,7 @@
     </span>
     {#if lagged > 0}<span class="badge userError" title="The tail fell behind; refresh to see everything">{lagged} skipped</span>{/if}
     <button onclick={() => (paused = !paused)}>{paused ? "▶ Resume" : "❚❚ Pause"}</button>
+    <button class="danger" onclick={clear} disabled={clearing}>{clearing ? "Clearing…" : fn ? "Clear function logs" : "Clear logs"}</button>
   </header>
   <div class="filters row" role="search" aria-label="Filter executions">
     {#if fn}
@@ -114,7 +140,11 @@
   </div>
 
   <div class="body">
-    <div class="collection log-surface"><LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged /></div>
+    <div class="collection log-surface">
+      {#key cleared}
+        <LogTail {filter} {paused} grouped={grouped && !fn} bind:status bind:statusError bind:lagged />
+      {/key}
+    </div>
   </div>
 </div>
 

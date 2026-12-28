@@ -729,6 +729,7 @@ impl Logs {
     pub fn dropped(&self) -> u64;                                             // entries dropped since startup
     pub async fn flush(&self) -> Result<()>;                                  // wait until queued entries are written
     pub async fn trim_now(&self) -> Result<()>;                               // apply retention now
+    pub async fn clear(&self, path: Option<String>) -> Result<u64>;           // delete one function's entries, or all; how many
 }
 
 #[derive(Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase", default)]
@@ -3200,12 +3201,13 @@ turned their own second factor on or off), `settings_update`, `impersonate` (tar
 `open_app`), `sessionId`, `expiresAt`), `run_function` (`details` as in §4.1), `restore_stage` / `restore_cancel` /
 `restore_restart` (staged restores, §4.2; `details`: the backup's `source`, its `ts`, `secretIgnored`, `pointInTime`;
 the canceled `source`; or the `exitCode`), `replication_snapshot` (`details`: the snapshot's name and ts),
-`olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `env_create` / `env_update` /
+`olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `logs_clear` (§4.2; `details`: the
+function's `path`, null for all, and how many entries were `deleted`), `env_create` / `env_update` /
 `env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
 16 KiB of JSON: past that, its largest top-level fields (or the whole value, when it isn't an object or that isn't
 enough) are replaced by `{ "$omitted": { "type", "bytes", "sha256" } }` (`type`: `string`, `object`, `array` or `other`), the length and lowercase-hex SHA-256 of the value's
 UTF-8 text for a string and of its compact JSON otherwise. The operations entries (`restore_*`, `replication_snapshot`,
-`olap_*`) are written right after the action, best effort.
+`olap_*`, `logs_clear`) are written right after the action, best effort.
 
 Each entry is written in the same transaction as the write it describes. The table is a system table, so the
 dashboard's generic writes refuse it, and no function edits or deletes entries; the only deletion is retention:
@@ -3262,6 +3264,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. A `_creationTime` must be a finite number of ms since the epoch at most a day past the server's clock (later inserts get creation times after the latest one, so a far-future one would put every later document there). Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
 | `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[] }`, newest first. Query parameters: `pathPrefix`, `path` (exactly this function), `kind` (`query`, `mutation`, `action`), `outcome` (`success`, `userError`, `serverError`), `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
+| `DELETE /api/admin/logs?path=` | `{ deleted }`: deletes the executions recorded so far, of the function `path` (exactly) or, without it, all of them, system functions included; the stats below are made from them, so they start again too. The job history, the audit log and the `/metrics` counters stay; `aux.db` keeps its size and reuses the space. The app goes on meanwhile: all of them go at once, one function's a few at a time (about 12 s for 500,000), and the deletion finishes even if the client disconnects. 400 `invalid_request` for an empty `path` or any other parameter (nothing is deleted). Audited (`logs_clear`). |
 | `GET /api/admin/logs/trace/{traceId}?span=` | `{ entries: LogEntry[] }`: every execution of one trace (`traceId` = its top-level execution's `spanId`), oldest first, at most 1000; past 1000, the top-level execution, the execution `span` (optional) and the calls it made are always included. Empty for an unknown or trimmed trace. 400 `invalid_request` for an id that isn't a number. |
 | `GET /api/admin/job-history?<HistoryFilter>` | `{ jobs: Doc<"_scheduled_jobs">[] }`: the job history (§1.7), most recently finished first. Query parameters: `state` (`success`, `failed`, `canceled`), `path` (exactly this function), `limit` (50, ≤ 500), and `beforeCompletedAt` with `beforeId` (the last job of the previous page; 400 `invalid_request` with only one). |
 | `POST /api/admin/job-history/retry` | Body `{ id }` → `{ id }`: run a job of the history again as a new job due now (same path, args, pool, attempts, `onComplete`, backoff and jitter; origin `dashboard`), like `run_job_now` for a finished job. 404 `not_found` when the history has no such job. |

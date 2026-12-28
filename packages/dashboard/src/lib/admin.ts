@@ -88,6 +88,13 @@ export async function fetchLogs(auth: RxFerrixAuth, filter: LogFilter): Promise<
   return (await getJson<{ entries: LogEntry[] }>(auth, `/api/admin/logs${filterQuery(filter)}`)).entries;
 }
 
+/** `DELETE /api/admin/logs`: delete the executions recorded so far, of one function or all of them. Returns how many. */
+export async function clearLogs(auth: RxFerrixAuth, path?: string | null): Promise<number> {
+  const query = path ? `?path=${encodeURIComponent(path)}` : "";
+  const res = await adminFetch(auth, `/api/admin/logs${query}`, { method: "DELETE" });
+  return ((await res.json()) as { deleted: number }).deleted;
+}
+
 /** `GET /api/admin/logs/trace/{traceId}`: every execution of one trace (its top-level execution and nested calls). */
 export async function fetchTrace(auth: RxFerrixAuth, traceId: number, span?: number): Promise<LogEntry[]> {
   // Past 1000 executions, the root, `span` and the calls it made are the ones always returned.

@@ -23,7 +23,7 @@
 //! function edits or deletes entries; the only deletion is retention (entries older than
 //! `AuthConfig::audit_retention`, 90 days by default, swept hourly). Someone with write access to `data.db` itself
 //! can still alter it; ship entries elsewhere (e.g. by polling `audit:list`) when that matters. Function runs are
-//! also recorded independently in the execution log (`aux.db`).
+//! also recorded independently in the execution log (`aux.db`), which an administrator can clear (`logs_clear` here).
 
 use std::time::Duration;
 
@@ -46,7 +46,8 @@ pub struct AuditEntry {
     // `Id<Admin>` of who did it (null for actions without an admin, e.g. from the CLI).
     pub admin: Option<String>,
     pub admin_email: Option<String>,
-    // insert | patch | replace | delete | revoke_session | delete_user | settings_update | impersonate | run_function
+    // insert | patch | replace | delete | revoke_session | delete_user | settings_update | impersonate | run_function |
+    // logs_clear | … (docs/CONTRACT.md §4.1.5 has them all)
     pub action: String,
     pub target_table: Option<String>,
     pub target_id: Option<String>,

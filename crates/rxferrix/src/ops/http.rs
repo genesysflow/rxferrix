@@ -274,7 +274,7 @@ async fn delete_backup(State(app): State<App>, _: AsAdmin, Path(name): Path<Stri
 pub const MAX_RESTORE_UPLOAD_BYTES: u64 = 64 << 30;
 
 /// Record an operations action in the audit log (best effort: the action already happened).
-async fn audit_ops(app: &App, admin: Option<Id<Admin>>, action: &'static str, details: serde_json::Value) {
+pub(crate) async fn audit_ops(app: &App, admin: Option<Id<Admin>>, action: &'static str, details: serde_json::Value) {
     let rec = audit::Record::new(action).details(details);
     if let Err(e) = app.write(move |db| async move { audit::record(&db, admin, rec).await }).await {
         tracing::warn!("recording `{action}` in the audit log failed: {e:#}");

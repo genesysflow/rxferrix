@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.28.3 - 2026-12-28
+
 ### Added
 
 - **Read an index without its documents:** `Query::scan_keys` passes each entry of an index range (`IndexKey`: the indexed fields, the creation time and the id) to a closure. To combine filters, test values or skip far into a list, and then `get` the few documents left. [Guide](docs/guide/functions.md#read-only-the-index).

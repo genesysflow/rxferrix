@@ -29,6 +29,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod dedup;
 pub mod floats;
+pub mod index_keys;
 pub mod journal;
 pub mod pagination;
 pub mod patch;

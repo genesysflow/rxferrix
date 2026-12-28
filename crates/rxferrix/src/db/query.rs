@@ -1028,8 +1028,12 @@ impl<'a, T: Table> Query<'a, T> {
         crate::db::pagination::paginate(plan, opts, |_, json| parse_doc::<T>(json), self.filter.as_deref()).await
     }
 
+    pub(super) fn is_filtered(&self) -> bool {
+        self.filter.is_some()
+    }
+
     /// The scan this query performs.
-    fn plan(&self) -> anyhow::Result<ScanPlan<'a>> {
+    pub(super) fn plan(&self) -> anyhow::Result<ScanPlan<'a>> {
         ScanPlan::new(self.db, T::NAME, self.index, &self.range.ops, self.order)
     }
 

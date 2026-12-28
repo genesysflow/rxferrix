@@ -31,6 +31,7 @@ mod float_fields;
 mod fuzz;
 mod group_commit;
 mod hardening;
+mod index_keys;
 mod index_order;
 mod jwt;
 mod limits;

@@ -99,6 +99,7 @@ pub use bytes::Bytes;
 pub use cli::RxFerrix;
 pub use db::aggregate::{AggregateGroup, AggregateQuery, AggregateValue, Sum as AggregateSum};
 pub use db::dedup::IdempotencyKey;
+pub use db::index_keys::IndexKey;
 pub use db::pagination::{PaginationOpts, PaginationResult};
 pub use db::patch::{IntoPatch, Patch, PatchValue};
 pub use db::query::{IndexRange, MutationDb, Query, QueryDb, RawIndexRange, RawQuery};

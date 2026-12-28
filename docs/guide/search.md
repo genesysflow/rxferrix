@@ -69,6 +69,33 @@ The alternative is one search index per field: run one search on each in the que
 
 Changing a tokenizer or its language rebuilds the index at startup. Declare only the indexes your app uses, since each adds write and storage cost.
 
+## Find an exact piece of text
+
+`search` looks for words. To find text exactly as typed, spaces and punctuation included, use `contains` with a trigram index:
+
+```rust
+#[table(name = "listings")]
+#[search_index(inside_text, search = text, filter = [shop], tokenizer = "trigram")]
+pub struct Listing {
+    pub shop: String,
+    pub text: String,
+}
+
+#[query]
+pub async fn containing(ctx: &QueryCtx, shop: String, part: String) -> Result<Vec<Doc<Listing>>> {
+    ctx.db.query::<Listing>()
+        .with_search_index(Listing::inside_text, |q| q.contains(Listing::text, part).eq(Listing::shop, shop))
+        .take(20)
+        .await
+}
+```
+
+It ignores case, and accents unless the index has `diacritics = "keep"`. It needs at least 3 characters and returns an error for fewer.
+
+## Combine a search with other conditions
+
+`ids()` returns the ID of every match, most relevant first, without reading the documents and without the 1024 limit. Use it to count matches, or to keep those that another index also has (see [Read only the index](/guide/functions#read-only-the-index)), then `get` the documents you show. `unranked_ids(limit)` skips the ranking and is faster; with a small limit, it tells quickly whether few or many documents match.
+
 ## Paginate search results
 
 Replace `.take(20)` with `.paginate(pagination_opts)` and return `PaginationResult<Doc<Message>>`. The client can then use `usePaginatedQuery`, as for ordinary index queries. Loaded pages stay live, and their boundaries use stable search positions.

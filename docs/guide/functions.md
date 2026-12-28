@@ -103,6 +103,53 @@ Every ordinary index ends with `_creationTime` and `_id`. Equal declared fields 
 
 Use `.count()` when you only need a count. Without a filter it counts the index range without deserializing the documents. For frequently displayed grouped counts or sums, use [aggregates](/guide/aggregates).
 
+### Read only the index
+
+Reading a document costs far more than reading its index entry. When a query needs only the fields of an index, `.scan_keys(...)` passes each entry of the range to a closure without reading the documents. Use it to test or combine conditions over many rows, then `get` the few documents you return:
+
+```rust
+use std::{collections::HashSet, ops::ControlFlow};
+use rxferrix::{auth::User, prelude::*};
+
+#[table(name = "tasks")]
+#[index(by_owner_done = [owner, done])]
+#[index(by_owner_label = [owner, label])]
+pub struct Task {
+    pub owner: Id<User>,
+    pub done: bool,
+    pub label: String,
+}
+
+/// The first 20 open tasks whose label contains `part`.
+#[query]
+pub async fn open_labelled(ctx: &QueryCtx, owner: Id<User>, part: String) -> Result<Vec<Doc<Task>>> {
+    let mut open = HashSet::new();
+    ctx.db.query::<Task>().by(Task::by_owner_done, (owner, false))
+        .scan_keys(|key| {
+            open.insert(key.id()?);
+            Ok(ControlFlow::Continue(()))
+        })
+        .await?;
+    let mut found = Vec::new();
+    ctx.db.query::<Task>().by(Task::by_owner_label, owner)
+        .scan_keys(|key| {
+            let id = key.id()?;
+            if open.contains(&id) && key.get(Task::label)?.contains(&part) {
+                found.push(id);
+            }
+            Ok(if found.len() == 20 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        })
+        .await?;
+    let mut tasks = Vec::new();
+    for id in found {
+        tasks.extend(ctx.db.get(id).await?);
+    }
+    Ok(tasks)
+}
+```
+
+A key holds the fields of its index, `_creationTime` and the ID; `get` returns an error for any other field, and for one with `#[serde(with = "...")]`. The query depends on the range it scanned, as if it had read the documents. It is still a scan: prefer an index that narrows the range when there is one.
+
 ## Enforce uniqueness
 
 An index has no unique flag. Check for an existing document and insert in the same mutation instead:

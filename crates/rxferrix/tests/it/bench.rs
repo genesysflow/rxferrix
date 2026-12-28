@@ -383,14 +383,16 @@ async fn write_app(options: rxferrix::AppOptions) -> TestApp {
 /// cargo test --release -p rxferrix --test it bench_clear_logs -- --ignored --nocapture
 /// ```
 ///
-/// 16 writers insert one document per mutation, first alone, then while a log of `BENCH_ROWS` (500k) entries is
-/// cleared: all of it, then one function that has nearly all of it. The longest latency shows a stall; "dropped" are
-/// the log entries lost because the log's writer was busy.
+/// 16 writers insert one document per mutation, first alone, then while a log of `BENCH_ROWS` (100k) entries is
+/// cleared: all of it, then one function that has every fourth entry (its entries lie among the others', as in an app,
+/// so most pages are rewritten). The longest latency shows a stall, but a disk this busy has some of its own (0.9 s
+/// was seen without a clear): compare it with the run before, which is about as long. "dropped" are the log entries
+/// lost because the log's writer was busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "benchmark; run with --release --ignored --nocapture"]
 async fn bench_clear_logs() {
     use rxferrix::exec_log::{LogEntry, LogOutcome, LogRetention};
-    let rows = env("BENCH_ROWS", 500_000) as i64;
+    let rows = env("BENCH_ROWS", 100_000) as i64;
     let insert: MakeCall = Arc::new(|w, n| call(fns::bench_insert::path(), json!({ "group": (w as u64 + n) % 10 })));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     for path in [None, Some("app/functions:f".to_string())] {
@@ -401,7 +403,7 @@ async fn bench_clear_logs() {
             logs.record(LogEntry {
                 id: 0,
                 timestamp: now - rows + i,
-                path: "app/functions:f".into(),
+                path: if i % 4 == 0 { "app/functions:f" } else { "app/functions:g" }.into(),
                 kind: rxferrix::FunctionKind::Query,
                 identity: None,
                 duration_us: (i % 997) as u64,
@@ -423,31 +425,35 @@ async fn bench_clear_logs() {
             std::fs::File::open(t.app().dir().join(file)).unwrap().sync_all().unwrap();
         }
         let what = if path.is_some() { "one function" } else { "everything" };
-        let run = hammer(t.app(), 16, 2.0, false, insert.clone()).await;
-        println!("[clear logs] {what}, before: {}; dropped {}", run.line(), logs.dropped());
-        let before = logs.dropped();
+        // Quarter-second runs, for at least `least` of them and until `done`: the slowest is the one to look at.
+        let measure = async |label: &str, least: usize, done: &dyn Fn() -> bool| {
+            let dropped = logs.dropped();
+            let mut runs = Vec::new();
+            while runs.len() < least || !done() {
+                runs.push(hammer(t.app(), 16, 0.25, false, insert.clone()).await);
+            }
+            let slowest = runs.iter().min_by(|a, b| a.per_sec().total_cmp(&b.per_sec())).unwrap();
+            let count: u64 = runs.iter().map(|r| r.count).sum();
+            let secs: f64 = runs.iter().map(|r| r.elapsed.as_secs_f64()).sum();
+            println!(
+                "[clear logs] {what}, {label}: {:.0} mutations/s for {secs:.1} s; slowest quarter second: {}; dropped {}",
+                count as f64 / secs,
+                slowest.line(),
+                logs.dropped() - dropped,
+            );
+        };
+        // As long as a clear takes, about: the disk has slow moments of its own.
+        measure("before", if path.is_some() { 120 } else { 8 }, &|| true).await;
         let clear = tokio::spawn({
-            let logs = logs.clone();
+            let (logs, path) = (logs.clone(), path.clone());
             async move {
                 let started = Instant::now();
                 (logs.clear(path).await.unwrap(), started.elapsed())
             }
         });
-        // In short runs, for as long as the clear takes: the slowest is the one to look at.
-        let mut runs = Vec::new();
-        while runs.len() < 2 || !clear.is_finished() {
-            runs.push(hammer(t.app(), 16, 0.25, false, insert.clone()).await);
-        }
+        measure("during", 2, &|| clear.is_finished()).await;
         let (deleted, took) = clear.await.unwrap();
-        let slowest = runs.iter().min_by(|a, b| a.per_sec().total_cmp(&b.per_sec())).unwrap();
-        let count: u64 = runs.iter().map(|r| r.count).sum();
-        let secs: f64 = runs.iter().map(|r| r.elapsed.as_secs_f64()).sum();
-        println!(
-            "[clear logs] {what}, during: {deleted} deleted in {took:.1?}; {:.0} mutations/s; slowest quarter second: {}; dropped {}",
-            count as f64 / secs,
-            slowest.line(),
-            logs.dropped() - before,
-        );
+        println!("[clear logs] {what}: {deleted} deleted in {took:.1?}");
     }
 }
 

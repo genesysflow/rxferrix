@@ -57,14 +57,16 @@ const GATHER: Duration = Duration::from_millis(5);
 /// rows once a minute, and the disk was busy with that for 4 to 5 seconds: mutations, which wait for the same disk,
 /// fell from 50k/s to 2k/s meanwhile (`bench_transfer` run for 5 minutes, 2026-11-24).
 const TRIM_SHARE: u64 = 8;
-/// How long [`Logs::clear`] deletes one function's entries before it lets the log's writer go on, about; how long it
-/// then pauses, as a multiple of what the step took (the commit and a checkpoint included), and at most; and how many
-/// rows it deletes between two looks at the clock. In one statement, deleting a function's 500,000 entries kept the
-/// disk busy for 42 s, and the app's mutations waited for it for up to 32 s; in steps it takes 12 s, and they wait
-/// for 0.2 s at most (`bench_clear_logs`, 2026-12-28).
+/// How [`Logs::clear`] deletes one function's entries without holding up the app: they lie among the others', so nearly
+/// every page of the log is rewritten, and the app's commits wait for the same disk. It deletes for about `CLEAR_STEP`,
+/// [`CLEAR_ROWS`] at a time, and has SQLite write the pages to the database at once rather than many steps' together.
+/// Then it pauses for `CLEAR_PAUSE` times what that took (a slow or busy disk gets longer pauses), and at least so
+/// long that it writes `CLEAR_BYTES_PER_SEC` or less. In one statement, deleting 500,000 entries kept the disk busy for
+/// 42 s, and the app's mutations waited for up to 32 s (`bench_clear_logs`, 2026-12-28).
 const CLEAR_STEP: Duration = Duration::from_millis(5);
-const CLEAR_PAUSE: u32 = 2;
-const CLEAR_MAX_PAUSE: Duration = Duration::from_secs(1);
+const CLEAR_PAUSE: u32 = 4;
+const CLEAR_MAX_PAUSE: Duration = Duration::from_secs(5);
+const CLEAR_BYTES_PER_SEC: u64 = 10 << 20;
 const CLEAR_ROWS: usize = 50;
 /// Capacity of the live-tail broadcast; slow subscribers see `RecvError::Lagged`.
 const BROADCAST_CAPACITY: usize = 1024;
@@ -626,6 +628,8 @@ struct Shared {
     queued_bytes: AtomicUsize,
     /// Lazily opened read-only connection for queries.
     reader: Mutex<Option<Connection>>,
+    /// Held while one function's entries are deleted ([`Logs::clear`]): two at once would write twice as much.
+    clearing: tokio::sync::Mutex<()>,
 }
 
 /// Handle to the execution log. Cheap to clone. The writer thread stops when every handle is dropped.
@@ -665,6 +669,7 @@ impl Logs {
             dropped: AtomicU64::new(0),
             queued_bytes: AtomicUsize::new(0),
             reader: Mutex::new(None),
+            clearing: tokio::sync::Mutex::new(()),
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
         let thread_shared = shared.clone();
@@ -719,8 +724,8 @@ impl Logs {
     /// stays, and the file keeps its size: new entries fill the space.
     ///
     /// The app goes on meanwhile. Deleting everything is quick; one function's entries are deleted a few at a time, with
-    /// pauses in which the log's writer records new ones and the disk serves the app's commits: seconds for a large log.
-    /// Dropping the future stops that halfway.
+    /// pauses in which the log's writer records new ones and the disk serves the app's commits, which takes up to
+    /// minutes in a large log. One such call runs at a time; others wait for it. Dropping the future stops it halfway.
     pub async fn clear(&self, path: Option<String>) -> anyhow::Result<u64> {
         // The writer may run work before the entries it has already taken from the queue are written: write them first.
         self.flush().await?;
@@ -728,6 +733,7 @@ impl Logs {
             // SQLite drops the table's pages without writing them: 0.2 s and 0.4 MB written for 500,000 entries.
             return self.write_with(|conn| Ok(conn.execute("DELETE FROM _logs", [])? as u64)).await;
         };
+        let _one_at_a_time = self.shared.clearing.lock().await;
         // Entries written from here on stay, so a busy log doesn't keep this going.
         let last: i64 = self
             .write_with(|conn| Ok(conn.query_row("SELECT coalesce(max(id), 0) FROM _logs", [], |r| r.get(0))?))
@@ -736,18 +742,21 @@ impl Logs {
         let mut deleted = 0;
         loop {
             let path = path.clone();
-            let (n, took) = self
+            let (n, pause) = self
                 .write_with(move |conn| {
                     let started = Instant::now();
                     let n = clear_step(conn, &path, last, CLEAR_STEP)?;
-                    Ok((n, started.elapsed()))
+                    // The pages in the WAL, all written to the database now unless a reader still needs some.
+                    let pages: i64 = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))?;
+                    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+                    Ok((n, clear_pause(started.elapsed(), (pages.max(0) * page_size) as u64)))
                 })
                 .await?;
             if n == 0 {
                 return Ok(deleted);
             }
             deleted += n;
-            tokio::time::sleep((took * CLEAR_PAUSE).min(CLEAR_MAX_PAUSE)).await;
+            tokio::time::sleep(pause).await;
         }
     }
 
@@ -977,6 +986,13 @@ fn insert_batch(conn: &mut Connection, batch: &mut [LogEntry]) -> anyhow::Result
     }
     tx.commit()?;
     Ok(())
+}
+
+/// The pause after a step of [`Logs::clear`] that took `took` and left `bytes` in the WAL: written twice, to the WAL
+/// and to the database.
+fn clear_pause(took: Duration, bytes: u64) -> Duration {
+    let rate = Duration::from_secs_f64(2.0 * bytes as f64 / CLEAR_BYTES_PER_SEC as f64);
+    (took * CLEAR_PAUSE).max(rate).min(CLEAR_MAX_PAUSE)
 }
 
 /// One step of [`Logs::clear`]: delete entries of the function `path` up to the id `last` for about
@@ -1652,6 +1668,16 @@ mod tests {
         assert!(logs.query(first_half).await.unwrap().is_empty());
         let newest = logs.query(LogFilter { limit: Some(1), ..Default::default() }).await.unwrap();
         assert_eq!(newest[0].id, 4000);
+    }
+
+    #[test]
+    fn clearing_pauses_by_time_and_bytes() {
+        let ms = Duration::from_millis;
+        // Little written: a multiple of the time it took, so a slow disk gets longer pauses, up to a limit.
+        assert_eq!(clear_pause(ms(10), 0), ms(10) * CLEAR_PAUSE);
+        assert_eq!(clear_pause(ms(60_000), 0), CLEAR_MAX_PAUSE);
+        // Quick, but much written (twice): as long as the rate allows for it.
+        assert_eq!(clear_pause(ms(5), CLEAR_BYTES_PER_SEC / 4), ms(500));
     }
 
     /// A step that has no time left still deletes, so 0 always means that nothing is left; later entries stay.

@@ -83,7 +83,11 @@
       const deleted = await clearLogs(ctx.auth, path);
       cleared++;
       lagged = 0;
-      ctx.toast(`Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`);
+      ctx.toast(
+        deleted === null
+          ? "Still deleting in the background, slowly so that the app isn't held up. The audit log shows when it is done."
+          : `Deleted ${deleted.toLocaleString()} log ${deleted === 1 ? "entry" : "entries"}`,
+      );
     } catch (e) {
       ctx.toast(`The logs could not be cleared: ${errorText(e)}`, "error");
     } finally {

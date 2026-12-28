@@ -3,7 +3,8 @@
 //!
 //! - `GET /api/admin/logs?<LogFilter>`: history, newest first. `{ "entries": [LogEntry] }`.
 //! - `DELETE /api/admin/logs?path=<fn>`: delete the executions recorded so far, of one function or (without `path`) all
-//!   of them, and with them the stats made from them: `{ "deleted": n }`. Audited (`logs_clear`). Any other parameter is
+//!   of them, and with them the stats made from them: `{ "deleted": n }`, or `{ "deleted": null }` after 20 seconds, when
+//!   the rest is deleted in the background. Audited (`logs_clear`) once done. Any other parameter is
 //!   refused (400 `invalid_request`), so a filter this doesn't know never deletes more than was asked.
 //! - `GET /api/admin/logs/stream?<LogFilter>`: live tail as Server-Sent Events (`event: ready`, then one
 //!   `event: log` per entry with the `LogEntry` as JSON, `event: lagged` with the number of skipped entries when the
@@ -182,6 +183,9 @@ struct ClearQuery {
     path: Option<String>,
 }
 
+/// How long `DELETE /api/admin/logs` waits before it answers that the deletion goes on: less than proxies wait.
+const CLEAR_ANSWER: Duration = Duration::from_secs(20);
+
 async fn clear_logs(
     State(app): State<App>,
     AsAdmin(admin): AsAdmin,
@@ -196,7 +200,10 @@ async fn clear_logs(
         crate::ops::http::audit_ops(&app, admin, "logs_clear", json!({ "path": q.path, "deleted": deleted })).await;
         Ok(deleted)
     });
-    let deleted = clear.await.unwrap_or_else(|e| Err(e.into())).map_err(failed("clearing the execution log"))?;
+    let Ok(done) = tokio::time::timeout(CLEAR_ANSWER, clear).await else {
+        return reply(json!({ "deleted": null }));
+    };
+    let deleted = done.unwrap_or_else(|e| Err(e.into())).map_err(failed("clearing the execution log"))?;
     reply(json!({ "deleted": deleted }))
 }
 

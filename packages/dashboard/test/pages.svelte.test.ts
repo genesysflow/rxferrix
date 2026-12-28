@@ -977,11 +977,13 @@ describe("Clearing the logs", () => {
   };
   let entries: unknown[];
   let deletes: string[];
+  let deleted: number | null;
   const toast = vi.fn();
 
   async function open(params: string) {
     entries = [entry];
     deletes = [];
+    deleted = 1;
     toast.mockClear();
     vi.stubGlobal(
       "fetch",
@@ -989,7 +991,7 @@ describe("Clearing the logs", () => {
         if (init?.method === "DELETE") {
           deletes.push(url);
           entries = [];
-          return new Response(JSON.stringify({ deleted: 1 }));
+          return new Response(JSON.stringify({ deleted }));
         }
         if (url.startsWith("/api/admin/logs/stream")) return new Response("event: ready\ndata: {}\n\n");
         return new Response(JSON.stringify({ entries }));
@@ -1027,6 +1029,15 @@ describe("Clearing the logs", () => {
     await settle();
     expect(confirm.mock.calls[0]![0]).toContain("every logged call of todos:add?");
     expect(deletes).toEqual(["/api/admin/logs?path=todos%3Aadd"]);
+  });
+
+  it("says when the server is still deleting", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    await open("fn=todos:add");
+    deleted = null;
+    button("Clear function logs").click();
+    await settle();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("Still deleting in the background"));
   });
 });
 

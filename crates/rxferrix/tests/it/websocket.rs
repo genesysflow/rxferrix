@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::common::{items, todos};
+use crate::common::{items, todos, without_slow_write};
 
 struct Ws {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -155,7 +155,7 @@ async fn subscribe_mutate_and_receive_updates() {
     let mut seen = Vec::new();
     let (resp, order) = b.mutate(0, &todos::add::path(), json!({ "text": "hi" }), &mut seen).await;
     assert_eq!(resp["success"], true);
-    assert_eq!(resp["logLines"], json!([]));
+    assert_eq!(without_slow_write(&resp["logLines"]), json!([]));
     let m = resp["ts"].as_u64().unwrap();
     assert!(resp["result"].as_str().unwrap().len() == 26, "result is the new id");
     assert_eq!(order, "response_first");
@@ -186,8 +186,9 @@ async fn subscribe_mutate_and_receive_updates() {
     // Actions over the socket.
     a.send(json!({ "type": "Action", "requestId": 3, "udfPath": todos::add_many::path(), "args": { "n": 2 } })).await;
     loop {
-        let v = a.recv().await;
+        let mut v = a.recv().await;
         if v["type"] == "ActionResponse" {
+            v["logLines"] = without_slow_write(&v["logLines"]);
             assert_eq!(
                 v,
                 json!({ "type": "ActionResponse", "requestId": 3, "success": true, "result": null, "logLines": [] })
@@ -283,7 +284,8 @@ async fn mutation_user_error_and_bad_messages() {
     let addr = t.serve().await.unwrap();
     let mut a = Ws::connect(addr).await;
 
-    let (resp, _) = a.mutate(9, &todos::add::path(), json!({ "text": "" }), &mut Vec::new()).await;
+    let (mut resp, _) = a.mutate(9, &todos::add::path(), json!({ "text": "" }), &mut Vec::new()).await;
+    resp["logLines"] = without_slow_write(&resp["logLines"]);
     assert_eq!(
         resp,
         json!({ "type": "MutationResponse", "requestId": 9, "success": false, "errorMessage": "text is empty",
@@ -408,7 +410,7 @@ async fn http_fallback_endpoints() {
     assert_eq!(body["status"], "success");
     // The commit ts (startup may already have committed, e.g. the reconcile of rxferrix's system crons).
     assert!(body["ts"].as_u64().is_some_and(|ts| ts >= 1), "{body}");
-    assert_eq!(body["logLines"], json!([]));
+    assert_eq!(without_slow_write(&body["logLines"]), json!([]));
 
     let (status, body) =
         http(addr, "POST", "/api/query", Some(json!({ "path": todos::list::path(), "args": {} }))).await;
@@ -420,9 +422,10 @@ async fn http_fallback_endpoints() {
     assert_eq!((status, body["value"].clone()), (200, json!(1)));
 
     // User error: 400 with code and data.
-    let (status, body) =
+    let (status, mut body) =
         http(addr, "POST", "/api/mutation", Some(json!({ "path": todos::add::path(), "args": { "text": "" } }))).await;
     assert_eq!(status, 400);
+    body["logLines"] = without_slow_write(&body["logLines"]);
     assert_eq!(
         body,
         json!({ "status": "error", "errorMessage": "text is empty", "errorData": { "code": "empty", "data": { "min": 1 } }, "logLines": [] })
@@ -455,7 +458,8 @@ async fn duplicate_mutations_are_applied_once() {
 
     // Sequential: the second socket is the "reconnected" client resending request 5.
     let mut a = Ws::connect_session(addr, "same-session").await;
-    let (first, _) = a.mutate(5, &todos::add::path(), json!({ "text": "once" }), &mut Vec::new()).await;
+    let (mut first, _) = a.mutate(5, &todos::add::path(), json!({ "text": "once" }), &mut Vec::new()).await;
+    first["logLines"] = without_slow_write(&first["logLines"]);
     assert_eq!(first["success"], true);
     let mut b = Ws::connect_session(addr, "same-session").await;
     let (again, _) = b.mutate(5, &todos::add::path(), json!({ "text": "once" }), &mut Vec::new()).await;
@@ -471,8 +475,9 @@ async fn duplicate_mutations_are_applied_once() {
     let mut responses = Vec::new();
     for ws in [&mut c, &mut d] {
         loop {
-            let v = ws.recv().await;
+            let mut v = ws.recv().await;
             if v["type"] == "MutationResponse" {
+                v["logLines"] = without_slow_write(&v["logLines"]);
                 responses.push(v);
                 break;
             }
@@ -541,6 +546,8 @@ async fn log_lines_reach_clients_only_in_dev() {
         let t = TestApp::with_options(AppOptions { dev, ..Default::default() }).await.unwrap();
         let addr = t.serve().await.unwrap();
         let expect = |lines: Value| if dev { lines } else { json!([]) };
+        // Outside dev nothing may get through, that warning included.
+        let own = |lines: &Value| if dev { without_slow_write(lines) } else { lines.clone() };
         let mut a = Ws::connect(addr).await;
 
         let first = a.subscribe(0, 0, &fns::logged_query::path(), json!({ "n": 3 })).await;
@@ -550,10 +557,10 @@ async fn log_lines_reach_clients_only_in_dev() {
         assert_eq!(failed["modifications"][0]["logLines"], json!([]));
 
         let (resp, _) = a.mutate(0, &fns::logged_add::path(), json!({ "text": "x" }), &mut Vec::new()).await;
-        assert_eq!(resp["logLines"], expect(json!(["[INFO] adding x"])));
+        assert_eq!(own(&resp["logLines"]), expect(json!(["[INFO] adding x"])));
         let (resp, _) = a.mutate(1, &fns::logged_fail::path(), json!({}), &mut Vec::new()).await;
         assert_eq!(
-            (resp["success"].clone(), resp["logLines"].clone()),
+            (resp["success"].clone(), own(&resp["logLines"])),
             (json!(false), expect(json!(["[WARN] about to fail"])))
         );
 
@@ -569,7 +576,7 @@ async fn log_lines_reach_clients_only_in_dev() {
         };
         assert_eq!(resp["result"], 7);
         assert_eq!(
-            resp["logLines"],
+            own(&resp["logLines"]),
             expect(json!([
                 "[WARN] action start",
                 "[INFO] adding y",
@@ -586,7 +593,7 @@ async fn log_lines_reach_clients_only_in_dev() {
         assert_eq!(body["logLines"], expect(json!(["[INFO] querying n=1", "[DEBUG] details"])));
         let (_, body) =
             http(addr, "POST", "/api/mutation", Some(json!({ "path": fns::logged_fail::path(), "args": {} }))).await;
-        assert_eq!(body["logLines"], expect(json!(["[WARN] about to fail"])));
+        assert_eq!(own(&body["logLines"]), expect(json!(["[WARN] about to fail"])));
         let (_, body) = http(
             addr,
             "POST",
@@ -594,7 +601,7 @@ async fn log_lines_reach_clients_only_in_dev() {
             Some(json!({ "path": fns::logged_action::path(), "args": { "text": "z" } })),
         )
         .await;
-        assert_eq!(body["logLines"].as_array().unwrap().len(), if dev { 5 } else { 0 });
+        assert_eq!(own(&body["logLines"]).as_array().unwrap().len(), if dev { 5 } else { 0 });
 
         // Whatever the mode, the execution log keeps them.
         t.app().logs().flush().await.unwrap();
@@ -605,7 +612,7 @@ async fn log_lines_reach_clients_only_in_dev() {
             .await
             .unwrap();
         assert_eq!(logged.len(), 2);
-        assert!(logged.iter().all(|e| e.log_lines == vec!["[WARN] about to fail".to_string()]));
+        assert!(logged.iter().all(|e| without_slow_write(&e.log_lines) == json!(["[WARN] about to fail"])));
     }
 }
 
@@ -667,7 +674,7 @@ async fn integers_past_2_pow_53_are_warned_about_in_dev() {
         "{lines:?}"
     );
     let (resp, _) = a.mutate(0, &big_ints::make_id::path(), json!({}), &mut Vec::new()).await;
-    let lines: Vec<String> = serde_json::from_value(resp["logLines"].clone()).unwrap();
+    let lines: Vec<String> = serde_json::from_value(without_slow_write(&resp["logLines"])).unwrap();
     assert!(lines.len() == 1 && lines[0].contains("returned the integer -9007199254740993,"), "{lines:?}");
 
     // In TypeScript, the string form is a `string`.

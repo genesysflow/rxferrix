@@ -685,7 +685,12 @@ async fn crons_fire_on_schedule_catch_up_once_and_reconcile() {
     let every_minute = SchedulerOptions::default()
         .cron::<cron_tick>("tick", "0 * * * * *", ("a".to_string(),))
         .interval::<cron_tick>("every-hour", Duration::from_secs(3600), ("h".to_string(),));
-    let t = TestApp::with_options(crons_options(every_minute.clone())).await.unwrap();
+    // The clock follows real time: start it a second into a minute, so that none begins during the test (every
+    // jump below is a number of whole minutes), which would be one more run of "tick".
+    let t = TestApp::with_options(crons_options(SchedulerOptions::default())).await.unwrap();
+    let into_minute = t.app().db().clock().now_ms() % 60_000.0;
+    t.app().db().clock().advance(Duration::from_millis(61_000 - into_minute as u64));
+    let t = t.restart_with(crons_options(every_minute.clone())).await.unwrap();
     let rows = cron_rows(&t).await;
     assert_eq!(rows.len(), 2);
     let tick = rows.iter().find(|r| r["name"] == "tick").unwrap().clone();

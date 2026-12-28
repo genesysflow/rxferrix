@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.28.1 - 2026-12-28
+
 ### Added
 
 - **Dashboard: clear the logs.** **Clear logs** on the Logs page deletes every logged function call, or only one function's when the page shows one, and with them the call counts and latency charts made from them. Also `DELETE /api/admin/logs?path=<function>` and, in Rust, `app.logs().clear(path)`. The app goes on meanwhile: one function's calls are deleted a few at a time, which can take minutes in a large log and then finishes in the background. The audit log records it (`logs_clear`); the audit log itself and the job history are not touched.

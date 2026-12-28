@@ -303,6 +303,58 @@ pub fn decode_value(bytes: &[u8]) -> Result<(Decoded, &[u8]), String> {
     }
 }
 
+/// A value of a key that needs no JSON. A missing field reads as null.
+pub(crate) enum Scalar<'k> {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(std::borrow::Cow<'k, str>),
+}
+
+/// The value at the front of `bytes`; `None` for one that isn't a [`Scalar`] ([`decode_value`] decodes any).
+pub(crate) fn decode_scalar(bytes: &[u8]) -> Result<Option<Scalar<'_>>, String> {
+    let (&tag, rest) = bytes.split_first().ok_or("unexpected end of key")?;
+    Ok(Some(match tag {
+        TAG_UNDEFINED | TAG_NULL => Scalar::Null,
+        TAG_INT => Scalar::Int((take8(rest)?.0 ^ SIGN) as i64),
+        TAG_FLOAT => Scalar::Float(float_from_bits(take8(rest)?.0)),
+        TAG_BOOL => Scalar::Bool(*rest.first().ok_or("unexpected end of key")? != 0),
+        TAG_STRING => {
+            let end = rest.iter().position(|&b| b == 0).ok_or("unterminated string")?;
+            // A zero byte in the text itself is escaped as 00 FF.
+            if rest.get(end + 1) == Some(&0xFF) {
+                Scalar::Str(decode_str_body(rest)?.0.into())
+            } else {
+                Scalar::Str(std::str::from_utf8(&rest[..end]).map_err(|e| e.to_string())?.into())
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// What follows the value at the front of `bytes`.
+pub(crate) fn skip_value(bytes: &[u8]) -> Result<&[u8], String> {
+    let (&tag, rest) = bytes.split_first().ok_or("unexpected end of key")?;
+    let n = match tag {
+        TAG_UNDEFINED | TAG_NULL => 0,
+        TAG_INT | TAG_FLOAT => 8,
+        TAG_BOOL => 1,
+        TAG_TIMESTAMP => 12,
+        TAG_STRING | TAG_BYTES => {
+            let mut at = 0;
+            loop {
+                at += rest[at..].iter().position(|&b| b == 0).ok_or("unterminated string")? + 2;
+                if rest.get(at - 1) != Some(&0xFF) {
+                    break at;
+                }
+            }
+        }
+        _ => return decode_value(bytes).map(|(_, rest)| rest),
+    };
+    rest.get(n..).ok_or_else(|| "unexpected end of key".into())
+}
+
 fn take8(bytes: &[u8]) -> Result<(u64, &[u8]), String> {
     if bytes.len() < 8 {
         return Err("unexpected end of key".into());

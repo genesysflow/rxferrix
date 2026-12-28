@@ -389,6 +389,10 @@ impl<'a, T: Table> Query<'a, T> {
                                                // no documents read); with one: a scan counting matches. Read set: the
                                                // whole range either way (also RawQuery::count)
     pub async fn paginate(self, opts: PaginationOpts) -> Result<PaginationResult<Doc<T>>>;   // see §1.2.1
+    pub async fn scan_keys(self, f: impl FnMut(IndexKey<'_, T>) -> Result<ControlFlow<()>> + Send) -> Result<()>;
+                                               // every index entry in the query's order until `f` breaks, no documents
+                                               // read. Read set: as a scan of the documents: the range up to the break.
+                                               // An error after `filter`
     pub fn with_search_index(self, index: SearchIndex<T>, f: impl FnOnce(SearchFilter<T>) -> SearchFilter<T>)
         -> SearchQuery<'a, T>;                                                  // full-text search, see §1.8
 }
@@ -1647,7 +1651,8 @@ pub async fn more_like(ctx: &QueryCtx, id: Id<Message>) -> Result<Vec<Doc<Messag
 
 ```rust
 impl<T> SearchFilter<T> {
-    pub fn search<V>(self, field: Field<T, V>, text: impl Into<String>) -> Self;   // exactly once, on the search field
+    pub fn search<V>(self, field: Field<T, V>, text: impl Into<String>) -> Self;   // the search field; this or `contains`,
+    pub fn contains<V>(self, field: Field<T, V>, text: impl Into<String>) -> Self; // exactly once. Trigram indexes only
     pub fn eq<V: Serialize>(self, field: Field<T, V>, value: V) -> Self;          // any filter field, any number
 }
 impl<'a, T: Table> SearchQuery<'a, T> {      // no order: results are ordered by relevance
@@ -1655,8 +1660,15 @@ impl<'a, T: Table> SearchQuery<'a, T> {      // no order: results are ordered by
     pub async fn take(self, n: usize) -> Result<Vec<Doc<T>>>;     // n clamped to MAX_SEARCH_RESULTS (1024)
     pub async fn first(self) -> Result<Option<Doc<T>>>;
     pub async fn collect(self) -> Result<Vec<Doc<T>>>;            // up to MAX_SEARCH_RESULTS
+    pub async fn ids(self) -> Result<Vec<Id<T>>>;                 // every match, by relevance; no documents read
+    pub async fn unranked_ids(self, limit: usize) -> Result<Vec<Id<T>>>;   // first-indexed first; faster than `ids`
     pub async fn paginate(self, opts: PaginationOpts) -> Result<PaginationResult<Doc<T>>>;   // see "Pagination"
 }
+impl<T: Table> IndexKey<'_, T> {   // what `Query::scan_keys` passes (§1.2)
+    pub fn id(&self) -> Result<Id<T>>;
+    pub fn get<V: DeserializeOwned>(&self, field: Field<T, V>) -> Result<V>;   // a field of the index or `_creationTime`;
+    // any other field is an error, and so is one with `#[serde(with)]` / `serialize_with` or an integer beyond i64.
+}   // A missing field reads as null; a DateTime as the same instant in UTC.
 impl QueryDb { pub fn search_table(&self, table: &str, index: &str) -> RawSearchQuery<'_>; }   // untyped (dashboard)
 impl RawSearchQuery<'_> {   // search(field, text), eq(field, json), filter(Fn(&Value) -> bool), take, collect, paginate
 }
@@ -1734,6 +1746,9 @@ impl<T> VectorFilter<T> {   // OR of ANDs of equalities on filter fields
   - `"trigram"`: FTS5 `trigram`: substring search; each term matches anywhere inside a word ("ell" finds "hello"),
     the last term is not a prefix (substrings cover it), and terms shorter than 3 characters are ignored (FTS5
     can't match them), so text whose terms are all shorter matches nothing. Case-insensitive.
+    **`contains(field, text)`** instead of `search` matches the text as it is, spaces and punctuation included
+    ("owner, full" doesn't find "full owner"), with the index's case and diacritics folding. Zero characters are
+    dropped. Fewer than 3 characters, or an index with another tokenizer, is an error.
   - `diacritics = "remove"` (default) folds diacritics; `"keep"` makes `café` and `cafe` different terms
     (`remove_diacritics 0`).
   Changing an index's tokenizer (kind, language or diacritics) rebuilds it at startup (same index id, backfilled).
@@ -1745,10 +1760,11 @@ impl<T> VectorFilter<T> {   // OR of ANDs of equalities on filter fields
   boundaries and per-filter-value invalidation are exact (see below). Ties: first-indexed first (FTS rowid).
 - At most `MAX_SEARCH_RESULTS` (1024) documents are examined per query (per page with `paginate`); `take(n)` with a
   larger `n` is clamped. `eq` filters are applied inside FTS5 (they don't use up the cap); a `.filter(...)` predicate
-  is applied to the ranked candidates.
+  is applied to the ranked candidates. `ids` and `unranked_ids` have no cap and fail after `.filter(...)`; their read
+  set is the search's key range (below), without `by_id` points since they read no documents.
 - Documents whose search field is missing, null or not a string are not indexed (never returned).
 - `with_search_index` after `with_index`, `by` or `order(Desc)` fails when run. Using a field other than the index's search
-  field in `search`, a field that is not a filter field in `eq`, or `search` other than exactly once is an error.
+  field in `search`, a field that is not a filter field in `eq`, or `search` / `contains` other than exactly once is an error.
 - Equality on filter fields compares the memcomparable encoding ([Design](DESIGN.md#storage)), i.e. the same equality as index
   keys: a missing field is not equal to `null`. One difference: a `DateTime` filter field compares its RFC 3339 text,
   not the instant (§1.2), so a filter value finds the documents written with the same offset and fraction digits (a

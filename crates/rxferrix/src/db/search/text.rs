@@ -35,6 +35,7 @@ use crate::db::query::{Decode, QueryDb, RowSink, collect_into, parse_doc, parse_
 use crate::db::readset::KeyRange;
 use crate::db::search::{SearchIndexInfo, SpecialIndexKind, encode_filter_value, filter_key_prefix};
 use crate::db::storage;
+use crate::id::Id;
 use crate::keys;
 use crate::schema::{Doc, Field, SearchIndex, Table, TokenizerKind};
 
@@ -44,6 +45,11 @@ pub const MAX_SEARCH_RESULTS: usize = 1024;
 pub const MAX_SEARCH_TERMS: usize = 32;
 /// Trigram indexes can only match terms of at least this many characters.
 pub const MIN_TRIGRAM_TERM: usize = 3;
+
+/// How much of a filter token a search of a trigram index looks for. The whole token is a phrase of 20 trigrams there,
+/// which often takes longer to match than the text itself. Any 4 digits of it, 2 trigrams, are in fewer than 1 in 500
+/// tokens of other values, whose documents the comparison of the values then drops (`bench_trigram_search`).
+const TRIGRAM_TOKEN_DIGITS: usize = 4;
 
 /// Split user text into terms and build an FTS5 query that only uses string literals: `"a" "b" "c" *` (`"a" "b"
 /// "c"` for trigram indexes, without terms shorter than [`MIN_TRIGRAM_TERM`]). `None` when the text has no terms.
@@ -61,10 +67,40 @@ pub fn match_expression(text: &str, tokenizer: TokenizerKind) -> Option<String> 
     Some(out.join(" "))
 }
 
-/// The constraints of a search query: exactly one `search` on the index's search field, and `eq` on any of its
-/// filter fields. Checked when the query runs.
+/// What a search looks for in the search field.
+#[derive(Debug, Clone)]
+pub(crate) enum Wanted {
+    /// Every word, anywhere ([`match_expression`]).
+    Words(String),
+    /// This text as it is.
+    Exactly(String),
+}
+
+impl Wanted {
+    /// The FTS5 query; `None` when nothing can match.
+    fn expression(&self, tokenizer: TokenizerKind) -> anyhow::Result<Option<String>> {
+        let text = match self {
+            Wanted::Words(text) => return Ok(match_expression(text, tokenizer)),
+            Wanted::Exactly(text) => text,
+        };
+        if tokenizer != TokenizerKind::Trigram {
+            bail!("`contains` needs an index with `tokenizer = \"trigram\"`; use `search` with this one");
+        }
+        // The tokenizer skips zero characters, and FTS5's query parser stops at them.
+        let text = text.replace('\0', "");
+        if text.chars().count() < MIN_TRIGRAM_TERM {
+            bail!("`contains` needs at least {MIN_TRIGRAM_TERM} characters, got {text:?}");
+        }
+        // One string is one phrase: these trigrams one after the other, which is the text itself. Spaces and
+        // punctuation are characters like any other to this tokenizer.
+        Ok(Some(format!("\"{}\"", text.replace('"', "\"\""))))
+    }
+}
+
+/// The constraints of a search query: exactly one `search` or `contains` on the index's search field, and `eq` on any
+/// of its filter fields. Checked when the query runs.
 pub struct SearchFilter<T> {
-    search: Vec<(&'static str, String)>,
+    search: Vec<(&'static str, Wanted)>,
     eqs: Vec<(&'static str, Result<Value, String>)>,
     _p: PhantomData<fn() -> T>,
 }
@@ -76,7 +112,15 @@ impl<T> SearchFilter<T> {
 
     /// Search `field` (the index's search field) for `text`. See the module docs for how text is matched.
     pub fn search<V>(mut self, field: Field<T, V>, text: impl Into<String>) -> Self {
-        self.search.push((field.name(), text.into()));
+        self.search.push((field.name(), Wanted::Words(text.into())));
+        self
+    }
+
+    /// Find the documents whose `field` (the index's search field) contains `text` as it is, spaces and punctuation
+    /// included, instead of its words in any place. Letters match in either case, and without their accents unless the
+    /// index keeps `diacritics`. Only for an index with `tokenizer = "trigram"`, and at least 3 characters.
+    pub fn contains<V>(mut self, field: Field<T, V>, text: impl Into<String>) -> Self {
+        self.search.push((field.name(), Wanted::Exactly(text.into())));
         self
     }
 
@@ -153,6 +197,35 @@ impl<'a, T: Table> SearchQuery<'a, T> {
             .await
     }
 
+    /// The ids of every match, most relevant first, without reading the documents: no limit of
+    /// [`MAX_SEARCH_RESULTS`], since an id is 16 bytes. To combine a search with other conditions, or to count it.
+    /// Fails after [`SearchQuery::filter`], which needs the documents.
+    ///
+    /// Reads the part of the index with the search's lowest `eq` value, like the other methods, but no documents.
+    pub async fn ids(self) -> crate::Result<Vec<Id<T>>> {
+        if self.filter.is_some() {
+            bail!("ids doesn't read documents, so it can't be combined with filter");
+        }
+        let (_, plan) = self.plan()?;
+        let Some(expression) = &plan.expression else { return Ok(vec![]) };
+        self.db.record(plan.index.id, plan.read_range());
+        let rows = fetch_ranked(self.db, &plan, expression, None, None, None, false)?;
+        Ok(rows.into_iter().map(|r| Id::from_doc_id(crate::id::DocId(r.doc_id))).collect())
+    }
+
+    /// The ids of up to `limit` matches (`usize::MAX`: all), in the order they were first indexed instead of by
+    /// relevance: faster than [`SearchQuery::ids`], and with a small `limit` a quick way to tell whether few or many
+    /// documents match. Otherwise like it.
+    pub async fn unranked_ids(self, limit: usize) -> crate::Result<Vec<Id<T>>> {
+        if self.filter.is_some() {
+            bail!("unranked_ids doesn't read documents, so it can't be combined with filter");
+        }
+        let (_, plan) = self.plan()?;
+        let Some(expression) = &plan.expression else { return Ok(vec![]) };
+        self.db.record(plan.index.id, plan.read_range());
+        Ok(fetch_ids(self.db, &plan, expression, limit)?.into_iter().map(Id::from_doc_id).collect())
+    }
+
     fn plan(&self) -> anyhow::Result<(Arc<TableInfo>, SearchPlan)> {
         if self.conflict {
             bail!(
@@ -176,7 +249,7 @@ pub struct RawSearchQuery<'a> {
     db: &'a QueryDb,
     table: String,
     index: String,
-    search: Vec<(String, String)>,
+    search: Vec<(String, Wanted)>,
     eqs: Vec<(String, Result<Value, String>)>,
     filter: Option<Filter<'a, Value>>,
 }
@@ -199,7 +272,7 @@ impl QueryDb {
 impl<'a> RawSearchQuery<'a> {
     /// Search `field` (the index's search field, by JSON name) for `text`.
     pub fn search(mut self, field: &str, text: impl Into<String>) -> Self {
-        self.search.push((field.to_string(), text.into()));
+        self.search.push((field.to_string(), Wanted::Words(text.into())));
         self
     }
 
@@ -240,6 +313,8 @@ impl<'a> RawSearchQuery<'a> {
 /// A resolved search: the index, the FTS5 match expression (`None` = no terms) and the encoded filter values.
 pub(crate) struct SearchPlan {
     pub(crate) index: SearchIndexInfo,
+    /// How many of the last digits of the `eq`s' tokens to look for in `g`.
+    token_digits: usize,
     pub(crate) expression: Option<String>,
     /// `(filter column number, hex-encoded value)`, in the order given.
     pub(crate) eqs: Vec<(usize, String)>,
@@ -249,7 +324,7 @@ impl SearchPlan {
     pub(crate) fn new(
         table: &TableInfo,
         index: &str,
-        search: &[(impl AsRef<str>, String)],
+        search: &[(impl AsRef<str>, Wanted)],
         eqs: &[(impl AsRef<str>, Result<Value, String>)],
     ) -> anyhow::Result<SearchPlan> {
         let info = table
@@ -265,7 +340,7 @@ impl SearchPlan {
         };
         let ctx = || format!("invalid search on index `{index}` of table `{}`", table.name);
         let [(field, text)] = search else {
-            bail!("{}: call `search(field, text)` exactly once", ctx());
+            bail!("{}: call `search(field, text)` or `contains(field, text)` exactly once", ctx());
         };
         if field.as_ref() != search_field {
             bail!("{}: `{}` is not its search field (`{search_field}`)", ctx(), field.as_ref());
@@ -279,7 +354,28 @@ impl SearchPlan {
             let value = value.as_ref().map_err(|e| anyhow::anyhow!("{}: cannot serialize value: {e}", ctx()))?;
             encoded.push((pos, encode_filter_value(Some(&table.bound(field, value)))));
         }
-        Ok(SearchPlan { index: info.clone(), expression: match_expression(text, tokenizer.kind), eqs: encoded })
+        let expression = text.expression(tokenizer.kind).with_context(ctx)?;
+        let token_digits = match tokenizer.kind {
+            TokenizerKind::Trigram => TRIGRAM_TOKEN_DIGITS,
+            _ => super::FILTER_TOKEN_DIGITS,
+        };
+        Ok(SearchPlan { index: info.clone(), token_digits, expression, eqs: encoded })
+    }
+
+    /// The `MATCH` argument and the conditions on the filter columns, with `param` adding a parameter.
+    fn conditions(&self, expression: &str, mut param: impl FnMut(rusqlite::types::Value) -> String) -> String {
+        // The text in `t` only (with filter fields, `g` holds tokens), and each `eq`'s token in `g`, so FTS5 only
+        // visits the documents with those filter values; the `f<i>` comparisons below decide.
+        let mut matched = format!("t : ({expression})");
+        for (col, hex) in &self.eqs {
+            let token = super::filter_token(*col, hex);
+            matched.push_str(&format!(" AND g : \"{}\"", &token[token.len() - self.token_digits..]));
+        }
+        let mut conds = format!("{} MATCH {}", self.index.storage_table(), param(matched.into()));
+        for (col, v) in &self.eqs {
+            conds.push_str(&format!(" AND f{col} = {}", param(v.clone().into())));
+        }
+        conds
     }
 
     /// The synthetic key range this search depends on: the documents with the filter value of its `eq` on the lowest
@@ -319,21 +415,12 @@ pub(crate) fn fetch_ranked(
     with_json: bool,
 ) -> anyhow::Result<Vec<RankedRow>> {
     let fts = plan.index.storage_table();
-    // The text in `t` only (with filter fields, `g` holds tokens), and each `eq`'s token in `g`, so FTS5 only visits
-    // the documents with those filter values; the `f<i>` comparisons below decide.
-    let mut matched = format!("t : ({expression})");
-    for (col, hex) in &plan.eqs {
-        matched.push_str(&format!(" AND g : \"{}\"", super::filter_token(*col, hex)));
-    }
-    let mut values: Vec<rusqlite::types::Value> = vec![matched.into()];
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
     let mut param = |v: rusqlite::types::Value| {
         values.push(v);
         format!("?{}", values.len())
     };
-    let mut conds = String::new();
-    for (col, v) in &plan.eqs {
-        conds.push_str(&format!(" AND f{col} = {}", param(v.clone().into())));
-    }
+    let mut conds = plan.conditions(expression, &mut param);
     if let Some((score, rowid)) = after {
         let (s, r) = (param(score.into()), param(rowid.into()));
         conds.push_str(&format!(" AND (sc < {s} OR (sc = {s} AND rowid > {r}))"));
@@ -347,7 +434,7 @@ pub(crate) fn fetch_ranked(
     let (json, documents) = if with_json { ("d.json", "JOIN documents d ON d.id = m.doc_id") } else { ("NULL", "") };
     let sql = format!(
         "SELECT s.sc, s.rowid, m.doc_id, {json} FROM (
-             SELECT rowid, rxferrix_score({fts}) AS sc FROM {fts} WHERE {fts} MATCH ?1{conds}
+             SELECT rowid, rxferrix_score({fts}) AS sc FROM {fts} WHERE {conds}
              ORDER BY sc DESC, rowid LIMIT {limit}
          ) s
          JOIN {docs} m ON m.rowid = s.rowid
@@ -363,6 +450,28 @@ pub(crate) fn fetch_ranked(
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    })
+}
+
+/// The ids of up to `limit` matches of `plan`, in the order they were first indexed. Not ranking them is most of the
+/// work saved, and lets SQLite stop at `limit`. Records nothing.
+fn fetch_ids(db: &QueryDb, plan: &SearchPlan, expression: &str, limit: usize) -> anyhow::Result<Vec<crate::id::DocId>> {
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    let mut param = |v: rusqlite::types::Value| {
+        values.push(v);
+        format!("?{}", values.len())
+    };
+    let conds = plan.conditions(expression, &mut param);
+    let limit = param(i64::try_from(limit).unwrap_or(i64::MAX).into());
+    let sql = format!(
+        "SELECT (SELECT doc_id FROM {docs} WHERE rowid = {fts}.rowid) FROM {fts} WHERE {conds} ORDER BY rowid LIMIT {limit}",
+        fts = plan.index.storage_table(),
+        docs = plan.index.docs_table(),
+    );
+    db.with_conn(|c| {
+        let mut stmt = c.prepare_cached(&sql)?;
+        let ids = stmt.query_map(rusqlite::params_from_iter(values), |r| r.get(0).map(crate::id::DocId))?;
+        Ok(ids.collect::<Result<_, _>>()?)
     })
 }
 

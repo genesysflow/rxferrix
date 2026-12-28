@@ -5,8 +5,10 @@
 //! cargo test --release -p rxferrix --test it bench_aggregate_ranges -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_search_patches -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_filtered_search -- --ignored --nocapture
+//! cargo test --release -p rxferrix --test it bench_trigram_search -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_log_stats -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_filtered_first -- --ignored --nocapture
+//! cargo test --release -p rxferrix --test it bench_index_keys -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_scheduler -- --ignored --nocapture
 //! cargo test --release -p rxferrix --test it bench_db_calls -- --ignored --nocapture
 //! cargo test --release -p rxferrix --features olap --test it bench_olap_writes -- --ignored --nocapture
@@ -25,10 +27,14 @@
 //! vector index on the embedding, for `BENCH_SECS` each. Neither index's fields change.
 //! `bench_filtered_search`: `BENCH_TENANTS` (100) tenants with 500 posts each, all containing a common word; a search
 //! for it (and for a rarer one) scoped to one tenant, taking 10.
+//! `bench_trigram_search`: `BENCH_DOCS` (20k) adverts of about 1,200 characters with a trigram index, half of them of
+//! one big tenant and 1 in 200 of a small one; a search for text in all of them and in 1 of 100, scoped to either.
 //! `bench_log_stats`: the dashboard's per-function stats (`Logs::stats`) over a day of an execution log holding
 //! `BENCH_ROWS` (200k, the default retention) rows of 40 functions.
 //! `bench_filtered_first`: `first()`, `take(10)` and a page of 10 of a filtered scan over 1 KiB documents, whose
 //! first match is the 1st (or 8th) document of the range.
+//! `bench_index_keys`: every entry of an index of 10k 1 KiB documents: by reading the documents (`collect`), only the
+//! index (`scan_keys`) and only their number (`count`).
 //! `bench_scheduler`: `BENCH_JOBS` (5000) mutations, then as many actions, scheduled to run at once by one mutation
 //! each: how long the scheduler takes to run them all.
 //! `bench_db_calls`: queries of 1 and 200 point reads and mutations of 1 and 50 patches, back to back for
@@ -157,11 +163,90 @@ pub mod fns {
         Ok(hits.len())
     }
 
+    #[table(name = "bench_adverts")]
+    #[search_index(inside_body, search = body, filter = [tenant, sold], tokenizer = "trigram")]
+    pub struct Advert {
+        pub tenant: String,
+        pub sold: bool,
+        pub body: String,
+    }
+
+    #[internal_mutation]
+    pub async fn insert_adverts(ctx: &MutationCtx, from: i64, count: i64) -> Result<()> {
+        const WORDS: [&str; 12] = [
+            "owner",
+            "service",
+            "history",
+            "leather",
+            "heated",
+            "winter",
+            "wheels",
+            "camera",
+            "sensor",
+            "garage",
+            "warranty",
+            "inspection",
+        ];
+        for i in from..from + count {
+            let tenant = match i {
+                _ if i % 200 == 1 => "small".to_string(),
+                _ if i % 2 == 0 => "big".to_string(),
+                _ => format!("tenant-{}", i % 97),
+            };
+            let mut body = String::from("common ");
+            let mut n = i as usize;
+            while body.len() < 1_200 {
+                n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+                body.push_str(WORDS[(n >> 16) % WORDS.len()]);
+                body.push(' ');
+            }
+            // Independent of the tenants: 1 in 100 of each.
+            if (i / 200) % 100 == 7 {
+                body.push_str("panorama");
+            }
+            ctx.db.insert(Advert { tenant, sold: false, body }).await?;
+        }
+        Ok(())
+    }
+
+    #[internal_query]
+    pub async fn search_adverts(ctx: &QueryCtx, tenant: Option<String>, text: String) -> Result<usize> {
+        let q = ctx.db.query::<Advert>().with_search_index(Advert::inside_body, |q| {
+            let q = q.search(Advert::body, text);
+            match tenant {
+                Some(tenant) => q.eq(Advert::tenant, tenant).eq(Advert::sold, false),
+                None => q,
+            }
+        });
+        Ok(q.take(10).await?.len())
+    }
+
     /// The first `take` notes from `from` whose `n` is a multiple of `every`.
     #[internal_query]
     pub async fn filtered_notes(ctx: &QueryCtx, from: i64, every: i64, take: u32) -> Result<usize> {
         let q = ctx.db.query::<Note>().with_index(Note::by_n, |r| r.gte(Note::n, from));
         Ok(q.filter(move |d| d.value.n % every == 0).take(take as usize).await?.len())
+    }
+
+    /// The sum of `n` over all notes, from the documents or from the index.
+    #[internal_query]
+    pub async fn sum_notes(ctx: &QueryCtx, keys: bool) -> Result<i64> {
+        let q = ctx.db.query::<Note>().with_index(Note::by_n, |r| r);
+        if !keys {
+            return Ok(q.collect().await?.iter().map(|d| d.value.n).sum());
+        }
+        let mut sum = 0;
+        q.scan_keys(|key| {
+            sum += key.get(Note::n)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .await?;
+        Ok(sum)
+    }
+
+    #[internal_query]
+    pub async fn count_notes(ctx: &QueryCtx) -> Result<u64> {
+        ctx.db.query::<Note>().with_index(Note::by_n, |r| r).count().await
     }
 
     /// A page of `take` notes from `from` whose `n` is a multiple of `every`.
@@ -515,6 +600,34 @@ async fn bench_filtered_search() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "benchmark; run with --release --ignored --nocapture"]
+async fn bench_trigram_search() {
+    let docs: i64 = std::env::var("BENCH_DOCS").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
+    let t = TestApp::with_options(AppOptions::default()).await.unwrap();
+    let started = Instant::now();
+    for from in (0..docs).step_by(200) {
+        t.mutation::<fns::insert_adverts>((from, 200)).await.unwrap();
+    }
+    println!("trigram index: {docs} adverts written in {:.2?}", started.elapsed());
+    for tenant in [None, Some("big"), Some("small")] {
+        for (label, text) in [("in every advert", "common"), ("in 1 of 100", "panorama"), ("in none", "submarine")] {
+            let runs = 20u32;
+            let mut found = 0;
+            let started = Instant::now();
+            for _ in 0..runs {
+                let args = (tenant.map(String::from), text.to_string());
+                found = t.query::<fns::search_adverts>(args).await.unwrap();
+            }
+            let tenant = tenant.unwrap_or("all");
+            println!(
+                "trigram index, tenant {tenant:<5}, text {label:<15}: {:>9.1?} per query ({found} found)",
+                started.elapsed() / runs
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
 async fn bench_log_stats() {
     use rxferrix::exec_log::{LogEntry, LogOutcome, LogRetention, Logs};
     let rows: i64 = std::env::var("BENCH_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(200_000);
@@ -628,6 +741,28 @@ async fn bench_filtered_first() {
         assert_eq!(run.result.unwrap(), serde_json::json!(10));
     }
     println!("filtered scan, {:<22}: {:>9.1?} per query", "page of 10, every 8th", started.elapsed() / runs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "benchmark; run with --release --ignored --nocapture"]
+async fn bench_index_keys() {
+    let t = TestApp::with_options(AppOptions::default()).await.unwrap();
+    for from in (0..10_000).step_by(1000) {
+        t.mutation::<fns::insert_notes>((from, 1000)).await.unwrap();
+    }
+    let runs = 50u32;
+    for (label, keys) in [("collect", false), ("scan_keys", true)] {
+        let started = Instant::now();
+        for _ in 0..runs {
+            assert_eq!(t.query::<fns::sum_notes>((keys,)).await.unwrap(), 49_995_000);
+        }
+        println!("10k index entries, {label:<9}: {:>9.1?} per query", started.elapsed() / runs);
+    }
+    let started = Instant::now();
+    for _ in 0..runs {
+        assert_eq!(t.query::<fns::count_notes>(()).await.unwrap(), 10_000);
+    }
+    println!("10k index entries, count    : {:>9.1?} per query", started.elapsed() / runs);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

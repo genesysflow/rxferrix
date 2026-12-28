@@ -482,6 +482,32 @@ pub fn scan_index_batch(
     cursor: Option<&[u8]>,
     limit: usize,
 ) -> anyhow::Result<Vec<(Vec<u8>, String)>> {
+    scan_index(conn, index_id, range, order, cursor, limit, true, |row| Ok((row.get(0)?, row.get(1)?)))
+}
+
+/// [`scan_index_batch`] without the documents: only `index_entries` is read.
+pub fn scan_index_keys(
+    conn: &Connection,
+    index_id: IndexId,
+    range: &KeyRange,
+    order: Order,
+    cursor: Option<&[u8]>,
+    limit: usize,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    scan_index(conn, index_id, range, order, cursor, limit, false, |row| row.get(0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_index<R>(
+    conn: &Connection,
+    index_id: IndexId,
+    range: &KeyRange,
+    order: Order,
+    cursor: Option<&[u8]>,
+    limit: usize,
+    documents: bool,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
+) -> anyhow::Result<Vec<R>> {
     // The effective bounds: the cursor replaces the bound on the side the scan has already consumed.
     let (lower, lower_inclusive, upper) = match (order, cursor) {
         (Order::Asc, Some(c)) => (c, false, range.end.as_deref()),
@@ -494,8 +520,9 @@ pub fn scan_index_batch(
         Order::Desc => "DESC",
     };
     let upper_clause = if upper.is_some() { "AND e.key < ?3" } else { "" };
+    let (json, join) = if documents { (", d.json", "JOIN documents d ON d.rid = e.rid") } else { ("", "") };
     let sql = format!(
-        "SELECT e.key, d.json FROM index_entries e JOIN documents d ON d.rid = e.rid
+        "SELECT e.key{json} FROM index_entries e {join}
          WHERE e.index_id = ?1 AND e.key {lower_op} ?2 {upper_clause}
          ORDER BY e.key {dir} LIMIT ?4"
     );
@@ -507,7 +534,7 @@ pub fn scan_index_batch(
     };
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        out.push((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?));
+        out.push(read(row)?);
     }
     Ok(out)
 }

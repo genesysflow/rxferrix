@@ -12,8 +12,8 @@
 //!   filter field (so equality on the column is equality of values, of any JSON type). With filter fields, the
 //!   indexed column `g` holds one token per filter value ([`filter_token`], digits only, so every tokenizer keeps it
 //!   whole): a search with `eq` filters matches their tokens too, so FTS5 only visits the documents with those values
-//!   (the `f<i>` columns still decide; a token shared by another value only costs a row more). The search text is
-//!   matched in `t` only. The FTS rowid maps to the document through `_search_<n>_docs(rowid INTEGER PRIMARY KEY,
+//!   (the `f<i>` columns still decide; a token shared by another value only costs a row more). In a trigram index it
+//!   matches only a piece of each token, which takes less time to look up. The search text is matched in `t` only. The FTS rowid maps to the document through `_search_<n>_docs(rowid INTEGER PRIMARY KEY,
 //!   doc_id BLOB UNIQUE)`. Documents whose search field is missing, null or not a string are not indexed.
 //! - A **vector index** `n` is the `vec0` virtual table `_vector_<n>(doc_id TEXT PRIMARY KEY, v float[dims]
 //!   distance_metric=cosine, f0 TEXT, ...)`, with the filter fields as vec0 metadata columns (same hex encoding).
@@ -270,6 +270,9 @@ impl SearchIndexInfo {
         !self.is_vector() && !self.filter_fields().is_empty()
     }
 }
+
+/// The length of a [`filter_token`].
+const FILTER_TOKEN_DIGITS: usize = 22;
 
 /// The token of a filter value (its hex, [`encode_filter_value`]) in filter column `col`, in the `g` column of a
 /// search index: the column and 64 bits of the value's BLAKE3, as 22 digits.
@@ -1053,6 +1056,45 @@ mod tests {
         let query = QueryDb::new(Source::Snapshot(db.snapshot().await.unwrap()), db.catalog().clone());
         let hits = query.search_table("st", "s").search("body", "again").eq("c", json!("x")).take(10).await.unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    /// A trigram index looks for a piece of a filter value's token, which tokens of other values have too: those
+    /// documents aren't results.
+    #[tokio::test]
+    async fn trigram_searches_tell_filter_values_with_similar_tokens_apart() {
+        use crate::db::query::{QueryDb, Source};
+        use crate::schema::{SearchIndexDef, Tokenizer};
+        let mut def = def(2);
+        def.vector_indexes.clear();
+        def.search_indexes = vec![SearchIndexDef {
+            name: "s",
+            search_field: "body",
+            filter_fields: vec!["c", "n"],
+            tokenizer: Tokenizer::trigram(),
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &[def], 1).unwrap();
+        let txn = db.begin_write().await.unwrap();
+        let writer = MutationDb::new(txn.clone());
+        for c in 0..2000 {
+            writer.insert_raw("vt", json!({ "body": "the same 0123456789", "c": c, "n": c % 2 })).await.unwrap();
+        }
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+
+        let query = QueryDb::new(Source::Snapshot(db.snapshot().await.unwrap()), db.catalog().clone());
+        let tokens: Vec<String> =
+            (0..2000).map(|c| super::filter_token(0, &super::encode_filter_value(Some(&json!(c))))).collect();
+        let mut similar = 0;
+        for c in 0..200 {
+            similar += tokens.iter().filter(|t| t.contains(&tokens[c][18..])).count() - 1;
+            for n in 0..2 {
+                let search = query.search_table("vt", "s").search("body", "same").eq("c", json!(c)).eq("n", json!(n));
+                let found = search.collect().await.unwrap();
+                let expected = if c % 2 == n { vec![json!(c)] } else { vec![] };
+                assert_eq!(found.iter().map(|d| d["c"].clone()).collect::<Vec<_>>(), expected, "{c} {n}");
+            }
+        }
+        assert!(similar > 100, "{similar} similar tokens");
     }
 
     /// After the dimensions change, old vectors are skipped by the backfill; their documents stay editable as long

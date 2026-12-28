@@ -255,6 +255,8 @@ pub struct Field<T, V> {
     /// How the table serializes the field: `V`'s `Serialize`, or its `#[serde(with = "...")]`. `None` for a field
     /// that isn't stored under its own key.
     serializer: Option<FieldSerializer<V>>,
+    /// Whether that is `V`'s `Serialize`, so that `V`'s `Deserialize` reads what is stored.
+    plain: bool,
     /// Why a patch can't set the field, if it can't (see [`Field::unpatchable`]).
     unpatchable: Option<&'static str>,
     _p: PhantomData<fn() -> (T, V)>,
@@ -269,17 +271,17 @@ impl<T, V> Field<T, V> {
     where
         V: serde::Serialize,
     {
-        Field { name, serializer: Some(serialize_value::<V>), unpatchable: None, _p: PhantomData }
+        Field { name, serializer: Some(serialize_value::<V>), plain: true, unpatchable: None, _p: PhantomData }
     }
     /// A field whose table serializes it with `serializer` rather than `V`'s `Serialize` impl
     /// (`#[serde(with = "...")]` / `serialize_with`), so that a patch writes what an insert would.
     pub const fn with_serializer(name: &'static str, serializer: FieldSerializer<V>) -> Self {
-        Field { name, serializer: Some(serializer), unpatchable: None, _p: PhantomData }
+        Field { name, serializer: Some(serializer), plain: false, unpatchable: None, _p: PhantomData }
     }
     /// A field a [`crate::Patch`] can't set, for the reason given (`#[table]` uses it for a field that isn't stored
     /// under its own key, such as `#[serde(flatten)]`, and for one whose serde attributes sit in a `cfg_attr`).
     pub const fn unpatchable(name: &'static str, reason: &'static str) -> Self {
-        Field { name, serializer: None, unpatchable: Some(reason), _p: PhantomData }
+        Field { name, serializer: None, plain: false, unpatchable: Some(reason), _p: PhantomData }
     }
     /// Why a patch can't set the field, if it can't.
     pub fn unpatchable_reason(&self) -> Option<&'static str> {
@@ -288,6 +290,9 @@ impl<T, V> Field<T, V> {
     /// The JSON name of the field.
     pub fn name(&self) -> &'static str {
         self.name
+    }
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain
     }
     /// `value` as the table stores it in this field. An error for a field a patch can't set.
     pub fn serialize(&self, value: &V) -> serde_json::Result<serde_json::Value> {

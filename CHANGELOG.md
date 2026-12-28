@@ -14,7 +14,9 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - **Searches of trigram indexes with `eq` filters are faster**, most of all for a value that few documents have. With 20,000 texts of 1,200 characters, a search for text in all of them took 4.2 ms within a tenant of 100 documents and now takes 1.0 ms, and 28 ms and now 15 ms within one of 10,000; text in none of them, 0.27 ms and now 0.04 ms.
 
-## 0.28.1 - 2026-12-28
+## 0.28.2 - 2026-12-28
+
+0.28.1 was tagged but never published.
 
 ### Added
 

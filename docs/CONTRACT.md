@@ -911,8 +911,9 @@ them; without the call `RateLimits::default()`, except under `serve --dev`, wher
 requests from them; an invalid entry fails the start; none given: loopback and the private ranges, see `TrustedProxy` in
 §4.1.4), `trusted_proxy_headers([..])` (the headers to take the client IP from, in order, instead of `X-Forwarded-For`;
 implies `trust_proxy`, an invalid name fails the start), `password_hash_memory(bytes)` (what the password hashes computed at one time may take together;
-default: one per core, at most a quarter of the memory of the machine or container; always room for one. A client's hash
-waits up to 5 s in a line of at least 64, 16 per hash that fits, of which one client IP gets a quarter unless `rate_limits` is
+default: one per core, at most a quarter of the memory of the machine or container; always room for one, and never more
+than one per core; an imported argon2 hash that costs more than all of it runs by itself. A client's hash
+waits up to 5 s in a line of at least 64, 16 per hash that can run at once, of which one client IP gets a quarter unless `rate_limits` is
 `None`; past that `AuthFailure` 503 `busy`, or 429 `rate_limited` for the IP's share. Hashes for the app and for
 callers that have proven who they are, e.g. with a reset code, wait without a limit),
 `jwt(JwtProvider)` (external tokens, below), `audit_retention(impl Into<Duration>)` (`_audit_log`, 90 days),

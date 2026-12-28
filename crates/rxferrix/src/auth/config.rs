@@ -418,7 +418,8 @@ impl AuthConfig {
     /// The most memory, in bytes, the password hashes computed at one time may take together. Each takes about 19 MiB
     /// and a core for tens of milliseconds; sign-ins past it wait their turn for up to 5 seconds, then get a 503
     /// `busy`. Default: one hash per core, but no more than a quarter of the memory of the machine or container. Always
-    /// room for one.
+    /// room for one. More memory never runs more than one hash per core. An imported argon2 hash that alone costs more
+    /// than all of it still runs, by itself.
     pub fn password_hash_memory(mut self, bytes: u64) -> Self {
         self.password_hash_memory = Some(bytes);
         self

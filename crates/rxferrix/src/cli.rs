@@ -248,7 +248,7 @@ struct ServeArgs {
     trust_proxy_header: Vec<String>,
     /// Memory for the password hashes computed at one time, e.g. `128MB`; each takes 19 MiB. Sign-ins past it wait up
     /// to 5 seconds, then get a 503. Default: one hash per core, at most a quarter of the memory of the machine or
-    /// container.
+    /// container. There is never more than one per core.
     #[arg(long, env = "RXFERRIX_PASSWORD_HASH_MEMORY", value_name = "SIZE", value_parser = parse_size)]
     password_hash_memory: Option<u64>,
     /// Roll back mutations still running after this long, e.g. `5s`, `500ms`, `2m` (a bare number is seconds).

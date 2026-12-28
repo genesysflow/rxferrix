@@ -629,8 +629,16 @@ struct Shared {
     /// Lazily opened read-only connection for queries.
     reader: Mutex<Option<Connection>>,
     /// Held while one function's entries are deleted ([`Logs::clear`]): two at once would write twice as much.
-    clearing: tokio::sync::Mutex<()>,
+    clearing: ClearLock,
 }
+
+/// The lock of [`Shared::clearing`]. It guards no data, so a panic leaves nothing half changed: [`Logs`] stays
+/// `UnwindSafe`, which tokio's `Mutex` alone would take from it (a breaking change of the public API).
+#[derive(Default)]
+struct ClearLock(tokio::sync::Mutex<()>);
+
+impl std::panic::UnwindSafe for ClearLock {}
+impl std::panic::RefUnwindSafe for ClearLock {}
 
 /// Handle to the execution log. Cheap to clone. The writer thread stops when every handle is dropped.
 #[derive(Clone)]
@@ -669,7 +677,7 @@ impl Logs {
             dropped: AtomicU64::new(0),
             queued_bytes: AtomicUsize::new(0),
             reader: Mutex::new(None),
-            clearing: tokio::sync::Mutex::new(()),
+            clearing: ClearLock::default(),
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
         let thread_shared = shared.clone();
@@ -745,12 +753,12 @@ impl Logs {
 
     /// Whether one function's entries are being deleted ([`Logs::clear`]), or a call waits for its turn to.
     pub(crate) fn is_clearing(&self) -> bool {
-        self.shared.clearing.try_lock().is_err()
+        self.shared.clearing.0.try_lock().is_err()
     }
 
     /// [`Logs::clear`] of one function: its entries up to the id `last`.
     pub(crate) async fn clear_function(&self, path: String, last: i64) -> anyhow::Result<u64> {
-        let _one_at_a_time = self.shared.clearing.lock().await;
+        let _one_at_a_time = self.shared.clearing.0.lock().await;
         let path: Arc<str> = path.into();
         let mut deleted = 0;
         loop {
@@ -1684,6 +1692,12 @@ mod tests {
     }
 
     #[test]
+    fn logs_stay_unwind_safe() {
+        fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe + Send + Sync>() {}
+        check::<Logs>();
+    }
+
+    #[test]
     fn clearing_pauses_by_time_and_bytes() {
         let ms = Duration::from_millis;
         // Little written: a multiple of the time it took, so a slow disk gets longer pauses, up to a limit.
@@ -1701,7 +1715,7 @@ mod tests {
         let now = crate::db::wall_clock_ms() as i64;
         let record = || logs.record(entry("a:list", FunctionKind::Query, LogOutcome::Success, 10, now));
         record();
-        let other = logs.shared.clearing.lock().await;
+        let other = logs.shared.clearing.0.lock().await;
         let clear = tokio::spawn({
             let logs = logs.clone();
             async move { logs.clear(Some("a:list".into())).await.unwrap() }

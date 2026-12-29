@@ -286,3 +286,369 @@ async fn a_follower_of_another_history_is_refused() {
     let e = follow::follow(app, "f4".into(), feed_b.addr, Default::default()).await.unwrap_err();
     assert!(e.downcast_ref::<NeedsCopy>().is_some_and(|e| e.0.contains("is another one here")), "{e:#}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------------------------------------------------
+
+mod bench {
+    //! The primary is this process; the follower and the clients are children running [`bench_follow_child`]. Each is
+    //! pinned to its own CPUs (`taskset`), so the follower brings its own, as a second machine would.
+    //! `BENCH_PRIMARY_CPUS`, `BENCH_FOLLOWER_CPUS`, `BENCH_CLIENT_CPUS`: lists for `taskset -c`.
+
+    use std::io::{BufRead, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use rxferrix::Identity;
+
+    use super::*;
+    use crate::bench::{env, fns as bench_fns, percentile};
+
+    fn now_us() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
+    }
+
+    fn cpus(who: &str) -> String {
+        let default = match who {
+            "PRIMARY" => "4-6,16-18",
+            "FOLLOWER" => "7-9,19-21",
+            _ => "0-3,10-15,22,23",
+        };
+        std::env::var(format!("BENCH_{who}_CPUS")).unwrap_or_else(|_| default.into())
+    }
+
+    /// Pin this process, before it starts any thread that matters.
+    fn pinned_runtime(cpus: &str) -> tokio::runtime::Runtime {
+        let pid = std::process::id().to_string();
+        assert!(Command::new("taskset").args(["-acp", cpus, &pid]).stdout(Stdio::null()).status().unwrap().success());
+        let threads = std::thread::available_parallelism().unwrap().get();
+        tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap()
+    }
+
+    /// A child process in a role, and the lines it prints.
+    struct Role(Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>);
+
+    impl Role {
+        fn start(role: &str, vars: &[(&str, String)]) -> Role {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["follow::bench::bench_follow_child", "--exact", "--ignored", "--nocapture"])
+                .env("BENCH_ROLE", role)
+                .envs(vars.iter().map(|(k, v)| (*k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            Role(child, lines)
+        }
+
+        /// The next line it says to this process.
+        fn says(&mut self) -> String {
+            loop {
+                let line = self.1.next().expect("the child ended").unwrap();
+                if let Some((_, said)) = line.split_once("SAY ") {
+                    return said.to_string();
+                }
+            }
+        }
+
+        fn tell(&mut self, line: &str) {
+            writeln!(self.0.stdin.as_mut().unwrap(), "{line}").unwrap();
+        }
+    }
+
+    impl Drop for Role {
+        fn drop(&mut self) {
+            // It removes its files before it ends.
+            for _ in 0..500 {
+                if self.0.try_wait().is_ok_and(|s| s.is_some()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn cpu_of(pid: u32) -> f64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+        (fields[11].parse::<f64>().unwrap() + fields[12].parse::<f64>().unwrap()) / 100.0
+    }
+
+    #[test]
+    #[ignore = "a process of the benchmarks below"]
+    fn bench_follow_child() {
+        let Ok(role) = std::env::var("BENCH_ROLE") else { return };
+        let told = || std::io::stdin().lines().next().unwrap().unwrap();
+        match role.as_str() {
+            "follower" => {
+                let primary: SocketAddr = std::env::var("BENCH_FEED").unwrap().parse().unwrap();
+                pinned_runtime(&cpus("FOLLOWER")).block_on(async {
+                    let dir = tempfile::tempdir().unwrap();
+                    follow::copy_database(dir.path(), "f", primary).await.unwrap();
+                    let options = AppOptions { following: true, fsync_commits: false, ..Default::default() };
+                    let app = App::open(dir.path(), options).await.unwrap();
+                    let progress = Arc::new(Progress::default());
+                    let mut replay = tokio::spawn(follow::follow(app.clone(), "f".into(), primary, progress.clone()));
+                    let router = rxferrix::server::router(app.clone());
+                    let server = tls::start(router, &Listen::Http(local())).await.unwrap();
+                    println!("SAY {}", server.addr);
+                    let done = tokio::task::spawn_blocking(told);
+                    tokio::select! {
+                        r = &mut replay => panic!("stopped following: {r:?}"),
+                        _ = done => {}
+                    }
+                    let (commits, batches) =
+                        (progress.commits.load(Ordering::Relaxed), progress.batches.load(Ordering::Relaxed));
+                    println!("SAY {:.1} commits per transaction", commits as f64 / batches.max(1) as f64);
+                    // `dir` is removed when the process is told to end; the parent kills it otherwise.
+                    app.begin_close();
+                    let _ = replay.await;
+                });
+            }
+            "clients" => {
+                // `BENCH_TARGETS`: `name=addr*sockets,...`
+                let targets = std::env::var("BENCH_TARGETS").unwrap();
+                let queries: Vec<Value> = (0..env("BENCH_QUERIES", 50))
+                    .map(|q| {
+                        json!({ "type": "Add", "queryId": q, "udfPath": bench_fns::bench_group::path(),
+                            "args": { "group": 0, "salt": q } })
+                    })
+                    .collect();
+                pinned_runtime(&cpus("CLIENT")).block_on(async {
+                    let mut groups = Vec::new();
+                    for target in targets.split(',') {
+                        let (name, rest) = target.split_once('=').unwrap();
+                        let (addr, n) = rest.split_once('*').unwrap();
+                        let sockets = futures::stream::iter(0..n.parse::<usize>().unwrap())
+                            .map(|_| connect(addr.to_string(), &queries))
+                            .buffered(64)
+                            .collect::<Vec<_>>()
+                            .await;
+                        groups.push((name.to_string(), sockets));
+                    }
+                    println!("SAY ready");
+                    let line = tokio::task::spawn_blocking(told).await.unwrap();
+                    let commits: Vec<(u64, u64)> = serde_json::from_str(&line).unwrap();
+                    let last = commits.last().unwrap().0;
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let behind = |at: &std::sync::atomic::AtomicU64| at.load(Ordering::Relaxed) < last;
+                    while Instant::now() < deadline && groups.iter().any(|(_, s)| s.iter().any(|(_, at)| behind(at))) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    for (name, sockets) in groups {
+                        let (n, mut updates, mut missing) = (sockets.len(), 0, 0);
+                        let mut latencies = Vec::new();
+                        for (receipts, _) in sockets {
+                            let receipts = receipts.lock().unwrap();
+                            updates += receipts.len();
+                            for (ts, committed) in &commits {
+                                match receipts.get(receipts.partition_point(|(t, _)| t < ts)) {
+                                    Some((_, at)) => {
+                                        latencies.push(Duration::from_micros(at.saturating_sub(*committed)))
+                                    }
+                                    None => missing += 1,
+                                }
+                            }
+                        }
+                        latencies.sort();
+                        println!(
+                            "SAY {name}: {n} sockets, commit to client p50 {:.1?} p99 {:.1?} max {:.1?}; {:.0} of {} \
+                             commits got an update of their own{}",
+                            percentile(&latencies, 0.5),
+                            percentile(&latencies, 0.99),
+                            percentile(&latencies, 1.0),
+                            updates as f64 / n as f64,
+                            commits.len(),
+                            if missing > 0 { format!("; {missing} never arrived") } else { String::new() }
+                        );
+                    }
+                    println!("SAY end");
+                });
+            }
+            other => panic!("role {other}"),
+        }
+    }
+
+    /// Every Transition's ts and when it came (µs since the epoch), and the last ts.
+    type Receipts = (Arc<std::sync::Mutex<Vec<(u64, u64)>>>, Arc<std::sync::atomic::AtomicU64>);
+
+    /// A socket watching `queries`, once it has their first results.
+    async fn connect(addr: String, queries: &[Value]) -> Receipts {
+        #[derive(serde::Deserialize)]
+        struct Frame {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(rename = "endVersion")]
+            end: Option<End>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct End {
+            query_set: u64,
+            ts: u64,
+        }
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
+        let connect = json!({ "type": "Connect", "sessionId": "bench", "connectionCount": 0, "lastCloseReason": null,
+            "clientVersion": "0.1.0", "features": [] });
+        let modify = json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": queries });
+        ws.send(Message::text(connect.to_string())).await.unwrap();
+        ws.send(Message::text(modify.to_string())).await.unwrap();
+        let out: Receipts = Default::default();
+        let (receipts, at) = out.clone();
+        let (ready, first) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                let frame: Frame = serde_json::from_str(text.as_str()).unwrap();
+                assert_ne!(frame.kind, "FatalError", "{text}");
+                let Some(end) = frame.end.filter(|e| e.query_set == 1) else { continue };
+                receipts.lock().unwrap().push((end.ts, now_us()));
+                at.store(end.ts, Ordering::Relaxed);
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+            }
+        });
+        first.await.unwrap();
+        out
+    }
+
+    /// `BENCH_CONNS` (4000) sockets watch `BENCH_QUERIES` (50) queries that every commit changes, at `BENCH_RATE` (50)
+    /// commits per second for `BENCH_SECS` (4): all on the primary, half on a follower, all on the follower.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored --nocapture"]
+    fn bench_follow_fanout() {
+        let (conns, rate, secs) = (env("BENCH_CONNS", 4000), env("BENCH_RATE", 50), env("BENCH_SECS", 4));
+        let runtime = pinned_runtime(&cpus("PRIMARY"));
+        println!("{conns} sockets x {} queries, {rate} commits/s", env("BENCH_QUERIES", 50));
+        for on_follower in [0, conns / 2, conns] {
+            runtime.block_on(async {
+                let options = AppOptions { dev: false, max_sockets_per_ip: Some(0), ..Default::default() };
+                let t = TestApp::with_options(options).await.unwrap();
+                let addr = t.serve().await.unwrap();
+                let feed = Feed::start(t.app(), local()).await.unwrap();
+                let mut follower =
+                    (on_follower > 0).then(|| Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]));
+                let mut targets = Vec::new();
+                if on_follower < conns {
+                    targets.push(format!("primary={addr}*{}", conns - on_follower));
+                }
+                if let Some(f) = &mut follower {
+                    targets.push(format!("follower={}*{on_follower}", f.says()));
+                }
+                let mut clients = Role::start("clients", &[("BENCH_TARGETS", targets.join(","))]);
+                assert_eq!(clients.says(), "ready");
+                let pids: Vec<(&str, u32)> = [("primary", std::process::id())]
+                    .into_iter()
+                    .chain(follower.as_ref().map(|f| ("follower", f.0.id())))
+                    .chain([("clients", clients.0.id())])
+                    .collect();
+                let before: Vec<f64> = pids.iter().map(|(_, pid)| cpu_of(*pid)).collect();
+                let started = Instant::now();
+                let mut commits: Vec<(u64, u64)> = Vec::new();
+                let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate as f64));
+                for _ in 0..rate * secs {
+                    tick.tick().await;
+                    let ((), ts) = t.mutation_ts::<bench_fns::bench_insert>((0,)).await.unwrap();
+                    commits.push((ts, now_us()));
+                }
+                let took = started.elapsed().as_secs_f64();
+                let used: Vec<String> = std::iter::zip(&pids, before)
+                    .map(|((who, pid), before)| format!("{who} {:.1}", (cpu_of(*pid) - before) / took))
+                    .collect();
+                println!(
+                    "-- {} on the primary, {on_follower} on a follower; cores used: {}",
+                    conns - on_follower,
+                    used.join(", ")
+                );
+                clients.tell(&serde_json::to_string(&commits).unwrap());
+                loop {
+                    match clients.says().as_str() {
+                        "end" => break,
+                        line => println!("   {line}"),
+                    }
+                }
+                if let Some(f) = &mut follower {
+                    f.tell("stop");
+                    println!("   follower: {}", f.says());
+                }
+                drop(follower);
+                feed.stop().await;
+            });
+        }
+    }
+
+    /// `BENCH_WRITERS` (1024) tasks insert without a pause for `BENCH_SECS` (4), without and with a follower: what it
+    /// costs the primary, and how far behind the follower is.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored --nocapture"]
+    fn bench_follow_writes() {
+        let runtime = pinned_runtime(&cpus("PRIMARY"));
+        for following in [false, true, false, true] {
+            runtime.block_on(async {
+                let t = TestApp::with_options(AppOptions { dev: false, ..Default::default() }).await.unwrap();
+                let feed = Feed::start(t.app(), local()).await.unwrap();
+                let mut follower =
+                    following.then(|| Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]));
+                if let Some(f) = &mut follower {
+                    f.says();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let first = t.app().db().write_log().latest();
+                let started = Instant::now();
+                let stop = started + Duration::from_secs(env("BENCH_SECS", 4));
+                let writers: Vec<_> = (0..env("BENCH_WRITERS", 1024))
+                    .map(|w| {
+                        let app = t.app().clone();
+                        tokio::spawn(async move {
+                            while Instant::now() < stop {
+                                let args = json!({ "group": w % 10 });
+                                app.run_mutation(&bench_fns::bench_insert::path(), args, &Identity::default()).await.unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                // The primary's ts and the follower's, every millisecond.
+                let mut samples: Vec<(Instant, u64, u64)> = Vec::new();
+                let acked = || feed.followers().first().map_or(0, |(_, ts)| *ts);
+                while Instant::now() < stop {
+                    samples.push((Instant::now(), t.app().db().write_log().latest(), acked()));
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                futures::future::join_all(writers).await;
+                let took = started.elapsed().as_secs_f64();
+                let latest = t.app().db().write_log().latest();
+                println!("-- {}: {:.0} commits/s", if following { "with a follower" } else { "alone" }, (latest - first) as f64 / took);
+                if let Some(f) = &mut follower {
+                    let (stopped, behind) = (Instant::now(), latest - acked());
+                    while acked() < latest {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    let caught_up = stopped.elapsed();
+                    // How long ago the oldest commit the follower didn't have yet was made.
+                    let mut lags: Vec<Duration> = samples
+                        .iter()
+                        .filter(|(_, latest, acked)| acked < latest)
+                        .map(|(at, _, acked)| *at - samples[samples.partition_point(|(_, l, _)| l <= acked)].0)
+                        .collect();
+                    lags.sort();
+                    f.tell("stop");
+                    println!(
+                        "   lag p50 {:.1?} p99 {:.1?} max {:.1?}; {behind} commits behind at the end, applied {caught_up:.1?} later; {}",
+                        percentile(&lags, 0.5),
+                        percentile(&lags, 0.99),
+                        percentile(&lags, 1.0),
+                        f.says()
+                    );
+                }
+                drop(follower);
+                feed.stop().await;
+            });
+        }
+    }
+}

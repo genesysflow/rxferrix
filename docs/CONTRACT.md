@@ -3324,7 +3324,8 @@ Every `serve` listens on `<dir>/rxferrix.control` (Unix socket, 0600). `serve --
 after it are kept) and answers `{ok, ts, pid, roles}`. The new process copies `data.db` with `VACUUM INTO` to
 `<dir>/takeover/data.db`, opens it with its tables (`Database::open_with_migrations`: catalog reconcile with every
 backfill, migration coverage, schema check), and replays `_journal` rows after the copy's ts with
-`Database::replay_checked` (a document that doesn't match its table's new type, unless the table is migrating, fails).
+`Database::replay_batch_checked` (up to 256 per transaction; a document that doesn't match its table's new type,
+unless the table is migrating, fails).
 Any failure before the handover: it closes the socket, the running server disables the consumer (and the journal, if
 nothing else needs it, trimming the rows), and the new process exits non-zero. `{"op":"handover"}` returns the
 listening sockets with `SCM_RIGHTS` (roles `main`, `redirect`) and, under systemd, the new process sends
@@ -3474,8 +3475,9 @@ with `POST /api/admin/restore/point-in-time`). The generation is `--generation`,
 created at or before that time, else the newest; the base is its newest snapshot at or before the ts (taken at or
 before the time). The snapshot is extracted and checked like an archive (`backup::prepare`), tables created after it
 are added with the journal's table numbers, then every journal entry after it up to the point is replayed as its own
-commit with its original ts and time (`Database::replay`: unvalidated documents through the write path, so ordinary,
-full-text and vector indexes are maintained and the write log is appended). The result goes through the archive
+commit with its original ts and time (`Database::replay_batch`, up to 1,024 commits or 8 MiB of changes per
+transaction: unvalidated documents through the write path, so ordinary, full-text and vector indexes are maintained
+and the write log is appended). The result goes through the archive
 checks (schema check with the binary's tables, `verify_indexes`) and its ts must be the point's: `--to-ts N` restores
 exactly N, `--to-time` the last commit at or before it, and a point beyond the newest replicated commit restores that
 one (`reached: false`). Before the oldest snapshot is an error. File blobs are not journaled.
@@ -3559,6 +3561,8 @@ replicate::{list_generations(&target) -> Result<Vec<Generation>>, read_segment(&
             restore_point_in_time(&target, dir, &point, &RestoreOptions) -> Result<(RestoreReport, PointInTimeInfo)>,
             plan_retention(&gens, now_ms, keep) -> RetentionPlan, encode_segment, decode_segment};
 db.replay(&JournalEntry) -> Result<u64>;   // one journal entry as a commit with its ts and time
+db.replay_batch(&[JournalEntry]) -> Result<u64>;   // consecutive entries in one transaction, all or nothing; each keeps its ts and time
+                                                   // replay_checked, replay_batch_checked: documents must match their table's type
 RestartHandle::{new(exit_code), exit_code(), request() -> bool, requested().await, is_requested()};
 BackupTarget::{parse(location, data_dir), for_app(&app), list(), open(name), download(name, dest), delete(name), rotate(keep)};
 export::export_to_dir(data_dir, Option<BlobStore>, out, &ExportOptions { tables, format, include_files }) -> Result<ExportManifest>;

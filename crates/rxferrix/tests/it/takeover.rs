@@ -20,10 +20,10 @@ use serde_json::{Value, json};
 use crate::common::todos;
 
 /// A server as `serve` runs it: lock, app, listener, control socket; it stops when a new process takes over.
-struct Serving {
-    app: App,
-    addr: SocketAddr,
-    stopped: tokio::task::JoinHandle<()>,
+pub(crate) struct Serving {
+    pub(crate) app: App,
+    pub(crate) addr: SocketAddr,
+    pub(crate) stopped: tokio::task::JoinHandle<()>,
 }
 
 /// For a test to act at the moment a new process asks a server for its sockets (it has copied and caught up with
@@ -77,14 +77,14 @@ async fn serve_pausing(
     (Serving { app, addr, stopped }, at_handover)
 }
 
-async fn start_old(dir: &Path) -> Serving {
+pub(crate) async fn start_old(dir: &Path) -> Serving {
     let lock = DirLock::acquire(dir).unwrap();
     let app = App::open(dir, AppOptions { dev: true, ..Default::default() }).await.unwrap();
     serve(dir, lock, app, Listen::Http("127.0.0.1:0".parse().unwrap()), Vec::new()).await
 }
 
 /// Take over `dir` with `tables` and serve on the inherited socket.
-async fn take_over(dir: &Path, addr: SocketAddr, tables: Vec<TableDef>) -> rxferrix::Result<Serving> {
+pub(crate) async fn take_over(dir: &Path, addr: SocketAddr, tables: Vec<TableDef>) -> rxferrix::Result<Serving> {
     let incoming = takeover::take_over_with(dir, &[("main".to_string(), addr)], tables).await?;
     assert!(incoming.migrating.is_some(), "the copy was swapped in");
     let options = AppOptions { dev: true, prechecked_schema: incoming.migrating, ..Default::default() };

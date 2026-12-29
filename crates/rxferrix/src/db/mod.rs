@@ -369,13 +369,13 @@ impl Database {
 
     /// Re-apply one journal entry ([`journal`]) as its own commit, with its ts and time: the documents are written
     /// through the write path (indexes, search and vector entries maintained, the write log appended), unvalidated.
-    /// The database must be exactly at `entry.ts - 1`. Used by point-in-time restores (`crate::ops::replicate`).
+    /// The database must be exactly at `entry.ts - 1`. For many entries, [`replay_batch`](Self::replay_batch) is faster.
     pub async fn replay(&self, entry: &journal::JournalEntry) -> anyhow::Result<u64> {
         self.replay_with(entry, false).await
     }
 
     /// Like [`replay`](Self::replay), but every document written must match its table's type (unless the table is
-    /// migrating): a takeover catching up on what the old server wrote after the copy (`crate::ops::takeover`).
+    /// migrating).
     pub async fn replay_checked(&self, entry: &journal::JournalEntry) -> anyhow::Result<u64> {
         self.replay_with(entry, true).await
     }
@@ -383,49 +383,91 @@ impl Database {
     async fn replay_with(&self, entry: &journal::JournalEntry, validate: bool) -> anyhow::Result<u64> {
         let changes = entry.parse_changes()?;
         let txn = self.begin_write().await?;
-        txn.with_state(|s| {
-            anyhow::ensure!(
-                s.prev_ts + 1 == entry.ts,
-                "journal gap: the database is at ts {} but the next journal entry is ts {}",
-                s.prev_ts,
-                entry.ts
-            );
-            s.now = entry.time;
-            s.force_ts_bump = true;
-            for change in &changes {
-                let table = self
-                    .catalog
-                    .table_by_number(change.id.table_number())
-                    .with_context(|| {
-                        format!("journal entry ts {}: no table number {}", entry.ts, change.id.table_number())
-                    })?
-                    .clone();
-                anyhow::ensure!(
-                    table.name == change.table,
-                    "journal entry ts {}: table number {} is `{}` here but `{}` in the journal",
-                    entry.ts,
-                    table.number,
-                    table.name,
-                    change.table
-                );
-                if validate
-                    && let (Some(doc), Some(def)) = (change.doc.as_ref(), table.def.as_ref())
-                    && !self.catalog.is_migrating(&table.name)
-                    && let Err(e) = (def.validate)(&Value::Object(doc.clone()))
-                {
-                    anyhow::bail!(
-                        "a `{}` document written at ts {} doesn't match the table's type: {e}",
-                        table.name,
-                        entry.ts
-                    );
-                }
-                s.apply_change(&table, change.id, change.doc.as_ref())?;
-            }
-            Ok(())
-        })?;
+        txn.with_state(|s| self.apply_entry(s, entry, &changes, validate))?;
         let ts = txn.commit_with(|_, _| Ok(())).await?;
         anyhow::ensure!(ts == entry.ts, "replaying journal entry ts {} committed ts {ts}", entry.ts);
         Ok(ts)
+    }
+
+    /// [`replay`](Self::replay) for consecutive entries at once, in one SQLite commit, which is what
+    /// point-in-time restores do (`crate::ops::replicate`). Each entry still gets its own ts, write-log entry and (when
+    /// journaling) journal row, as if replayed alone, but readers go from the ts before `entries` to the last one's.
+    /// All or nothing: an entry that can't be applied undoes the ones before it too. Returns the ts reached (the
+    /// current one if `entries` is empty).
+    ///
+    /// It holds the writer, and the calling thread, until every entry is applied: the caller bounds `entries`.
+    pub async fn replay_batch(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
+        self.replay_batch_with(entries, false).await
+    }
+
+    /// Like [`replay_batch`](Self::replay_batch), but every document written must match its table's type (unless the
+    /// table is migrating): a takeover catching up on what the old server wrote after the copy
+    /// (`crate::ops::takeover`).
+    pub async fn replay_batch_checked(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
+        self.replay_batch_with(entries, true).await
+    }
+
+    async fn replay_batch_with(&self, entries: &[journal::JournalEntry], validate: bool) -> anyhow::Result<u64> {
+        // Parsed before the writer is taken.
+        let changes = entries.iter().map(|e| e.parse_changes()).collect::<anyhow::Result<Vec<_>>>()?;
+        let txn = self.begin_write().await?;
+        let mut commits = Vec::with_capacity(entries.len());
+        txn.with_state(|s| {
+            for (entry, changes) in entries.iter().zip(&changes) {
+                self.apply_entry(s, entry, changes, validate)?;
+                commits.push(s.end_commit()?);
+            }
+            Ok(())
+        })?;
+        txn.commit_replayed(commits).await
+    }
+
+    /// Write the changes of `entry`, the commit after the one `s` is at.
+    fn apply_entry(
+        &self,
+        s: &mut WriteState,
+        entry: &journal::JournalEntry,
+        changes: &[journal::Change],
+        validate: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            s.prev_ts + 1 == entry.ts,
+            "journal gap: the database is at ts {} but the next journal entry is ts {}",
+            s.prev_ts,
+            entry.ts
+        );
+        s.now = entry.time;
+        s.force_ts_bump = true;
+        for change in changes {
+            let table = self
+                .catalog
+                .table_by_number(change.id.table_number())
+                .with_context(|| {
+                    format!("journal entry ts {}: no table number {}", entry.ts, change.id.table_number())
+                })?
+                .clone();
+            anyhow::ensure!(
+                table.name == change.table,
+                "journal entry ts {}: table number {} is `{}` here but `{}` in the journal",
+                entry.ts,
+                table.number,
+                table.name,
+                change.table
+            );
+            if validate
+                && let (Some(doc), Some(def)) = (change.doc.as_ref(), table.def.as_ref())
+                && !self.catalog.is_migrating(&table.name)
+                && let Err(e) = (def.validate)(&Value::Object(doc.clone()))
+            {
+                anyhow::bail!(
+                    "a `{}` document written at ts {} doesn't match the table's type: {e}",
+                    table.name,
+                    entry.ts
+                );
+            }
+            s.apply_change(&table, change.id, change.doc.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Open a read snapshot at the latest committed ts.

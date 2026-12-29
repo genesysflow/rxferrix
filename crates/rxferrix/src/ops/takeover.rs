@@ -15,7 +15,7 @@
 //!    history in `aux.db`, which both processes share, if an earlier version laid it out differently (the running
 //!    server can use the rebuilt table). Any failure: it closes the socket, which the running server takes as
 //!    "abandoned" (journal back off), and exits with the report.
-//! 3. It replays the journal rows written since the copy into it (`Database::replay_checked`: each document must
+//! 3. It replays the journal rows written since the copy into it (`Database::replay_batch_checked`: each document must
 //!    match the new types unless its table is migrating), until it has nearly caught up.
 //! 4. `{"op":"handover"}` → the reply carries the listening sockets (`SCM_RIGHTS`). The running server stops
 //!    accepting (the sockets stay open in the new process, so connections queue instead of being refused), closes
@@ -53,7 +53,8 @@ pub const STAGING_DIR: &str = "takeover";
 const SWAP_MARKER: &str = "swapping";
 /// How long the new process waits for the old one to exit after the handover.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
-/// Catch up in rounds of this many journal rows; the handover happens once a round finds fewer.
+/// Catch up in rounds of this many journal rows, each round in one transaction; the handover happens once a round finds
+/// fewer.
 const ROUND: usize = 256;
 /// Catching up doesn't go on longer than this before the handover: under writes faster than the replay, it would never
 /// end. The rest is replayed after the handover, with the old server stopped (a longer pause, but a bounded one).
@@ -478,8 +479,8 @@ impl Staged {
         loop {
             let at = self.db().snapshot().await?.ts;
             let entries = journal::read_after(&source, at, ROUND, 8 << 20)?;
-            for entry in &entries {
-                self.db().replay_checked(entry).await?;
+            if !entries.is_empty() {
+                self.db().replay_batch_checked(&entries).await?;
             }
             applied += entries.len();
             if !all || entries.is_empty() {
@@ -598,8 +599,8 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
 /// Open a copy of the database with `tables`: what a takeover does to its copy, and `check`.
 fn open_staged(staging: &Path, tables: &[crate::schema::TableDef]) -> crate::Result<Database> {
     let migrations = crate::migrations::declared(tables)?;
-    // The copy replays the live server's commits one transaction each while it catches up: waiting for the disk after
-    // each could leave it unable to keep up with a busy server. It is a scratch copy until [`swap`], which folds its
+    // The copy replays the live server's commits while it catches up, a round of them per transaction: waiting for the
+    // disk after each round would only slow that down. It is a scratch copy until [`swap`], which folds its
     // WAL into the file (and so onto the disk) before moving it in place.
     let options = OpenOptions { readers: 2, fsync_commits: false, ..Default::default() };
     Database::open_with_migrations(staging, tables, &options, &migrations)

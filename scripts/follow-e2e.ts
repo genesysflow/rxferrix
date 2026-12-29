@@ -7,11 +7,12 @@
 // nothing outside the namespaces changes. Takes about half a minute, half of it waiting for a dead link to be noticed.
 //
 // 1. An empty directory with the primary's key becomes a follower; it serves the primary's data, and its clients' writes.
-//    How long a commit takes to a follower's subscriber, and a write through it, on a LAN and on a WAN.
+//    How long a commit takes to a follower's subscriber, and a write or a refresh through it, on a LAN and on a WAN.
 // 2. The link is cut without a word (packets vanish), while the primary commits: the follower goes on answering, says
 //    that it is stale, and catches up when the link is back. So it does when the link is up but too slow.
 // 3. The primary is killed; the follower is killed, and the primary hands over to a new process while it is away: no new
 //    copy is needed.
+//    Once more with the follower there, while its clients refresh their sessions: each gets its answer.
 // 4. The primary commits without keeping a journal for followers: the follower gets a new copy by itself.
 // 5. Another key: refused, and the process ends.
 // 6. The primary is gone for good: the follower is started as the primary, and has a follower of its own.
@@ -185,6 +186,29 @@ async function remaining(where: string[], base: string): Promise<number> {
   return JSON.parse(out).value;
 }
 
+/** A request with a JSON body from the follower's machine: status, body, and how long it took. */
+async function postThere(base: string, path: string, body: unknown) {
+  const timing = "\n%{http_code} %{time_starttransfer}";
+  const cmd = [...there, "curl", "-s", "-m", "15", "-w", timing, "-H", "content-type: application/json"];
+  const p = Bun.spawn([...cmd, "-d", JSON.stringify(body), `${base}${path}`], { stdout: "pipe" });
+  const [answer, end] = (await new Response(p.stdout).text()).split("\n");
+  const [status, took] = end!.split(" ").map(Number);
+  return { status, took: took! * 1000, body: answer ? JSON.parse(answer) : null };
+}
+const ADMIN = { email: "root@example.com", password: "correct horse battery" };
+/** Sign in and refresh the session, `everyMs`, while `more` (the server allows 30 at once, then one a second): the
+ * answers' times. */
+async function refreshing(base: string, everyMs: number, more: () => boolean) {
+  let last = await postThere(base, "/api/auth/admin/signin", ADMIN);
+  const took: number[] = [];
+  while (last.status === 200 && more()) {
+    await Bun.sleep(everyMs);
+    last = await postThere(base, "/api/auth/refresh", { refreshToken: last.body.refreshToken });
+    took.push(last.took);
+  }
+  return { ok: last.status === 200, took, last: `${last.status} ${JSON.stringify(last.body)}` };
+}
+
 /** Commits on the primary, one every `everyMs`: `[ts, when it was answered]`. */
 async function commits(n: number, everyMs: number, more = "") {
   const c = await connect(PRIMARY, () => {});
@@ -214,6 +238,10 @@ async function run() {
   const took = await until("the follower serves", () => health(200));
   check("an empty directory becomes a follower", f.copies() === 1, `${took} ms`);
   await same("it has the primary's data");
+  // (The example app has administrators only.)
+  const token = p.log.match(/setup#token=(\S+)/)![1];
+  const setup = await postThere(FOLLOWER, "/api/auth/admin/setup", { token, ...ADMIN });
+  check("the administrator is set up through the follower", setup.status === 200, `${setup.status}`);
 
   for (const [name, netem] of [["no delay", "delay 0ms"], ["LAN, 0.5 ms round trip", "delay 0.25ms"], ["WAN, 40 ms round trip", "delay 20ms"]] as const) {
     await link(netem);
@@ -232,6 +260,13 @@ async function run() {
     const ms = (n: number) => `${n.toFixed(1)} ms`;
     check(`${name}: every commit reaches a subscriber of the follower`, Math.max(...lags) < Infinity,
       `after the primary answered: p50 ${ms(percentile(lags, 0.5))}, p99 ${ms(percentile(lags, 0.99))}`);
+    const refreshes = async (base: string, who: string) => {
+      let left = 4;
+      const r = await refreshing(base, 0, () => left-- > 0);
+      check(`${name}: a client signs in at the ${who} and refreshes its session`, r.ok, r.ok ? `p50 ${ms(percentile(r.took, 0.5))}` : r.last);
+    };
+    await refreshes(FOLLOWER, "follower");
+    await refreshes(PRIMARY, "primary");
     console.log(`    a client there writes and sees it: ${ms(through.shown)} through the follower, ${ms(direct.shown)} on the primary`);
   }
   await link("delay 0.25ms");
@@ -281,6 +316,19 @@ async function run() {
   await until("the follower serves again", () => health(200));
   await same("the follower was killed, and the primary handed over to a new process meanwhile");
   check("without a new copy", f.copies() === 0 && f.log.includes(" following the primary"));
+
+  let handedOver = false;
+  const session = refreshing(FOLLOWER, 100, () => !handedOver);
+  await Bun.sleep(300);
+  const third = primary(...withFollowers, "--takeover");
+  await p.p.exited;
+  p = third;
+  await until("the third process serves", async () => (await fetch(`${PRIMARY}/api/health`)).ok);
+  await Bun.sleep(300);
+  handedOver = true;
+  const r = await session;
+  check("a handover with the follower there: its client's session goes on", r.ok && r.took.length > 5,
+    r.ok ? `${r.took.length} refreshes, the longest ${Math.max(...r.took).toFixed(0)} ms` : r.last);
 
   check("the primary stops", (await p.end("SIGTERM")) === 0);
   p = primary();

@@ -86,6 +86,9 @@ webpki = { package = "rustls-webpki", version = "0.103.16", default-features = f
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots"], optional = true }
 # Also the link between a primary and its followers (`ops::follow`). `axum-server` uses it in any case.
 tokio-rustls = { version = "0.26.6", default-features = false }
+# The requests a follower passes on to its primary (`ops::follow::http`). Both already in the tree through axum.
+hyper = { version = "1.12.0", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
 
 # DuckDB, compiled from its bundled C++ sources (feature `olap`). Pinned to one minor version: the duckdb crate makes
 # breaking changes in minor releases (1.20001 made the Arrow stream yield `Result`s), and a caret range let new apps

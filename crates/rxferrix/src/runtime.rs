@@ -1051,8 +1051,11 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<(F::Output, u64)> {
-        let (out, ts) =
-            self.call_mutation(&F::path(), serde_json::to_value(args)?, identity, origin, None).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let (out, ts) = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, true).await?,
+            None => self.call_mutation(&path, args, identity, origin, None).await.result?,
+        };
         Ok((decode_output(&out)?, ts))
     }
 
@@ -1070,7 +1073,11 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<F::Output> {
-        let out = self.call_action(&F::path(), serde_json::to_value(args)?, identity, origin).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let out = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, false).await?.0,
+            None => self.call_action(&path, args, identity, origin).await.result?,
+        };
         Ok(decode_output(&out)?)
     }
 

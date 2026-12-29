@@ -3491,6 +3491,8 @@ dependencies = [
  "duckdb",
  "futures",
  "hmac",
+ "hyper",
+ "hyper-util",
  "image",
  "ipnet",
  "lettre",

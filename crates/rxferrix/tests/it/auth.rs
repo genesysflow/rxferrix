@@ -724,17 +724,17 @@ async fn required_email_verification_and_disabled_signups() {
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[derive(Default)]
-struct MockOidc {
+pub(crate) struct MockOidc {
     /// code → (PKCE challenge, redirect_uri, profile)
-    codes: HashMap<String, (String, String, Value)>,
+    pub(crate) codes: HashMap<String, (String, String, Value)>,
     /// access token → profile
     tokens: HashMap<String, Value>,
     token_requests: usize,
 }
 
-type Mock = Arc<Mutex<MockOidc>>;
+pub(crate) type Mock = Arc<Mutex<MockOidc>>;
 
-async fn start_mock_oidc() -> (SocketAddr, Mock) {
+pub(crate) async fn start_mock_oidc() -> (SocketAddr, Mock) {
     use axum::extract::State;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};

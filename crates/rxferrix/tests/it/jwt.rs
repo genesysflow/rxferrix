@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::authkit::{Http, Ws, code_of};
 
-mod app {
+pub(crate) mod app {
     use rxferrix::prelude::*;
 
     /// `[user id, email]` of the caller (through `_users`).

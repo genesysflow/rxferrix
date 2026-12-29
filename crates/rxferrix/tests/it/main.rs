@@ -29,6 +29,8 @@ mod diff_fixtures;
 mod dx;
 mod env;
 mod float_fields;
+mod follow;
+mod follow_http;
 mod fuzz;
 mod group_commit;
 mod hardening;
@@ -60,7 +62,6 @@ mod signed_in;
 mod stemming;
 mod storage;
 // `serve --takeover` passes sockets over a Unix socket: Unix only.
-mod follow;
 #[cfg(unix)]
 mod takeover;
 mod test_attr;

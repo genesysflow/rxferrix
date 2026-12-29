@@ -1483,11 +1483,7 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
     use crate::ops::follow::{self, FollowOptions, NeedsCopy};
     /// Between two copies, so that a follower that can't keep up doesn't have the primary make one after another.
     const BETWEEN_COPIES: Duration = Duration::from_secs(60);
-    let Configured { mut options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
-    // Administration is the primary's: here, nothing could be changed.
-    if options.api == Api::Full {
-        options.api = Api::WithoutAdmin;
-    }
+    let Configured { options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
     if !on_start.is_empty() {
         tracing::info!("not running the app's on_start hooks: they run on the primary");
     }

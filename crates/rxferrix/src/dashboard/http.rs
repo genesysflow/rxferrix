@@ -104,8 +104,12 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/reruns", get(reruns))
         .route("/api/admin/job-history", get(job_history))
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
-        .route("/api/admin/client-ip", get(client_ip))
         .route("/api/admin/impersonate", axum::routing::post(super::impersonate::impersonate))
+}
+
+/// About the server that the caller is connected to, a follower too.
+pub(crate) fn client_ip_route() -> Router<App> {
+    Router::new().route("/api/admin/client-ip", get(client_ip))
 }
 
 /// The caller's admin session, or the failure (401 without or with a bad token, 403 for a user token).

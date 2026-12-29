@@ -10,6 +10,7 @@
 //! **Frames.** `u32` length, then that many bytes. An empty one is a heartbeat: each side sends one every
 //! [`Timing::heartbeat`], and gives the connection up when it can't read or write a byte
 //! for [`Timing::silence`]. A machine that vanished sends no FIN: without this, the other side would wait for hours.
+//! (HTTP/2 connections, which have no such frames, send its pings instead.)
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,8 +29,25 @@ use tokio_rustls::TlsStream;
 
 use crate::Error;
 
-/// The protocol of the frames, agreed on in the handshake (ALPN): peers that speak another version don't connect.
-const PROTOCOL: &[u8] = b"rxferrix-follow/1";
+/// What a connection carries, agreed on in the handshake (ALPN): peers that speak another version don't connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protocol {
+    /// Frames, as described above.
+    Frames,
+    /// HTTP/2, for the requests the follower passes on ([`super::http`]).
+    Http,
+}
+
+impl Protocol {
+    const ALL: [Protocol; 2] = [Protocol::Frames, Protocol::Http];
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Protocol::Frames => b"rxferrix-follow/1",
+            Protocol::Http => b"rxferrix-follow-http/1",
+        }
+    }
+}
 
 /// When a connection is given up. Both sides must use about the same.
 #[derive(Debug, Clone, Copy)]
@@ -202,7 +220,7 @@ impl Tls {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(same_key.clone())
             .with_cert_resolver(Arc::new(rustls::server::AlwaysResolvesServerRawPublicKeys::new(ours.clone())));
-        server.alpn_protocols = vec![PROTOCOL.to_vec()];
+        server.alpn_protocols = Protocol::ALL.map(|p| p.name().to_vec()).to_vec();
         // Every connection proves the key itself, rather than that an earlier one did.
         server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         server.send_tls13_tickets = 0;
@@ -211,7 +229,6 @@ impl Tls {
             .dangerous()
             .with_custom_certificate_verifier(same_key)
             .with_client_cert_resolver(Arc::new(rustls::client::AlwaysResolvesClientRawPublicKeys::new(ours)));
-        client.alpn_protocols = vec![PROTOCOL.to_vec()];
         client.enable_sni = false;
         client.resumption = rustls::client::Resumption::disabled();
         Ok(Tls {
@@ -223,24 +240,36 @@ impl Tls {
     }
 
     /// Finish the handshake of a connection made to this server; fails unless the peer has the key.
-    pub(super) async fn accept(&self, stream: TcpStream, timing: Timing) -> crate::Result<TlsStream<TcpStream>> {
+    pub(super) async fn accept(
+        &self,
+        stream: TcpStream,
+        timing: Timing,
+    ) -> crate::Result<(Protocol, TlsStream<TcpStream>)> {
         stream.set_nodelay(true)?;
         let stream = timeout(timing.connect, tokio_rustls::TlsAcceptor::from(self.server.clone()).accept(stream))
             .await
             .context("the TLS handshake took too long")??;
         // (A client that offers no protocol at all isn't refused by the handshake.)
-        anyhow::ensure!(stream.get_ref().1.alpn_protocol() == Some(PROTOCOL), "not a follower");
-        Ok(stream.into())
+        let agreed = stream.get_ref().1.alpn_protocol();
+        let protocol = Protocol::ALL.into_iter().find(|p| agreed == Some(p.name())).context("not a follower")?;
+        Ok((protocol, stream.into()))
     }
 
     /// Connect to the primary at `address` (`host:port`). Fails with [`WrongKey`] if it has another key.
-    pub(super) async fn connect(&self, address: &str, timing: Timing) -> crate::Result<TlsStream<TcpStream>> {
+    pub(super) async fn connect(
+        &self,
+        address: &str,
+        protocol: Protocol,
+        timing: Timing,
+    ) -> crate::Result<TlsStream<TcpStream>> {
+        let mut client = (*self.client).clone();
+        client.alpn_protocols = vec![protocol.name().to_vec()];
         let connecting = async {
             let stream = TcpStream::connect(address).await.with_context(|| format!("connecting to {address}"))?;
             stream.set_nodelay(true)?;
             // Any name: it is neither sent nor checked, the key is.
             let name = ServerName::try_from("primary").expect("a valid name");
-            tokio_rustls::TlsConnector::from(self.client.clone()).connect(name, stream).await.map_err(|e| {
+            tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, stream).await.map_err(|e| {
                 let refused = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
                 match refused {
                     Some(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)) => {
@@ -392,7 +421,7 @@ mod tests {
             };
             let accepting = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = tls.accept(stream, timing).await?;
+                let (_, mut stream) = tls.accept(stream, timing).await?;
                 let mut heard = [0; 5];
                 stream.read_exact(&mut heard).await?;
                 stream.write_all(&heard).await?;
@@ -401,11 +430,16 @@ mod tests {
             };
             tokio::join!(connecting, accepting)
         };
-        let ok = attempt((*tls.client).clone()).await;
-        assert_eq!((ok.0.unwrap(), ok.1.unwrap()), (*b"hello", *b"hello"));
+        for protocol in Protocol::ALL {
+            let mut same = (*tls.client).clone();
+            same.alpn_protocols = vec![protocol.name().to_vec()];
+            let ok = attempt(same).await;
+            assert_eq!((ok.0.unwrap(), ok.1.unwrap()), (*b"hello", *b"hello"));
+        }
 
         // Its own key, accepting the primary's.
         let mut stranger = (*other.client).clone();
+        stranger.alpn_protocols = vec![Protocol::Http.name().to_vec()];
         let same_key = |tls: &Tls| {
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let public = tls.public.clone();
@@ -421,16 +455,15 @@ mod tests {
             .dangerous()
             .with_custom_certificate_verifier(same_key(&tls))
             .with_no_client_auth();
-        anonymous.alpn_protocols = vec![PROTOCOL.to_vec()];
+        anonymous.alpn_protocols = vec![Protocol::Http.name().to_vec()];
         let refused = attempt(anonymous).await;
         assert!(refused.0.is_err() && refused.1.is_err(), "{refused:?}");
-        // The key, but not this protocol.
-        let mut another = (*tls.client).clone();
-        another.alpn_protocols = vec![];
+        // The key, but no protocol.
+        let another = (*tls.client).clone();
         assert!(attempt(another).await.1.is_err());
         // A follower tells a primary with another key.
         let address = addr.to_string();
-        let (e, _) = tokio::join!(other.connect(&address, timing), async {
+        let (e, _) = tokio::join!(other.connect(&address, Protocol::Frames, timing), async {
             let (stream, _) = listener.accept().await.unwrap();
             assert!(tls.accept(stream, timing).await.is_err());
         });

@@ -25,17 +25,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::link::{self, Backoff, Frames, Tls};
-use super::{FollowOptions, UpToDate, Wants, greet, lock, send_frames, session};
+use super::link::{self, Backoff, Frames, Protocol, Tls};
+use super::{FollowOptions, UpToDate, Wants, greet, http, lock, send_frames, session};
 use crate::db::dedup::{self, IdempotencyKey, StoredResponse};
+use crate::guard::Origin;
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::{Error, UserError};
 
 /// How long a mutation is sent again for. A repeat after its response expired would run it a second time.
 const RESEND_FOR: Duration = Duration::from_secs(5 * 60);
+/// The same for a first sign-in: its client is waiting to connect.
+const RESEND_SIGN_IN_FOR: Duration = Duration::from_secs(10);
 const _: () = assert!(RESEND_FOR.as_secs() * 2 <= dedup::RETENTION.as_secs());
 /// The longest a reply waits for the follower to have its commits.
-const CATCH_UP: Duration = Duration::from_secs(30);
+pub(super) const CATCH_UP: Duration = Duration::from_secs(30);
 /// Frames waiting to be written go out together, up to about this many bytes.
 const WRITE_BYTES: usize = 64 << 10;
 
@@ -54,6 +57,11 @@ enum Kind {
     /// Its idempotency key, not scoped to the caller yet: the primary does that.
     Mutation(Option<(String, u64)>),
     Action,
+    /// `app.mutation::<F>()` and `app.action::<F>()` in the app's own code, which may call internal functions.
+    ServerMutation,
+    ServerAction,
+    /// The external JWT in `args` is of a user the follower doesn't know: the primary creates them.
+    FirstSignIn,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +143,20 @@ async fn run(app: &App, request: Request) -> Reply {
             let run = app.execute_action(&path, args, &identity).await;
             (run.result.map(|value| (value, latest())), run.log_lines)
         }
+        Kind::ServerMutation => {
+            let run = app.call_mutation(&path, args, &identity, Origin::Server, None).await;
+            (run.result, run.log_lines)
+        }
+        Kind::ServerAction => {
+            let run = app.call_action(&path, args, &identity, Origin::Server).await;
+            (run.result.map(|value| (value, latest())), run.log_lines)
+        }
+        Kind::FirstSignIn => {
+            // The primary checks the token itself.
+            let signed_in = app.auth().authenticate(app, args.as_str().unwrap_or_default()).await;
+            let result = signed_in.map(|_| (Value::Null, latest()));
+            (result.map_err(|e| UserError::new("invalid_token", e.to_string()).into()), Vec::new())
+        }
     };
     match result {
         Ok((value, ts)) => Reply { response: StoredResponse::Success { value, ts }, log_lines, seen: ts },
@@ -156,6 +178,8 @@ impl Reply {
 /// The server that runs this follower's calls.
 pub(crate) struct Primary {
     calls: mpsc::UnboundedSender<Pending>,
+    /// For the requests it answers ([`http::forward`]).
+    pub(super) http: http::Connection,
     up_to_date: Arc<UpToDate>,
     stale_after: Option<Duration>,
 }
@@ -170,7 +194,12 @@ struct Pending {
 
 impl Pending {
     fn may_repeat(&self) -> bool {
-        matches!(self.request.call, Kind::Mutation(Some(_))) && self.since.elapsed() < RESEND_FOR
+        let most = match self.request.call {
+            Kind::Mutation(Some(_)) => RESEND_FOR,
+            Kind::FirstSignIn => RESEND_SIGN_IN_FOR,
+            _ => return false,
+        };
+        self.since.elapsed() < most
     }
 
     fn fail(self) {
@@ -182,7 +211,7 @@ impl Pending {
     }
 }
 
-fn unavailable() -> UserError {
+pub(super) fn unavailable() -> UserError {
     UserError::new("primary_unavailable", "The primary can't be reached: the call did not run")
 }
 
@@ -210,6 +239,25 @@ impl Primary {
     pub(crate) async fn action(&self, app: &App, path: &str, args: Value, identity: &Identity) -> ActionRun {
         let (result, log_lines) = self.call(app, path, args, identity, Kind::Action).await;
         ActionRun { result: result.map(|(value, _)| value), log_lines }
+    }
+
+    /// The same for the app's own code; a mutation's ts too.
+    pub(crate) async fn server_call(
+        &self,
+        app: &App,
+        path: &str,
+        args: Value,
+        identity: &Identity,
+        mutation: bool,
+    ) -> crate::Result<(Value, u64)> {
+        let kind = if mutation { Kind::ServerMutation } else { Kind::ServerAction };
+        self.call(app, path, args, identity, kind).await.0
+    }
+
+    /// Have the primary create the user of an external JWT.
+    pub(crate) async fn first_sign_in(&self, app: &App, token: &str) -> crate::Result<()> {
+        let args = Value::String(token.to_string());
+        self.call(app, "", args, &Identity::default(), Kind::FirstSignIn).await.0.map(|_| ())
     }
 
     async fn call(
@@ -261,11 +309,12 @@ pub(super) fn forward(
     app: &App,
     options: &FollowOptions,
     tls: Tls,
+    http: http::Connection,
     up_to_date: Arc<UpToDate>,
     there: Arc<tokio::sync::Notify>,
 ) -> crate::Result<impl Future<Output = Infallible> + use<>> {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let primary = Primary { calls: tx, up_to_date, stale_after: options.stale_after };
+    let primary = Primary { calls: tx, http, up_to_date, stale_after: options.stale_after };
     anyhow::ensure!(app.primary().set(primary).is_ok(), "this app follows a primary already");
     let options = options.clone();
     Ok(async move {
@@ -309,7 +358,7 @@ async fn connected(
     next_id: &mut u64,
     rx: &mut mpsc::UnboundedReceiver<Pending>,
 ) -> crate::Result<Infallible> {
-    let stream = tls.connect(&options.primary, options.timing).await?;
+    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
         greet(&mut read, &tx, &options.hello(Wants::Calls)).await?;
         let mut out = Vec::new();

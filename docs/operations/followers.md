@@ -2,10 +2,11 @@
 
 A follower is a second server, on another machine, with its own copy of the data. It answers queries and live subscriptions; the main server (the *primary*) stays the only one that writes. Add followers when queries and subscriptions need more CPU than one machine has. They don't make writes faster: every commit still goes through the primary, and each follower applies all of them.
 
-A client of a follower can do what a client of the primary can, except [sign in and use files](#what-stays-on-the-primary).
+A client of a follower can do what a client of the primary can, so a load balancer can send any request to any server.
 
 - **Queries and subscriptions** run on the follower. Each result is the state of the data after one commit, in the primary's order, some milliseconds later than on the primary (on a fast network; add the network's delay).
 - **Mutations and actions** are sent to the primary, which runs them. The follower answers once it has their commits too, so a client that awaited a write sees it in its next query.
+- **Signing in, uploads, and the dashboard's API** are passed on to the primary in the same way. See [What the primary does](#what-the-primary-does).
 
 ## Start a primary and a follower
 
@@ -29,23 +30,25 @@ The follower copies the database, then starts serving. While the copy is made, t
 
 The two servers prove to each other that they have the same `auth_secret.key`, and the connection is encrypted (TLS 1.3). There are no certificates to manage. A server without the key gets nothing. Still, let only your followers reach the port: it is no public endpoint. Whoever has `auth_secret.key` can also sign in as any user, so copy it over a secure channel.
 
-Give a follower the same auth, storage, and app options as the primary. `--followers`, `--replicate-to`, `--backup-every`, `--olap`, `--takeover`, and `--migrate` belong on the primary and are refused with `--follow`. The scheduler, crons, and `on_start` hooks run on the primary only, and a follower has no dashboard.
+Give a follower the same auth, storage, and app options as the primary. `--followers`, `--replicate-to`, `--backup-every`, `--olap`, `--takeover`, and `--migrate` belong on the primary and are refused with `--follow`. The scheduler, crons, and `on_start` hooks run on the primary only.
 
-## What stays on the primary
+## What the primary does
 
-Route these paths to the primary in your reverse proxy, for all clients:
+A follower passes these requests on over its own encrypted connection. Nothing needs to be routed to the primary.
 
-| Path | Why |
+| Request | Answered by |
 | --- | --- |
-| `/api/auth/*` | Signing in, refreshing a session, and signing out write to the database: a follower answers with the error `read_only`. |
-| `/api/storage/*` | Uploads write to the database, and locally stored files are only on the primary. |
-| `/_/*`, `/api/admin/*` | The dashboard. |
+| `/api/auth/*` | The primary: signing up, in, and out, refreshing a session, OAuth, administrators' sign-in. |
+| `/api/storage/upload` | The primary. |
+| `/api/storage/{id}` | The primary, which has the files. With `--storage s3://…`, the follower itself, from the bucket. |
+| `/api/admin/*` | The primary. The dashboard at `/_/` on a follower shows the primary's logs, statistics, and jobs; the tables it shows are the follower's. |
+| Mutations and actions, also `app.mutation(..)` and `app.action(..)` in [custom routes](/operations/deploying#add-http-routes-or-startup-services) | The primary. |
 
-Everything else (`/api/sync`, `/api/query`, `/api/mutation`, `/api/action`, your frontend) can go to any server. Custom routes (`app_routes`) can read on a follower; `app.mutation(..)` and other writes from Rust code fail there with `read_only`, so send routes that write to the primary.
+If the primary is far from the follower, serving large files this way costs the traffic twice. Use S3 storage, or route `/api/storage/*` to the primary in your proxy.
 
-With [external JWTs](/guide/auth), a user's first sign-in creates the user in the database: have new users' first connection go to the primary, or create the users beforehand.
+**Client addresses.** The follower tells the primary each client's IP address, for its session records and its limits on sign-ins and uploads. Behind a proxy, [trust its client IP header](/operations/deploying#configure-client-ips-and-request-limits) as on the primary: settings from the dashboard apply to followers too. Rate limits set in the dashboard and `--max-sockets` count on each server by itself.
 
-Rate limits and `--max-sockets` count on each server by itself.
+**External JWTs.** With [external JWTs](/guide/auth), the primary creates a new user at their first request to any server. While the primary is away, users who have been there before can connect, new ones can't.
 
 ## Health checks
 
@@ -57,6 +60,7 @@ Clients that are connected already stay on a stale follower until its connection
 
 - **The connection is lost.** Each side notices within about 15 seconds, also when the other machine vanished without a word. The follower connects again by itself and continues where it was.
 - **Calls while the primary is away.** A mutation sent through the client library waits, for up to 5 minutes, and then runs once. An action, or a mutation over plain HTTP, fails: with `primary_unavailable` if it did not run, or `primary_lost` if the connection broke while it was under way and it may have run.
+- **Signing in while the primary is away.** Clients that are signed in stay so, and their tokens go on working on the follower until they expire (15 minutes by default). A sign-in, a refresh, or an upload waits up to 5 seconds for the primary, which covers a restart or a handover, and then fails with `primary_unavailable`, or with `primary_lost` if it may have been carried out. A refresh whose answer got lost is asked for again, so a broken connection signs nobody out.
 - **The primary restarts, or [hands over](/operations/zero-downtime) to a new process.** It knows its followers and still has the commits they lack.
 - **A follower was away for more than an hour, or is more than 1 GiB of changes behind.** The primary stops keeping commits for it. When it is back, it gets a new copy by itself, and serves nothing meanwhile. The same happens after the primary ran without `--followers` or was restored from a backup.
 - **The primary is gone for good.** There is no automatic failover. Stop a follower and start it without `--follow` (with `--followers`, for the others) to make it the primary. Commits it had not received yet are lost, as are locally stored files, so make sure that the old primary doesn't come back. For recovery without that loss, use [backups and replication](/operations/backups).

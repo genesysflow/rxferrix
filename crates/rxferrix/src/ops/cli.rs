@@ -69,7 +69,8 @@ pub struct OpsServeArgs {
     #[arg(long, env = "RXFERRIX_FOLLOWERS", value_name = "ADDR")]
     pub followers: Option<SocketAddr>,
     /// Follow the server with this --followers address: serve queries and live subscriptions from a copy of its data,
-    /// and send mutations and actions to it. The data directory needs the primary's `auth_secret.key`.
+    /// and pass everything else on to it: mutations and actions, signing in, files. The data directory needs the
+    /// primary's `auth_secret.key`.
     #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
     #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap"])]
     pub follow: Option<String>,

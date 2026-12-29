@@ -14,6 +14,7 @@
 //!   when it asked. That is what `/api/health` goes by, however slow the network is, and whatever the clocks say.
 //! - *Calls* ([`calls`]): clients' mutations and actions, which run on the primary. The follower answers once it has
 //!   replayed the commits the call made, so its clients read their writes as they would on the primary.
+//! - *Requests* ([`http`]): the HTTP requests that only the primary can answer, such as signing in.
 //!
 //! **Journal.** A primary ([`Role::Primary`]) journals every commit from the moment it opens. A row is kept until every
 //! follower has applied the commit *after* it, so a follower that connects again can prove, with its last commit's ts
@@ -48,9 +49,10 @@ use crate::db::journal::{self, Consumer, JournalEntry};
 use crate::db::storage;
 
 pub(crate) mod calls;
+pub(crate) mod http;
 pub(crate) mod link;
 
-use link::{Backoff, Frames, Tls};
+use link::{Backoff, Frames, Protocol, Tls};
 pub use link::{Timing, WrongKey};
 
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
@@ -68,6 +70,10 @@ const RELEASE_EVERY: Duration = Duration::from_secs(1);
 const COPY_PIECE: usize = 256 << 10;
 /// The most connections that may be in their handshake at once: until it is done, anyone can make them.
 const HANDSHAKES: usize = 64;
+/// The most connections with requests ([`http`]): one per follower, and its earlier ones that haven't ended.
+const REQUEST_CONNECTIONS: u32 = 1024;
+/// How long [`Feed::stop`] waits for the requests that are under way when the app closes.
+const REQUESTS_GRACE: Duration = Duration::from_secs(5);
 /// The file in a follower's data directory that makes the database there a copy, which may be thrown away.
 pub const MARKER: &str = "follower.json";
 
@@ -229,6 +235,8 @@ struct Shared {
     connections: AtomicU64,
     /// One copy at a time: each reads the whole database and needs room for another one.
     copying: Semaphore,
+    /// A permit for each connection with requests ([`http`]), so that [`Feed::stop`] can wait for them.
+    requests: Semaphore,
 }
 
 pub async fn listen(addr: SocketAddr) -> crate::Result<TcpListener> {
@@ -267,6 +275,7 @@ impl Feed {
             ),
             connections: AtomicU64::new(0),
             copying: Semaphore::new(1),
+            requests: Semaphore::new(REQUEST_CONNECTIONS as usize),
         });
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(accept(shared.clone(), listener));
@@ -292,6 +301,10 @@ impl Feed {
 
     /// Stop serving followers. Calls of theirs that run do go on, like those of clients whose connection ends.
     pub async fn stop(mut self) {
+        if futures::FutureExt::now_or_never(self.shared.app.closed()).is_some() {
+            // Each connection ends with its last request, like those of the server's own clients.
+            let _ = tokio::time::timeout(REQUESTS_GRACE, self.shared.requests.acquire_many(REQUEST_CONNECTIONS)).await;
+        }
         self.tasks.shutdown().await;
     }
 }
@@ -314,15 +327,22 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
         let shared = shared.clone();
         connections.spawn(async move {
             let timing = shared.options.timing;
-            let stream = match shared.tls.accept(stream, timing).await {
-                Ok(stream) => stream,
+            let (protocol, stream) = match shared.tls.accept(stream, timing).await {
+                Ok(accepted) => accepted,
                 Err(e) => {
                     tracing::warn!(%peer, "refused a connection to the followers' address: {e:#}");
                     return;
                 }
             };
             drop(handshake);
-            if let Err(e) = session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await {
+            let served = match protocol {
+                Protocol::Frames => session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await,
+                Protocol::Http => {
+                    let _serving = shared.requests.acquire().await;
+                    http::serve(&shared.app, stream, timing).await
+                }
+            };
+            if let Err(e) = served {
                 tracing::warn!(%peer, "a follower's connection ended: {e:#}");
             }
         });
@@ -824,7 +844,7 @@ pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result
 
 async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut bool) -> crate::Result<()> {
     let path = dir.join("data.db");
-    let stream = tls.connect(&options.primary, options.timing).await?;
+    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
         let Welcome::Copy(bytes) = greet(&mut read, &tx, &options.hello(Wants::Copy)).await? else {
             anyhow::bail!("the primary sent no copy");
@@ -874,8 +894,9 @@ pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
     let (up_to_date, replaying) = (Arc::new(UpToDate::default()), Default::default());
-    let there = Arc::new(tokio::sync::Notify::new());
-    let calls = calls::forward(&app, &options, tls.clone(), up_to_date.clone(), there.clone())?;
+    let there = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+    let (http, requests) = http::connect(&options, tls.clone(), there[0].clone());
+    let calls = calls::forward(&app, &options, tls.clone(), http, up_to_date.clone(), there[1].clone())?;
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
@@ -898,6 +919,7 @@ pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -
             Err(e)
         }
         never = calls => match never {},
+        never = requests => match never {},
         e = watch_settings(&app) => Err(e),
         _ = app.closed() => Ok(()),
     }
@@ -933,7 +955,7 @@ async fn follow_once(
     options: &FollowOptions,
     tls: &Tls,
     up_to_date: &UpToDate,
-    there: &tokio::sync::Notify,
+    there: &[Arc<tokio::sync::Notify>],
     progress: &Progress,
     replaying: &Arc<tokio::sync::Mutex<()>>,
 ) -> crate::Result<()> {
@@ -943,10 +965,10 @@ async fn follow_once(
     let snapshot = app.db().snapshot().await?;
     let hello = options.hello(Wants::Feed(snapshot.ts, snapshot.time));
     drop(snapshot);
-    let stream = tls.connect(&options.primary, options.timing).await?;
+    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
         greet(&mut read, &tx, &hello).await?;
-        there.notify_one();
+        there.iter().for_each(|there| there.notify_one());
         progress.connections.fetch_add(1, Ordering::Relaxed);
         tracing::info!(primary = options.primary, "following the primary");
         // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
@@ -1055,7 +1077,7 @@ mod tests {
         let tls = Tls::new(t.app().auth().keys.follow_key()).unwrap();
         for wants in [Wants::Copy, Wants::Feed(1, 1.0), Wants::Calls] {
             let hello = Hello { build: "0.0.1-other".into(), ..options.hello(wants) };
-            let stream = tls.connect(&options.primary, options.timing).await.unwrap();
+            let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await.unwrap();
             let e = session(stream, options.timing, async |mut read, tx| {
                 let e = greet(&mut read, &tx, &hello).await.unwrap_err();
                 assert!(read.next().await.is_err(), "nothing follows");

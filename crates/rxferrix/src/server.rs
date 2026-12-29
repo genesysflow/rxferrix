@@ -30,8 +30,10 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 
 use crate::error::ClientError;
+use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::rate_limits;
+use crate::storage::StorageBackend;
 use crate::sync::protocol::ClientMessage;
 use crate::sync::worker::{self, Inbound};
 
@@ -45,15 +47,13 @@ pub fn router(app: App) -> Router {
             .route("/api/query", post(http_query))
             .route("/api/mutation", post(http_mutation))
             .route("/api/action", post(http_action))
-            .merge(crate::auth::http::routes())
-            .merge(crate::storage::http::routes());
+            .merge(match app.options().role {
+                Role::Follower => passed_to_primary(&app),
+                Role::Alone | Role::Primary => primarys_routes(api),
+            });
     }
     if api == Api::Full {
-        routes = routes
-            .merge(crate::auth::http::admin_routes())
-            .merge(crate::dashboard::http::routes())
-            .merge(crate::ops::http::routes())
-            .merge(dashboard_ui());
+        routes = routes.merge(crate::dashboard::http::client_ip_route()).merge(dashboard_ui());
     }
     routes
         // Inside CORS, so a browser can read a 429; preflights never count.
@@ -63,6 +63,46 @@ pub fn router(app: App) -> Router {
         .layer(cors(&app))
         .layer(axum::middleware::from_fn_with_state(app.clone(), connection_close_while_draining))
         .with_state(app)
+}
+
+/// The endpoints that write, or that are about this server: a follower passes them on.
+fn primarys_routes(api: Api) -> Router<App> {
+    let mut routes = Router::new();
+    if api != Api::Off {
+        routes = routes
+            .merge(crate::auth::http::routes())
+            .merge(crate::storage::http::upload_route())
+            .merge(crate::storage::http::file_route());
+    }
+    if api == Api::Full {
+        routes = routes
+            .merge(crate::auth::http::admin_routes())
+            .merge(crate::dashboard::http::routes())
+            .merge(crate::ops::http::routes());
+    }
+    routes
+}
+
+/// What a follower's clients get from the primary ([`crate::ops::follow::http`]), for the same endpoints.
+fn passed_to_primary(app: &App) -> Router<App> {
+    use crate::ops::follow::http::passed_on;
+    let mut routes = passed_on(&["/api/auth/{*path}", "/api/storage/upload"]);
+    if app.options().api == Api::Full {
+        routes = routes.merge(passed_on(&["/api/admin/{*path}"]));
+    } else {
+        // Off here, whatever the primary has.
+        routes = routes.route("/api/auth/admin/{*path}", axum::routing::any(StatusCode::NOT_FOUND));
+    }
+    // A bucket is the same one from here.
+    routes.merge(match app.options().storage.backend {
+        StorageBackend::S3 { .. } => crate::storage::http::file_route(),
+        StorageBackend::Local(_) | StorageBackend::Custom { .. } => passed_on(&["/api/storage/{id}"]),
+    })
+}
+
+/// The router for the requests followers pass on. CORS and the path rate limits have been applied there.
+pub(crate) fn router_for_followers(app: &App) -> Router {
+    primarys_routes(app.options().api).with_state(app.clone())
 }
 
 /// A follower that lost its primary, or is still catching up with it, answers 503, so that a load balancer sends its clients to another server.

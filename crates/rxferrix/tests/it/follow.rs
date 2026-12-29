@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::authkit::{self, Http, Ws};
 use crate::replication::pitr::{Note, pitr_all, pitr_op};
 
-mod fns {
+pub(crate) mod fns {
     use rxferrix::prelude::*;
 
     use super::Note;
@@ -74,7 +74,7 @@ mod fns {
     }
 }
 
-fn local() -> SocketAddr {
+pub(crate) fn local() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
@@ -83,28 +83,28 @@ async fn primary() -> TestApp {
     TestApp::configured_with(rxferrix::RxFerrix::new(), |o| o.role = Role::Primary).await.unwrap()
 }
 
-async fn feed_at(t: &TestApp, addr: SocketAddr) -> Feed {
+pub(crate) async fn feed_at(t: &TestApp, addr: SocketAddr) -> Feed {
     Feed::start(t.app(), addr, FeedOptions::default()).await.unwrap()
 }
 
 /// A follower's data directory, with the primary's key.
-fn follower_dir(t: &TestApp) -> tempfile::TempDir {
+pub(crate) fn follower_dir(t: &TestApp) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(t.dir().join("auth_secret.key"), dir.path().join("auth_secret.key")).unwrap();
     dir
 }
 
-fn options(dir: &Path, primary: SocketAddr) -> FollowOptions {
+pub(crate) fn options(dir: &Path, primary: SocketAddr) -> FollowOptions {
     FollowOptions::new(follow::prepare_dir(dir).unwrap(), primary.to_string())
 }
 
-fn follower_app(dev: bool) -> AppOptions {
+pub(crate) fn follower_app(dev: bool) -> AppOptions {
     AppOptions { dev, role: Role::Follower, fsync_commits: false, ..Default::default() }
 }
 
-struct Following {
-    app: App,
-    addr: SocketAddr,
+pub(crate) struct Following {
+    pub(crate) app: App,
+    pub(crate) addr: SocketAddr,
     progress: Arc<Progress>,
     replay: tokio::task::JoinHandle<rxferrix::Result<()>>,
     server: tokio::task::JoinHandle<()>,
@@ -116,8 +116,12 @@ async fn follower(dir: &Path, primary: SocketAddr) -> Following {
 }
 
 async fn follower_with(options: FollowOptions, dir: &Path, dev: bool) -> Following {
+    follower_opened(options, dir, follower_app(dev)).await
+}
+
+pub(crate) async fn follower_opened(options: FollowOptions, dir: &Path, app: AppOptions) -> Following {
     follow::copy_database(dir, &options).await.unwrap();
-    let app = App::open(dir, follower_app(dev)).await.unwrap();
+    let app = App::open(dir, app).await.unwrap();
     let progress = Arc::new(Progress::default());
     let following = follow::follow(app.clone(), options, progress.clone());
     let replay = tokio::spawn(async move { following.await.inspect_err(|e| eprintln!("stopped following: {e:#}")) });
@@ -129,7 +133,7 @@ async fn follower_with(options: FollowOptions, dir: &Path, dev: bool) -> Followi
 }
 
 impl Following {
-    async fn reaches(&self, ts: u64) {
+    pub(crate) async fn reaches(&self, ts: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while self.app.db().write_log().latest() < ts {
             assert!(tokio::time::Instant::now() < deadline, "at {} of {ts}", self.app.db().write_log().latest());
@@ -140,7 +144,7 @@ impl Following {
         }
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.app.begin_close();
         self.replay.await.unwrap().unwrap();
         self.server.await.unwrap();
@@ -255,8 +259,6 @@ async fn followers_serve_the_primarys_states() {
         client.post(format!("http://{}/api/{kind}", f.addr)).json(&body).send().await.unwrap().json().await.unwrap()
     };
     assert_eq!(call("query", fns::follow_notes::path()).await["value"], history.values().last().unwrap()[&0]);
-    let refused = f.app.mutation::<fns::follow_write>((0,)).await.unwrap_err();
-    assert_eq!(rxferrix::UserError::of(&refused).map(|e| e.code.as_str()), Some("read_only"));
     assert_eq!(f.app.db().write_log().latest(), latest());
 
     // A restart carries on from the follower's own database.
@@ -412,6 +414,16 @@ async fn a_followers_clients_write_on_the_primary() {
         }
     }
     assert_eq!(notes(&t).await.len(), 150);
+
+    // The app's own code on the follower, which may call internal functions too: the same.
+    f.app.mutation::<pitr_op>(("insert".to_string(), None, 9, "from a route".to_string(), 150)).await.unwrap();
+    assert_eq!(f.app.query::<fns::follow_notes>(()).await.unwrap().len(), 151);
+    assert_eq!(f.app.action::<fns::follow_act>((151,)).await.unwrap(), None);
+    assert_eq!(f.app.query::<fns::follow_notes>(()).await.unwrap().len(), 152);
+    let e = f.app.mutation::<fns::follow_write>((-1,)).await.unwrap_err();
+    let e = rxferrix::UserError::of(&e).expect("the function's own error");
+    assert_eq!((e.code.as_str(), &e.data), ("negative", &json!({ "n": [-1, 0.1] })));
+    assert_eq!(notes(&t).await.len(), 152);
     f.app.begin_close();
     f.replay.await.unwrap().unwrap();
     feed.stop().await;

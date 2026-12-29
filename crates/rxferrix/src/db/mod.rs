@@ -408,6 +408,10 @@ impl Database {
     }
 
     async fn replay_batch_with(&self, entries: &[journal::JournalEntry], validate: bool) -> anyhow::Result<u64> {
+        if entries.is_empty() {
+            // Not from the writer: it may be at a ts of the open group, which hasn't committed.
+            return Ok(self.snapshot().await?.ts);
+        }
         // Parsed before the writer is taken.
         let changes = entries.iter().map(|e| e.parse_changes()).collect::<anyhow::Result<Vec<_>>>()?;
         let txn = self.begin_write().await?;

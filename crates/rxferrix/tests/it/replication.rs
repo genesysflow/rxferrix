@@ -1172,6 +1172,25 @@ async fn batched_replay_equals_replaying_one_by_one() {
     assert_eq!(batched.verify_indexes().await.unwrap(), Vec::<String>::new());
 }
 
+/// An empty batch answers with a ts that has committed, also while other writers' commits are being grouped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_replay_batch_returns_a_committed_ts() {
+    let t = TestApp::new().await.unwrap();
+    let writes = futures::future::join_all((0..400).map(|i| {
+        let t = &t;
+        async move { op(t, "insert", None, 0, "alpha", i).await }
+    }));
+    let empty = async {
+        for _ in 0..200 {
+            let ts = t.app().db().replay_batch(&[]).await.unwrap();
+            let committed = t.app().db().snapshot().await.unwrap().ts;
+            assert!(ts <= committed, "returned ts {ts}, but only {committed} has committed");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::join!(writes, empty);
+}
+
 /// A restore of more commits than fit in one replay transaction (1024), from segments that overlap and don't line up
 /// with the transactions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

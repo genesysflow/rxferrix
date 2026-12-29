@@ -361,6 +361,7 @@ async fn bench_replay_restore() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "benchmark; run with --release --ignored --nocapture"]
+#[cfg(unix)] // like `crate::takeover`
 async fn bench_replay_takeover() {
     let dir = tempfile::tempdir().unwrap();
     let old = crate::takeover::start_old(dir.path()).await;

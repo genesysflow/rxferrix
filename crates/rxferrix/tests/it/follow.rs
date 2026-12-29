@@ -1,7 +1,8 @@
-//! Prototype: read-only followers (`rxferrix::ops::follow`). The test compares every update a follower's subscriber
-//! gets with what the primary held at that ts, through lost connections and restarts; others send mutations and
-//! actions through a follower, which the primary runs; the benchmarks
-//! (`bench_follow_*`, ignored) run primary, follower and clients as separate processes on separate cores:
+//! Read-only followers (`rxferrix::ops::follow`; `serve` with them: `scripts/follow-e2e.ts`). The first test compares
+//! every update a follower's subscriber gets with what the primary held at that ts, through lost connections and
+//! restarts; others send mutations and actions through a follower, which the primary runs, and break the connection in
+//! different ways. The benchmarks (`bench_follow_*`, ignored) run primary, follower and clients as separate processes
+//! on separate cores:
 //!
 //! ```sh
 //! scripts/bench.sh bench_follow
@@ -17,7 +18,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use rxferrix::ops::follow::{self, Feed, NeedsCopy, Progress};
+use rxferrix::ops::follow::{self, Feed, FeedOptions, FollowOptions, NeedsCopy, Progress, Role, Timing, WrongKey};
 use rxferrix::ops::tls::{self, Listen};
 use rxferrix::testing::TestApp;
 use rxferrix::{App, AppOptions, FunctionRef, Id};
@@ -77,6 +78,30 @@ fn local() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
+/// An app that may have followers.
+async fn primary() -> TestApp {
+    TestApp::configured_with(rxferrix::RxFerrix::new(), |o| o.role = Role::Primary).await.unwrap()
+}
+
+async fn feed_at(t: &TestApp, addr: SocketAddr) -> Feed {
+    Feed::start(t.app(), addr, FeedOptions::default()).await.unwrap()
+}
+
+/// A follower's data directory, with the primary's key.
+fn follower_dir(t: &TestApp) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(t.dir().join("auth_secret.key"), dir.path().join("auth_secret.key")).unwrap();
+    dir
+}
+
+fn options(dir: &Path, primary: SocketAddr) -> FollowOptions {
+    FollowOptions::new(follow::prepare_dir(dir).unwrap(), primary.to_string())
+}
+
+fn follower_app(dev: bool) -> AppOptions {
+    AppOptions { dev, role: Role::Follower, fsync_commits: false, ..Default::default() }
+}
+
 struct Following {
     app: App,
     addr: SocketAddr,
@@ -87,15 +112,15 @@ struct Following {
 
 /// Start (or restart) a follower in `dir`.
 async fn follower(dir: &Path, primary: SocketAddr) -> Following {
-    follower_with(dir, primary, true).await
+    follower_with(options(dir, primary), dir, true).await
 }
 
-async fn follower_with(dir: &Path, primary: SocketAddr, dev: bool) -> Following {
-    follow::copy_database(dir, "f1", primary).await.unwrap();
-    let options = AppOptions { dev, following: true, fsync_commits: false, ..Default::default() };
-    let app = App::open(dir, options).await.unwrap();
+async fn follower_with(options: FollowOptions, dir: &Path, dev: bool) -> Following {
+    follow::copy_database(dir, &options).await.unwrap();
+    let app = App::open(dir, follower_app(dev)).await.unwrap();
     let progress = Arc::new(Progress::default());
-    let replay = tokio::spawn(follow::follow(app.clone(), "f1".into(), primary, progress.clone()));
+    let following = follow::follow(app.clone(), options, progress.clone());
+    let replay = tokio::spawn(async move { following.await.inspect_err(|e| eprintln!("stopped following: {e:#}")) });
     let server = tls::start(rxferrix::server::router(app.clone()), &Listen::Http(local())).await.unwrap();
     let addr = server.addr;
     let closing = app.clone();
@@ -108,9 +133,17 @@ impl Following {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while self.app.db().write_log().latest() < ts {
             assert!(tokio::time::Instant::now() < deadline, "at {} of {ts}", self.app.db().write_log().latest());
-            assert!(!self.replay.is_finished(), "stopped following");
+            if self.replay.is_finished() {
+                panic!("stopped following at {}", self.app.db().write_log().latest());
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    async fn stop(self) {
+        self.app.begin_close();
+        self.replay.await.unwrap().unwrap();
+        self.server.await.unwrap();
     }
 }
 
@@ -168,7 +201,7 @@ async fn watch(
 /// in order, up to the last commit; across a lost feed and a restart. The follower writes nothing of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn followers_serve_the_primarys_states() {
-    let t = TestApp::new().await.unwrap();
+    let t = primary().await;
     let mut rng = StdRng::seed_from_u64(11);
     let mut live: Vec<Id<Note>> = Vec::new();
     let queries = [
@@ -198,9 +231,9 @@ async fn followers_serve_the_primarys_states() {
         }
     };
     write(&mut history, 30).await;
-    let feed = Feed::start(t.app(), local()).await.unwrap();
+    let feed = feed_at(&t, local()).await;
     let feed_addr = feed.addr;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = follower_dir(&t);
     let latest = || t.app().db().write_log().latest();
 
     let f = follower(dir.path(), feed_addr).await;
@@ -211,7 +244,7 @@ async fn followers_serve_the_primarys_states() {
     feed.stop().await;
     write(&mut history, 40).await;
     assert!(f.app.db().write_log().latest() < latest());
-    let feed = Feed::start(t.app(), feed_addr).await.unwrap();
+    let feed = feed_at(&t, feed_addr).await;
     f.reaches(latest()).await;
     assert_eq!(f.progress.connections.load(Ordering::Relaxed), 2);
 
@@ -296,15 +329,16 @@ async fn answer(ws: &mut Ws, request_id: u64) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_followers_clients_write_on_the_primary() {
     let auth = rxferrix::auth::AuthConfig::password().rate_limits(None);
-    let t = TestApp::with_options(AppOptions { auth, dev: false, ..Default::default() }).await.unwrap();
+    let t = TestApp::with_options(AppOptions { auth, dev: false, role: Role::Primary, ..Default::default() })
+        .await
+        .unwrap();
     let user = t.create_user("ann@example.com", Some("correct horse battery")).await.unwrap().to_string();
     let primary_addr = t.serve().await.unwrap();
     let primary = Http::new(primary_addr);
     let token = authkit::token(&primary.sign_in("ann@example.com", "correct horse battery").await, "accessToken");
-    let feed = Feed::start(t.app(), local()).await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(t.dir().join("auth_secret.key"), dir.path().join("auth_secret.key")).unwrap();
-    let f = follower_with(dir.path(), feed.addr, false).await;
+    let feed = feed_at(&t, local()).await;
+    let dir = follower_dir(&t);
+    let f = follower_with(options(dir.path(), feed.addr), dir.path(), false).await;
     let http = Http::new(f.addr);
 
     // Over a WebSocket, signed in: the answer, then an update at or past its ts that has the write.
@@ -387,14 +421,11 @@ async fn a_followers_clients_write_on_the_primary() {
 /// once it is back, having run once; a call without an idempotency key is answered at once, saying what is known.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_through_a_follower_survive_a_lost_primary() {
-    let t = TestApp::new().await.unwrap();
-    let feed = Feed::start(t.app(), local()).await.unwrap();
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
     let feed_addr = feed.addr;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = follower_dir(&t);
     let f = follower(dir.path(), feed_addr).await;
-    // A new feed continues a follower from a commit in the journal, which begins after its copy.
-    let (_, ts) = t.mutation_ts::<fns::follow_write>((-3,)).await.unwrap();
-    f.reaches(ts).await;
     let mut ws = Ws::connect(f.addr).await;
     ws.send(mutation(0, fns::follow_slow_write::path(), json!({ "n": 0 }))).await;
     while fns::STARTED.load(Ordering::SeqCst) < 1 {
@@ -415,8 +446,8 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     ws.send(mutation(1, fns::follow_write::path(), json!({ "n": 2 }))).await;
     assert_eq!(unkeyed(3).await, "primary_unavailable");
     assert!(ws.recv_within(Duration::from_millis(500)).await.is_none());
-    assert_eq!(notes(&t).await, [-3, 0, 1], "both ended on the primary, without the connection");
-    let feed = Feed::start(t.app(), feed_addr).await.unwrap();
+    assert_eq!(notes(&t).await, [0, 1], "both ended on the primary, without the connection");
+    let feed = feed_at(&t, feed_addr).await;
     let slow = answer(&mut ws, 0).await;
     assert_eq!((&slow["success"], &slow["result"]), (&json!(true), &json!(0)), "{slow}");
     assert_eq!(fns::STARTED.load(Ordering::SeqCst), 1, "its answer was recorded: it did not run again");
@@ -443,14 +474,14 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     while !sockets.iter().all(|s| s.is_finished()) {
         tokio::time::sleep(Duration::from_millis(15)).await;
         feed.take().unwrap().stop().await;
-        feed = Some(Feed::start(t.app(), feed_addr).await.unwrap());
-        // Time to connect again (`RECONNECT_AFTER`) and get some of them through.
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        feed = Some(feed_at(&t, feed_addr).await);
+        // Time to connect again and get some of them through.
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     for s in sockets {
         s.await.unwrap();
     }
-    let mut expected = vec![-3, 0, 1, 2];
+    let mut expected = vec![0, 1, 2];
     expected.extend((0..8).flat_map(|s| (0..150).map(move |n| 1000 * (s + 1) + n)));
     assert_eq!(notes(&t).await, expected);
     f.reaches(t.app().db().write_log().latest()).await;
@@ -463,47 +494,274 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
 /// commits the primary doesn't (a primary restored to an earlier point looks like both).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_of_another_history_is_refused() {
-    let (a, b) = (TestApp::new().await.unwrap(), TestApp::new().await.unwrap());
-    let write = async |t: &TestApp, n| {
-        for i in 0..n {
-            t.mutation::<pitr_op>(("insert".to_string(), None, 1, String::new(), i)).await.unwrap();
+    let (a, b) = (primary().await, primary().await);
+    std::fs::copy(a.dir().join("auth_secret.key"), b.dir().join("auth_secret.key")).unwrap();
+    let b = b.restart().await.unwrap();
+    let write = async |t: &TestApp, to: u64| {
+        while t.app().db().write_log().latest() < to {
+            t.mutation::<pitr_op>(("insert".to_string(), None, 1, String::new(), 0)).await.unwrap();
         }
     };
-    write(&a, 10).await;
-    let dir = tempfile::tempdir().unwrap();
-    let feed_a = Feed::start(a.app(), local()).await.unwrap();
-    let f = follower(dir.path(), feed_a.addr).await;
-    write(&a, 5).await;
-    let ts = a.app().db().write_log().latest();
-    f.reaches(ts).await;
-    f.app.begin_close();
-    f.replay.await.unwrap().unwrap();
+    let start = a.app().db().write_log().latest().max(b.app().db().write_log().latest());
+    let (feed_a, feed_b) = (feed_at(&a, local()).await, feed_at(&b, local()).await);
+    write(&a, start + 20).await;
+    for (at, why) in
+        [(start + 5, "no longer has"), (start + 20, "is another one here"), (start + 40, "is another one here")]
+    {
+        write(&b, at).await;
+        // (Someone else's follower, so that `b` keeps the journal.)
+        let other = follower_dir(&b);
+        follow::copy_database(other.path(), &options(other.path(), feed_b.addr)).await.unwrap();
+        let dir = follower_dir(&a);
+        let mut options = options(dir.path(), feed_a.addr);
+        follow::copy_database(dir.path(), &options).await.unwrap();
+        options.primary = feed_b.addr.to_string();
+        let app = App::open(dir.path(), follower_app(true)).await.unwrap();
+        let e = follow::follow(app, options, Default::default()).await.unwrap_err();
+        // At `start + 40`, `b` still has the commit it had at `start + 20`, where the second follower's copy began.
+        assert!(e.downcast_ref::<NeedsCopy>().is_some_and(|e| e.0.contains(why)), "at {at}: {e:#}");
+    }
+}
 
-    let feed_b = Feed::start(b.app(), local()).await.unwrap();
-    for (more, why) in [(2, "no longer has"), (40, "no longer has")] {
-        write(&b, more).await;
-        let options = AppOptions { dev: true, following: true, ..Default::default() };
-        let copy = tempfile::tempdir().unwrap();
-        std::fs::copy(dir.path().join("data.db"), copy.path().join("data.db")).unwrap();
-        let app = App::open(copy.path(), options).await.unwrap();
-        let e = follow::follow(app, "f2".into(), feed_b.addr, Default::default()).await.unwrap_err();
-        assert!(e.downcast_ref::<NeedsCopy>().is_some_and(|e| e.0.contains(why)), "{e:#}");
+/// The primary restarts, with commits before its followers are back: they carry on where they were, without a new copy.
+/// Also one that only had its copy, and had never got a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_outlast_a_restart_of_the_primary() {
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
+    let feed_addr = feed.addr;
+    let (one, two) = (follower_dir(&t), follower_dir(&t));
+    let f = follower(one.path(), feed_addr).await;
+    t.mutation::<fns::follow_write>((1,)).await.unwrap();
+    f.reaches(t.app().db().write_log().latest()).await;
+    follow::copy_database(two.path(), &options(two.path(), feed_addr)).await.unwrap();
+    feed.stop().await;
+    let t = t.restart().await.unwrap();
+    for n in 2..30 {
+        t.mutation::<fns::follow_write>((n,)).await.unwrap();
     }
-    // Journaled there at the same ts: told apart by the commit's time.
-    let other = tempfile::tempdir().unwrap();
-    follow::copy_database(other.path(), "f3", feed_b.addr).await.unwrap();
-    while b.app().db().write_log().latest() < ts + 60 {
-        write(&b, 1).await;
+    // Long enough for the journal to be released, if nobody were waited for.
+    let feed = feed_at(&t, feed_addr).await;
+    f.reaches(t.app().db().write_log().latest()).await;
+    let t = {
+        feed.stop().await;
+        t.restart().await.unwrap()
+    };
+    t.mutation::<fns::follow_write>((30,)).await.unwrap();
+    let feed = feed_at(&t, feed_addr).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let g = follower(two.path(), feed_addr).await;
+    let latest = t.app().db().write_log().latest();
+    for f in [&f, &g] {
+        f.reaches(latest).await;
+        assert_eq!(
+            f.app.query::<fns::follow_notes>(()).await.unwrap(),
+            t.query::<fns::follow_notes>(()).await.unwrap()
+        );
     }
-    while a.app().db().write_log().latest() < ts + 50 {
-        write(&a, 1).await;
+    // Served by itself again, it has no followers to keep a journal for.
+    f.stop().await;
+    g.stop().await;
+    feed.stop().await;
+    let alone = AppOptions { fsync_commits: false, ..Default::default() };
+    let t = t.restart_with(alone.clone()).await.unwrap();
+    t.mutation::<fns::follow_write>((31,)).await.unwrap();
+    assert_eq!(journal_rows(t.dir()), 0);
+    // And back: what was committed meanwhile isn't journaled, so the follower needs a copy.
+    let t = t.restart_with(AppOptions { role: Role::Primary, ..alone }).await.unwrap();
+    let feed = feed_at(&t, local()).await;
+    let app = App::open(one.path(), follower_app(true)).await.unwrap();
+    let e = follow::follow(app, options(one.path(), feed.addr), Default::default()).await.unwrap_err();
+    assert!(e.is::<NeedsCopy>(), "{e:#}");
+}
+
+fn journal_rows(dir: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM _journal", [], |r| r.get(0)).unwrap()
+}
+
+/// The journal doesn't grow without end for a follower that is gone, or too far behind; that one needs a new copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_absent_follower_is_given_up() {
+    let away = FeedOptions { grace: Duration::from_millis(500), ..Default::default() };
+    let behind = FeedOptions { max_pending: 20_000, ..Default::default() };
+    for feed_options in [away, behind] {
+        let t = primary().await;
+        let feed = Feed::start(t.app(), local(), feed_options).await.unwrap();
+        let dir = follower_dir(&t);
+        let f = follower(dir.path(), feed.addr).await;
+        t.mutation::<fns::follow_write>((1,)).await.unwrap();
+        f.reaches(t.app().db().write_log().latest()).await;
+        f.stop().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut n = 0;
+        while !feed.followers().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "{n} commits, and it is still waited for");
+            n += 1;
+            t.mutation::<fns::follow_write>((n,)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(journal_rows(t.dir()) < 50, "{} rows of {n} commits", journal_rows(t.dir()));
+        let app = App::open(dir.path(), follower_app(true)).await.unwrap();
+        let e = follow::follow(app.clone(), options(dir.path(), feed.addr), Default::default()).await.unwrap_err();
+        assert!(e.is::<NeedsCopy>(), "{e:#}");
+        // It closed, for its clients to go elsewhere. A new copy, and it is a follower again.
+        app.closed().await;
+        drop(app);
+        follow::discard_copy(dir.path()).unwrap();
+        let f = follower(dir.path(), feed.addr).await;
+        t.mutation::<fns::follow_write>((-3,)).await.unwrap();
+        f.reaches(t.app().db().write_log().latest()).await;
+        assert_eq!(
+            f.app.query::<fns::follow_notes>(()).await.unwrap(),
+            t.query::<fns::follow_notes>(()).await.unwrap()
+        );
+        f.stop().await;
     }
-    let ahead = tempfile::tempdir().unwrap();
-    follow::copy_database(ahead.path(), "f4", feed_a.addr).await.unwrap();
-    let options = AppOptions { dev: true, following: true, ..Default::default() };
-    let app = App::open(ahead.path(), options).await.unwrap();
-    let e = follow::follow(app, "f4".into(), feed_b.addr, Default::default()).await.unwrap_err();
-    assert!(e.downcast_ref::<NeedsCopy>().is_some_and(|e| e.0.contains("is another one here")), "{e:#}");
+}
+
+/// Forwards connections to `to` until it is stalled: then it moves nothing, and closes nothing.
+async fn proxy(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stalled, is_stalled) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let (from, _) = listener.accept().await.unwrap();
+            let is_stalled = is_stalled.clone();
+            tokio::spawn(async move {
+                let to = tokio::net::TcpStream::connect(to).await.unwrap();
+                let ((mut a_read, mut a_write), (mut b_read, mut b_write)) = (from.into_split(), to.into_split());
+                let pump = async |read: &mut tokio::net::tcp::OwnedReadHalf,
+                                  write: &mut tokio::net::tcp::OwnedWriteHalf| {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut buf, mut is_stalled) = (vec![0; 16 << 10], is_stalled.clone());
+                    loop {
+                        let Ok(n @ 1..) = read.read(&mut buf).await else { return };
+                        // What was under way when the network failed is lost, with all that follows.
+                        if *is_stalled.borrow_and_update() {
+                            std::future::pending::<()>().await;
+                        }
+                        if write.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = pump(&mut a_read, &mut b_write) => {}
+                    () = pump(&mut b_read, &mut a_write) => {}
+                }
+            });
+        }
+    });
+    (addr, stalled)
+}
+
+/// The network between the two servers fails without a word: both notice, `/api/health` says so, a call is answered, and
+/// once it works again the follower catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_connection_is_noticed() {
+    let timing = Timing {
+        heartbeat: Duration::from_millis(100),
+        silence: Duration::from_secs(1),
+        connect: Duration::from_secs(1),
+    };
+    let t = primary().await;
+    let feed = Feed::start(t.app(), local(), FeedOptions { timing, ..Default::default() }).await.unwrap();
+    let (via, stalled) = proxy(feed.addr).await;
+    let dir = follower_dir(&t);
+    let stale_after = Some(Duration::from_secs(2));
+    let f = follower_with(FollowOptions { timing, stale_after, ..options(dir.path(), via) }, dir.path(), true).await;
+    let http = Http::new(f.addr);
+    let health = async |expected: u16| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, body) = http.get("/api/health", None).await;
+            if status == expected {
+                return body;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{status}: {body}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    health(200).await;
+    // Quiet for longer than `silence`: the heartbeats keep the connections.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.progress.connections.load(Ordering::Relaxed), 1);
+
+    stalled.send_replace(true);
+    let started = tokio::time::Instant::now();
+    let (_, e) = http.call("mutation", &fns::follow_write::path(), json!({ "n": 1 }), None).await;
+    assert_eq!(authkit::code_of(&e), "primary_lost");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(health(503).await["status"], "stale");
+    t.mutation::<fns::follow_write>((2,)).await.unwrap();
+    // It still answers what it has.
+    assert_eq!(f.app.query::<fns::follow_notes>(()).await.unwrap().len(), 0);
+    stalled.send_replace(false);
+    f.reaches(t.app().db().write_log().latest()).await;
+    health(200).await;
+    let (status, _) = http.call("mutation", &fns::follow_write::path(), json!({ "n": 3 }), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(notes(&t).await, [2, 3], "the call in the dead connection never arrived");
+    f.stop().await;
+}
+
+/// Without the primary's key there is nothing to get, and a follower with another key doesn't go on trying.
+#[tokio::test]
+async fn a_follower_needs_the_primarys_key() {
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(follow::prepare_dir(dir.path()).unwrap_err().to_string().contains("auth_secret.key"));
+    drop(App::open(dir.path(), AppOptions::default()).await.unwrap());
+    // A database of its own is never replaced, nor thrown away.
+    assert!(follow::prepare_dir(dir.path()).unwrap_err().to_string().contains("a follower would replace it"));
+    assert!(follow::discard_copy(dir.path()).is_err());
+    assert!(dir.path().join("data.db").exists());
+    std::fs::remove_file(dir.path().join("data.db")).unwrap();
+    let e = follow::copy_database(dir.path(), &options(dir.path(), feed.addr)).await.unwrap_err();
+    assert!(e.is::<WrongKey>(), "{e:#}");
+    assert!(!dir.path().join("data.db").exists());
+
+    // Speaking the protocol without TLS: the connection ends, with nothing said but that (a TLS alert).
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(feed.addr).await.unwrap();
+    let hello = br#"{"follower":"x","build":"x","wants":"Copy"}"#;
+    stream.write_all(&(hello.len() as u32).to_be_bytes()).await.unwrap();
+    stream.write_all(hello).await.unwrap();
+    let mut said = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut said)).await.unwrap();
+    assert!(said.len() < 10, "{said:?}");
+    assert_eq!(feed.followers(), []);
+}
+
+/// What an administrator changes on the primary applies on its followers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_reach_followers() {
+    let auth = rxferrix::auth::AuthConfig::password().rate_limits(None);
+    let t = TestApp::with_options(AppOptions { auth, role: Role::Primary, ..Default::default() }).await.unwrap();
+    let http = Http::new(t.serve().await.unwrap());
+    t.app().auth().create_admin(t.app(), "admin@example.com", "admin password".into()).await.unwrap();
+    let admin = authkit::token(&http.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let feed = feed_at(&t, local()).await;
+    let dir = follower_dir(&t);
+    let f = follower_with(options(dir.path(), feed.addr), dir.path(), false).await;
+    let allowed = async || {
+        let get = reqwest::Client::new().get(format!("http://{}/api/health", f.addr));
+        let res = get.header("Origin", "https://app.example.com").send().await.unwrap();
+        res.headers().get("access-control-allow-origin").is_some_and(|v| v == "https://app.example.com")
+    };
+    for origins in [json!(["https://app.example.com"]), json!(["https://other.example.com"])] {
+        let expected = origins[0] == "https://app.example.com";
+        http.ok("action", "_system/settings:update", json!({ "corsOrigins": origins }), &admin).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while allowed().await != expected {
+            assert!(tokio::time::Instant::now() < deadline, "{origins} never applied");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    f.stop().await;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -546,10 +804,10 @@ mod bench {
     }
 
     /// A child process in a role, and the lines it prints.
-    struct Role(Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>);
+    struct Process(Child, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>);
 
-    impl Role {
-        fn start(role: &str, vars: &[(&str, String)]) -> Role {
+    impl Process {
+        fn start(role: &str, vars: &[(&str, String)]) -> Process {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["follow::bench::bench_follow_child", "--exact", "--ignored", "--nocapture"])
                 .env("BENCH_ROLE", role)
@@ -559,7 +817,7 @@ mod bench {
                 .spawn()
                 .unwrap();
             let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-            Role(child, lines)
+            Process(child, lines)
         }
 
         /// The next line it says to this process.
@@ -577,7 +835,7 @@ mod bench {
         }
     }
 
-    impl Drop for Role {
+    impl Drop for Process {
         fn drop(&mut self) {
             // It removes its files before it ends.
             for _ in 0..500 {
@@ -589,6 +847,11 @@ mod bench {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    fn follower_process(t: &TestApp, feed: &Feed) -> Process {
+        let key = t.dir().join("auth_secret.key").display().to_string();
+        Process::start("follower", &[("BENCH_FEED", feed.addr.to_string()), ("BENCH_KEY", key)])
     }
 
     fn cpu_of(pid: u32) -> f64 {
@@ -607,11 +870,12 @@ mod bench {
                 let primary: SocketAddr = std::env::var("BENCH_FEED").unwrap().parse().unwrap();
                 pinned_runtime(&cpus("FOLLOWER")).block_on(async {
                     let dir = tempfile::tempdir().unwrap();
-                    follow::copy_database(dir.path(), "f", primary).await.unwrap();
-                    let options = AppOptions { following: true, fsync_commits: false, ..Default::default() };
-                    let app = App::open(dir.path(), options).await.unwrap();
+                    std::fs::copy(std::env::var("BENCH_KEY").unwrap(), dir.path().join("auth_secret.key")).unwrap();
+                    let options = options(dir.path(), primary);
+                    follow::copy_database(dir.path(), &options).await.unwrap();
+                    let app = App::open(dir.path(), follower_app(false)).await.unwrap();
                     let progress = Arc::new(Progress::default());
-                    let mut replay = tokio::spawn(follow::follow(app.clone(), "f".into(), primary, progress.clone()));
+                    let mut replay = tokio::spawn(follow::follow(app.clone(), options, progress.clone()));
                     let router = rxferrix::server::router(app.clone());
                     let server = tls::start(router, &Listen::Http(local())).await.unwrap();
                     println!("SAY {}", server.addr);
@@ -805,12 +1069,11 @@ mod bench {
         println!("{conns} sockets x {} queries, {rate} commits/s", env("BENCH_QUERIES", 50));
         for on_follower in [0, conns / 2, conns] {
             runtime.block_on(async {
-                let options = AppOptions { dev: false, max_sockets_per_ip: Some(0), ..Default::default() };
+                let options = AppOptions { role: Role::Primary, max_sockets_per_ip: Some(0), ..Default::default() };
                 let t = TestApp::with_options(options).await.unwrap();
                 let addr = t.serve().await.unwrap();
-                let feed = Feed::start(t.app(), local()).await.unwrap();
-                let mut follower =
-                    (on_follower > 0).then(|| Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]));
+                let feed = feed_at(&t, local()).await;
+                let mut follower = (on_follower > 0).then(|| follower_process(&t, &feed));
                 let mut targets = Vec::new();
                 if on_follower < conns {
                     targets.push(format!("primary={addr}*{}", conns - on_follower));
@@ -818,7 +1081,7 @@ mod bench {
                 if let Some(f) = &mut follower {
                     targets.push(format!("follower={}*{on_follower}", f.says()));
                 }
-                let mut clients = Role::start("clients", &[("BENCH_TARGETS", targets.join(","))]);
+                let mut clients = Process::start("clients", &[("BENCH_TARGETS", targets.join(","))]);
                 assert_eq!(clients.says(), "ready");
                 let pids: Vec<(&str, u32)> = [("primary", std::process::id())]
                     .into_iter()
@@ -868,10 +1131,10 @@ mod bench {
         let runtime = pinned_runtime(&cpus("PRIMARY"));
         for following in [false, true, false, true] {
             runtime.block_on(async {
-                let t = TestApp::with_options(AppOptions { dev: false, ..Default::default() }).await.unwrap();
-                let feed = Feed::start(t.app(), local()).await.unwrap();
+                let t = TestApp::with_options(AppOptions { role: Role::Primary, ..Default::default() }).await.unwrap();
+                let feed = feed_at(&t, local()).await;
                 let mut follower =
-                    following.then(|| Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]));
+                    following.then(|| follower_process(&t, &feed));
                 if let Some(f) = &mut follower {
                     f.says();
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -938,15 +1201,15 @@ mod bench {
         let many = env("BENCH_WRITERS", 1024);
         for (callers, through) in [(1, false), (1, true), (many, false), (many, true)].repeat(2) {
             runtime.block_on(async {
-                let options = AppOptions { dev: false, max_sockets_per_ip: Some(0), ..Default::default() };
+                let options = AppOptions { role: Role::Primary, max_sockets_per_ip: Some(0), ..Default::default() };
                 let t = TestApp::with_options(options).await.unwrap();
                 let primary = t.serve().await.unwrap().to_string();
-                let feed = Feed::start(t.app(), local()).await.unwrap();
-                let mut follower = Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]);
+                let feed = feed_at(&t, local()).await;
+                let mut follower = follower_process(&t, &feed);
                 let addr = follower.says();
                 let addr = if through { addr } else { primary };
                 let vars = [("BENCH_ADDR", addr), ("BENCH_CALLERS", callers.to_string())];
-                let mut clients = Role::start("callers", &vars);
+                let mut clients = Process::start("callers", &vars);
                 let who = if through { "through the follower" } else { "to the primary" };
                 println!("{callers} callers {who}: {}", tokio::task::block_in_place(|| clients.says()));
                 follower.tell("stop");

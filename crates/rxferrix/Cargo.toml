@@ -84,7 +84,8 @@ webpki = { package = "rustls-webpki", version = "0.103.16", default-features = f
 # rustls-acme's own axum-server acceptor (its `axum` feature) works with one version of axum-server only, so it isn't
 # used: it kept axum-server at 0.8.
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots"], optional = true }
-tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
+# Also the link between a primary and its followers (`ops::follow`). `axum-server` uses it in any case.
+tokio-rustls = { version = "0.26.6", default-features = false }
 
 # DuckDB, compiled from its bundled C++ sources (feature `olap`). Pinned to one minor version: the duckdb crate makes
 # breaking changes in minor releases (1.20001 made the Arrow stream yield `Result`s), and a caret range let new apps
@@ -117,7 +118,7 @@ chrono = ["chrono/serde", "ts-rs/chrono-impl"]
 uuid = ["dep:uuid", "ts-rs/uuid-impl"]
 # Automatic Let's Encrypt certificates (`serve --https <domain>`). Without it, `--https` fails at startup; HTTPS with
 # certificate files (`--tls-cert`/`--tls-key`) works either way.
-acme = ["dep:rustls-acme", "dep:tokio-rustls"]
+acme = ["dep:rustls-acme"]
 # Image thumbnails (`GET /api/storage/{id}?thumb=WxH`). Without it, thumbnail requests get a 501
 # (`thumbnails_unavailable`).
 thumbnails = ["dep:image"]

@@ -38,9 +38,7 @@ use crate::sync::worker::{self, Inbound};
 /// The axum router for `app`, with the endpoints [`crate::AppOptions::api`] leaves on.
 pub fn router(app: App) -> Router {
     let api = app.options().api;
-    let mut routes = Router::new()
-        .route("/api/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
-        .merge(crate::ops::http::metrics_routes());
+    let mut routes = Router::new().route("/api/health", get(health)).merge(crate::ops::http::metrics_routes());
     if api != Api::Off {
         routes = routes
             .route("/api/sync", get(sync_handler))
@@ -65,6 +63,17 @@ pub fn router(app: App) -> Router {
         .layer(cors(&app))
         .layer(axum::middleware::from_fn_with_state(app.clone(), connection_close_while_draining))
         .with_state(app)
+}
+
+/// A follower that lost its primary, or is still catching up with it, answers 503, so that a load balancer sends its clients to another server.
+async fn health(State(app): State<App>) -> Response {
+    match app.primary().get().and_then(|p| p.stale()) {
+        None => axum::Json(json!({ "status": "ok" })).into_response(),
+        Some(since) => {
+            let body = json!({ "status": "stale", "upToDateSecsAgo": since.map(|s| s.as_secs()) });
+            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+        }
+    }
 }
 
 /// While the server drains before stopping (`App::begin_drain`), every response asks the client to close the

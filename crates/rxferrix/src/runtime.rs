@@ -300,9 +300,9 @@ pub struct AppOptions {
     pub max_sockets_per_ip: Option<usize>,
     /// Which of RxFerrix's own endpoints the server has ([`Api`]). Default: all of them.
     pub api: Api,
-    /// Prototype: this app follows another server (`crate::ops::follow`): it writes nothing but what it replays.
+    /// Whether this server may have followers, or is one (`crate::ops::follow`; `--followers`, `--follow`).
     #[doc(hidden)]
-    pub following: bool,
+    pub role: crate::ops::follow::Role,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -376,7 +376,7 @@ impl Default for AppOptions {
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_sockets_per_ip: None,
             api: Api::Full,
-            following: false,
+            role: Default::default(),
         }
     }
 }
@@ -609,7 +609,9 @@ impl App {
             skip_schema_check: options.skip_schema_check,
             // Replication and the analytics copy read every commit from the very first one in the journal
             // (`crate::ops::replicate`, `crate::olap`).
-            journal: options.ops.replication.is_some() || options.olap.enabled,
+            journal: options.ops.replication.is_some()
+                || options.olap.enabled
+                || options.role == crate::ops::follow::Role::Primary,
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
             prechecked: options.prechecked_schema.clone(),
@@ -674,12 +676,14 @@ impl App {
                 tasks: Default::default(),
             }),
         };
-        if app.options().following {
+        if app.options().role == crate::ops::follow::Role::Follower {
             // The other server did all of this, and its copy has it.
             app.db().set_following();
             app.auth().reload_settings(&app).await?;
             return Ok(app);
         }
+        // Before anything commits: followers get every commit from here on.
+        crate::ops::follow::begin_journal(&app).await?;
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;

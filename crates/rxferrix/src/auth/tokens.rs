@@ -8,7 +8,8 @@
 //!   stored, so a leaked database alone does not allow brute-forcing 6-digit codes or matching tokens;
 //! - the HMAC key that signs file upload URLs (`crate::storage`);
 //! - the XChaCha20-Poly1305 key that encrypts secrets stored in `_settings` (OAuth client secrets, the SMTP password;
-//!   see `super::secretbox`).
+//!   see `super::secretbox`);
+//! - the key by which a primary and its followers know each other (`crate::ops::follow`).
 //!
 //! Deleting the file signs everyone out: every access token and every stored token hash becomes invalid.
 //!
@@ -51,6 +52,7 @@ pub struct Keys {
     jwt: [u8; 32],
     hash: [u8; 32],
     storage: [u8; 32],
+    follow: [u8; 32],
     settings: Arc<SecretBox>,
 }
 
@@ -87,6 +89,7 @@ impl Keys {
             jwt: blake3::derive_key("rxferrix auth v1 access token HS256 key", secret),
             hash: blake3::derive_key("rxferrix auth v1 stored token hash key", secret),
             storage: blake3::derive_key("rxferrix storage v1 upload url HMAC key", secret),
+            follow: blake3::derive_key("rxferrix followers v1 Ed25519 link key seed", secret),
             settings: Arc::new(SecretBox::new(blake3::derive_key(
                 "rxferrix settings v1 XChaCha20-Poly1305 secret encryption key",
                 secret,
@@ -97,6 +100,11 @@ impl Keys {
     /// The HMAC-SHA256 key that signs file upload URLs (`crate::storage`).
     pub(crate) fn storage_key(&self) -> &[u8; 32] {
         &self.storage
+    }
+
+    /// The seed of the key by which a primary and its followers know each other (`crate::ops::follow`).
+    pub(crate) fn follow_key(&self) -> &[u8; 32] {
+        &self.follow
     }
 
     /// Encrypts and decrypts secrets stored in `_settings` and `_env`.

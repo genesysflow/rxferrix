@@ -1143,18 +1143,79 @@ fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::
     builder.enable_all().build()
 }
 
-fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
+/// What `serve` runs, from the command line and the app.
+struct Configured {
+    options: AppOptions,
+    listen: crate::ops::tls::Listen,
+    web: crate::ops::WebOptions,
+    on_start: Vec<StartHook>,
+    public_url: String,
+    lock_wait: Duration,
+    max_worker_threads: Option<usize>,
+}
+
+fn configure(args: &ServeArgs, app: RxFerrix) -> crate::Result<Configured> {
     let RxFerrix { auth, storage, scheduler, web, guard, on_start, api, .. } = app;
-    let max_sockets = args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS);
-    let max_sockets_per_ip = args.max_sockets_per_ip.or(app.max_sockets_per_ip);
-    let lock_wait = args.lock_wait.or(app.lock_wait).unwrap_or_default();
+    let explicit = explicit_public_url(args, &auth);
+    if !explicit && !args.dev && (args.ops.tls_cert.is_some() || auth.oauth.iter().any(|p| p.is_configured())) {
+        // The default `http://<--http address>` is wrong for every link and OAuth callback.
+        tracing::warn!(
+            "no public URL set (--public-url / RXFERRIX_PUBLIC_URL): email links, file URLs and OAuth callbacks \
+             use http://{}, which browsers outside this machine can't reach",
+            args.http
+        );
+    }
+    // Set by hand, not implied by `--https` (that one is built from the port bound: no news for the redirect).
+    let public_https_port = args.public_url.as_deref().or(auth.public_url.as_deref()).and_then(https_port_of);
+    let auth = auth_config(args, auth);
+    let storage = storage_config(args, storage, explicit)?;
+    let public_url = auth.public_url.clone().unwrap_or_default();
+    let mut options = AppOptions {
+        dev: args.dev,
+        mutation_timeout: args.mutation_timeout,
+        query_timeout: args.query_timeout,
+        skip_schema_check: args.skip_schema_check,
+        query_cache: crate::runtime::QueryCacheOptions {
+            idle_ttl: args.query_cache_ttl,
+            max_bytes: usize::try_from(args.query_cache_size).unwrap_or(usize::MAX),
+        },
+        fsync_commits: args.fsync_commits,
+        writer_cache_size: args.writer_cache_size,
+        max_sockets: args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS),
+        max_sockets_per_ip: args.max_sockets_per_ip.or(app.max_sockets_per_ip),
+        api,
+        readers: args.readers.map_or_else(crate::db::default_readers, usize::from),
+        determinism_check: args.dev.then_some(crate::runtime::DEV_DETERMINISM_CHECK),
+        auth,
+        storage,
+        scheduler,
+        guard,
+        ..Default::default()
+    };
+    args.ops.apply(&mut options);
+    let listen = args.ops.listen(args.http, &args.dir)?.with_public_port(public_https_port);
+    Ok(Configured {
+        options,
+        listen,
+        web,
+        on_start,
+        public_url,
+        lock_wait: args.lock_wait.or(app.lock_wait).unwrap_or_default(),
+        max_worker_threads: app.max_worker_threads,
+    })
+}
+
+fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     // stdout logging (filtered by RUST_LOG) plus the capture of function log lines.
     let stdout_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rxferrix=info".into());
     let format = args.log_format.unwrap_or_else(crate::log::LogFormat::default_for_stdout);
     let _ = crate::log::cli_subscriber(stdout_filter, std::io::stdout, format).try_init();
     #[cfg(unix)]
-    crate::ops::open_files::raise_for(max_sockets, !args.dev);
+    crate::ops::open_files::raise_for(
+        args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS),
+        !args.dev,
+    );
     if args.dev {
         let out = args.codegen_out.clone().or_else(|| std::env::var_os(CODEGEN_OUT_ENV).map(PathBuf::from));
         match out.filter(|o| !o.as_os_str().is_empty()) {
@@ -1172,7 +1233,13 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             None => {}
         }
     }
-    let rt = serve_runtime(app.max_worker_threads)?;
+    let configured = configure(&args, app)?;
+    if let Some(primary) = args.ops.follow.clone() {
+        return serve_follower(args, configured, primary);
+    }
+    let Configured { mut options, listen, web, on_start, public_url, lock_wait, max_worker_threads } = configured;
+    let api = options.api;
+    let rt = serve_runtime(max_worker_threads)?;
     // The data directory's lock, set once taken. It outlives the runtime: dropping the runtime waits for its blocking
     // tasks and drops every task, so all connections to the database are closed before a next server (a takeover
     // waiting for this lock) moves `data.db` and its WAL.
@@ -1180,44 +1247,6 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     let lock_slot = &mut dir_lock;
     let outcome = rt.block_on(async move {
         let dir_lock = lock_slot;
-        let explicit = explicit_public_url(&args, &auth);
-        if !explicit && !args.dev && (args.ops.tls_cert.is_some() || auth.oauth.iter().any(|p| p.is_configured())) {
-            // The default `http://<--http address>` is wrong for every link and OAuth callback.
-            tracing::warn!(
-                "no public URL set (--public-url / RXFERRIX_PUBLIC_URL): email links, file URLs and OAuth callbacks \
-                 use http://{}, which browsers outside this machine can't reach",
-                args.http
-            );
-        }
-        // Set by hand, not implied by `--https` (that one is built from the port bound: no news for the redirect).
-        let public_https_port = args.public_url.as_deref().or(auth.public_url.as_deref()).and_then(https_port_of);
-        let auth = auth_config(&args, auth);
-        let storage = storage_config(&args, storage, explicit)?;
-        let public_url = auth.public_url.clone().unwrap_or_default();
-        let mut options = AppOptions {
-            dev: args.dev,
-            mutation_timeout: args.mutation_timeout,
-            query_timeout: args.query_timeout,
-            skip_schema_check: args.skip_schema_check,
-            query_cache: crate::runtime::QueryCacheOptions {
-                idle_ttl: args.query_cache_ttl,
-                max_bytes: usize::try_from(args.query_cache_size).unwrap_or(usize::MAX),
-            },
-            fsync_commits: args.fsync_commits,
-            writer_cache_size: args.writer_cache_size,
-            max_sockets,
-            max_sockets_per_ip,
-            api,
-            readers: args.readers.map_or_else(crate::db::default_readers, usize::from),
-            determinism_check: args.dev.then_some(crate::runtime::DEV_DETERMINISM_CHECK),
-            auth,
-            storage,
-            scheduler,
-            guard,
-            ..Default::default()
-        };
-        args.ops.apply(&mut options);
-        let listen = args.ops.listen(args.http, &args.dir)?.with_public_port(public_https_port);
         // Held while serving: `restore` refuses to run under a server. A takeover gets it from the old process.
         let takeover = match args.takeover {
             Some(TakeoverMode::Require) => true,
@@ -1237,6 +1266,11 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             listen.check().context("--takeover: this server couldn't listen as configured")?;
             if let Some(replication) = &options.ops.replication {
                 replication.build_target(&args.dir).context("--takeover: --replicate-to")?;
+            }
+            if let Some(addr) = args.ops.followers {
+                // (The running server has the port.)
+                let any_port = SocketAddr::new(addr.ip(), 0);
+                tokio::net::TcpListener::bind(any_port).await.context("--takeover: --followers")?;
             }
             let incoming = crate::ops::takeover::take_over(&args.dir, &listen.addrs()).await?;
             options.prechecked_schema = incoming.migrating;
@@ -1270,6 +1304,13 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             );
         }
         let restart = options.ops.restart.clone();
+        crate::ops::follow::promote_dir(&args.dir)?;
+        // Before the app opens, which makes the database one that has followers. (After a takeover, the server that had
+        // the port has let go of it with the data directory.)
+        let followers = match args.ops.followers {
+            Some(addr) => Some(crate::ops::follow::listen(addr).await?),
+            None => None,
+        };
         let app = App::open(&args.dir, options).await?;
         crate::auth::warn_without_mailer(&app);
         crate::server::warn_without_socket_limit_per_ip(&app);
@@ -1299,6 +1340,14 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             router = crate::ops::tls::with_hsts(router);
         }
         let server = crate::ops::tls::start_with(router, &listen, inherited).await?;
+        let feed = match followers {
+            Some(listener) => {
+                let feed = crate::ops::follow::Feed::serve(&app, listener, Default::default()).await?;
+                tracing::info!("listening for followers on {}", feed.addr);
+                Some(feed)
+            }
+            None => None,
+        };
         // A later version can take over from this process (`serve --takeover`, `crate::ops::takeover`).
         #[cfg(unix)]
         let control = match crate::ops::takeover::Control::start(
@@ -1397,6 +1446,9 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             // journal goes to the new process, which ships them.)
             crate::ops::replicate::flush(&app, Duration::from_secs(15)).await;
         }
+        if let Some(feed) = feed {
+            feed.stop().await;
+        }
         app.logs().flush().await?;
         // Nothing may commit after this process lets go of the data directory.
         let last_ts = app.db().seal().await?;
@@ -1423,6 +1475,127 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+/// `serve --follow`: serve a copy of the primary's database, and get a new one when the primary can't continue it.
+fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> crate::Result<()> {
+    use crate::ops::follow::{self, FollowOptions, NeedsCopy};
+    /// Between two copies, so that a follower that can't keep up doesn't have the primary make one after another.
+    const BETWEEN_COPIES: Duration = Duration::from_secs(60);
+    let Configured { mut options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
+    // Administration is the primary's: here, nothing could be changed.
+    if options.api == Api::Full {
+        options.api = Api::WithoutAdmin;
+    }
+    if !on_start.is_empty() {
+        tracing::info!("not running the app's on_start hooks: they run on the primary");
+    }
+    // Lives as long as the process: each copy is served by a runtime of its own, of which nothing may be left when the
+    // copy is thrown away (`discard_copy`), and a signal that comes in between counts.
+    let main = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let mut stop = None;
+    let Some(_lock) = main.block_on(lock_dir(&args.dir, lock_wait, &mut stop))? else {
+        tracing::info!("told to stop while waiting for the data directory");
+        return Ok(());
+    };
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    main.spawn(async move {
+        stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal())).await;
+        stopping.send_replace(true);
+    });
+    let mut follow = FollowOptions::new(follow::prepare_dir(&args.dir)?, primary);
+    follow.stale_after = (!args.ops.follow_stale_after.is_zero()).then_some(args.ops.follow_stale_after);
+    let mut copied: Option<std::time::Instant> = None;
+    loop {
+        let rt = serve_runtime(max_worker_threads)?;
+        let mut stopped = stopped.clone();
+        let outcome = rt.block_on(async {
+            if !args.dir.join("data.db").exists() {
+                let copying = async {
+                    if let Some(at) = copied {
+                        tokio::time::sleep_until((at + BETWEEN_COPIES).into()).await;
+                    }
+                    follow::copy_database(&args.dir, &follow).await
+                };
+                // (systemd: a unit with `Type=notify` has a time limit for starting.)
+                let still_starting = async {
+                    loop {
+                        crate::ops::takeover::sd_notify("STATUS=copying the database\nEXTEND_TIMEOUT_USEC=60000000");
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                    }
+                };
+                tokio::select! {
+                    r = copying => r?,
+                    () = still_starting => {}
+                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                }
+                copied = Some(std::time::Instant::now());
+            }
+            follow_and_serve(&args, &options, &listen, &web, &follow, stopped).await
+        });
+        // Waits for its blocking tasks and drops all others: no connection to the database is left.
+        drop(rt);
+        match outcome {
+            Err(e) if e.is::<NeedsCopy>() => {
+                tracing::warn!("{e:#}");
+                follow::discard_copy(&args.dir)?;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Follow the primary and serve, until told to stop, or until the copy can't be followed any more.
+async fn follow_and_serve(
+    args: &ServeArgs,
+    options: &AppOptions,
+    listen: &crate::ops::tls::Listen,
+    web: &crate::ops::WebOptions,
+    follow: &crate::ops::follow::FollowOptions,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> crate::Result<()> {
+    let app = App::open(&args.dir, options.clone()).await?;
+    crate::server::warn_without_socket_limit_per_ip(&app);
+    let mut following = tokio::spawn(crate::ops::follow::follow(app.clone(), follow.clone(), Default::default()));
+    let mut router = crate::ops::web::router(app.clone(), web);
+    if listen.is_tls() && !args.ops.no_hsts {
+        router = crate::ops::tls::with_hsts(router);
+    }
+    let server = crate::ops::tls::start_with(router, listen, Vec::new()).await?;
+    let scheme = if server.https { "https" } else { "http" };
+    tracing::info!(
+        "rxferrix listening on {scheme}://{} (data: {}, following {})",
+        server.addr,
+        args.dir.display(),
+        follow.primary
+    );
+    crate::ops::takeover::sd_notify(&format!("READY=1\nSTATUS=following\nMAINPID={}", std::process::id()));
+    let pauser = server.pauser();
+    let mut ended = None;
+    server
+        .run_until(async {
+            tokio::select! {
+                _ = stopped.wait_for(|s| *s) => {
+                    tracing::info!("shutting down");
+                    crate::ops::takeover::sd_notify("STOPPING=1");
+                }
+                r = &mut following => ended = Some(r),
+            }
+            // As in `serve`: finish what is open, and send the clients elsewhere.
+            app.begin_drain();
+            pauser.close();
+            tokio::time::sleep(DRAIN_GRACE).await;
+            app.begin_close();
+        })
+        .await?;
+    let ended = match ended {
+        Some(r) => r,
+        None => following.await,
+    };
+    app.logs().flush().await?;
+    let ts = app.db().seal().await?;
+    tracing::info!(ts, "stopped following");
+    ended?
 }
 
 #[cfg(test)]

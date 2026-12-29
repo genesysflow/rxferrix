@@ -1,68 +1,107 @@
-//! Prototype: read-only followers. A follower is a second server with a copy of the database, which it keeps up to
-//! date by replaying the primary's commits as they happen, and from which it answers queries and live subscriptions.
-//! Clients' mutations and actions it sends to the primary; it refuses every other write (`UserError` `read_only`).
+//! Read-only followers (`serve --followers`, `serve --follow`). A follower is a second server with a copy of the
+//! database, which it keeps up to date by replaying the primary's commits as they happen, and from which it answers
+//! queries and live subscriptions. Clients' mutations and actions it sends to the primary; it refuses every other write
+//! (`UserError` `read_only`).
 //!
-//! **Feed.** The primary listens on a loopback address ([`Feed::start`]: there is no authentication yet, and the feed
-//! carries the whole database). A follower connects and sends one line of JSON, [`Hello`]: who it is and the last
-//! commit it has. The primary answers with one line, [`Welcome`]; for a follower without a database, a snapshot
-//! follows (`VACUUM INTO`, streamed). Then the primary sends frames (`u32` length, then lines
-//! `ts \t time \t changes`, consecutive journal rows) as commits land, and the follower sends the ts it has reached
-//! (`u64`) after each batch it replays.
+//! **Connections** ([`link`]). The follower connects to the primary's `--followers` address; each side proves that it
+//! has the same `auth_secret.key`, and gives up a connection on which nothing moves any more. The follower's first
+//! message is a [`Hello`], which says what the connection is for ([`Wants`]); the primary's is a [`Welcome`].
 //!
-//! **Journal.** Journaling is on while there are followers. A row is kept until every follower has applied the commit
-//! *after* it, so a follower that reconnects can prove, with its last commit's ts and time, that its history is the
-//! primary's: a primary restored to an earlier point reaches the same ts again with other commits. A follower that
-//! stays away longer than [`GRACE`] no longer holds rows back. A follower the journal can't continue is told to start
-//! over from a new copy ([`NeedsCopy`]).
+//! - *A copy* of the database: a snapshot (`VACUUM INTO`), in pieces.
+//! - *The feed*: frames of consecutive journal rows (lines `ts \t time \t changes`) as commits land; the follower sends
+//!   the ts it has reached (`u64`) after each batch it replays.
+//! - *Calls* ([`calls`]): clients' mutations and actions, which run on the primary. The follower answers once it has
+//!   replayed the commits the call made, so its clients read their writes as they would on the primary.
 //!
-//! **Calls** ([`calls`]). While [`follow`] runs, clients' mutations and actions (`App::execute_mutation` and the like)
-//! run on the primary, over a second connection to the same address. The follower answers once it has replayed the
-//! commits the call made, so its clients read their writes as they would on the primary. That connection says who
-//! each caller is and is believed: like the feed, it must stay out of reach of anyone else.
+//! **Journal.** A primary ([`Role::Primary`]) journals every commit from the moment it opens. A row is kept until every
+//! follower has applied the commit *after* it, so a follower that connects again can prove, with its last commit's ts
+//! and time, that its history is the primary's: a primary restored to an earlier point reaches the same ts again with
+//! other commits. Which followers there are and where they are is kept in `_meta`, so a primary that restarts, or hands
+//! over to a new version, still has what they lack. Rows aren't held back for a follower that has been away for
+//! [`FeedOptions::grace`], nor for one that is more than [`FeedOptions::max_pending`] behind.
+//!
+//! **Starting over.** A follower the journal can't continue is told so ([`NeedsCopy`]). It then stops serving, and
+//! `serve --follow` throws its copy away, gets a new one and serves again. Only for that reason, and only a copy it made
+//! itself ([`MARKER`]).
+//!
+//! **Versions.** Both servers must have the same tables and the same version of RxFerrix ([`build`]): a commit is
+//! replayed as the documents it wrote. A follower of another build is told so ([`Incompatible`]) and stops.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::App;
 use crate::db::journal::{self, Consumer, JournalEntry};
 use crate::db::storage;
 
 pub(crate) mod calls;
+pub(crate) mod link;
 
-/// How long a follower that is gone still holds back journal rows.
-pub const GRACE: Duration = Duration::from_secs(60);
+use link::{Backoff, Frames, Tls};
+pub use link::{Timing, WrongKey};
+
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
 const BATCH: usize = 4096;
 const BATCH_BYTES: usize = 8 << 20;
-const RECONNECT_AFTER: Duration = Duration::from_millis(100);
 /// Releasing journal rows takes the writer lock and ends its open group: not on every acknowledgement.
 const RELEASE_EVERY: Duration = Duration::from_secs(1);
+/// A copy is sent in pieces of this size.
+const COPY_PIECE: usize = 256 << 10;
+/// The most connections that may be in their handshake at once: until it is done, anyone can make them.
+const HANDSHAKES: usize = 64;
+/// The file in a follower's data directory that makes the database there a copy, which may be thrown away.
+pub const MARKER: &str = "follower.json";
+
+/// `_meta` key: `[ts, time]` of the commit since which every commit has been journaled for followers.
+const META_FROM: &str = journal::META_FOLLOWERS_FROM;
+/// `_meta` key: `{name: ts}`, the followers and what each has applied.
+const META_NAMES: &str = journal::META_FOLLOWERS;
+
+/// What a server is to others (`AppOptions::role`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Role {
+    #[default]
+    Alone,
+    /// It may have followers ([`Feed`]): it journals every commit.
+    Primary,
+    /// It writes nothing but what it replays ([`follow`]).
+    Follower,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
     follower: String,
-    /// `(ts, time)` of its last commit; `None`: it needs a copy.
-    at: Option<(u64, f64)>,
-    /// This connection carries its clients' calls ([`calls`]), not the feed.
-    #[serde(default)]
-    calls: bool,
+    /// [`build`].
+    build: String,
+    wants: Wants,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Welcome {
-    /// Bytes of the snapshot that follows.
-    snapshot: Option<u64>,
-    /// The journal can't continue this follower.
-    needs_copy: Option<String>,
+enum Wants {
+    Copy,
+    /// Every commit after this one: the ts and time of its last.
+    Feed(u64, f64),
+    Calls,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Welcome {
+    /// What was asked for follows. The primary's latest commit.
+    Go(u64),
+    /// This many bytes follow.
+    Copy(u64),
+    NeedsCopy(String),
+    Incompatible(String),
 }
 
 /// This follower's database can't be continued from the primary's journal: it needs a new copy.
@@ -77,99 +116,449 @@ impl std::fmt::Display for NeedsCopy {
 
 impl std::error::Error for NeedsCopy {}
 
+/// The primary runs another version of the app.
+#[derive(Debug)]
+pub struct Incompatible(pub String);
+
+impl std::fmt::Display for Incompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the primary can't be followed by this version of the app: {}", self.0)
+    }
+}
+
+impl std::error::Error for Incompatible {}
+
+/// Why [`follow`] stopped, when it was a commit it couldn't replay.
+#[derive(Debug)]
+struct ReplayFailed;
+
+impl std::fmt::Display for ReplayFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("replaying the primary's commits failed")
+    }
+}
+
+impl std::error::Error for ReplayFailed {}
+
+/// What two servers must have in common: RxFerrix's version, and every table with its indexes.
+fn build() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        let mut tables: Vec<String> = crate::runtime::registered_tables()
+            .iter()
+            .map(|t| {
+                let special = (&t.search_indexes, &t.vector_indexes, &t.aggregates);
+                format!("{} {} {special:?}", t.name, crate::db::schema_check::fingerprint(t))
+            })
+            .collect();
+        tables.sort();
+        tables.dedup();
+        let version = env!("CARGO_PKG_VERSION");
+        format!("{version}-{}", &blake3::hash(tables.join("\n").as_bytes()).to_hex()[..16])
+    })
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run `work` with a connection's frames, and a channel for those it sends, which are written (with heartbeats)
+/// meanwhile, and to the last when it ends well.
+async fn session<T>(
+    stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
+    timing: Timing,
+    work: impl AsyncFnOnce(Frames, mpsc::Sender<Vec<u8>>) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let (read, write) = link::split(stream, timing);
+    let (tx, rx) = mpsc::channel(4);
+    let mut writing = std::pin::pin!(link::write_frames(write, rx, timing));
+    let mut work = std::pin::pin!(work(read, tx));
+    tokio::select! {
+        r = &mut work => {
+            let done = r?;
+            writing.await?;
+            Ok(done)
+        }
+        r = &mut writing => {
+            r?;
+            work.await
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The primary's side
 // ---------------------------------------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+pub struct FeedOptions {
+    /// How long a follower that is gone still holds back journal rows.
+    pub grace: Duration,
+    /// How many bytes of changes the journal may hold for followers. The one furthest behind is given up past it.
+    pub max_pending: u64,
+    pub timing: Timing,
+}
+
+impl Default for FeedOptions {
+    fn default() -> Self {
+        FeedOptions { grace: Duration::from_secs(3600), max_pending: 1 << 30, timing: Timing::default() }
+    }
+}
+
 struct Follower {
     /// Every commit up to it is applied there.
     acked: u64,
-    /// The time of the commit it had when it connected, which may have no journal row (journaling began after it).
-    joined: (u64, f64),
-    /// `None` while connected.
-    gone_since: Option<Instant>,
+    /// Which of its connections is the current one; `None` when it is gone, and since when.
+    connection: Result<u64, Instant>,
 }
 
-/// The primary's feed. Dropping it stops serving followers.
+struct Shared {
+    app: App,
+    options: FeedOptions,
+    tls: Tls,
+    followers: Mutex<HashMap<String, Follower>>,
+    connections: AtomicU64,
+    /// One copy at a time: each reads the whole database and needs room for another one.
+    copying: Semaphore,
+}
+
+pub async fn listen(addr: SocketAddr) -> crate::Result<TcpListener> {
+    TcpListener::bind(addr).await.with_context(|| format!("listening for followers on {addr}"))
+}
+
+/// The primary's side of its followers. Dropping it stops serving them.
 pub struct Feed {
     pub addr: SocketAddr,
-    followers: Arc<Mutex<HashMap<String, Follower>>>,
+    shared: Arc<Shared>,
     tasks: tokio::task::JoinSet<()>,
 }
 
 impl Feed {
-    pub async fn start(app: &App, addr: SocketAddr) -> crate::Result<Feed> {
-        anyhow::ensure!(addr.ip().is_loopback(), "the feed has no authentication: loopback addresses only");
-        let listener = TcpListener::bind(addr).await?;
+    /// [`listen`] and [`serve`](Feed::serve).
+    pub async fn start(app: &App, addr: SocketAddr, options: FeedOptions) -> crate::Result<Feed> {
+        Feed::serve(app, listen(addr).await?, options).await
+    }
+
+    /// Serve the followers that connect to `listener`. The app must be opened as a [`Role::Primary`].
+    pub async fn serve(app: &App, listener: TcpListener, options: FeedOptions) -> crate::Result<Feed> {
+        anyhow::ensure!(app.options().role == Role::Primary, "the app must be opened with `Role::Primary`");
         let addr = listener.local_addr()?;
-        let followers: Arc<Mutex<HashMap<String, Follower>>> = Arc::default();
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn({
-            let (app, followers) = (app.clone(), followers.clone());
-            async move {
-                // Dropped with this task: its connections end too.
-                let mut connections = tokio::task::JoinSet::new();
-                while let Ok((stream, _)) = listener.accept().await {
-                    let (app, followers) = (app.clone(), followers.clone());
-                    connections.spawn(async move {
-                        if let Err(e) = serve(&app, stream, &followers).await {
-                            tracing::warn!("a follower's connection ended: {e:#}");
-                        }
-                    });
-                    while connections.try_join_next().is_some() {}
-                }
-            }
+        let known = app.db().with_writer(|c| read_meta::<BTreeMap<String, u64>>(c, META_NAMES)).await?;
+        let gone = Instant::now();
+        let shared = Arc::new(Shared {
+            app: app.clone(),
+            options,
+            tls: Tls::new(app.auth().keys.follow_key())?,
+            followers: Mutex::new(
+                known
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, acked)| (name, Follower { acked, connection: Err(gone) }))
+                    .collect(),
+            ),
+            connections: AtomicU64::new(0),
+            copying: Semaphore::new(1),
         });
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(accept(shared.clone(), listener));
         tasks.spawn({
-            let (app, followers) = (app.clone(), followers.clone());
+            let shared = shared.clone();
             async move {
+                let mut released = None;
                 loop {
                     tokio::time::sleep(RELEASE_EVERY).await;
-                    if let Err(e) = release(&app, &followers).await {
+                    if let Err(e) = release(&shared, &mut released).await {
                         tracing::warn!("releasing the followers' journal rows: {e:#}");
                     }
                 }
             }
         });
-        Ok(Feed { addr, followers, tasks })
+        Ok(Feed { addr, shared, tasks })
     }
 
     /// Followers and the ts each has reached.
     pub fn followers(&self) -> Vec<(String, u64)> {
-        self.followers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, f)| (n.clone(), f.acked)).collect()
+        lock(&self.shared.followers).iter().map(|(n, f)| (n.clone(), f.acked)).collect()
     }
 
-    /// Stop serving followers, and wait until the app is no longer in use here.
+    /// Stop serving followers. Calls of theirs that run do go on, like those of clients whose connection ends.
     pub async fn stop(mut self) {
         self.tasks.shutdown().await;
     }
 }
 
-/// Let go of the journal rows no follower needs; without followers, of all of them.
-async fn release(app: &App, followers: &Mutex<HashMap<String, Follower>>) -> crate::Result<()> {
-    let journal = app.db().journal();
-    if !journal.is_consumer(Consumer::Followers) {
-        return Ok(());
+async fn accept(shared: Arc<Shared>, listener: TcpListener) {
+    // Dropped with this task: its connections end too.
+    let mut connections = tokio::task::JoinSet::new();
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
+    loop {
+        let handshake = handshakes.clone().acquire_owned().await.expect("never closed");
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Out of file descriptors, or a connection that was gone again.
+                tracing::warn!("accepting a follower's connection: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        connections.spawn(async move {
+            let timing = shared.options.timing;
+            let stream = match shared.tls.accept(stream, timing).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::warn!(%peer, "refused a connection to the followers' address: {e:#}");
+                    return;
+                }
+            };
+            drop(handshake);
+            if let Err(e) = session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await {
+                tracing::warn!(%peer, "a follower's connection ended: {e:#}");
+            }
+        });
+        while connections.try_join_next().is_some() {}
     }
+}
+
+/// Answer a follower's connection with what it wants.
+async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
+    let hello: Hello = read.next_json().await?;
+    if hello.build != build() {
+        let reason = format!("it runs {}, this one {}", build(), hello.build);
+        tracing::warn!(follower = hello.follower, "a follower of another version of the app: {reason}");
+        return hang_up(read, tx, &Welcome::Incompatible(reason)).await;
+    }
+    match hello.wants {
+        Wants::Calls => {
+            send(&tx, &Welcome::Go(shared.app.db().write_log().latest())).await?;
+            calls::serve(&shared.app, read, tx).await
+        }
+        Wants::Copy => {
+            copy(shared, &hello.follower, &tx).await?;
+            read_out(read, tx).await
+        }
+        Wants::Feed(ts, time) => match register(shared, &hello.follower, Some((ts, time))).await? {
+            Err(reason) => {
+                tracing::warn!(follower = hello.follower, "a follower needs a new copy: {reason}");
+                hang_up(read, tx, &Welcome::NeedsCopy(reason)).await
+            }
+            Ok(connected) => {
+                send(&tx, &Welcome::Go(shared.app.db().write_log().latest())).await?;
+                tracing::info!(follower = hello.follower, ts, "a follower is connected");
+                feed(shared, connected, read, tx).await
+            }
+        },
+    }
+}
+
+/// Send this as the last message.
+async fn hang_up(read: Frames, tx: mpsc::Sender<Vec<u8>>, message: &Welcome) -> crate::Result<()> {
+    send(&tx, message).await?;
+    read_out(read, tx).await
+}
+
+/// All that there is to send is sent: wait until the other side, having read it, closes the connection. Closing it here,
+/// with a heartbeat from there not read yet, would reset it, and what is on its way be lost.
+async fn read_out(mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
+    drop(tx);
+    while read.next().await.is_ok() {}
+    Ok(())
+}
+
+async fn send(tx: &mpsc::Sender<Vec<u8>>, message: &impl Serialize) -> crate::Result<()> {
+    send_frames(tx, link::json_frame(message)?).await
+}
+
+async fn send_frames(tx: &mpsc::Sender<Vec<u8>>, frames: Vec<u8>) -> crate::Result<()> {
+    tx.send(frames).await.map_err(|_| anyhow::anyhow!("the connection ended"))
+}
+
+fn read_meta<T: serde::de::DeserializeOwned>(c: &rusqlite::Connection, key: &str) -> crate::Result<Option<T>> {
+    use rusqlite::OptionalExtension;
+    let stored: Option<String> = c.query_row("SELECT v FROM _meta WHERE k = ?1", [key], |r| r.get(0)).optional()?;
+    Ok(stored.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+
+fn write_meta(c: &rusqlite::Connection, key: &str, value: &impl Serialize) -> crate::Result<()> {
+    storage::write_meta(c, key, rusqlite::types::Value::Text(serde_json::to_string(value)?))
+}
+
+/// When the app opens, before it commits anything: whether the journal goes on where it was, or begins here. A server
+/// that isn't a primary (any more) lets go of what it kept for followers: its commits would leave a gap.
+pub(crate) async fn begin_journal(app: &App) -> crate::Result<()> {
+    let journal = app.db().journal();
+    let primary = app.options().role == Role::Primary;
     app.db()
         .with_writer(|c| {
-            // Under the writer lock, like the registration in `serve`: neither misses the other.
-            let mut followers = followers.lock().unwrap_or_else(|e| e.into_inner());
-            followers.retain(|_, f| f.gone_since.is_none_or(|t| t.elapsed() < GRACE));
-            if let Some(acked) = followers.values().map(|f| f.acked).min() {
-                journal::release(c, journal, Consumer::Followers, acked.saturating_sub(1))?;
+            let from: Option<(u64, f64)> = read_meta(c, META_FROM)?;
+            if !primary {
+                if from.is_some() {
+                    c.execute(
+                        "DELETE FROM _meta WHERE k IN (?1, ?2, ?3)",
+                        [META_FROM, META_NAMES, journal::META_FOLLOWERS_TS],
+                    )?;
+                    if !journal.others_active(Consumer::Followers) {
+                        journal.sub_pending_bytes(journal::trim(c, i64::MAX as u64)?);
+                    }
+                }
                 return Ok(());
             }
-            journal.set_consumer(Consumer::Followers, false);
-            if !journal.others_active(Consumer::Followers) {
-                journal.set_enabled(false);
-                journal.sub_pending_bytes(journal::trim(c, u64::MAX)?);
+            journal.set_consumer(Consumer::Followers, true);
+            let latest = storage::read_meta_u64(c, storage::META_TS)?;
+            let newest: Option<i64> = c.query_row("SELECT MAX(ts) FROM _journal", [], |r| r.get(0))?;
+            // (Another version, which doesn't know of followers, may have run in between.)
+            if from.is_some_and(|(ts, _)| ts == latest || newest == Some(latest as i64)) {
+                return Ok(());
             }
+            write_meta(c, META_FROM, &(latest, storage::read_meta_f64(c, storage::META_TIME)?))?;
+            write_meta(c, META_NAMES, &BTreeMap::<String, u64>::new())?;
+            storage::write_meta(c, journal::META_FOLLOWERS_TS, rusqlite::types::Value::Integer(latest as i64))?;
             Ok(())
         })
         .await
 }
 
+fn positions(followers: &HashMap<String, Follower>) -> BTreeMap<String, u64> {
+    followers.iter().map(|(name, f)| (name.clone(), f.acked)).collect()
+}
+
+/// Where the followers are, as [`release`] last recorded it; without any, the primary's own latest commit.
+type Released = (BTreeMap<String, u64>, u64);
+
+/// Let go of the journal rows no follower needs. `released`: what the last call left, so that one with nothing to do
+/// leaves the writer alone.
+async fn release(shared: &Shared, released: &mut Option<Released>) -> crate::Result<()> {
+    let journal = shared.app.db().journal();
+    let (grace, max) = (shared.options.grace, shared.options.max_pending);
+    let present = |followers: &mut HashMap<String, Follower>, latest: u64| -> Released {
+        followers.retain(|name, f| {
+            let keep = f.connection.map_or_else(|gone| gone.elapsed() < grace, |_| true);
+            if !keep {
+                tracing::warn!(follower = name, "a follower has been away for {grace:?}: not waiting for it any more");
+            }
+            keep
+        });
+        let present = positions(followers);
+        let without = if present.is_empty() { latest } else { 0 };
+        (present, without)
+    };
+    let now = present(&mut lock(&shared.followers), shared.app.db().write_log().latest());
+    if released.as_ref() == Some(&now) && journal.pending_bytes() <= max {
+        return Ok(());
+    }
+    let left = shared
+        .app
+        .db()
+        .with_writer(|c| {
+            // Under the writer lock, like the registration of a follower: neither misses the other.
+            let mut followers = lock(&shared.followers);
+            let latest = storage::read_meta_u64(c, storage::META_TS)?;
+            loop {
+                let left = present(&mut followers, latest);
+                let last = left.0.iter().min_by_key(|(_, acked)| **acked).map(|(n, acked)| (n.clone(), *acked));
+                let floor = last.as_ref().map_or(latest, |(_, acked)| *acked);
+                journal::release(c, journal, Consumer::Followers, floor.saturating_sub(1))?;
+                let others = journal::others_floor(c, journal, Consumer::Followers)?;
+                match last {
+                    // (Not if replication or the analytics copy would keep the rows anyway.)
+                    Some((name, acked))
+                        if acked < latest && journal.pending_bytes() > max && others.is_none_or(|o| o >= acked) =>
+                    {
+                        tracing::warn!(
+                            follower = name,
+                            commits = latest - acked,
+                            "a follower is more than {max} bytes behind: not waiting for it any more"
+                        );
+                        followers.remove(&name);
+                    }
+                    _ => {
+                        write_meta(c, META_NAMES, &left.0)?;
+                        return Ok(left);
+                    }
+                }
+            }
+        })
+        .await?;
+    *released = Some(left);
+    Ok(())
+}
+
+/// A follower's current connection; marks it as gone when it ends.
+struct Connected<'a> {
+    shared: &'a Shared,
+    name: String,
+    id: u64,
+    /// The commit it has.
+    at: u64,
+}
+
+impl Connected<'_> {
+    /// Fails if the follower was given up, or has connected anew.
+    fn acked(&self, ts: u64) -> crate::Result<()> {
+        match lock(&self.shared.followers).get_mut(&self.name) {
+            Some(f) if f.connection == Ok(self.id) => f.acked = f.acked.max(ts),
+            _ => anyhow::bail!("the follower {} isn't waited for on this connection any more", self.name),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = lock(&self.shared.followers).get_mut(&self.name)
+            && f.connection == Ok(self.id)
+        {
+            f.connection = Err(Instant::now());
+        }
+    }
+}
+
+/// From here on, every commit after `at` (its last commit's ts and time; `None`: after the latest one) is kept for the
+/// follower. `Err`: why the journal can't continue it.
+async fn register<'a>(
+    shared: &'a Shared,
+    name: &str,
+    at: Option<(u64, f64)>,
+) -> crate::Result<Result<Connected<'a>, String>> {
+    let id = shared.connections.fetch_add(1, Ordering::Relaxed);
+    let at = shared
+        .app
+        .db()
+        .with_writer(|c| {
+            use rusqlite::OptionalExtension;
+            let latest = storage::read_meta_u64(c, storage::META_TS)?;
+            let at = match at {
+                None => latest,
+                Some((ts, time)) => {
+                    let row = |ts: u64| -> rusqlite::Result<Option<f64>> {
+                        c.query_row("SELECT time FROM _journal WHERE ts = ?1", [ts as i64], |r| r.get(0)).optional()
+                    };
+                    let from: Option<(u64, f64)> = read_meta(c, META_FROM)?;
+                    let known = match from {
+                        _ if ts == latest => Some(storage::read_meta_f64(c, storage::META_TIME)?),
+                        Some((from, time)) if from == ts => Some(time),
+                        Some((from, _)) if from < ts => row(ts)?,
+                        _ => None,
+                    };
+                    match known {
+                        Some(t) if t != time => return Ok(Err(format!("commit {ts} is another one here"))),
+                        Some(_) if ts == latest || row(ts + 1)?.is_some() => ts,
+                        _ => return Ok(Err(format!("the journal no longer has commit {ts} (now at {latest})"))),
+                    }
+                }
+            };
+            let mut followers = lock(&shared.followers);
+            followers.insert(name.to_string(), Follower { acked: at, connection: Ok(id) });
+            // At once, not with the next `release`: a primary that is killed before it still knows this one.
+            write_meta(c, META_NAMES, &positions(&followers))?;
+            Ok(Ok(at))
+        })
+        .await?;
+    Ok(at.map(|at| Connected { shared, name: name.to_string(), id, at }))
+}
+
+/// A connection of its own for reading, so that a follower far behind takes none from the app's queries.
 fn read_only(path: &Path) -> crate::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
@@ -179,113 +568,63 @@ fn read_only(path: &Path) -> crate::Result<rusqlite::Connection> {
     Ok(conn)
 }
 
-/// Marks a follower as gone when its connection ends.
-struct Connected<'a>(&'a Mutex<HashMap<String, Follower>>, String);
-
-impl Drop for Connected<'_> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.1) {
-            f.gone_since = Some(Instant::now());
-        }
+/// Send a copy of the database.
+async fn copy(shared: &Shared, name: &str, tx: &mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
+    let _one = shared.copying.acquire().await?;
+    let started = Instant::now();
+    // First, so that no commit made after the copy is let go of. (Until the follower has the feed, it holds back rows
+    // like one that is away.)
+    let Ok(connected) = register(shared, name, None).await? else { anyhow::bail!("a copy was refused") };
+    tracing::info!(follower = name, "copying the database for a follower");
+    let app_dir = shared.app.dir().to_path_buf();
+    let copied = tokio::task::spawn_blocking(move || -> crate::Result<_> {
+        let dir = tempfile::Builder::new().prefix("follower-copy-").tempdir_in(&app_dir)?;
+        let copy = dir.path().join("data.db");
+        crate::ops::backup::snapshot_db(&app_dir.join("data.db"), &copy)?;
+        // What this server's own journal and replication are at is no business of the copy: it may serve on its own
+        // one day.
+        let conn = rusqlite::Connection::open(&copy)?;
+        journal::scrub(&conn)?;
+        conn.close().map_err(|(_, e)| e)?;
+        Ok((std::fs::File::open(&copy)?, dir))
+    })
+    .await??;
+    let (file, _dir) = copied;
+    let mut file = tokio::fs::File::from_std(file);
+    let bytes = file.metadata().await?.len();
+    send(tx, &Welcome::Copy(bytes)).await?;
+    let mut left = bytes;
+    while left > 0 {
+        let mut out = Vec::new();
+        let mut piece = vec![0; left.min(COPY_PIECE as u64) as usize];
+        file.read_exact(&mut piece).await?;
+        left -= piece.len() as u64;
+        link::frame(&mut out, |out| Ok(out.extend_from_slice(&piece)))?;
+        send_frames(tx, out).await?;
     }
+    tracing::info!(follower = name, bytes, ts = connected.at, took = ?started.elapsed(), "copied the database");
+    Ok(())
 }
 
-async fn serve(app: &App, stream: TcpStream, followers: &Mutex<HashMap<String, Follower>>) -> crate::Result<()> {
-    stream.set_nodelay(true)?;
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
-    let mut line = String::new();
-    read.read_line(&mut line).await?;
-    let hello: Hello = serde_json::from_str(&line)?;
-    if hello.calls {
-        return calls::serve(app, read, write).await;
-    }
-    let name = hello.follower.clone();
-    let journal = app.db().journal().clone();
-    // Under the writer lock: from here on, every commit after `at` is journaled and kept.
-    let accepted = app
-        .db()
-        .with_writer(|c| {
-            let latest = storage::read_meta_u64(c, storage::META_TS)?;
-            let latest_time = storage::read_meta_f64(c, storage::META_TIME)?;
-            let joined = followers.lock().unwrap_or_else(|e| e.into_inner()).get(&name).map(|f| f.joined);
-            let at = match hello.at {
-                None => (latest, latest_time),
-                Some((ts, time)) => {
-                    let known: Option<f64> = if ts == latest {
-                        Some(latest_time)
-                    } else {
-                        use rusqlite::OptionalExtension;
-                        c.query_row("SELECT time FROM _journal WHERE ts = ?1", [ts as i64], |r| r.get(0))
-                            .optional()?
-                            .or(joined.filter(|(at, _)| *at == ts).map(|(_, time)| time))
-                    };
-                    match known {
-                        Some(t) if t == time => (ts, time),
-                        Some(_) => return Ok(Err(format!("commit {ts} is another one here"))),
-                        None => return Ok(Err(format!("the journal no longer has commit {ts} (now at {latest})"))),
-                    }
-                }
-            };
-            let first = !journal.is_consumer(Consumer::Followers);
-            journal.set_enabled(true);
-            journal.set_consumer(Consumer::Followers, true);
-            if first {
-                let ts = rusqlite::types::Value::Integer(at.0.saturating_sub(1) as i64);
-                storage::write_meta(c, journal::META_FOLLOWERS_TS, ts)?;
-            }
-            followers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(name.clone(), Follower { acked: at.0, joined: at, gone_since: None });
-            Ok(Ok(at.0))
-        })
-        .await?;
-    let _connected = Connected(followers, name.clone());
-    let data = app.dir().join("data.db");
-    let mut at = match accepted {
-        Err(reason) => {
-            let welcome = Welcome { snapshot: None, needs_copy: Some(reason) };
-            write.write_all(format!("{}\n", serde_json::to_string(&welcome)?).as_bytes()).await?;
-            return Ok(());
-        }
-        Ok(at) if hello.at.is_some() => {
-            let welcome = Welcome { snapshot: None, needs_copy: None };
-            write.write_all(format!("{}\n", serde_json::to_string(&welcome)?).as_bytes()).await?;
-            at
-        }
-        Ok(_) => {
-            let dir = tempfile::Builder::new().prefix("follower-copy-").tempdir_in(app.dir())?;
-            let copy = dir.path().join("data.db");
-            let (from, to) = (data.clone(), copy.clone());
-            let ts = tokio::task::spawn_blocking(move || -> crate::Result<u64> {
-                crate::ops::backup::snapshot_db(&from, &to)?;
-                storage::read_meta_u64(&read_only(&to)?, storage::META_TS)
-            })
-            .await??;
-            let mut file = tokio::fs::File::open(&copy).await?;
-            let welcome = Welcome { snapshot: Some(file.metadata().await?.len()), needs_copy: None };
-            write.write_all(format!("{}\n", serde_json::to_string(&welcome)?).as_bytes()).await?;
-            tokio::io::copy(&mut file, &mut write).await?;
-            ts
-        }
-    };
-    tracing::info!(follower = name, ts = at, "a follower is connected");
-
+/// Send every commit after the one the follower has, as they are made.
+async fn feed(
+    shared: &Shared,
+    connected: Connected<'_>,
+    mut read: Frames,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> crate::Result<()> {
     let acks = async {
         loop {
-            let ts = read.read_u64().await?;
-            if let Some(f) = followers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&name) {
-                f.acked = f.acked.max(ts);
-            }
+            let ts = read.next().await?;
+            connected.acked(u64::from_be_bytes(ts[..].try_into().context("a malformed acknowledgement")?))?;
         }
         #[allow(unreachable_code)]
         Ok::<_, crate::Error>(())
     };
     let feed = async {
-        let mut commits = app.db().write_log().subscribe();
-        let mut conn = Some(read_only(&data)?);
-        let mut frame = Vec::new();
+        let mut at = connected.at;
+        let mut commits = shared.app.db().write_log().subscribe();
+        let mut conn = Some(read_only(&shared.app.dir().join("data.db"))?);
         loop {
             commits.wait_for(|latest| *latest > at).await?;
             let source = conn.take().expect("put back after each read");
@@ -296,20 +635,20 @@ async fn serve(app: &App, stream: TcpStream, followers: &Mutex<HashMap<String, F
             .await?;
             conn = Some(source);
             let entries = entries?;
-            frame.clear();
-            frame.extend([0; 4]);
-            for e in &entries {
-                anyhow::ensure!(e.ts == at + 1, "the journal has a gap after ts {at}");
-                at = e.ts;
-                // (The changes are compact JSON: no raw tab or newline.)
-                frame.extend(format!("{}\t{}\t", e.ts, e.time).as_bytes());
-                frame.extend(e.changes.as_bytes());
-                frame.push(b'\n');
-            }
             anyhow::ensure!(!entries.is_empty(), "commits after ts {at} are not in the journal");
-            let len = u32::try_from(frame.len() - 4).context("a journal frame over 4 GiB")?;
-            frame[..4].copy_from_slice(&len.to_be_bytes());
-            write.write_all(&frame).await?;
+            let mut out = Vec::new();
+            link::frame(&mut out, |out| {
+                for e in &entries {
+                    anyhow::ensure!(e.ts == at + 1, "the journal has a gap after ts {at}");
+                    at = e.ts;
+                    // (The changes are compact JSON: no raw tab or newline.)
+                    out.extend(format!("{}\t{}\t", e.ts, e.time).as_bytes());
+                    out.extend(e.changes.as_bytes());
+                    out.push(b'\n');
+                }
+                Ok(())
+            })?;
+            send_frames(&tx, out).await?;
         }
         #[allow(unreachable_code)]
         Ok::<_, crate::Error>(())
@@ -324,36 +663,158 @@ async fn serve(app: &App, stream: TcpStream, followers: &Mutex<HashMap<String, F
 // The follower's side
 // ---------------------------------------------------------------------------------------------------------------------
 
-async fn connect(primary: SocketAddr, hello: &Hello) -> crate::Result<(BufReader<TcpStream>, Welcome)> {
-    let mut stream = TcpStream::connect(primary).await?;
-    stream.set_nodelay(true)?;
-    stream.write_all(format!("{}\n", serde_json::to_string(hello)?).as_bytes()).await?;
-    let mut stream = BufReader::with_capacity(1 << 20, stream);
-    let mut line = String::new();
-    stream.read_line(&mut line).await?;
-    let welcome: Welcome = serde_json::from_str(&line).context("the primary closed the connection")?;
-    Ok((stream, welcome))
+#[derive(Debug, Clone)]
+pub struct FollowOptions {
+    /// Which follower this is ([`prepare_dir`]).
+    pub name: String,
+    /// The primary's `--followers` address, `host:port`.
+    pub primary: String,
+    /// `GET /api/health` fails while this follower hasn't had everything the primary had for this long: the primary
+    /// can't be reached, or there is much to catch up with. `None`: never.
+    pub stale_after: Option<Duration>,
+    pub timing: Timing,
 }
 
-/// Get a copy of the primary's database into `dir`, unless it has a database already. Before `App::open` (with
-/// `AppOptions::following`).
-pub async fn copy_database(dir: &Path, name: &str, primary: SocketAddr) -> crate::Result<()> {
-    let path = dir.join("data.db");
-    if path.exists() {
+impl FollowOptions {
+    pub fn new(name: impl Into<String>, primary: impl Into<String>) -> FollowOptions {
+        FollowOptions {
+            name: name.into(),
+            primary: primary.into(),
+            stale_after: Some(Duration::from_secs(60)),
+            timing: Timing::default(),
+        }
+    }
+
+    fn hello(&self, wants: Wants) -> Hello {
+        Hello { follower: self.name.clone(), build: build().into(), wants }
+    }
+}
+
+/// Say what this connection is for; `Welcome::Go` or `Copy`, or the refusal as an error.
+async fn greet(read: &mut Frames, tx: &mpsc::Sender<Vec<u8>>, hello: &Hello) -> crate::Result<Welcome> {
+    send(tx, hello).await?;
+    match read.next_json().await? {
+        Welcome::NeedsCopy(reason) => Err(NeedsCopy(reason).into()),
+        Welcome::Incompatible(reason) => Err(Incompatible(reason).into()),
+        go => Ok(go),
+    }
+}
+
+/// What [`MARKER`] holds.
+#[derive(Debug, Serialize, Deserialize)]
+struct Marker {
+    /// Tells this follower from others at the primary.
+    id: String,
+}
+
+/// Make `dir` a follower's data directory, unless it is one already; returns the follower's name. Refuses a directory
+/// with a database of its own (it would be replaced), and one without the primary's `auth_secret.key`.
+pub fn prepare_dir(dir: &Path) -> crate::Result<String> {
+    let marker = dir.join(MARKER);
+    let secret = crate::auth::tokens::SECRET_FILE;
+    anyhow::ensure!(
+        dir.join(secret).exists(),
+        "a follower needs the primary's {secret}: copy it from the primary's data directory to {}",
+        dir.display()
+    );
+    if marker.exists() {
+        let stored = std::fs::read(&marker).with_context(|| format!("reading {}", marker.display()))?;
+        return Ok(serde_json::from_slice::<Marker>(&stored).with_context(|| format!("in {}", marker.display()))?.id);
+    }
+    anyhow::ensure!(
+        !dir.join("data.db").exists(),
+        "{} holds a database that isn't a copy of a primary's: a follower would replace it. Use another --dir",
+        dir.display()
+    );
+    let id = crate::auth::tokens::random_token();
+    let partial = dir.join(format!("{MARKER}.partial"));
+    std::fs::write(&partial, serde_json::to_vec(&Marker { id: id.clone() })?)?;
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, &marker)?;
+    Ok(id)
+}
+
+/// `dir` is about to be served by itself: if it was a follower's, its database is no longer a copy that may be thrown
+/// away.
+pub fn promote_dir(dir: &Path) -> crate::Result<()> {
+    match std::fs::remove_file(dir.join(MARKER)) {
+        Ok(()) => tracing::warn!(
+            "{} was a follower's: from now on it is a database of its own, which gets no more of the primary's commits",
+            dir.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("removing the follower's marker"),
+    }
+    Ok(())
+}
+
+/// Remove a follower's copy. Only with nothing of the app left: SQLite removes a database's `-wal` by name when its
+/// last connection closes.
+pub fn discard_copy(dir: &Path) -> crate::Result<()> {
+    anyhow::ensure!(dir.join(MARKER).exists(), "{} is not a follower's data directory", dir.display());
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let database = ["data.db", "data.db-wal", "data.db-shm", "data.db-journal"].contains(&name);
+        // The saved HNSW vector indexes describe that database.
+        if database || name.starts_with("vector_index_") && name.ends_with(".hnsw") {
+            std::fs::remove_file(dir.join(name)).with_context(|| format!("removing {name}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Get a copy of the primary's database into `dir`, unless it has one already, trying until there is one. Before
+/// `App::open` (with [`Role::Follower`]). Fails if the primary refuses this follower.
+pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result<()> {
+    /// After a copy that began and failed (this disk may be full): each one is a lot of work for the primary.
+    const AFTER_A_FAILED_COPY: Duration = Duration::from_secs(30);
+    if dir.join("data.db").exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(dir)?;
-    let hello = Hello { follower: name.into(), at: None, calls: false };
-    let (stream, welcome) = connect(primary, &hello).await?;
-    let len = welcome.snapshot.context("the primary sent no copy")?;
-    let partial: PathBuf = dir.join("data.db.partial");
-    crate::ops::backup::create_private_file(&partial)?;
-    let mut file = tokio::fs::OpenOptions::new().write(true).truncate(true).open(&partial).await?;
-    let copied = tokio::io::copy(&mut stream.take(len), &mut file).await?;
-    anyhow::ensure!(copied == len, "the copy was cut short ({copied} of {len} bytes)");
-    file.sync_all().await?;
-    std::fs::rename(&partial, &path)?;
-    Ok(())
+    let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
+    let mut backoff = Backoff::default();
+    loop {
+        let mut began = false;
+        let Err(e) = copy_once(dir, options, &tls, &mut began).await else { return Ok(()) };
+        if e.is::<Incompatible>() || e.is::<WrongKey>() {
+            return Err(e);
+        }
+        let wait = if began { AFTER_A_FAILED_COPY } else { backoff.next() };
+        tracing::warn!("no copy of the primary's database, trying again in {wait:.1?}: {e:#}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
+async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut bool) -> crate::Result<()> {
+    let path = dir.join("data.db");
+    let stream = tls.connect(&options.primary, options.timing).await?;
+    session(stream, options.timing, async |mut read, tx| {
+        let Welcome::Copy(bytes) = greet(&mut read, &tx, &options.hello(Wants::Copy)).await? else {
+            anyhow::bail!("the primary sent no copy");
+        };
+        *began = true;
+        tracing::info!(bytes, "copying the primary's database");
+        let partial = dir.join("data.db.partial");
+        crate::ops::backup::create_private_file(&partial)?;
+        let mut file = tokio::fs::OpenOptions::new().write(true).truncate(true).open(&partial).await?;
+        let mut left = bytes;
+        while left > 0 {
+            let piece = read.next().await?;
+            left = left.checked_sub(piece.len() as u64).context("more than the whole copy came")?;
+            file.write_all(&piece).await?;
+        }
+        file.sync_all().await?;
+        // (An earlier database's, if it was removed by hand: SQLite would take them for this one's.)
+        for old in ["data.db-wal", "data.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(old));
+        }
+        std::fs::rename(&partial, &path)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })
+    .await
 }
 
 /// What a follower has done so far.
@@ -365,20 +826,28 @@ pub struct Progress {
     pub connections: AtomicU64,
 }
 
-/// Follow `primary` until the app closes, reconnecting as needed, and send it the clients' mutations and actions.
-/// Fails with [`NeedsCopy`] if the primary can't continue this database, or if replaying fails; the app then closes
-/// ([`App::begin_close`]: its clients reconnect, to another server), since what it serves would only grow older.
-pub async fn follow(app: App, name: String, primary: SocketAddr, progress: Arc<Progress>) -> crate::Result<()> {
-    anyhow::ensure!(app.options().following, "the app must be opened with `AppOptions::following`");
-    let calls = calls::forward(&app, name.clone(), primary)?;
+/// Follow the primary until the app closes, connecting again as needed, and send it the clients' mutations and actions.
+/// Fails with [`NeedsCopy`], [`Incompatible`] or [`WrongKey`] if the primary refuses this follower, or if a commit
+/// can't be replayed; the app then closes ([`App::begin_close`]: its clients reconnect, to another server), since what
+/// it serves would only grow older.
+pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -> crate::Result<()> {
+    anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
+    let tls = Tls::new(app.auth().keys.follow_key())?;
+    let heard = Arc::new(link::Heard::default());
+    let calls = calls::forward(&app, &options, tls.clone(), heard.clone())?;
     let replaying = async {
+        let mut backoff = Backoff::default();
         loop {
-            match follow_once(&app, &name, primary, &progress).await {
-                Ok(()) => {}
-                Err(Ended::Connection(e)) => tracing::warn!("lost the primary, connecting again: {e:#}"),
-                Err(Ended::For(e)) => return e,
+            let before = progress.connections.load(Ordering::Relaxed);
+            let Err(e) = follow_once(&app, &options, &tls, &heard, &progress).await else { continue };
+            if e.is::<NeedsCopy>() || e.is::<Incompatible>() || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
+                return e;
             }
-            tokio::time::sleep(RECONNECT_AFTER).await;
+            if progress.connections.load(Ordering::Relaxed) > before {
+                backoff.reset();
+            }
+            tracing::warn!("no feed from the primary, connecting again: {e:#}");
+            tokio::time::sleep(backoff.next()).await;
         }
     };
     tokio::select! {
@@ -387,73 +856,105 @@ pub async fn follow(app: App, name: String, primary: SocketAddr, progress: Arc<P
             Err(e)
         }
         never = calls => match never {},
+        e = watch_settings(&app) => Err(e),
         _ = app.closed() => Ok(()),
     }
 }
 
-enum Ended {
-    /// Worth another try.
-    Connection(crate::Error),
-    For(crate::Error),
+/// The primary's settings (sign-in methods, CORS, rate limits) apply here as they change there.
+async fn watch_settings(app: &App) -> crate::Error {
+    let log = app.db().write_log();
+    let index = match app.db().catalog().table("_settings") {
+        Ok(table) => table.by_id().id,
+        Err(e) => return e,
+    };
+    let mut commits = log.subscribe();
+    let mut seen = *commits.borrow_and_update();
+    // (What was committed between opening the app, which loads them, and now.)
+    let mut changed = true;
+    loop {
+        if changed && let Err(e) = app.auth().reload_settings(app).await {
+            tracing::error!("applying the primary's settings: {e:#}");
+        }
+        if commits.changed().await.is_err() {
+            return anyhow::anyhow!("the write log is gone");
+        }
+        let latest = *commits.borrow_and_update();
+        let entries = log.entries_between(seen, latest);
+        changed = entries.is_none_or(|e| e.iter().any(|e| e.writes.iter().any(|(id, _)| *id == index)));
+        seen = latest;
+    }
 }
 
-async fn follow_once(app: &App, name: &str, primary: SocketAddr, progress: &Progress) -> Result<(), Ended> {
-    let snapshot = app.db().snapshot().await.map_err(Ended::For)?;
-    let at = (snapshot.ts, snapshot.time);
+async fn follow_once(
+    app: &App,
+    options: &FollowOptions,
+    tls: &Tls,
+    heard: &Arc<link::Heard>,
+    progress: &Progress,
+) -> crate::Result<()> {
+    let snapshot = app.db().snapshot().await?;
+    let had = snapshot.ts;
+    let hello = options.hello(Wants::Feed(had, snapshot.time));
     drop(snapshot);
-    let hello = Hello { follower: name.into(), at: Some(at), calls: false };
-    let (stream, welcome) = connect(primary, &hello).await.map_err(Ended::Connection)?;
-    if let Some(reason) = welcome.needs_copy {
-        return Err(Ended::For(NeedsCopy(reason).into()));
-    }
-    progress.connections.fetch_add(1, Ordering::Relaxed);
-    let (mut read, mut write) = tokio::io::split(stream);
-    // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<JournalEntry>>(64);
-    let reader = async {
-        loop {
-            let len = read.read_u32().await?;
-            let mut frame = vec![0; len as usize];
-            read.read_exact(&mut frame).await?;
-            if tx.send(decode(&frame)?).await.is_err() {
-                return Ok::<_, crate::Error>(());
-            }
-        }
-    };
-    let replayer = async {
-        let mut next: Option<Vec<JournalEntry>> = None;
-        loop {
-            let Some(mut batch) = (match next.take() {
-                Some(b) => Some(b),
-                None => rx.recv().await,
-            }) else {
-                return Ok(());
-            };
-            let mut bytes: usize = batch.iter().map(|e| e.changes.len()).sum();
-            while let Ok(more) = rx.try_recv() {
-                let more_bytes: usize = more.iter().map(|e| e.changes.len()).sum();
-                if batch.len() + more.len() > BATCH || bytes + more_bytes > BATCH_BYTES {
-                    next = Some(more);
-                    break;
+    let stream = tls.connect(&options.primary, options.timing).await?;
+    session(stream, options.timing, async |read, tx| {
+        let mut read = read.noting(heard.clone());
+        heard.behind(true);
+        let Welcome::Go(goal) = greet(&mut read, &tx, &hello).await? else { anyhow::bail!("the primary sent no feed") };
+        heard.behind(had < goal);
+        progress.connections.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(primary = options.primary, "following the primary");
+        // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
+        let (batches, mut rx) = mpsc::channel::<Vec<JournalEntry>>(64);
+        let reader = async {
+            loop {
+                if batches.send(decode(&read.next().await?)?).await.is_err() {
+                    return Ok::<_, crate::Error>(());
                 }
-                bytes += more_bytes;
-                batch.extend(more);
             }
-            progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
-            progress.batches.fetch_add(1, Ordering::Relaxed);
-            let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
-            // Replaying a batch doesn't yield: on a thread of its own.
-            let ts = tokio::task::spawn_blocking(move || runtime.block_on(app.db().replay_batch(&batch)))
-                .await
-                .map_err(|e| Ended::For(e.into()))?
-                .map_err(Ended::For)?;
-            write.write_all(&ts.to_be_bytes()).await.map_err(|e| Ended::Connection(e.into()))?;
+        };
+        let replayer = async {
+            let (mut next, mut behind): (Option<Vec<JournalEntry>>, _) = (None, had < goal);
+            loop {
+                let Some(mut batch) = (match next.take() {
+                    Some(b) => Some(b),
+                    None => rx.recv().await,
+                }) else {
+                    return Ok(());
+                };
+                let mut bytes: usize = batch.iter().map(|e| e.changes.len()).sum();
+                while let Ok(more) = rx.try_recv() {
+                    let more_bytes: usize = more.iter().map(|e| e.changes.len()).sum();
+                    if batch.len() + more.len() > BATCH || bytes + more_bytes > BATCH_BYTES {
+                        next = Some(more);
+                        break;
+                    }
+                    bytes += more_bytes;
+                    batch.extend(more);
+                }
+                progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                progress.batches.fetch_add(1, Ordering::Relaxed);
+                let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
+                // Replaying a batch doesn't yield: on a thread of its own.
+                let ts = tokio::task::spawn_blocking(move || runtime.block_on(app.db().replay_batch(&batch)))
+                    .await?
+                    .context(ReplayFailed)?;
+                if behind && ts >= goal {
+                    behind = false;
+                    heard.behind(false);
+                }
+                let mut ack = Vec::new();
+                link::frame(&mut ack, |out| Ok(out.extend(ts.to_be_bytes())))?;
+                send_frames(&tx, ack).await?;
+            }
+        };
+        tokio::select! {
+            r = reader => r,
+            r = replayer => r,
         }
-    };
-    tokio::select! {
-        r = reader => r.map_err(Ended::Connection),
-        r = replayer => r,
-    }
+    })
+    .await
 }
 
 fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
@@ -465,4 +966,32 @@ fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
             Ok(JournalEntry { ts: next()?.parse()?, time: next()?.parse()?, changes: next()?.to_string() })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another version of the app is told so, whatever it wants, and gets nothing.
+    #[tokio::test]
+    async fn another_build_is_refused() {
+        let t =
+            crate::testing::TestApp::configured_with(crate::RxFerrix::new(), |o| o.role = Role::Primary).await.unwrap();
+        let feed = Feed::start(t.app(), "127.0.0.1:0".parse().unwrap(), FeedOptions::default()).await.unwrap();
+        let options = FollowOptions::new("f", feed.addr.to_string());
+        let tls = Tls::new(t.app().auth().keys.follow_key()).unwrap();
+        for wants in [Wants::Copy, Wants::Feed(1, 1.0), Wants::Calls] {
+            let hello = Hello { build: "0.0.1-other".into(), ..options.hello(wants) };
+            let stream = tls.connect(&options.primary, options.timing).await.unwrap();
+            let e = session(stream, options.timing, async |mut read, tx| {
+                let e = greet(&mut read, &tx, &hello).await.unwrap_err();
+                assert!(read.next().await.is_err(), "nothing follows");
+                Ok(e)
+            });
+            let e = e.await.unwrap();
+            assert!(e.is::<Incompatible>(), "{e:#}");
+        }
+        assert_eq!(feed.followers(), []);
+        assert!(build().starts_with(env!("CARGO_PKG_VERSION")));
+    }
 }

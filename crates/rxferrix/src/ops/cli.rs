@@ -63,6 +63,22 @@ pub struct OpsServeArgs {
     #[arg(long, value_name = "SIZE", default_value = "1GB", value_parser = crate::cli::parse_size)]
     pub replicate_max_pending: u64,
 
+    /// Let other servers follow this one (`--follow`), which then answer queries and live subscriptions from a copy of
+    /// the data: listen for them on this address, e.g. `0.0.0.0:8091`. The connections are encrypted, and only servers
+    /// with the same `auth_secret.key` get anything.
+    #[arg(long, env = "RXFERRIX_FOLLOWERS", value_name = "ADDR")]
+    pub followers: Option<SocketAddr>,
+    /// Follow the server with this --followers address: serve queries and live subscriptions from a copy of its data,
+    /// and send mutations and actions to it. The data directory needs the primary's `auth_secret.key`.
+    #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
+    #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap", "takeover", "migrate"])]
+    pub follow: Option<String>,
+    /// With --follow: /api/health answers 503 while this server hasn't had everything the primary had for this long
+    /// (it can't reach the primary, or is catching up with it). `0s`: never.
+    #[arg(long, env = "RXFERRIX_FOLLOW_STALE_AFTER", value_name = "DURATION", default_value = "60s")]
+    #[arg(value_parser = super::parse_duration)]
+    pub follow_stale_after: Duration,
+
     /// Keep an analytics copy of the data in DuckDB (`<data dir>/olap.duckdb`) for read-only SQL from actions
     /// (`ctx.olap`). Needs a binary built with the `olap` feature.
     #[arg(long, env = "RXFERRIX_OLAP")]
@@ -124,6 +140,13 @@ pub struct OpsServeArgs {
     pub restart_exit_code: Option<i32>,
 }
 
+fn host_port(s: &str) -> Result<String, String> {
+    match s.trim().rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0) => Ok(s.trim().to_string()),
+        _ => Err("expected HOST:PORT, the primary's --followers address".into()),
+    }
+}
+
 impl OpsServeArgs {
     /// Apply metrics and backup settings to the app's options (scheduled backups become a cron).
     pub fn apply(&self, options: &mut AppOptions) {
@@ -155,6 +178,12 @@ impl OpsServeArgs {
             options.olap.query_timeout = self.olap_timeout.max(Duration::from_millis(100));
             options.olap.max_lag_bytes = self.olap_max_lag;
             options.olap.max_temp_bytes = self.olap_temp_limit;
+        }
+        if self.followers.is_some() {
+            options.role = super::follow::Role::Primary;
+        }
+        if self.follow.is_some() {
+            options.role = super::follow::Role::Follower;
         }
         if let Some(every) = self.backup_every {
             let schedule = ScheduledBackup {

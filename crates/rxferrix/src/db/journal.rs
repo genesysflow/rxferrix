@@ -52,6 +52,10 @@ pub const META_OLAP_ID: &str = "olap_id";
 pub const META_TAKEOVER_TS: &str = "takeover_ts";
 /// `_meta` key: the ts every follower has applied (`crate::ops::follow`).
 pub const META_FOLLOWERS_TS: &str = "followers_ts";
+/// `_meta` key: the followers, and what each has applied.
+pub const META_FOLLOWERS: &str = "followers";
+/// `_meta` key: the commit since which every one has been journaled for followers.
+pub const META_FOLLOWERS_FROM: &str = "followers_from";
 
 /// A reader of the journal ([`release`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,8 +354,8 @@ pub(crate) fn trim(conn: &Connection, ts: u64) -> anyhow::Result<u64> {
     Ok(bytes.unwrap_or(0) as u64)
 }
 
-/// Remove every replication trace from a database file that is not open elsewhere (a backup's copy, a restored
-/// database): the journal rows and the generation and shipped ts in `_meta`. A restored database then starts a new
+/// Remove every trace of replication, analytics and followers from a database file that is not open elsewhere (a
+/// backup's copy, a restored database): the journal rows and the consumers' keys in `_meta`. A restored database then starts a new
 /// replication generation instead of continuing (and contradicting) the one it was copied from, and rebuilds its
 /// analytics copy (its id and position go too).
 pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
@@ -370,8 +374,17 @@ pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
     )?;
     if has_meta {
         conn.execute(
-            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5)",
-            params![META_GENERATION, META_SHIPPED_TS, META_SHIPPED_TIME, META_OLAP_TS, META_OLAP_ID],
+            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                META_GENERATION,
+                META_SHIPPED_TS,
+                META_SHIPPED_TIME,
+                META_OLAP_TS,
+                META_OLAP_ID,
+                META_FOLLOWERS_TS,
+                META_FOLLOWERS,
+                META_FOLLOWERS_FROM
+            ],
         )?;
     }
     Ok(())

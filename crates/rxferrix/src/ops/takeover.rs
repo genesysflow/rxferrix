@@ -59,13 +59,16 @@ const ROUND: usize = 256;
 /// Catching up doesn't go on longer than this before the handover: under writes faster than the replay, it would never
 /// end. The rest is replayed after the handover, with the old server stopped (a longer pause, but a bounded one).
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(30);
-/// `_meta` keys that follow the data rather than the binary: replication and analytics positions.
-const CARRIED_META: [&str; 5] = [
+/// `_meta` keys that follow the data rather than the binary: replication, analytics and followers' positions.
+const CARRIED_META: [&str; 8] = [
     journal::META_GENERATION,
     journal::META_SHIPPED_TS,
     journal::META_SHIPPED_TIME,
     journal::META_OLAP_TS,
     journal::META_OLAP_ID,
+    journal::META_FOLLOWERS_TS,
+    journal::META_FOLLOWERS,
+    journal::META_FOLLOWERS_FROM,
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -584,7 +587,7 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
     let journal_from: Option<i64> = source.query_row("SELECT MIN(ts) FROM _journal", [], |r| r.get(0))?;
     let journal_from = journal_from.map(|t| t as u64);
     // A consumer that has a position keeps the rows after it; with none, every row was only for this takeover.
-    let positions: Vec<u64> = [journal::META_SHIPPED_TS, journal::META_OLAP_TS]
+    let positions: Vec<u64> = [journal::META_SHIPPED_TS, journal::META_OLAP_TS, journal::META_FOLLOWERS_TS]
         .into_iter()
         .filter_map(|k| meta.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.as_ref()))
         .filter_map(|v| match v {

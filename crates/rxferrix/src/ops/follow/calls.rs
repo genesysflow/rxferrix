@@ -1,7 +1,7 @@
 //! Clients' mutations and actions on a follower: run by the primary, answered once the follower has their commits.
 //!
-//! **Wire.** One connection per follower, opened with a [`Hello`] whose `calls` is set; then frames both ways (`u32`
-//! length, `u64` id, then JSON): a [`Request`] per call, a [`Reply`] per answer, in any order, matched by id. The id is
+//! **Wire.** One connection per follower ([`Wants::Calls`]); then frames both ways (a `u64` id, then JSON): a
+//! [`Request`] per call, a [`Reply`] per answer, in any order, matched by id. The id is
 //! outside the JSON so that JSON the other side can't read fails its own call, not the connection all calls share.
 //! The primary starts calls in the order they arrive and runs them to their end even if the connection is lost.
 //!
@@ -17,19 +17,16 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Hello, RECONNECT_AFTER};
+use super::link::{self, Backoff, Frames, Heard, Tls};
+use super::{FollowOptions, Wants, greet, lock, send_frames, session};
 use crate::db::dedup::{self, IdempotencyKey, StoredResponse};
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::{Error, UserError};
@@ -69,24 +66,17 @@ struct Reply {
 }
 
 fn frame(id: u64, message: &impl Serialize, out: &mut Vec<u8>) -> crate::Result<()> {
-    let start = out.len();
-    out.extend([0; 4]);
-    out.extend(id.to_be_bytes());
-    serde_json::to_writer(&mut *out, message)?;
-    let len = u32::try_from(out.len() - start - 12).context("a call over 4 GiB")?;
-    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
-    Ok(())
+    link::frame(out, |out| {
+        out.extend(id.to_be_bytes());
+        Ok(serde_json::to_writer(out, message)?)
+    })
 }
 
 /// The next frame: its id and what it holds, if that can be read.
-async fn read_frame<T: serde::de::DeserializeOwned>(
-    read: &mut BufReader<OwnedReadHalf>,
-) -> std::io::Result<(u64, serde_json::Result<T>)> {
-    let len = read.read_u32().await?;
-    let id = read.read_u64().await?;
-    let mut frame = vec![0; len as usize];
-    read.read_exact(&mut frame).await?;
-    Ok((id, serde_json::from_slice(&frame)))
+async fn read_frame<T: serde::de::DeserializeOwned>(read: &mut Frames) -> crate::Result<(u64, serde_json::Result<T>)> {
+    let frame = read.next().await?;
+    let (id, message) = frame.split_first_chunk().context("a malformed call")?;
+    Ok((u64::from_be_bytes(*id), serde_json::from_slice(message)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -94,11 +84,7 @@ async fn read_frame<T: serde::de::DeserializeOwned>(
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Run a follower's calls until its connection ends.
-pub(super) async fn serve(
-    app: &App,
-    mut read: BufReader<OwnedReadHalf>,
-    mut write: OwnedWriteHalf,
-) -> crate::Result<()> {
+pub(super) async fn serve(app: &App, mut read: Frames, out: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Reply)>();
     let requests = async {
         loop {
@@ -117,16 +103,15 @@ pub(super) async fn serve(
         Ok::<_, Error>(())
     };
     let replies = async {
-        let mut out = Vec::new();
         while let Some((id, reply)) = rx.recv().await {
-            out.clear();
-            frame(id, &reply, &mut out)?;
-            while out.len() < WRITE_BYTES
+            let mut frames = Vec::new();
+            frame(id, &reply, &mut frames)?;
+            while frames.len() < WRITE_BYTES
                 && let Ok((id, reply)) = rx.try_recv()
             {
-                frame(id, &reply, &mut out)?;
+                frame(id, &reply, &mut frames)?;
             }
-            write.write_all(&out).await?;
+            send_frames(&out, frames).await?;
         }
         Ok(())
     };
@@ -171,6 +156,8 @@ impl Reply {
 /// The server that runs this follower's calls.
 pub(crate) struct Primary {
     calls: mpsc::UnboundedSender<Pending>,
+    heard: Arc<Heard>,
+    stale_after: Option<Duration>,
 }
 
 struct Pending {
@@ -200,6 +187,13 @@ fn unavailable() -> UserError {
 }
 
 impl Primary {
+    /// How long ago this follower last had everything the primary had (`Some(None)`: never since it started), if that
+    /// is too long to go on serving what there is here.
+    pub(crate) fn stale(&self) -> Option<Option<Duration>> {
+        let since = self.heard.elapsed();
+        self.stale_after.is_some_and(|most| since.is_none_or(|since| since > most)).then_some(since)
+    }
+
     pub(crate) async fn mutation(
         &self,
         app: &App,
@@ -261,85 +255,97 @@ impl Primary {
 
 type Unanswered = Mutex<BTreeMap<u64, Pending>>;
 
-/// Send `app`'s client calls to `primary` for as long as the returned future runs.
+/// Send `app`'s client calls to the primary for as long as the returned future runs.
 pub(super) fn forward(
     app: &App,
-    name: String,
-    primary: SocketAddr,
+    options: &FollowOptions,
+    tls: Tls,
+    heard: Arc<Heard>,
 ) -> crate::Result<impl Future<Output = Infallible> + use<>> {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    anyhow::ensure!(app.primary().set(Primary { calls: tx }).is_ok(), "this app follows a primary already");
+    let primary = Primary { calls: tx, heard, stale_after: options.stale_after };
+    anyhow::ensure!(app.primary().set(primary).is_ok(), "this app follows a primary already");
+    let options = options.clone();
     Ok(async move {
-        let (unanswered, mut next_id) = (Arc::new(Unanswered::default()), 0);
+        let (unanswered, mut next_id, mut backoff) = (Unanswered::default(), 0, Backoff::default());
         loop {
-            let e = match connected(&name, primary, &unanswered, &mut next_id, &mut rx).await {
-                Ok(never) => match never {},
-                Err(e) => e,
-            };
+            let started = Instant::now();
+            let Err(e) = connected(&options, &tls, &unanswered, &mut next_id, &mut rx).await;
             tracing::warn!("no connection to the primary for calls, connecting again: {e:#}");
-            {
-                let mut calls = unanswered.lock().unwrap_or_else(|e| e.into_inner());
-                while let Ok(call) = rx.try_recv() {
-                    next_id += 1;
-                    calls.insert(next_id, call);
-                }
-                for (_, call) in calls.extract_if(.., |_, call| !call.may_repeat()) {
-                    call.fail();
+            for (_, call) in lock(&unanswered).extract_if(.., |_, call| !call.may_repeat()) {
+                call.fail();
+            }
+            if started.elapsed() > Backoff::MOST * 2 {
+                backoff.reset();
+            }
+            // Meanwhile, a call that can't wait is answered.
+            let wait = tokio::time::sleep(backoff.next());
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    call = rx.recv() => match call {
+                        Some(call) if call.may_repeat() => {
+                            next_id += 1;
+                            lock(&unanswered).insert(next_id, call);
+                        }
+                        Some(call) => call.fail(),
+                        None => std::future::pending().await,
+                    }
                 }
             }
-            tokio::time::sleep(RECONNECT_AFTER).await;
         }
     })
 }
 
 /// Connect, repeat what is unanswered in its order, and send calls and take replies until the connection fails.
 async fn connected(
-    name: &str,
-    primary: SocketAddr,
+    options: &FollowOptions,
+    tls: &Tls,
     unanswered: &Unanswered,
     next_id: &mut u64,
     rx: &mut mpsc::UnboundedReceiver<Pending>,
 ) -> crate::Result<Infallible> {
-    let lock = || unanswered.lock().unwrap_or_else(|e| e.into_inner());
-    let stream = TcpStream::connect(primary).await?;
-    stream.set_nodelay(true)?;
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::with_capacity(WRITE_BYTES, read);
-    let hello = Hello { follower: name.into(), at: None, calls: true };
-    let mut out = format!("{}\n", serde_json::to_string(&hello)?).into_bytes();
-    for (id, call) in lock().iter_mut() {
-        call.sent = true;
-        frame(*id, &call.request, &mut out)?;
-    }
-    let requests = async {
-        loop {
-            write.write_all(&out).await?;
-            out.clear();
-            let mut next = rx.recv().await;
-            while let Some(mut call) = next {
-                *next_id += 1;
-                call.sent = true;
-                let framed = frame(*next_id, &call.request, &mut out);
-                // Before it is written: its reply finds it.
-                lock().insert(*next_id, call);
-                framed?;
-                next = if out.len() < WRITE_BYTES { rx.try_recv().ok() } else { None };
-            }
+    let stream = tls.connect(&options.primary, options.timing).await?;
+    session(stream, options.timing, async |mut read, tx| {
+        greet(&mut read, &tx, &options.hello(Wants::Calls)).await?;
+        let mut out = Vec::new();
+        for (id, call) in lock(unanswered).iter_mut() {
+            call.sent = true;
+            frame(*id, &call.request, &mut out)?;
         }
-    };
-    let replies = async {
-        loop {
-            let (id, reply) = read_frame::<Reply>(&mut read).await?;
-            if let Some(call) = lock().remove(&id) {
-                let reply = reply.unwrap_or_else(|e| {
-                    Reply::error(&Error::new(e).context("the call ran; reading its reply"), Vec::new(), 0)
-                });
-                let _ = call.reply.send(Ok(reply));
+        let requests = async {
+            loop {
+                if !out.is_empty() {
+                    send_frames(&tx, std::mem::take(&mut out)).await?;
+                }
+                let mut next = rx.recv().await;
+                while let Some(mut call) = next {
+                    *next_id += 1;
+                    call.sent = true;
+                    let framed = frame(*next_id, &call.request, &mut out);
+                    // Before it is written: its reply finds it.
+                    lock(unanswered).insert(*next_id, call);
+                    framed?;
+                    next = if out.len() < WRITE_BYTES { rx.try_recv().ok() } else { None };
+                }
             }
+        };
+        let replies = async {
+            loop {
+                let (id, reply) = read_frame::<Reply>(&mut read).await?;
+                if let Some(call) = lock(unanswered).remove(&id) {
+                    let reply = reply.unwrap_or_else(|e| {
+                        Reply::error(&Error::new(e).context("the call ran; reading its reply"), Vec::new(), 0)
+                    });
+                    let _ = call.reply.send(Ok(reply));
+                }
+            }
+        };
+        tokio::select! {
+            r = requests => r,
+            r = replies => r,
         }
-    };
-    tokio::select! {
-        r = requests => r,
-        r = replies => r,
-    }
+    })
+    .await
 }

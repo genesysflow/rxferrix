@@ -26,6 +26,8 @@ pub mod cli;
 #[doc(hidden)]
 pub mod csv;
 #[doc(hidden)]
+pub mod follow;
+#[doc(hidden)]
 pub mod http;
 #[doc(hidden)]
 pub mod lock;

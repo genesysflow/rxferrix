@@ -50,6 +50,8 @@ pub const META_OLAP_ID: &str = "olap_id";
 /// `_meta` key: the ts a new process taking over this database copied it at (`crate::ops::takeover`; rows after it
 /// are kept until the takeover finishes or is abandoned).
 pub const META_TAKEOVER_TS: &str = "takeover_ts";
+/// `_meta` key: the ts every follower has applied (`crate::ops::follow`).
+pub const META_FOLLOWERS_TS: &str = "followers_ts";
 
 /// A reader of the journal ([`release`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +60,12 @@ pub enum Consumer {
     Olap,
     /// A new process taking over the data directory, catching up on commits made after its copy.
     Takeover,
+    /// Servers following this one (`crate::ops::follow`).
+    Followers,
 }
 
 /// Every consumer.
-pub const CONSUMERS: [Consumer; 3] = [Consumer::Replication, Consumer::Olap, Consumer::Takeover];
+pub const CONSUMERS: [Consumer; 4] = [Consumer::Replication, Consumer::Olap, Consumer::Takeover, Consumer::Followers];
 
 impl Consumer {
     /// The `_meta` key holding its position.
@@ -70,6 +74,7 @@ impl Consumer {
             Consumer::Replication => META_SHIPPED_TS,
             Consumer::Olap => META_OLAP_TS,
             Consumer::Takeover => META_TAKEOVER_TS,
+            Consumer::Followers => META_FOLLOWERS_TS,
         }
     }
 }
@@ -84,6 +89,7 @@ pub struct Journal {
     replication: AtomicBool,
     olap: AtomicBool,
     takeover: AtomicBool,
+    followers: AtomicBool,
 }
 
 impl Journal {
@@ -117,6 +123,7 @@ impl Journal {
             Consumer::Replication => &self.replication,
             Consumer::Olap => &self.olap,
             Consumer::Takeover => &self.takeover,
+            Consumer::Followers => &self.followers,
         }
     }
 

@@ -300,6 +300,9 @@ pub struct AppOptions {
     pub max_sockets_per_ip: Option<usize>,
     /// Which of RxFerrix's own endpoints the server has ([`Api`]). Default: all of them.
     pub api: Api,
+    /// Prototype: this app follows another server (`crate::ops::follow`): it writes nothing but what it replays.
+    #[doc(hidden)]
+    pub following: bool,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -373,6 +376,7 @@ impl Default for AppOptions {
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_sockets_per_ip: None,
             api: Api::Full,
+            following: false,
         }
     }
 }
@@ -667,6 +671,12 @@ impl App {
                 tasks: Default::default(),
             }),
         };
+        if app.options().following {
+            // The other server did all of this, and its copy has it.
+            app.db().set_following();
+            app.auth().reload_settings(&app).await?;
+            return Ok(app);
+        }
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;

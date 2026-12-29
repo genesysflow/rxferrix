@@ -60,6 +60,7 @@ mod signed_in;
 mod stemming;
 mod storage;
 // `serve --takeover` passes sockets over a Unix socket: Unix only.
+mod follow;
 #[cfg(unix)]
 mod takeover;
 mod test_attr;

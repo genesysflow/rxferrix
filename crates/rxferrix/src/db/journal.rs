@@ -348,9 +348,11 @@ pub fn stats(conn: &Connection) -> anyhow::Result<Option<(u64, u64, u64, u64)>> 
 /// Delete the rows up to `ts` (inclusive); returns the bytes of changes removed. (`octet_length` reads the size from
 /// the record header; `length` would read every row's text to count its characters, under the writer lock.)
 pub(crate) fn trim(conn: &Connection, ts: u64) -> anyhow::Result<u64> {
+    // (`u64::MAX`, for all rows, would be -1.)
+    let ts = i64::try_from(ts).unwrap_or(i64::MAX);
     let bytes: Option<i64> =
-        conn.query_row("SELECT SUM(octet_length(changes)) FROM _journal WHERE ts <= ?1", [ts as i64], |r| r.get(0))?;
-    conn.execute("DELETE FROM _journal WHERE ts <= ?1", [ts as i64])?;
+        conn.query_row("SELECT SUM(octet_length(changes)) FROM _journal WHERE ts <= ?1", [ts], |r| r.get(0))?;
+    conn.execute("DELETE FROM _journal WHERE ts <= ?1", [ts])?;
     Ok(bytes.unwrap_or(0) as u64)
 }
 

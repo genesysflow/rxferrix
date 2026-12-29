@@ -408,7 +408,7 @@ pub(crate) async fn begin_journal(app: &App) -> crate::Result<()> {
                         [META_FROM, META_NAMES, journal::META_FOLLOWERS_TS],
                     )?;
                     if !journal.others_active(Consumer::Followers) {
-                        journal.sub_pending_bytes(journal::trim(c, i64::MAX as u64)?);
+                        journal.sub_pending_bytes(journal::trim(c, u64::MAX)?);
                     }
                 }
                 return Ok(());

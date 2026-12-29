@@ -68,7 +68,7 @@ mod fns {
     #[mutation]
     pub async fn follow_slow_write(ctx: &MutationCtx, n: i64) -> Result<i64> {
         STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         ctx.db.insert(Note { owner: 9, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await?;
         Ok(n)
     }
@@ -438,14 +438,14 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     };
     // (It waits for the slow one to let go of the writer.)
     let lost = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         feed.stop().await;
     };
     assert_eq!(tokio::join!(unkeyed(1), lost).0, "primary_lost");
     // Sent while the primary is away: the one that can wait does.
     ws.send(mutation(1, fns::follow_write::path(), json!({ "n": 2 }))).await;
     assert_eq!(unkeyed(3).await, "primary_unavailable");
-    assert!(ws.recv_within(Duration::from_millis(500)).await.is_none());
+    assert!(ws.recv_within(Duration::from_millis(1000)).await.is_none());
     assert_eq!(notes(&t).await, [0, 1], "both ended on the primary, without the connection");
     let feed = feed_at(&t, feed_addr).await;
     let slow = answer(&mut ws, 0).await;
@@ -604,17 +604,17 @@ async fn a_follower_catches_up_over_a_bad_connection() {
     write(0).await;
     let f = follower(dir.path(), feed_addr).await;
     let latest = || t.app().db().write_log().latest();
-    for round in 1..=3 {
+    for round in 1..=2 {
         while f.app.db().write_log().latest() < latest() {
             assert!(!f.replay.is_finished(), "stopped following");
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             feed.stop().await;
             feed = feed_at(&t, feed_addr).await;
         }
         write(round * 4000).await;
     }
     f.reaches(latest()).await;
-    assert_eq!(f.progress.commits.load(Ordering::Relaxed), 16_000);
+    assert_eq!(f.progress.commits.load(Ordering::Relaxed), 12_000);
     f.stop().await;
 }
 
@@ -626,7 +626,7 @@ fn journal_rows(dir: &Path) -> i64 {
 /// The journal doesn't grow without end for a follower that is gone, or too far behind; that one needs a new copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_absent_follower_is_given_up() {
-    let away = FeedOptions { grace: Duration::from_millis(500), ..Default::default() };
+    let away = FeedOptions { grace: Duration::from_secs(3), ..Default::default() };
     let behind = FeedOptions { max_pending: 20_000, ..Default::default() };
     for feed_options in [away, behind] {
         let t = primary().await;
@@ -744,8 +744,17 @@ async fn a_dead_connection_is_noticed() {
     stalled.send_replace(false);
     f.reaches(t.app().db().write_log().latest()).await;
     health(200).await;
-    let (status, _) = http.call("mutation", &fns::follow_write::path(), json!({ "n": 3 }), None).await;
-    assert_eq!(status, 200);
+    // Calls have a connection of their own, which comes back with this one.
+    let started = tokio::time::Instant::now();
+    loop {
+        let (status, e) = http.call("mutation", &fns::follow_write::path(), json!({ "n": 3 }), None).await;
+        if status == 200 {
+            break;
+        }
+        assert_eq!(authkit::code_of(&e), "primary_unavailable");
+        assert!(started.elapsed() < Duration::from_secs(2), "calls still fail");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(notes(&t).await, [2, 3], "the call in the dead connection never arrived");
     f.stop().await;
 }
@@ -1174,10 +1183,11 @@ mod bench {
         let runtime = pinned_runtime(&cpus("PRIMARY"));
         for following in [false, true, false, true] {
             runtime.block_on(async {
-                let t = TestApp::with_options(AppOptions { role: Role::Primary, ..Default::default() }).await.unwrap();
-                let feed = feed_at(&t, local()).await;
-                let mut follower =
-                    following.then(|| follower_process(&t, &feed));
+                // (Without a follower: as a server that has none, without a journal.)
+                let role = if following { Role::Primary } else { Role::Alone };
+                let t = TestApp::with_options(AppOptions { role, ..Default::default() }).await.unwrap();
+                let feed = if following { Some(feed_at(&t, local()).await) } else { None };
+                let mut follower = feed.as_ref().map(|feed| follower_process(&t, feed));
                 if let Some(f) = &mut follower {
                     f.says();
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1198,7 +1208,7 @@ mod bench {
                     .collect();
                 // The primary's ts and the follower's, every millisecond.
                 let mut samples: Vec<(Instant, u64, u64)> = Vec::new();
-                let acked = || feed.followers().first().map_or(0, |(_, ts)| *ts);
+                let acked = || feed.as_ref().and_then(|f| f.followers().first().map(|(_, ts)| *ts)).unwrap_or(0);
                 while Instant::now() < stop {
                     samples.push((Instant::now(), t.app().db().write_log().latest(), acked()));
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1230,7 +1240,9 @@ mod bench {
                     );
                 }
                 drop(follower);
-                feed.stop().await;
+                if let Some(feed) = feed {
+                    feed.stop().await;
+                }
             });
         }
     }

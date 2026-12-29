@@ -255,12 +255,14 @@ impl Primary {
 
 type Unanswered = Mutex<BTreeMap<u64, Pending>>;
 
-/// Send `app`'s client calls to the primary for as long as the returned future runs.
+/// Send `app`'s client calls to the primary for as long as the returned future runs. `there`: told when the primary can
+/// be reached again, so that calls don't go on failing until the next attempt.
 pub(super) fn forward(
     app: &App,
     options: &FollowOptions,
     tls: Tls,
     heard: Arc<Heard>,
+    there: Arc<tokio::sync::Notify>,
 ) -> crate::Result<impl Future<Output = Infallible> + use<>> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let primary = Primary { calls: tx, heard, stale_after: options.stale_after };
@@ -284,6 +286,7 @@ pub(super) fn forward(
             loop {
                 tokio::select! {
                     _ = &mut wait => break,
+                    _ = there.notified() => break,
                     call = rx.recv() => match call {
                         Some(call) if call.may_repeat() => {
                             next_id += 1;

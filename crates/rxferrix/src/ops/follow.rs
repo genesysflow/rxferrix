@@ -854,12 +854,14 @@ pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
     let (heard, replaying) = (Arc::new(link::Heard::default()), Default::default());
-    let calls = calls::forward(&app, &options, tls.clone(), heard.clone())?;
+    let there = Arc::new(tokio::sync::Notify::new());
+    let calls = calls::forward(&app, &options, tls.clone(), heard.clone(), there.clone())?;
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
             let before = progress.connections.load(Ordering::Relaxed);
-            let Err(e) = follow_once(&app, &options, &tls, &heard, &progress, &replaying).await else { continue };
+            let connection = follow_once(&app, &options, &tls, &heard, &there, &progress, &replaying);
+            let Err(e) = connection.await else { continue };
             if e.is::<NeedsCopy>() || e.is::<Incompatible>() || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
                 return e;
             }
@@ -911,6 +913,7 @@ async fn follow_once(
     options: &FollowOptions,
     tls: &Tls,
     heard: &Arc<link::Heard>,
+    there: &tokio::sync::Notify,
     progress: &Progress,
     replaying: &Arc<tokio::sync::Mutex<()>>,
 ) -> crate::Result<()> {
@@ -927,6 +930,7 @@ async fn follow_once(
         heard.behind(true);
         let Welcome::Go(goal) = greet(&mut read, &tx, &hello).await? else { anyhow::bail!("the primary sent no feed") };
         heard.behind(had < goal);
+        there.notify_one();
         progress.connections.fetch_add(1, Ordering::Relaxed);
         tracing::info!(primary = options.primary, "following the primary");
         // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.

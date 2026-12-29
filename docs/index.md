@@ -66,4 +66,4 @@ For a complete app, explore the repository's [todo](https://github.com/genesysfl
 
 ## Know the deployment model
 
-RxFerrix uses one active server and a SQLite database on local disk. It supports concurrent reads, transactional writes, takeover updates, and recovery from backups or replication. It does not distribute live writes across nodes or persist offline client state. Read [Behavior and limits](/guide/things-to-know) when deciding whether this model fits your app.
+RxFerrix uses one active server and a SQLite database on local disk. It supports concurrent reads, transactional writes, takeover updates, and recovery from backups or replication. [Followers](/operations/followers) on other machines can take over queries and live subscriptions; every write still runs on the one active server. It does not distribute writes across nodes or persist offline client state. Read [Behavior and limits](/guide/things-to-know) when deciding whether this model fits your app.

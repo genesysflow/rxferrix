@@ -25,7 +25,8 @@
 //! itself ([`MARKER`]).
 //!
 //! **Versions.** Both servers must have the same tables and the same version of RxFerrix ([`build`]): a commit is
-//! replayed as the documents it wrote. A follower of another build is told so ([`Incompatible`]) and stops.
+//! replayed as the documents it wrote. A follower of another build is told so ([`Incompatible`]) and stops; once it is
+//! upgraded too, it gets a new copy.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -599,7 +600,10 @@ async fn copy(shared: &Shared, name: &str, tx: &mpsc::Sender<Vec<u8>>) -> crate:
         let mut piece = vec![0; left.min(COPY_PIECE as u64) as usize];
         file.read_exact(&mut piece).await?;
         left -= piece.len() as u64;
-        link::frame(&mut out, |out| Ok(out.extend_from_slice(&piece)))?;
+        link::frame(&mut out, |out| {
+            out.extend_from_slice(&piece);
+            Ok(())
+        })?;
         send_frames(tx, out).await?;
     }
     tracing::info!(follower = name, bytes, ts = connected.at, took = ?started.elapsed(), "copied the database");
@@ -705,21 +709,35 @@ async fn greet(read: &mut Frames, tx: &mpsc::Sender<Vec<u8>>, hello: &Hello) -> 
 struct Marker {
     /// Tells this follower from others at the primary.
     id: String,
+    /// The [`build`] that made the copy; empty without one. Another one gets a new copy: its tables and indexes may be
+    /// others, and the primary's commits so far were not made for them.
+    build: String,
+}
+
+fn read_marker(dir: &Path) -> crate::Result<Marker> {
+    let path = dir.join(MARKER);
+    let stored = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&stored).with_context(|| format!("in {}", path.display()))
+}
+
+fn write_marker(dir: &Path, marker: &Marker) -> crate::Result<()> {
+    let partial = dir.join(format!("{MARKER}.partial"));
+    std::fs::write(&partial, serde_json::to_vec(marker)?)?;
+    std::fs::File::open(&partial)?.sync_all()?;
+    Ok(std::fs::rename(&partial, dir.join(MARKER))?)
 }
 
 /// Make `dir` a follower's data directory, unless it is one already; returns the follower's name. Refuses a directory
 /// with a database of its own (it would be replaced), and one without the primary's `auth_secret.key`.
 pub fn prepare_dir(dir: &Path) -> crate::Result<String> {
-    let marker = dir.join(MARKER);
     let secret = crate::auth::tokens::SECRET_FILE;
     anyhow::ensure!(
         dir.join(secret).exists(),
         "a follower needs the primary's {secret}: copy it from the primary's data directory to {}",
         dir.display()
     );
-    if marker.exists() {
-        let stored = std::fs::read(&marker).with_context(|| format!("reading {}", marker.display()))?;
-        return Ok(serde_json::from_slice::<Marker>(&stored).with_context(|| format!("in {}", marker.display()))?.id);
+    if dir.join(MARKER).exists() {
+        return Ok(read_marker(dir)?.id);
     }
     anyhow::ensure!(
         !dir.join("data.db").exists(),
@@ -727,10 +745,7 @@ pub fn prepare_dir(dir: &Path) -> crate::Result<String> {
         dir.display()
     );
     let id = crate::auth::tokens::random_token();
-    let partial = dir.join(format!("{MARKER}.partial"));
-    std::fs::write(&partial, serde_json::to_vec(&Marker { id: id.clone() })?)?;
-    std::fs::File::open(&partial)?.sync_all()?;
-    std::fs::rename(&partial, &marker)?;
+    write_marker(dir, &Marker { id: id.clone(), build: String::new() })?;
     Ok(id)
 }
 
@@ -764,19 +779,23 @@ pub fn discard_copy(dir: &Path) -> crate::Result<()> {
     Ok(())
 }
 
-/// Get a copy of the primary's database into `dir`, unless it has one already, trying until there is one. Before
-/// `App::open` (with [`Role::Follower`]). Fails if the primary refuses this follower.
-pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result<()> {
+/// Get a copy of the primary's database into `dir` ([`prepare_dir`]), unless it has one already, trying until there is one. Before
+/// `App::open` (with [`Role::Follower`]). Returns whether it made one; fails if the primary refuses this follower.
+pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result<bool> {
     /// After a copy that began and failed (this disk may be full): each one is a lot of work for the primary.
     const AFTER_A_FAILED_COPY: Duration = Duration::from_secs(30);
     if dir.join("data.db").exists() {
-        return Ok(());
+        if read_marker(dir)?.build == build() {
+            return Ok(false);
+        }
+        tracing::warn!("this follower's copy was made for another version of the app: getting a new one");
+        discard_copy(dir)?;
     }
     let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
     let mut backoff = Backoff::default();
     loop {
         let mut began = false;
-        let Err(e) = copy_once(dir, options, &tls, &mut began).await else { return Ok(()) };
+        let Err(e) = copy_once(dir, options, &tls, &mut began).await else { return Ok(true) };
         if e.is::<Incompatible>() || e.is::<WrongKey>() {
             return Err(e);
         }
@@ -809,6 +828,7 @@ async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut b
         for old in ["data.db-wal", "data.db-shm"] {
             let _ = std::fs::remove_file(dir.join(old));
         }
+        write_marker(dir, &Marker { id: options.name.clone(), build: build().into() })?;
         std::fs::rename(&partial, &path)?;
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
@@ -833,13 +853,13 @@ pub struct Progress {
 pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -> crate::Result<()> {
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
-    let heard = Arc::new(link::Heard::default());
+    let (heard, replaying) = (Arc::new(link::Heard::default()), Default::default());
     let calls = calls::forward(&app, &options, tls.clone(), heard.clone())?;
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
             let before = progress.connections.load(Ordering::Relaxed);
-            let Err(e) = follow_once(&app, &options, &tls, &heard, &progress).await else { continue };
+            let Err(e) = follow_once(&app, &options, &tls, &heard, &progress, &replaying).await else { continue };
             if e.is::<NeedsCopy>() || e.is::<Incompatible>() || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
                 return e;
             }
@@ -892,7 +912,11 @@ async fn follow_once(
     tls: &Tls,
     heard: &Arc<link::Heard>,
     progress: &Progress,
+    replaying: &Arc<tokio::sync::Mutex<()>>,
 ) -> crate::Result<()> {
+    // A batch of the previous connection may still be replayed, whatever happened to that one: what this follower has is
+    // known once it is done.
+    drop(replaying.lock().await);
     let snapshot = app.db().snapshot().await?;
     let had = snapshot.ts;
     let hello = options.hello(Wants::Feed(had, snapshot.time));
@@ -936,16 +960,23 @@ async fn follow_once(
                 progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 progress.batches.fetch_add(1, Ordering::Relaxed);
                 let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
+                let replaying = replaying.clone().lock_owned().await;
                 // Replaying a batch doesn't yield: on a thread of its own.
-                let ts = tokio::task::spawn_blocking(move || runtime.block_on(app.db().replay_batch(&batch)))
-                    .await?
-                    .context(ReplayFailed)?;
+                let ts = tokio::task::spawn_blocking(move || {
+                    let _replaying = replaying;
+                    runtime.block_on(app.db().replay_batch(&batch))
+                })
+                .await?
+                .context(ReplayFailed)?;
                 if behind && ts >= goal {
                     behind = false;
                     heard.behind(false);
                 }
                 let mut ack = Vec::new();
-                link::frame(&mut ack, |out| Ok(out.extend(ts.to_be_bytes())))?;
+                link::frame(&mut ack, |out| {
+                    out.extend(ts.to_be_bytes());
+                    Ok(())
+                })?;
                 send_frames(&tx, ack).await?;
             }
         };

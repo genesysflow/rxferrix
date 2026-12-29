@@ -6,6 +6,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Added
 
+- **Read-only followers:** servers on other machines that answer queries and live subscriptions from their own copy of the data, for apps whose subscriptions need more CPU than one machine has. Start the main server with `serve --followers 0.0.0.0:8091` and others with `serve --follow main:8091`. A follower copies the database, then gets every commit as it happens; it sends its clients' mutations and actions to the main server and answers once it has their commits, so clients read their own writes. The connection between the servers is encrypted, and only servers with the same `auth_secret.key` get anything. Sign-in and files are still served by the main server only. [Guide](docs/operations/followers.md).
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
 
 ### Performance

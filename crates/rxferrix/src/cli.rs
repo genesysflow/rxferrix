@@ -298,13 +298,14 @@ struct ServeArgs {
     skip_schema_check: bool,
     /// Run the migrations that aren't done (`#[migration]`, dependencies first, then in name order) in the background
     /// after starting.
-    #[arg(long, env = "RXFERRIX_MIGRATE")]
+    #[arg(long, env = "RXFERRIX_MIGRATE", conflicts_with = "follow")]
     migrate: bool,
     /// Take over from the server running on this data directory with no downtime: copy the database, open the copy
     /// with this version (index builds, schema check), catch up, then take over (its listening sockets too, in the
     /// same network namespace) and swap the copy in. If this version can't serve the data, it exits and the running
     /// server carries on. `--takeover=auto`: take over if a server is running, else start normally (containers).
     #[arg(long, env = "RXFERRIX_TAKEOVER", value_enum, num_args = 0..=1, default_missing_value = "require", value_name = "WHEN")]
+    #[arg(conflicts_with = "follow")]
     takeover: Option<TakeoverMode>,
     /// Wait up to this long, e.g. `2m`, for another server to let go of the data directory, instead of failing at once:
     /// for a replacement that starts while the server it replaces is still stopping (a pod that failed over on the same
@@ -1510,9 +1511,9 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
         let rt = serve_runtime(max_worker_threads)?;
         let mut stopped = stopped.clone();
         let outcome = rt.block_on(async {
-            if !args.dir.join("data.db").exists() {
+            {
                 let copying = async {
-                    if let Some(at) = copied {
+                    if let Some(at) = copied.filter(|_| !args.dir.join("data.db").exists()) {
                         tokio::time::sleep_until((at + BETWEEN_COPIES).into()).await;
                     }
                     follow::copy_database(&args.dir, &follow).await
@@ -1524,12 +1525,14 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
                         tokio::time::sleep(Duration::from_secs(20)).await;
                     }
                 };
-                tokio::select! {
+                let made = tokio::select! {
                     r = copying => r?,
-                    () = still_starting => {}
+                    () = still_starting => unreachable!(),
                     _ = stopped.wait_for(|s| *s) => return Ok(()),
+                };
+                if made {
+                    copied = Some(std::time::Instant::now());
                 }
-                copied = Some(std::time::Instant::now());
             }
             follow_and_serve(&args, &options, &listen, &web, &follow, stopped).await
         });
@@ -1701,6 +1704,24 @@ mod tests {
         // Limits the app set stay, in development too.
         let mine = crate::auth::RateLimits { email_burst: 50, ..Default::default() };
         assert_eq!(auth_config(&dev, AuthConfig::password().rate_limits(Some(mine))).rate_limits, Some(mine));
+    }
+
+    #[test]
+    fn follow_flags() {
+        use crate::ops::follow::Role;
+        let role = |flags: &[&str]| {
+            let args = parse(flags).map(|cli| cli.serve)?;
+            let mut options = AppOptions::default();
+            args.ops.apply(&mut options);
+            Ok::<_, clap::Error>(options.role)
+        };
+        assert_eq!(role(&[]).unwrap(), Role::Alone);
+        assert_eq!(role(&["--followers", "0.0.0.0:8091"]).unwrap(), Role::Primary);
+        assert_eq!(role(&["--follow", "db.internal:8091"]).unwrap(), Role::Follower);
+        assert!(role(&["--follow", "db.internal"]).is_err() && role(&["--follow", ":8091"]).is_err());
+        for primarys in [&["--followers", "0.0.0.0:8091"][..], &["--takeover"], &["--migrate"], &["--olap"]] {
+            assert!(role(&[&["--follow", "db:8091"], primarys].concat()).is_err(), "{primarys:?}");
+        }
     }
 
     #[test]

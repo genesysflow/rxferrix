@@ -73,6 +73,8 @@ On reconnect, the client restores subscriptions and resends eligible unanswered 
 
 A takeover prepares a database copy using the new code while the old process keeps serving. It validates schema/index compatibility, catches up with writes, then drains the old server and switches databases. Preparation errors leave the old process running; later initialization failures still need an operator recovery plan.
 
+[Followers](/operations/followers) are read-only replicas: each replays the primary's journal into its own SQLite database, in the primary's order and with its timestamps, runs the queries and subscriptions of its clients there, and sends their mutations and actions to the primary, which stays the only writer.
+
 Backups and continuous journal shipping support recovery. They do not create active replicas for serving app writes. Local SQLite storage and same-host coordination are requirements for the supplied takeover deployment.
 
 ## Scope and trade-offs

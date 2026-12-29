@@ -1,0 +1,74 @@
+# Read-only followers
+
+A follower is a second server, on another machine, with its own copy of the data. It answers queries and live subscriptions; the main server (the *primary*) stays the only one that writes. Add followers when queries and subscriptions need more CPU than one machine has. They don't make writes faster: every commit still goes through the primary, and each follower applies all of them.
+
+A client of a follower can do what a client of the primary can, except [sign in and use files](#what-stays-on-the-primary).
+
+- **Queries and subscriptions** run on the follower. Each result is the state of the data after one commit, in the primary's order, some milliseconds later than on the primary (on a fast network; add the network's delay).
+- **Mutations and actions** are sent to the primary, which runs them. The follower answers once it has their commits too, so a client that awaited a write sees it in its next query.
+
+## Start a primary and a follower
+
+On the primary, choose an address for followers, on a private network if there is one:
+
+```sh
+./my-app serve --dir /var/lib/my-app --http 0.0.0.0:8090 \
+  --public-url https://app.example.com --followers 0.0.0.0:8091
+```
+
+On the other machine, make a data directory with the primary's `auth_secret.key`, and start the same binary:
+
+```sh
+install -d -m 700 /var/lib/my-app
+scp primary:/var/lib/my-app/auth_secret.key /var/lib/my-app/
+./my-app serve --dir /var/lib/my-app --http 0.0.0.0:8090 \
+  --public-url https://app.example.com --follow primary.internal:8091
+```
+
+The follower copies the database, then starts serving. While the copy is made, the primary goes on serving, and needs free disk space for one more copy of the database.
+
+The two servers prove to each other that they have the same `auth_secret.key`, and the connection is encrypted (TLS 1.3). There are no certificates to manage. A server without the key gets nothing. Still, let only your followers reach the port: it is no public endpoint. Whoever has `auth_secret.key` can also sign in as any user, so copy it over a secure channel.
+
+Give a follower the same auth, storage, and app options as the primary. `--followers`, `--replicate-to`, `--backup-every`, `--olap`, `--takeover`, and `--migrate` belong on the primary and are refused with `--follow`. The scheduler, crons, and `on_start` hooks run on the primary only, and a follower has no dashboard.
+
+## What stays on the primary
+
+Route these paths to the primary in your reverse proxy, for all clients:
+
+| Path | Why |
+| --- | --- |
+| `/api/auth/*` | Signing in, refreshing a session, and signing out write to the database: a follower answers with the error `read_only`. |
+| `/api/storage/*` | Uploads write to the database, and locally stored files are only on the primary. |
+| `/_/*`, `/api/admin/*` | The dashboard. |
+
+Everything else (`/api/sync`, `/api/query`, `/api/mutation`, `/api/action`, your frontend) can go to any server. Custom routes (`app_routes`) can read on a follower; `app.mutation(..)` and other writes from Rust code fail there with `read_only`, so send routes that write to the primary.
+
+With [external JWTs](/guide/auth), a user's first sign-in creates the user in the database: have new users' first connection go to the primary, or create the users beforehand.
+
+Rate limits and `--max-sockets` count on each server by itself.
+
+## Health checks
+
+`GET /api/health` on a follower answers 503 with `"status": "stale"` when it hasn't had everything the primary had for `--follow-stale-after` (60 seconds): it can't reach the primary, or is still catching up. It also does so after a start until it has caught up once. Use it to decide where your load balancer sends clients, not to restart the process: a restart doesn't bring the primary back. A stale follower goes on answering queries, from the data it has.
+
+Clients that are connected already stay on a stale follower until its connection ends or your load balancer closes it.
+
+## When something fails
+
+- **The connection is lost.** Each side notices within about 15 seconds, also when the other machine vanished without a word. The follower connects again by itself and continues where it was.
+- **Calls while the primary is away.** A mutation sent through the client library waits, for up to 5 minutes, and then runs once. An action, or a mutation over plain HTTP, fails: with `primary_unavailable` if it did not run, or `primary_lost` if the connection broke while it was under way and it may have run.
+- **The primary restarts, or [hands over](/operations/zero-downtime) to a new process.** It knows its followers and still has the commits they lack.
+- **A follower was away for more than an hour, or is more than 1 GiB of changes behind.** The primary stops keeping commits for it. When it is back, it gets a new copy by itself, and serves nothing meanwhile. The same happens after the primary ran without `--followers` or was restored from a backup.
+- **The primary is gone for good.** There is no automatic failover. Stop a follower and start it without `--follow` (with `--followers`, for the others) to make it the primary. Commits it had not received yet are lost, as are locally stored files, so make sure that the old primary doesn't come back. For recovery without that loss, use [backups and replication](/operations/backups).
+
+## Upgrade
+
+A follower must run the same version of RxFerrix as the primary, with the same tables and indexes. Upgrade the primary first, then the followers. If the new version has other tables or another version of RxFerrix, the followers end with an error once the primary is upgraded, and each gets a new copy when it starts with the new version. Until then, send clients to the primary.
+
+If only functions changed, followers go on: queries run the follower's code, mutations and actions the primary's.
+
+## Costs
+
+- The primary writes every commit a second time, to a journal, and sends it to each follower. In a benchmark that writes without a pause, one follower took about a sixth of the primary's peak rate of writes.
+- Each follower applies every commit, so it needs a disk about as fast as the primary's.
+- A write through a follower takes one more trip over the network between the two servers.

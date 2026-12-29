@@ -559,6 +559,18 @@ async fn followers_outlast_a_restart_of_the_primary() {
             t.query::<fns::follow_notes>(()).await.unwrap()
         );
     }
+    // A copy another version of the app made is replaced.
+    f.stop().await;
+    let marker = one.path().join(follow::MARKER);
+    let made = std::fs::read_to_string(&marker).unwrap();
+    assert!(made.contains(env!("CARGO_PKG_VERSION")), "{made}");
+    std::fs::write(&marker, made.replace(env!("CARGO_PKG_VERSION"), "0.0.1")).unwrap();
+    let modified = || std::fs::metadata(one.path().join("data.db")).unwrap().created().unwrap();
+    let old = modified();
+    let f = follower(one.path(), feed_addr).await;
+    assert_ne!(modified(), old);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), made);
+    f.reaches(latest).await;
     // Served by itself again, it has no followers to keep a journal for.
     f.stop().await;
     g.stop().await;
@@ -573,6 +585,37 @@ async fn followers_outlast_a_restart_of_the_primary() {
     let app = App::open(one.path(), follower_app(true)).await.unwrap();
     let e = follow::follow(app, options(one.path(), feed.addr), Default::default()).await.unwrap_err();
     assert!(e.is::<NeedsCopy>(), "{e:#}");
+}
+
+/// The connection is lost again and again while a follower catches up, in the middle of a batch too: it goes on after
+/// that batch, and applies every commit once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_catches_up_over_a_bad_connection() {
+    let t = primary().await;
+    let mut feed = feed_at(&t, local()).await;
+    let feed_addr = feed.addr;
+    let dir = follower_dir(&t);
+    follow::copy_database(dir.path(), &options(dir.path(), feed_addr)).await.unwrap();
+    let write = async |from: i64| {
+        futures::stream::iter(from..from + 4000)
+            .for_each_concurrent(200, async |n| drop(t.mutation::<fns::follow_write>((n,)).await.unwrap()))
+            .await
+    };
+    write(0).await;
+    let f = follower(dir.path(), feed_addr).await;
+    let latest = || t.app().db().write_log().latest();
+    for round in 1..=3 {
+        while f.app.db().write_log().latest() < latest() {
+            assert!(!f.replay.is_finished(), "stopped following");
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            feed.stop().await;
+            feed = feed_at(&t, feed_addr).await;
+        }
+        write(round * 4000).await;
+    }
+    f.reaches(latest()).await;
+    assert_eq!(f.progress.commits.load(Ordering::Relaxed), 16_000);
+    f.stop().await;
 }
 
 fn journal_rows(dir: &Path) -> i64 {

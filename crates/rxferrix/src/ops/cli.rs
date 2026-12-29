@@ -71,7 +71,7 @@ pub struct OpsServeArgs {
     /// Follow the server with this --followers address: serve queries and live subscriptions from a copy of its data,
     /// and send mutations and actions to it. The data directory needs the primary's `auth_secret.key`.
     #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
-    #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap", "takeover", "migrate"])]
+    #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap"])]
     pub follow: Option<String>,
     /// With --follow: /api/health answers 503 while this server hasn't had everything the primary had for this long
     /// (it can't reach the primary, or is catching up with it). `0s`: never.

@@ -13,6 +13,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - **Point-in-time restores and zero-downtime takeovers replay commits in batches** instead of one transaction each. Restoring 100,000 small commits from a local directory took 4 to 17 seconds on a laptop's disk and now takes 1.4 (without the final check of the restored database). A takeover keeps up with a server under heavy writes (1,024 clients inserting without a pause), where it used to run into its 30-second limit for catching up and then pause writes for longer.
 
+### Fixed
+
+- A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
+
 ## 0.28.3 - 2026-12-28
 
 ### Added

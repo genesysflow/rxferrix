@@ -1,5 +1,6 @@
 //! Prototype: read-only followers (`rxferrix::ops::follow`). The test compares every update a follower's subscriber
-//! gets with what the primary held at that ts, through lost connections and restarts; the benchmarks
+//! gets with what the primary held at that ts, through lost connections and restarts; others send mutations and
+//! actions through a follower, which the primary runs; the benchmarks
 //! (`bench_follow_*`, ignored) run primary, follower and clients as separate processes on separate cores:
 //!
 //! ```sh
@@ -23,6 +24,7 @@ use rxferrix::{App, AppOptions, FunctionRef, Id};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::authkit::{self, Http, Ws};
 use crate::replication::pitr::{Note, pitr_all, pitr_op};
 
 mod fns {
@@ -41,10 +43,33 @@ mod fns {
         Ok(ctx.db.query::<Note>().with_index(Note::by_owner, |q| q.eq(Note::owner, owner)).collect().await?.len())
     }
 
+    /// Notes `n` for the caller; returns who that is. `n` < 0: writes, then fails.
     #[mutation]
-    pub async fn follow_write(ctx: &MutationCtx) -> Result<()> {
-        ctx.db.insert(Note { owner: 9, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n: 0 }).await?;
-        Ok(())
+    pub async fn follow_write(ctx: &MutationCtx, n: i64) -> Result<Option<String>> {
+        ctx.db.insert(Note { owner: 9, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await?;
+        match n {
+            -1 => Err(UserError::new("negative", "no negative notes")
+                .with_data(serde_json::json!({ "n": [n, 0.1] }))
+                .into()),
+            -2 => Err(rxferrix::Error::msg("a secret reason")),
+            _ => Ok(ctx.auth.user_id().map(|id| id.to_string())),
+        }
+    }
+
+    #[action]
+    pub async fn follow_act(ctx: &ActionCtx, n: i64) -> Result<Option<String>> {
+        ctx.run_mutation::<follow_write>((n,)).await
+    }
+
+    pub static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Slow enough to lose the connection while it runs.
+    #[mutation]
+    pub async fn follow_slow_write(ctx: &MutationCtx, n: i64) -> Result<i64> {
+        STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ctx.db.insert(Note { owner: 9, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await?;
+        Ok(n)
     }
 }
 
@@ -62,8 +87,12 @@ struct Following {
 
 /// Start (or restart) a follower in `dir`.
 async fn follower(dir: &Path, primary: SocketAddr) -> Following {
+    follower_with(dir, primary, true).await
+}
+
+async fn follower_with(dir: &Path, primary: SocketAddr, dev: bool) -> Following {
     follow::copy_database(dir, "f1", primary).await.unwrap();
-    let options = AppOptions { dev: true, following: true, fsync_commits: false, ..Default::default() };
+    let options = AppOptions { dev, following: true, fsync_commits: false, ..Default::default() };
     let app = App::open(dir, options).await.unwrap();
     let progress = Arc::new(Progress::default());
     let replay = tokio::spawn(follow::follow(app.clone(), "f1".into(), primary, progress.clone()));
@@ -186,15 +215,15 @@ async fn followers_serve_the_primarys_states() {
     f.reaches(latest()).await;
     assert_eq!(f.progress.connections.load(Ordering::Relaxed), 2);
 
-    // Reads, but no writes: not by clients, nor by the server itself.
+    // Reads, but no writes of its own (clients' go to the primary: `a_followers_clients_write_on_the_primary`).
     let client = reqwest::Client::new();
     let call = async |kind: &str, path: String| -> Value {
         let body = json!({ "path": path, "args": {} });
         client.post(format!("http://{}/api/{kind}", f.addr)).json(&body).send().await.unwrap().json().await.unwrap()
     };
     assert_eq!(call("query", fns::follow_notes::path()).await["value"], history.values().last().unwrap()[&0]);
-    let refused = call("mutation", fns::follow_write::path()).await;
-    assert!(refused.to_string().contains("read_only"), "{refused}");
+    let refused = f.app.mutation::<fns::follow_write>((0,)).await.unwrap_err();
+    assert_eq!(rxferrix::UserError::of(&refused).map(|e| e.code.as_str()), Some("read_only"));
     assert_eq!(f.app.db().write_log().latest(), latest());
 
     // A restart carries on from the follower's own database.
@@ -238,6 +267,196 @@ async fn followers_serve_the_primarys_states() {
     seen.dedup_by_key(|(ts, _)| *ts);
     assert!(seen.len() > 20, "{} updates", seen.len());
     feed.stop().await;
+}
+
+/// The `n` of every note at the primary, in order.
+async fn notes(t: &TestApp) -> Vec<i64> {
+    let mut n: Vec<i64> = t.query::<fns::follow_notes>(()).await.unwrap().into_iter().map(|(_, n)| n).collect();
+    n.sort();
+    n
+}
+
+fn mutation(request_id: u64, path: String, args: Value) -> Value {
+    json!({ "type": "Mutation", "requestId": request_id, "udfPath": path, "args": args })
+}
+
+/// Until the answer to `request_id`; returns it.
+async fn answer(ws: &mut Ws, request_id: u64) -> Value {
+    loop {
+        let m = ws.recv_within(Duration::from_secs(20)).await.expect("no answer");
+        if m["type"].as_str().unwrap().ends_with("Response") && m["requestId"] == request_id {
+            return m;
+        }
+    }
+}
+
+/// Mutations and actions sent to a follower, by a signed-in client over a WebSocket and by others over HTTP: the
+/// primary runs them once, as that client; the answers are the primary's own; and what they wrote is there to read on
+/// the follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_clients_write_on_the_primary() {
+    let auth = rxferrix::auth::AuthConfig::password().rate_limits(None);
+    let t = TestApp::with_options(AppOptions { auth, dev: false, ..Default::default() }).await.unwrap();
+    let user = t.create_user("ann@example.com", Some("correct horse battery")).await.unwrap().to_string();
+    let primary_addr = t.serve().await.unwrap();
+    let primary = Http::new(primary_addr);
+    let token = authkit::token(&primary.sign_in("ann@example.com", "correct horse battery").await, "accessToken");
+    let feed = Feed::start(t.app(), local()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(t.dir().join("auth_secret.key"), dir.path().join("auth_secret.key")).unwrap();
+    let f = follower_with(dir.path(), feed.addr, false).await;
+    let http = Http::new(f.addr);
+
+    // Over a WebSocket, signed in: the answer, then an update at or past its ts that has the write.
+    let mut ws = Ws::connect(f.addr).await;
+    ws.send(json!({ "type": "Connect", "sessionId": "ann", "connectionCount": 1, "lastCloseReason": null })).await;
+    ws.authenticate(Some(&token)).await;
+    let (query, first) = ws.subscribe(&fns::follow_notes::path(), json!({})).await;
+    assert_eq!(first, json!([]));
+    let mut value = first;
+    for n in 0..50 {
+        ws.send(mutation(n, fns::follow_write::path(), json!({ "n": n }))).await;
+        let (mut committed, mut at) = (None, 0);
+        while committed.is_none_or(|ts| at < ts) {
+            let m = ws.recv().await;
+            match m["type"].as_str().unwrap() {
+                "MutationResponse" => {
+                    assert_eq!((&m["success"], &m["result"]), (&json!(true), &json!(user)), "{m}");
+                    committed = m["ts"].as_u64();
+                    assert!(f.app.db().write_log().latest() >= committed.unwrap());
+                }
+                "Transition" => {
+                    at = m["endVersion"]["ts"].as_u64().unwrap();
+                    value = Ws::value_of(&m, query).unwrap_or(value);
+                }
+                other => panic!("{other}: {m}"),
+            }
+        }
+        assert_eq!(value.as_array().unwrap().len() as u64, n + 1);
+        assert_eq!(committed.unwrap(), t.app().db().write_log().latest());
+    }
+
+    // The same request again gets the same answer, wherever it is sent, and doesn't run again.
+    ws.send(mutation(7, fns::follow_write::path(), json!({ "n": 7 }))).await;
+    let again = answer(&mut ws, 7).await;
+    let mut direct = Ws::connect(primary_addr).await;
+    direct.send(json!({ "type": "Connect", "sessionId": "ann", "connectionCount": 2, "lastCloseReason": null })).await;
+    direct.authenticate(Some(&token)).await;
+    direct.send(mutation(7, fns::follow_write::path(), json!({ "n": 7 }))).await;
+    assert_eq!(answer(&mut direct, 7).await, again);
+    assert_eq!(notes(&t).await, (0..50).collect::<Vec<_>>());
+
+    // What a call wrote is there for the next request, whatever kind of call it was.
+    let count = async |http: &Http| {
+        let (_, all) = http.call("query", &fns::follow_notes::path(), json!({}), None).await;
+        all["value"].as_array().unwrap().len()
+    };
+    for n in 50..150 {
+        let (kind, path) =
+            [("mutation", fns::follow_write::path()), ("action", fns::follow_act::path())][n % 2].clone();
+        let (status, done) = http.call(kind, &path, json!({ "n": n }), Some(&token)).await;
+        assert_eq!((status, &done["value"]), (200, &json!(user)), "{done}");
+        assert_eq!(count(&http).await, n + 1);
+    }
+
+    // Every refusal is the primary's own: a function's error with its data, one that is not for clients, arguments
+    // that don't decode, a function that isn't there, one that isn't public.
+    for (path, args, code) in [
+        (fns::follow_write::path(), json!({ "n": -1 }), 400),
+        (fns::follow_write::path(), json!({ "n": -2 }), 500),
+        (fns::follow_write::path(), json!({ "n": "x" }), 400),
+        ("follow:nothing".into(), json!({}), 404),
+        (pitr_op::path(), json!({}), 404),
+    ] {
+        for kind in ["mutation", "action"] {
+            let here = http.call(kind, &path, args.clone(), None).await;
+            assert_eq!(here, primary.call(kind, &path, args.clone(), None).await);
+            assert!(!here.1.to_string().contains("secret"), "{}", here.1);
+            if kind == "mutation" {
+                assert_eq!(here.0, code, "{}", here.1);
+            }
+        }
+    }
+    assert_eq!(notes(&t).await.len(), 150);
+    f.app.begin_close();
+    f.replay.await.unwrap().unwrap();
+    feed.stop().await;
+}
+
+/// The connection to the primary is lost while calls run, and is gone for a while: a socket's mutation is answered
+/// once it is back, having run once; a call without an idempotency key is answered at once, saying what is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_through_a_follower_survive_a_lost_primary() {
+    let t = TestApp::new().await.unwrap();
+    let feed = Feed::start(t.app(), local()).await.unwrap();
+    let feed_addr = feed.addr;
+    let dir = tempfile::tempdir().unwrap();
+    let f = follower(dir.path(), feed_addr).await;
+    // A new feed continues a follower from a commit in the journal, which begins after its copy.
+    let (_, ts) = t.mutation_ts::<fns::follow_write>((-3,)).await.unwrap();
+    f.reaches(ts).await;
+    let mut ws = Ws::connect(f.addr).await;
+    ws.send(mutation(0, fns::follow_slow_write::path(), json!({ "n": 0 }))).await;
+    while fns::STARTED.load(Ordering::SeqCst) < 1 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let addr = f.addr;
+    let unkeyed = async |n: i64| {
+        let (_, e) = Http::new(addr).call("mutation", &fns::follow_write::path(), json!({ "n": n }), None).await;
+        authkit::code_of(&e).to_string()
+    };
+    // (It waits for the slow one to let go of the writer.)
+    let lost = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        feed.stop().await;
+    };
+    assert_eq!(tokio::join!(unkeyed(1), lost).0, "primary_lost");
+    // Sent while the primary is away: the one that can wait does.
+    ws.send(mutation(1, fns::follow_write::path(), json!({ "n": 2 }))).await;
+    assert_eq!(unkeyed(3).await, "primary_unavailable");
+    assert!(ws.recv_within(Duration::from_millis(500)).await.is_none());
+    assert_eq!(notes(&t).await, [-3, 0, 1], "both ended on the primary, without the connection");
+    let feed = Feed::start(t.app(), feed_addr).await.unwrap();
+    let slow = answer(&mut ws, 0).await;
+    assert_eq!((&slow["success"], &slow["result"]), (&json!(true), &json!(0)), "{slow}");
+    assert_eq!(fns::STARTED.load(Ordering::SeqCst), 1, "its answer was recorded: it did not run again");
+
+    // Many at once, while the feed comes and goes: each is answered and runs once.
+    let sockets = (0..8i64).map(|s| {
+        tokio::spawn(async move {
+            let mut ws = Ws::connect(addr).await;
+            for n in 0..150u64 {
+                ws.send(mutation(n, fns::follow_write::path(), json!({ "n": 1000 * (s + 1) + n as i64 }))).await;
+            }
+            let mut answered = std::collections::BTreeSet::new();
+            while answered.len() < 150 {
+                let m = ws.recv_within(Duration::from_secs(20)).await.expect("an answer is missing");
+                if m["type"] == "MutationResponse" {
+                    assert_eq!(m["success"], true, "{m}");
+                    assert!(answered.insert(m["requestId"].as_u64().unwrap()), "answered twice: {m}");
+                }
+            }
+        })
+    });
+    let sockets: Vec<_> = sockets.collect();
+    let mut feed = Some(feed);
+    while !sockets.iter().all(|s| s.is_finished()) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        feed.take().unwrap().stop().await;
+        feed = Some(Feed::start(t.app(), feed_addr).await.unwrap());
+        // Time to connect again (`RECONNECT_AFTER`) and get some of them through.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+    }
+    for s in sockets {
+        s.await.unwrap();
+    }
+    let mut expected = vec![-3, 0, 1, 2];
+    expected.extend((0..8).flat_map(|s| (0..150).map(move |n| 1000 * (s + 1) + n)));
+    assert_eq!(notes(&t).await, expected);
+    f.reaches(t.app().db().write_log().latest()).await;
+    f.app.begin_close();
+    f.replay.await.unwrap().unwrap();
+    feed.unwrap().stop().await;
 }
 
 /// A follower the primary can't continue is told so: one whose commits are not the primary's, and one that has
@@ -469,6 +688,64 @@ mod bench {
                     println!("SAY end");
                 });
             }
+            "callers" => {
+                // Each socket sends a mutation, waits until a client would resolve it (its answer, and an update at or
+                // past its ts), and sends the next.
+                let addr = std::env::var("BENCH_ADDR").unwrap();
+                let callers: usize = std::env::var("BENCH_CALLERS").unwrap().parse().unwrap();
+                let secs = env("BENCH_SECS", 4);
+                pinned_runtime(&cpus("CLIENT")).block_on(async {
+                    let sockets = futures::stream::iter(0..callers)
+                        .map(|_| authkit::Ws::connect(addr.parse().unwrap()))
+                        .buffered(64)
+                        .collect::<Vec<_>>()
+                        .await;
+                    let started = Instant::now();
+                    // Not counted before: the first calls find everything cold.
+                    let (from, stop) = (started + Duration::from_millis(500), started + Duration::from_secs(secs));
+                    let calls: Vec<_> = sockets
+                        .into_iter()
+                        .map(|mut ws| {
+                            tokio::spawn(async move {
+                                let mut took = Vec::new();
+                                for id in 0.. {
+                                    let sent = Instant::now();
+                                    if sent >= stop {
+                                        break;
+                                    }
+                                    ws.send(mutation(id, bench_fns::bench_insert::path(), json!({ "group": 1 }))).await;
+                                    let (mut committed, mut at) = (None, 0);
+                                    while committed.is_none_or(|ts| at < ts) {
+                                        let m = ws.recv().await;
+                                        match m["type"].as_str() {
+                                            Some("MutationResponse") => {
+                                                committed = Some(m["ts"].as_u64().unwrap_or_else(|| panic!("{m}")))
+                                            }
+                                            Some("Transition") => at = m["endVersion"]["ts"].as_u64().unwrap(),
+                                            _ => panic!("{m}"),
+                                        }
+                                    }
+                                    if sent >= from {
+                                        took.push(sent.elapsed());
+                                    }
+                                }
+                                took
+                            })
+                        })
+                        .collect();
+                    let mut took: Vec<Duration> = Vec::new();
+                    for c in calls {
+                        took.extend(c.await.unwrap());
+                    }
+                    took.sort();
+                    println!(
+                        "SAY {:.0} mutations/s, each p50 {:.2?} p99 {:.2?}",
+                        took.len() as f64 / (secs as f64 - 0.5),
+                        percentile(&took, 0.5),
+                        percentile(&took, 0.99)
+                    );
+                });
+            }
             other => panic!("role {other}"),
         }
     }
@@ -647,6 +924,34 @@ mod bench {
                     );
                 }
                 drop(follower);
+                feed.stop().await;
+            });
+        }
+    }
+
+    /// One socket, then `BENCH_WRITERS` (1024), send one mutation after another for `BENCH_SECS` (4), to the primary or through a follower (which
+    /// runs in both cases): what the way through it costs.
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored --nocapture"]
+    fn bench_follow_calls() {
+        let runtime = pinned_runtime(&cpus("PRIMARY"));
+        let many = env("BENCH_WRITERS", 1024);
+        for (callers, through) in [(1, false), (1, true), (many, false), (many, true)].repeat(2) {
+            runtime.block_on(async {
+                let options = AppOptions { dev: false, max_sockets_per_ip: Some(0), ..Default::default() };
+                let t = TestApp::with_options(options).await.unwrap();
+                let primary = t.serve().await.unwrap().to_string();
+                let feed = Feed::start(t.app(), local()).await.unwrap();
+                let mut follower = Role::start("follower", &[("BENCH_FEED", feed.addr.to_string())]);
+                let addr = follower.says();
+                let addr = if through { addr } else { primary };
+                let vars = [("BENCH_ADDR", addr), ("BENCH_CALLERS", callers.to_string())];
+                let mut clients = Role::start("callers", &vars);
+                let who = if through { "through the follower" } else { "to the primary" };
+                println!("{callers} callers {who}: {}", tokio::task::block_in_place(|| clients.says()));
+                follower.tell("stop");
+                follower.says();
+                drop((follower, clients));
                 feed.stop().await;
             });
         }

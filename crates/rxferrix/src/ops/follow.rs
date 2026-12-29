@@ -1,6 +1,6 @@
 //! Prototype: read-only followers. A follower is a second server with a copy of the database, which it keeps up to
 //! date by replaying the primary's commits as they happen, and from which it answers queries and live subscriptions.
-//! It refuses every other write (`UserError` `read_only`).
+//! Clients' mutations and actions it sends to the primary; it refuses every other write (`UserError` `read_only`).
 //!
 //! **Feed.** The primary listens on a loopback address ([`Feed::start`]: there is no authentication yet, and the feed
 //! carries the whole database). A follower connects and sends one line of JSON, [`Hello`]: who it is and the last
@@ -14,6 +14,11 @@
 //! primary's: a primary restored to an earlier point reaches the same ts again with other commits. A follower that
 //! stays away longer than [`GRACE`] no longer holds rows back. A follower the journal can't continue is told to start
 //! over from a new copy ([`NeedsCopy`]).
+//!
+//! **Calls** ([`calls`]). While [`follow`] runs, clients' mutations and actions (`App::execute_mutation` and the like)
+//! run on the primary, over a second connection to the same address. The follower answers once it has replayed the
+//! commits the call made, so its clients read their writes as they would on the primary. That connection says who
+//! each caller is and is believed: like the feed, it must stay out of reach of anyone else.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,11 +36,14 @@ use crate::App;
 use crate::db::journal::{self, Consumer, JournalEntry};
 use crate::db::storage;
 
+pub(crate) mod calls;
+
 /// How long a follower that is gone still holds back journal rows.
 pub const GRACE: Duration = Duration::from_secs(60);
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
 const BATCH: usize = 4096;
 const BATCH_BYTES: usize = 8 << 20;
+const RECONNECT_AFTER: Duration = Duration::from_millis(100);
 /// Releasing journal rows takes the writer lock and ends its open group: not on every acknowledgement.
 const RELEASE_EVERY: Duration = Duration::from_secs(1);
 
@@ -44,6 +52,9 @@ struct Hello {
     follower: String,
     /// `(ts, time)` of its last commit; `None`: it needs a copy.
     at: Option<(u64, f64)>,
+    /// This connection carries its clients' calls ([`calls`]), not the feed.
+    #[serde(default)]
+    calls: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,6 +197,9 @@ async fn serve(app: &App, stream: TcpStream, followers: &Mutex<HashMap<String, F
     let mut line = String::new();
     read.read_line(&mut line).await?;
     let hello: Hello = serde_json::from_str(&line)?;
+    if hello.calls {
+        return calls::serve(app, read, write).await;
+    }
     let name = hello.follower.clone();
     let journal = app.db().journal().clone();
     // Under the writer lock: from here on, every commit after `at` is journaled and kept.
@@ -329,7 +343,7 @@ pub async fn copy_database(dir: &Path, name: &str, primary: SocketAddr) -> crate
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    let hello = Hello { follower: name.into(), at: None };
+    let hello = Hello { follower: name.into(), at: None, calls: false };
     let (stream, welcome) = connect(primary, &hello).await?;
     let len = welcome.snapshot.context("the primary sent no copy")?;
     let partial: PathBuf = dir.join("data.db.partial");
@@ -351,21 +365,29 @@ pub struct Progress {
     pub connections: AtomicU64,
 }
 
-/// Follow `primary` until the app closes, reconnecting as needed. Fails with [`NeedsCopy`] if the primary can't
-/// continue this database, or if replaying fails.
+/// Follow `primary` until the app closes, reconnecting as needed, and send it the clients' mutations and actions.
+/// Fails with [`NeedsCopy`] if the primary can't continue this database, or if replaying fails; the app then closes
+/// ([`App::begin_close`]: its clients reconnect, to another server), since what it serves would only grow older.
 pub async fn follow(app: App, name: String, primary: SocketAddr, progress: Arc<Progress>) -> crate::Result<()> {
     anyhow::ensure!(app.options().following, "the app must be opened with `AppOptions::following`");
-    loop {
-        let ended = tokio::select! {
-            r = follow_once(&app, &name, primary, &progress) => r,
-            _ = app.closed() => return Ok(()),
-        };
-        match ended {
-            Ok(()) => {}
-            Err(Ended::Connection(e)) => tracing::warn!("lost the primary, connecting again: {e:#}"),
-            Err(Ended::For(e)) => return Err(e),
+    let calls = calls::forward(&app, name.clone(), primary)?;
+    let replaying = async {
+        loop {
+            match follow_once(&app, &name, primary, &progress).await {
+                Ok(()) => {}
+                Err(Ended::Connection(e)) => tracing::warn!("lost the primary, connecting again: {e:#}"),
+                Err(Ended::For(e)) => return e,
+            }
+            tokio::time::sleep(RECONNECT_AFTER).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    tokio::select! {
+        e = replaying => {
+            app.begin_close();
+            Err(e)
+        }
+        never = calls => match never {},
+        _ = app.closed() => Ok(()),
     }
 }
 
@@ -379,7 +401,7 @@ async fn follow_once(app: &App, name: &str, primary: SocketAddr, progress: &Prog
     let snapshot = app.db().snapshot().await.map_err(Ended::For)?;
     let at = (snapshot.ts, snapshot.time);
     drop(snapshot);
-    let hello = Hello { follower: name.into(), at: Some(at) };
+    let hello = Hello { follower: name.into(), at: Some(at), calls: false };
     let (stream, welcome) = connect(primary, &hello).await.map_err(Ended::Connection)?;
     if let Some(reason) = welcome.needs_copy {
         return Err(Ended::For(NeedsCopy(reason).into()));

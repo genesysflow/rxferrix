@@ -48,6 +48,13 @@ pub(crate) struct WriteState {
     pub(super) force_ts_bump: bool,
 }
 
+/// One commit of several in a transaction ([`WriteState::end_commit`]).
+pub(super) struct ReplayedCommit {
+    entry: CommitEntry,
+    /// Bytes of its journal row.
+    journaled: u64,
+}
+
 impl WriteTxn {
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut WriteState) -> anyhow::Result<R>) -> anyhow::Result<R> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,8 +138,35 @@ impl WriteTxn {
         let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
         let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish(member, meta, response)?;
+        state.take_conn().finish([member], meta, response)?;
         match committed.await {
+            Ok(Ok(())) => Ok(ts),
+            Ok(Err(e)) => bail!("{e}"),
+            Err(_) => bail!("the write batch was dropped before it committed"),
+        }
+    }
+
+    /// Commit a transaction that holds several commits, each ended with [`WriteState::end_commit`] (nothing may have
+    /// been written after the last one), at least one. Returns the ts of the last, once the batch has committed.
+    pub(super) async fn commit_replayed(&self, commits: Vec<ReplayedCommit>) -> anyhow::Result<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let state = state.context("the mutation's transaction has already finished")?;
+        debug_assert!(state.writes.is_empty() && !state.force_ts_bump, "written after the last end_commit");
+        let ts = state.prev_ts;
+        // One member per commit, as if each had been a mutation of this batch. They commit or fail together, so
+        // waiting for the last one is enough (the others' results go nowhere).
+        let mut committed = None;
+        let members: Vec<Member> = commits
+            .into_iter()
+            .map(|ReplayedCommit { entry, journaled }| {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                committed = Some(wait);
+                Member { entry: Some(entry), journaled, on_commit: Vec::new(), done, result: Ok(()) }
+            })
+            .collect();
+        let meta = (ts, state.now, state.last_creation_time);
+        state.take_conn().finish(members, meta, None)?;
+        match committed.expect("at least one commit").await {
             Ok(Ok(())) => Ok(ts),
             Ok(Err(e)) => bail!("{e}"),
             Err(_) => bail!("the write batch was dropped before it committed"),
@@ -293,6 +327,24 @@ impl WriteState {
             changes.record(&table.name, &id.0, old.is_some(), json);
         }
         Ok(())
+    }
+
+    /// End the commit being replayed and go on to the next one in the same transaction
+    /// ([`Database::replay_batch`](super::Database::replay_batch)): what was written since the last call becomes a
+    /// commit of its own, with the next ts.
+    pub(super) fn end_commit(&mut self) -> anyhow::Result<ReplayedCommit> {
+        let ts = self.prev_ts + 1;
+        let journaled = match &mut self.journal {
+            Some(changes) => {
+                let encoded = std::mem::take(changes).encode();
+                journal::insert(&self.conn, ts, self.now, &encoded)?;
+                encoded.len() as u64
+            }
+            None => 0,
+        };
+        self.prev_ts = ts;
+        self.force_ts_bump = false;
+        Ok(ReplayedCommit { entry: CommitEntry { ts, writes: std::mem::take(&mut self.writes) }, journaled })
     }
 
     /// Write a journaled document state as is (`None`: delete it if it exists), keeping every index up to date.

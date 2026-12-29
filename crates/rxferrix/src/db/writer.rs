@@ -387,10 +387,11 @@ impl WriterGuard {
     }
 
     /// Keep this transaction's writes: release the savepoint into the batch, add the member (and the response to
-    /// record for it, [`dedup`]), and release the lock.
+    /// record for it, [`dedup`]), and release the lock. (One member, but for a replay of several commits:
+    /// [`Database::replay_batch`](super::Database::replay_batch).)
     pub(super) fn finish(
         mut self,
-        member: Member,
+        members: impl IntoIterator<Item = Member>,
         (ts, time, last_creation_time): (u64, f64, f64),
         response: Option<dedup::Record>,
     ) -> anyhow::Result<()> {
@@ -402,12 +403,14 @@ impl WriterGuard {
         self.undo = Undo::Nothing;
         let writer = self.writer_mut();
         let batch = writer.batch.as_mut().expect("a batch is open");
-        if member.entry.is_some() {
-            batch.ts = ts;
-            batch.time = time;
-            batch.last_creation_time = last_creation_time;
+        for member in members {
+            if member.entry.is_some() {
+                batch.ts = ts;
+                batch.time = time;
+                batch.last_creation_time = last_creation_time;
+            }
+            batch.members.push(member);
         }
-        batch.members.push(member);
         if let Some(response) = response {
             writer.responses.add(response);
         }

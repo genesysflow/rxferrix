@@ -1049,6 +1049,200 @@ async fn bench_journal_overhead() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Batched replay (`Database::replay_batch`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A copy of the database in `from`, as a takeover makes it, and the ts it is at.
+fn copy_db(from: &Path) -> (tempfile::TempDir, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let source =
+        rusqlite::Connection::open_with_flags(from.join("data.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    source.execute("VACUUM INTO ?1", [dir.path().join("data.db").to_str().unwrap()]).unwrap();
+    let ts = meta_ts(dir.path());
+    (dir, ts)
+}
+
+fn open_copy(dir: &Path) -> rxferrix::db::Database {
+    let options = rxferrix::db::OpenOptions { journal: true, fsync_commits: false, ..Default::default() };
+    rxferrix::db::Database::open_with(dir, &rxferrix::runtime::registered_tables(), &options).unwrap()
+}
+
+/// Everything a replay writes to `data.db`, row by row.
+fn contents(dir: &Path) -> Vec<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(dir.join("data.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT rid, hex(id), table_number, json, ts FROM documents ORDER BY rid",
+        "SELECT index_id, hex(key), rid FROM index_entries ORDER BY index_id, key",
+        "SELECT ts, time, changes FROM _journal ORDER BY ts",
+        "SELECT k, v FROM _meta WHERE k IN ('ts', 'time', 'last_creation_time') ORDER BY k",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            out.push((0..columns).map(|i| format!("{:?}|", r.get_ref(i).unwrap())).collect());
+        }
+    }
+    out
+}
+
+/// Replaying in batches leaves exactly what replaying one entry at a time does: documents, index entries, journal rows,
+/// `_meta` and the write log (which subscriptions follow), with one ts per entry. Readers only ever see the end of a
+/// batch, and a batch that can't be applied leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batched_replay_equals_replaying_one_by_one() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let t = replicated(options(dir_target(target_dir.path()))).await;
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut live: Vec<Id<Note>> = Vec::new();
+    let mut workload = async |n: i64| {
+        for i in 0..n {
+            let at = rng.random_range(0..live.len().max(1));
+            let (owner, body) = (rng.random_range(0..5), format!("alpha beta{} gamma", rng.random_range(0..9)));
+            match rng.random_range(0..10) {
+                0 => t.mutation::<pitr::pitr_transient>(()).await.unwrap(),
+                1..4 if !live.is_empty() => drop(op(&t, "patch", Some(live[at]), owner, &body, i).await),
+                4 if !live.is_empty() => drop(op(&t, "delete", Some(live.swap_remove(at)), owner, &body, i).await),
+                _ => live.push(op(&t, "insert", None, owner, &body, i).await.0.unwrap()),
+            }
+        }
+    };
+    workload(60).await;
+    let (one_dir, base) = copy_db(t.dir());
+    let (batch_dir, _) = copy_db(t.dir());
+    workload(400).await;
+    let source =
+        rusqlite::Connection::open_with_flags(t.dir().join("data.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let entries = rxferrix::db::journal::read_after(&source, base, usize::MAX >> 1, usize::MAX).unwrap();
+    assert!(entries.len() >= 400);
+    let last = entries.last().unwrap().ts;
+
+    let one = open_copy(one_dir.path());
+    for e in &entries {
+        one.replay(e).await.unwrap();
+    }
+
+    let batched = Arc::new(open_copy(batch_dir.path()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = tokio::spawn({
+        let (db, stop) = (batched.clone(), stop.clone());
+        async move {
+            let mut seen = std::collections::BTreeSet::new();
+            while !stop.load(Ordering::SeqCst) {
+                seen.insert(db.snapshot().await.unwrap().ts);
+            }
+            seen
+        }
+    });
+    assert_eq!(batched.replay_batch(&[]).await.unwrap(), base, "nothing to replay");
+    let mut ends = std::collections::BTreeSet::from([base]);
+    let mut rest = &entries[..];
+    while !rest.is_empty() {
+        let (batch, after) = rest.split_at(rng.random_range(1..=rest.len().min(70)));
+        // First with an entry missing before the last one: refused, and the entries before the gap are undone.
+        if batch.len() > 2 {
+            let mut gap = batch.to_vec();
+            gap.remove(batch.len() - 2);
+            let e = batched.replay_batch(&gap).await.unwrap_err().to_string();
+            assert!(e.contains("journal gap"), "{e}");
+            assert_eq!(batched.snapshot().await.unwrap().ts, *ends.last().unwrap());
+        }
+        ends.insert(batched.replay_batch(batch).await.unwrap());
+        assert_eq!(ends.last(), Some(&batch.last().unwrap().ts));
+        rest = after;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let seen = reader.await.unwrap();
+    assert!(seen.is_subset(&ends), "a reader saw the middle of a batch: {:?}", seen.difference(&ends));
+
+    let log = |db: &rxferrix::db::Database| db.write_log().entries_between(base, last).unwrap();
+    assert_eq!(log(&one).len(), entries.len());
+    assert_eq!(log(&one), log(&batched));
+    assert_eq!(contents(one_dir.path()), contents(batch_dir.path()));
+    // The journal rows written while replaying are the ones replayed.
+    assert_eq!(journal_rows(batch_dir.path()).split_off(journal_rows(batch_dir.path()).len() - entries.len()), {
+        entries.iter().map(|e| (e.ts, e.changes.clone())).collect::<Vec<_>>()
+    });
+    assert_eq!(one.verify_indexes().await.unwrap(), Vec::<String>::new());
+    assert_eq!(batched.verify_indexes().await.unwrap(), Vec::<String>::new());
+}
+
+/// An empty batch answers with a ts that has committed, also while other writers' commits are being grouped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_replay_batch_returns_a_committed_ts() {
+    let t = TestApp::new().await.unwrap();
+    let writes = futures::future::join_all((0..400).map(|i| {
+        let t = &t;
+        async move { op(t, "insert", None, 0, "alpha", i).await }
+    }));
+    let empty = async {
+        for _ in 0..200 {
+            let ts = t.app().db().replay_batch(&[]).await.unwrap();
+            let committed = t.app().db().snapshot().await.unwrap().ts;
+            assert!(ts <= committed, "returned ts {ts}, but only {committed} has committed");
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::join!(writes, empty);
+}
+
+/// A restore of more commits than fit in one replay transaction (1024), from segments that overlap and don't line up
+/// with the transactions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_restores_replay_across_overlapping_segments() {
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = dir_target(target_dir.path());
+    let mut r = options(target.clone());
+    r.segment_max_entries = 300;
+    let t = replicated(r).await;
+    rep(&t).sync_now(t.app()).await.unwrap();
+    futures::future::join_all((0..2500).map(|i| {
+        let t = &t;
+        async move { op(t, "insert", None, i % 5, &format!("alpha {i}"), i).await }
+    }))
+    .await;
+    rep(&t).sync_now(t.app()).await.unwrap();
+
+    // Every other segment starts 100 commits early, inside the one before it.
+    let generation = replicate::list_generations(&target).await.unwrap().remove(0);
+    let journal = target_dir.path().join("generations").join(&generation.id).join("journal");
+    let mut overlaps = 0;
+    for pair in generation.segments.windows(2).step_by(2) {
+        let (before, seg) = (&pair[0], &pair[1]);
+        let (_, mut entries) = replicate::read_segment(&target, &generation.id, before.from, before.to).await.unwrap();
+        let skip = entries.len().saturating_sub(100);
+        entries.drain(..skip);
+        entries.extend(replicate::read_segment(&target, &generation.id, seg.from, seg.to).await.unwrap().1);
+        let raw = replicate::encode_segment(&generation.id, &entries).unwrap();
+        std::fs::write(journal.join(format!("{:020}-{:020}.zst", entries[0].ts, seg.to)), raw).unwrap();
+        std::fs::remove_file(journal.join(format!("{:020}-{:020}.zst", seg.from, seg.to))).unwrap();
+        overlaps += 1;
+    }
+    assert!(overlaps >= 4, "{overlaps}");
+
+    let documents = |dir: &Path, up_to: u64| -> Vec<(String, String, i64)> {
+        let conn = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT hex(id), json, ts FROM documents WHERE ts <= ?1 ORDER BY id").unwrap();
+        let rows = stmt.query_map([up_to as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let (start, latest) = (generation.snapshots[0].ts, t.app().db().write_log().latest());
+    assert!(latest - start >= 2500);
+    // The end, exactly one and two transactions, and one commit more. (The inserts are only ever added to, so the
+    // documents at a ts are those written up to it.)
+    for ts in [latest, start + 1024, start + 1025, start + 2048] {
+        let (dir, info) = restore_to(&target, PointInTime { to_ts: Some(ts), ..Default::default() }).await;
+        assert_eq!((info.ts, info.replayed, info.reached), (ts, ts - start, true));
+        assert_eq!(meta_ts(dir.path()), ts);
+        assert_eq!(documents(dir.path(), u64::MAX >> 1), documents(t.dir(), ts), "documents at ts {ts}");
+    }
+}
+
 /// Deleted files are kept as long as point-in-time restores reach back (`StorageConfig::keep_deleted` defaults to
 /// `--replicate-keep` when replicating): a restore to before a deletion finds the file's contents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

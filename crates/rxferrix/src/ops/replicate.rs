@@ -39,10 +39,10 @@
 //! **Point-in-time restore** ([`prepare_point_in_time`], `rxferrix restore --from <location> [--to-ts N | --to-time T]`,
 //! `POST /api/admin/restore/point-in-time`): pick the generation (the newest, the one live at `--to-time`, or
 //! `--generation`), its newest snapshot at or before the target, restore it like any archive, then replay the journal
-//! entries after it up to the target through the write path ([`crate::db::Database::replay`]: one commit per entry,
-//! with its original ts and time, so indexes, full-text and vector entries are rebuilt). The result is checked like
-//! every restore (schema, `verify_indexes`) and its ts must be the target's (or the newest available when the
-//! target is beyond it). Blobs of stored files are not journaled: keep files in S3 (`--storage s3://…`) or back them
+//! entries after it up to the target through the write path ([`crate::db::Database::replay_batch`]: many entries per
+//! transaction, each with its original ts and time, so indexes, full-text and vector entries are rebuilt). The result
+//! is checked like every restore (schema, `verify_indexes`) and its ts must be the target's (or the newest available
+//! when the target is beyond it). Blobs of stored files are not journaled: keep files in S3 (`--storage s3://…`) or back them
 //! up separately.
 
 use std::collections::BTreeMap;
@@ -1371,6 +1371,20 @@ fn seed_tables(db: &Path, tables: &BTreeMap<u32, String>) -> crate::Result<()> {
 /// Segments a point-in-time restore downloads at once.
 const SEGMENT_PREFETCH: usize = 8;
 
+/// A point-in-time restore replays this many commits per transaction, fewer once their changes reach
+/// [`REPLAY_BATCH_BYTES`].
+const REPLAY_BATCH: usize = 1024;
+const REPLAY_BATCH_BYTES: usize = 8 << 20;
+
+/// Replay `batch` on a blocking thread (a restore can be staged while the server runs, and a batch takes a while),
+/// and empty it.
+async fn replay_blocking(db: &Arc<crate::db::Database>, batch: &mut Vec<JournalEntry>) -> crate::Result<()> {
+    let (db, batch) = (db.clone(), std::mem::take(batch));
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(db.replay_batch(&batch))).await??;
+    Ok(())
+}
+
 /// Restore the state of `point` from the replication `target` into the empty directory `staging`, using `scratch`
 /// for downloads, and check it (see the module docs; `skip_verify` skips opening it with this binary's tables, as
 /// for an archive). Leaves `staging` as [`backup::prepare`] does, ready for [`backup::apply_staged`]. Doesn't touch
@@ -1454,9 +1468,9 @@ pub async fn prepare_point_in_time(
     let dir = staging.to_path_buf();
     let db = tokio::task::spawn_blocking(move || {
         let tables = crate::runtime::registered_tables();
-        // One transaction per replayed commit: waiting for the disk after each would make long restores many times
-        // slower, and a restore interrupted half way is started over anyway. The staged copy reaches the disk when
-        // its WAL is folded into the file below (`close_wal`, `verify`), before it is moved in place.
+        // Waiting for the disk after each batch would only slow the replay down: a restore interrupted half way is
+        // started over anyway. The staged copy reaches the disk when its WAL is folded into the file below
+        // (`close_wal`, `verify`), before it is moved in place.
         let options =
             crate::db::OpenOptions { readers: 1, skip_schema_check: true, fsync_commits: false, ..Default::default() };
         crate::db::Database::open_with_migrations(&dir, &tables, &options, &[])
@@ -1464,7 +1478,10 @@ pub async fn prepare_point_in_time(
     .await?
     .context("the snapshot can't be opened by this binary")?;
     drop(fetched);
-    let mut replayed = 0u64;
+    let db = Arc::new(db);
+    // Batches run across segments: those of a quiet server hold a few commits each. `last` is the ts of the newest
+    // entry in a batch so far (segments may overlap).
+    let (mut batch, mut batch_bytes, mut last) = (Vec::new(), 0, manifest.ts);
     for file in &files {
         let (file, generation) = (file.clone(), plan.generation.clone());
         let (_, entries) = tokio::task::spawn_blocking(move || -> crate::Result<_> {
@@ -1472,14 +1489,21 @@ pub async fn prepare_point_in_time(
             decode_segment(&raw, Some(&generation))
         })
         .await??;
-        for e in &entries {
-            if e.ts <= manifest.ts + replayed || e.ts > final_ts {
+        for e in entries {
+            if e.ts <= last || e.ts > final_ts {
                 continue;
             }
-            db.replay(e).await?;
-            replayed += 1;
+            last = e.ts;
+            batch_bytes += e.changes.len();
+            batch.push(e);
+            if batch.len() >= REPLAY_BATCH || batch_bytes >= REPLAY_BATCH_BYTES {
+                replay_blocking(&db, &mut batch).await?;
+                batch_bytes = 0;
+            }
         }
     }
+    replay_blocking(&db, &mut batch).await?;
+    let replayed = last - manifest.ts;
     drop(db);
     if skip_verify {
         backup::close_wal(staging).await?;

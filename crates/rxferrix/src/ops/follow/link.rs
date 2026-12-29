@@ -256,51 +256,13 @@ impl Tls {
     }
 }
 
-/// When this follower last had everything the primary had: heard from it, with nothing left from before it connected.
-#[derive(Debug, Default)]
-pub(crate) struct Heard(std::sync::Mutex<(Option<std::time::Instant>, bool)>);
-
-impl Heard {
-    fn state(&self) -> std::sync::MutexGuard<'_, (Option<std::time::Instant>, bool)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether there is anything to catch up with. While there is, hearing the primary doesn't count.
-    pub(super) fn behind(&self, behind: bool) {
-        let mut state = self.state();
-        state.1 = behind;
-        if !behind {
-            state.0 = Some(std::time::Instant::now());
-        }
-    }
-
-    fn mark(&self) {
-        let mut state = self.state();
-        if !state.1 {
-            state.0 = Some(std::time::Instant::now());
-        }
-    }
-
-    /// `None`: never.
-    pub(super) fn elapsed(&self) -> Option<Duration> {
-        self.state().0.map(|at| at.elapsed())
-    }
-}
-
 /// The frames that come in.
 pub(super) struct Frames<R = ReadHalf<TlsStream<TcpStream>>> {
     read: tokio::io::BufReader<R>,
     timing: Timing,
-    heard: Option<Arc<Heard>>,
 }
 
 impl<R: AsyncRead + Unpin> Frames<R> {
-    /// Note in `heard` whenever something arrives.
-    pub(super) fn noting(mut self, heard: Arc<Heard>) -> Self {
-        self.heard = Some(heard);
-        self
-    }
-
     /// The next frame that isn't a heartbeat. Not cancel safe.
     pub(super) async fn next(&mut self) -> crate::Result<Vec<u8>> {
         loop {
@@ -326,9 +288,6 @@ impl<R: AsyncRead + Unpin> Frames<R> {
                 .with_context(|| format!("nothing heard for {:?}", self.timing.silence))??;
             anyhow::ensure!(n > 0, "the other side closed the connection");
             filled += n;
-            if let Some(heard) = &self.heard {
-                heard.mark();
-            }
         }
         Ok(())
     }
@@ -355,7 +314,7 @@ pub(super) fn json_frame(message: &impl serde::Serialize) -> crate::Result<Vec<u
 
 pub(super) fn split(stream: TlsStream<TcpStream>, timing: Timing) -> (Frames, WriteHalf<TlsStream<TcpStream>>) {
     let (read, write) = tokio::io::split(stream);
-    (Frames { read: tokio::io::BufReader::with_capacity(256 << 10, read), timing, heard: None }, write)
+    (Frames { read: tokio::io::BufReader::with_capacity(256 << 10, read), timing }, write)
 }
 
 /// Write the frames (one or more per item, as [`frame`] makes them) that come from `frames`, and heartbeats in between,

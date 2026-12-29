@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::link::{self, Backoff, Frames, Heard, Tls};
-use super::{FollowOptions, Wants, greet, lock, send_frames, session};
+use super::link::{self, Backoff, Frames, Tls};
+use super::{FollowOptions, UpToDate, Wants, greet, lock, send_frames, session};
 use crate::db::dedup::{self, IdempotencyKey, StoredResponse};
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::{Error, UserError};
@@ -156,7 +156,7 @@ impl Reply {
 /// The server that runs this follower's calls.
 pub(crate) struct Primary {
     calls: mpsc::UnboundedSender<Pending>,
-    heard: Arc<Heard>,
+    up_to_date: Arc<UpToDate>,
     stale_after: Option<Duration>,
 }
 
@@ -190,7 +190,7 @@ impl Primary {
     /// How long ago this follower last had everything the primary had (`Some(None)`: never since it started), if that
     /// is too long to go on serving what there is here.
     pub(crate) fn stale(&self) -> Option<Option<Duration>> {
-        let since = self.heard.elapsed();
+        let since = lock(&self.up_to_date).map(|at| at.elapsed());
         self.stale_after.is_some_and(|most| since.is_none_or(|since| since > most)).then_some(since)
     }
 
@@ -261,11 +261,11 @@ pub(super) fn forward(
     app: &App,
     options: &FollowOptions,
     tls: Tls,
-    heard: Arc<Heard>,
+    up_to_date: Arc<UpToDate>,
     there: Arc<tokio::sync::Notify>,
 ) -> crate::Result<impl Future<Output = Infallible> + use<>> {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let primary = Primary { calls: tx, heard, stale_after: options.stale_after };
+    let primary = Primary { calls: tx, up_to_date, stale_after: options.stale_after };
     anyhow::ensure!(app.primary().set(primary).is_ok(), "this app follows a primary already");
     let options = options.clone();
     Ok(async move {

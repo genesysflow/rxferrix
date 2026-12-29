@@ -49,7 +49,7 @@ Rate limits and `--max-sockets` count on each server by itself.
 
 ## Health checks
 
-`GET /api/health` on a follower answers 503 with `"status": "stale"` when it hasn't had everything the primary had for `--follow-stale-after` (60 seconds): it can't reach the primary, or is still catching up. It also does so after a start until it has caught up once. Use it to decide where your load balancer sends clients, not to restart the process: a restart doesn't bring the primary back. A stale follower goes on answering queries, from the data it has.
+`GET /api/health` on a follower answers 503 with `"status": "stale"` when its data is more than `--follow-stale-after` (60 seconds) behind the primary's: it can't reach the primary, or commits come faster than the network or its disk takes them. It also does so after a start until it has caught up once. Use it to decide where your load balancer sends clients, not to restart the process: a restart doesn't bring the primary back. A stale follower goes on answering queries, from the data it has.
 
 Clients that are connected already stay on a stale follower until its connection ends or your load balancer closes it.
 

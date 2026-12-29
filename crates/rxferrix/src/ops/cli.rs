@@ -73,8 +73,8 @@ pub struct OpsServeArgs {
     #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
     #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap"])]
     pub follow: Option<String>,
-    /// With --follow: /api/health answers 503 while this server hasn't had everything the primary had for this long
-    /// (it can't reach the primary, or is catching up with it). `0s`: never.
+    /// With --follow: /api/health answers 503 while this server's data is more than this far behind the primary's (it
+    /// can't reach the primary, or doesn't keep up with it). `0s`: never.
     #[arg(long, env = "RXFERRIX_FOLLOW_STALE_AFTER", value_name = "DURATION", default_value = "60s")]
     #[arg(value_parser = super::parse_duration)]
     pub follow_stale_after: Duration,

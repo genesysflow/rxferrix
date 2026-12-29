@@ -9,7 +9,9 @@
 //!
 //! - *A copy* of the database: a snapshot (`VACUUM INTO`), in pieces.
 //! - *The feed*: frames of consecutive journal rows (lines `ts \t time \t changes`) as commits land; the follower sends
-//!   the ts it has reached (`u64`) after each batch it replays.
+//!   the ts it has reached (`u64`) after each batch it replays. In between, the follower asks for the primary's latest
+//!   ts ([`ASK`]) and gets it back ([`LATEST`], `u64`): once it has replayed that one, it had everything the primary had
+//!   when it asked. That is what `/api/health` goes by, however slow the network is, and whatever the clocks say.
 //! - *Calls* ([`calls`]): clients' mutations and actions, which run on the primary. The follower answers once it has
 //!   replayed the commits the call made, so its clients read their writes as they would on the primary.
 //!
@@ -54,6 +56,12 @@ pub use link::{Timing, WrongKey};
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
 const BATCH: usize = 4096;
 const BATCH_BYTES: usize = 8 << 20;
+/// A follower's frame that asks for the primary's latest ts, and the first byte of the answer (journal rows begin with a
+/// digit).
+const ASK: &[u8] = b"?";
+const LATEST: u8 = b'=';
+/// How often it asks, at most.
+const ASK_EVERY: Duration = Duration::from_secs(1);
 /// Releasing journal rows takes the writer lock and ends its open group: not on every acknowledgement.
 const RELEASE_EVERY: Duration = Duration::from_secs(1);
 /// A copy is sent in pieces of this size.
@@ -97,8 +105,8 @@ enum Wants {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Welcome {
-    /// What was asked for follows. The primary's latest commit.
-    Go(u64),
+    /// What was asked for follows.
+    Go,
     /// This many bytes follow.
     Copy(u64),
     NeedsCopy(String),
@@ -332,7 +340,7 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
     }
     match hello.wants {
         Wants::Calls => {
-            send(&tx, &Welcome::Go(shared.app.db().write_log().latest())).await?;
+            send(&tx, &Welcome::Go).await?;
             calls::serve(&shared.app, read, tx).await
         }
         Wants::Copy => {
@@ -345,7 +353,7 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
                 hang_up(read, tx, &Welcome::NeedsCopy(reason)).await
             }
             Ok(connected) => {
-                send(&tx, &Welcome::Go(shared.app.db().write_log().latest())).await?;
+                send(&tx, &Welcome::Go).await?;
                 tracing::info!(follower = hello.follower, ts, "a follower is connected");
                 feed(shared, connected, read, tx).await
             }
@@ -620,6 +628,16 @@ async fn feed(
     let acks = async {
         loop {
             let ts = read.next().await?;
+            if ts == ASK {
+                let mut out = Vec::new();
+                link::frame(&mut out, |out| {
+                    out.push(LATEST);
+                    out.extend(shared.app.db().write_log().latest().to_be_bytes());
+                    Ok(())
+                })?;
+                send_frames(&tx, out).await?;
+                continue;
+            }
             connected.acked(u64::from_be_bytes(ts[..].try_into().context("a malformed acknowledgement")?))?;
         }
         #[allow(unreachable_code)]
@@ -673,8 +691,7 @@ pub struct FollowOptions {
     pub name: String,
     /// The primary's `--followers` address, `host:port`.
     pub primary: String,
-    /// `GET /api/health` fails while this follower hasn't had everything the primary had for this long: the primary
-    /// can't be reached, or there is much to catch up with. `None`: never.
+    /// `GET /api/health` fails while this follower is more than this far behind the primary ([`ASK`]). `None`: never.
     pub stale_after: Option<Duration>,
     pub timing: Timing,
 }
@@ -837,6 +854,9 @@ async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut b
     .await
 }
 
+/// When a follower last had everything the primary had. `None`: never since it started.
+type UpToDate = Mutex<Option<Instant>>;
+
 /// What a follower has done so far.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -853,14 +873,14 @@ pub struct Progress {
 pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -> crate::Result<()> {
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
-    let (heard, replaying) = (Arc::new(link::Heard::default()), Default::default());
+    let (up_to_date, replaying) = (Arc::new(UpToDate::default()), Default::default());
     let there = Arc::new(tokio::sync::Notify::new());
-    let calls = calls::forward(&app, &options, tls.clone(), heard.clone(), there.clone())?;
+    let calls = calls::forward(&app, &options, tls.clone(), up_to_date.clone(), there.clone())?;
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
             let before = progress.connections.load(Ordering::Relaxed);
-            let connection = follow_once(&app, &options, &tls, &heard, &there, &progress, &replaying);
+            let connection = follow_once(&app, &options, &tls, &up_to_date, &there, &progress, &replaying);
             let Err(e) = connection.await else { continue };
             if e.is::<NeedsCopy>() || e.is::<Incompatible>() || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
                 return e;
@@ -912,7 +932,7 @@ async fn follow_once(
     app: &App,
     options: &FollowOptions,
     tls: &Tls,
-    heard: &Arc<link::Heard>,
+    up_to_date: &UpToDate,
     there: &tokio::sync::Notify,
     progress: &Progress,
     replaying: &Arc<tokio::sync::Mutex<()>>,
@@ -921,29 +941,32 @@ async fn follow_once(
     // known once it is done.
     drop(replaying.lock().await);
     let snapshot = app.db().snapshot().await?;
-    let had = snapshot.ts;
-    let hello = options.hello(Wants::Feed(had, snapshot.time));
+    let hello = options.hello(Wants::Feed(snapshot.ts, snapshot.time));
     drop(snapshot);
     let stream = tls.connect(&options.primary, options.timing).await?;
-    session(stream, options.timing, async |read, tx| {
-        let mut read = read.noting(heard.clone());
-        heard.behind(true);
-        let Welcome::Go(goal) = greet(&mut read, &tx, &hello).await? else { anyhow::bail!("the primary sent no feed") };
-        heard.behind(had < goal);
+    session(stream, options.timing, async |mut read, tx| {
+        greet(&mut read, &tx, &hello).await?;
         there.notify_one();
         progress.connections.fetch_add(1, Ordering::Relaxed);
         tracing::info!(primary = options.primary, "following the primary");
         // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
         let (batches, mut rx) = mpsc::channel::<Vec<JournalEntry>>(64);
+        let (answers, mut answered) = mpsc::channel::<u64>(1);
         let reader = async {
             loop {
-                if batches.send(decode(&read.next().await?)?).await.is_err() {
+                let frame = read.next().await?;
+                if let Some((&LATEST, ts)) = frame.split_first() {
+                    // (One at a time is asked for.)
+                    let _ = answers.try_send(u64::from_be_bytes(ts.try_into().context("a malformed answer")?));
+                    continue;
+                }
+                if batches.send(decode(&frame)?).await.is_err() {
                     return Ok::<_, crate::Error>(());
                 }
             }
         };
         let replayer = async {
-            let (mut next, mut behind): (Option<Vec<JournalEntry>>, _) = (None, had < goal);
+            let mut next: Option<Vec<JournalEntry>> = None;
             loop {
                 let Some(mut batch) = (match next.take() {
                     Some(b) => Some(b),
@@ -972,10 +995,6 @@ async fn follow_once(
                 })
                 .await?
                 .context(ReplayFailed)?;
-                if behind && ts >= goal {
-                    behind = false;
-                    heard.behind(false);
-                }
                 let mut ack = Vec::new();
                 link::frame(&mut ack, |out| {
                     out.extend(ts.to_be_bytes());
@@ -984,9 +1003,28 @@ async fn follow_once(
                 send_frames(&tx, ack).await?;
             }
         };
+        let asking = async {
+            let every = options.stale_after.map_or(ASK_EVERY, |after| (after / 4).min(ASK_EVERY));
+            loop {
+                let asked = Instant::now();
+                let mut ask = Vec::new();
+                link::frame(&mut ask, |out| {
+                    out.extend(ASK);
+                    Ok(())
+                })?;
+                send_frames(&tx, ask).await?;
+                let latest = answered.recv().await.context("the connection ended")?;
+                app.db().write_log().wait_for(latest).await;
+                *lock(up_to_date) = Some(asked);
+                tokio::time::sleep(every).await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, crate::Error>(())
+        };
         tokio::select! {
             r = reader => r,
             r = replayer => r,
+            r = asking => r,
         }
     })
     .await

@@ -9,10 +9,12 @@
 // 1. An empty directory with the primary's key becomes a follower; it serves the primary's data, and its clients' writes.
 //    How long a commit takes to a follower's subscriber, and a write through it, on a LAN and on a WAN.
 // 2. The link is cut without a word (packets vanish), while the primary commits: the follower goes on answering, says
-//    that it is stale, and catches up when the link is back.
-// 3. The primary is killed, the follower is killed, the primary hands over to a new process: no new copy is needed.
+//    that it is stale, and catches up when the link is back. So it does when the link is up but too slow.
+// 3. The primary is killed; the follower is killed, and the primary hands over to a new process while it is away: no new
+//    copy is needed.
 // 4. The primary commits without keeping a journal for followers: the follower gets a new copy by itself.
 // 5. Another key: refused, and the process ends.
+// 6. The primary is gone for good: the follower is started as the primary, and has a follower of its own.
 
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,7 +116,10 @@ await sh(`${enter} ip link set lo up; ${enter} ip addr add ${FOLLOWER_IP}/24 dev
 
 /** What the link does to packets, each way. */
 async function link(netem: string) {
-  await sh(`tc qdisc replace dev va root netem ${netem}; ${enter} tc qdisc replace dev vb root netem ${netem}`);
+  // (`replace` would keep a rate that was set before.)
+  for (const [where, dev] of [["", "va"], [enter, "vb"]]) {
+    await sh(`${where} tc qdisc del dev ${dev} root 2>/dev/null; ${where} tc qdisc add dev ${dev} root netem ${netem}`);
+  }
 }
 
 const failures: string[] = [];
@@ -181,11 +186,11 @@ async function remaining(where: string[], base: string): Promise<number> {
 }
 
 /** Commits on the primary, one every `everyMs`: `[ts, when it was answered]`. */
-async function commits(n: number, everyMs: number) {
+async function commits(n: number, everyMs: number, more = "") {
   const c = await connect(PRIMARY, () => {});
   const made: [number, number][] = [];
   for (let i = 0; i < n; i++) {
-    made.push([await c.add(`direct ${i}`), now()]);
+    made.push([await c.add(`direct ${i}${more}`), now()]);
     await Bun.sleep(everyMs);
   }
   c.close();
@@ -246,6 +251,18 @@ async function run() {
   check("the link is back: it is up to date again", true, `${back} ms`);
   await same("with what was committed meanwhile");
 
+  const connected = () => f.log.split(" following the primary").length - 1;
+  const connections = connected();
+  await link("delay 0.25ms rate 4mbit");
+  await commits(3000, 0, "x".repeat(3000));
+  const slow = Date.now();
+  await until("stale", () => health(503));
+  check("the link is too slow: the follower says that it is behind", true, `after ${((Date.now() - slow) / 1000).toFixed(1)} s`);
+  await link("delay 0.25ms");
+  await until("healthy again", () => health(200));
+  await same("faster again: it has everything");
+  check("over the same connection", connected() === connections);
+
   await p.end("SIGKILL");
   p = primary(...withFollowers);
   await until("the primary serves again", async () => (await fetch(`${PRIMARY}/api/health`)).ok);
@@ -254,16 +271,16 @@ async function run() {
   await f.end("SIGKILL");
   await commits(50, 0);
   check("(one copy so far)", f.copies() === 1);
-  f = follower();
-  await until("the follower serves again", () => health(200));
-  await same("the follower was killed and restarted");
+  // (The commits it lacks are in the journal of the process that hands over.)
   const next = primary(...withFollowers, "--takeover");
   await p.p.exited;
   p = next;
   await until("the new process serves", async () => (await fetch(`${PRIMARY}/api/health`)).ok);
   await commits(50, 0);
-  await same("the primary handed over to a new process");
-  check("all without a new copy", f.copies() === 0);
+  f = follower();
+  await until("the follower serves again", () => health(200));
+  await same("the follower was killed, and the primary handed over to a new process meanwhile");
+  check("without a new copy", f.copies() === 0 && f.log.includes(" following the primary"));
 
   check("the primary stops", (await p.end("SIGTERM")) === 0);
   p = primary();
@@ -289,7 +306,26 @@ async function run() {
   await Bun.sleep(100);
   check("another key: refused, and it ends", code !== 0 && s.log.includes("has another auth_secret.key"), `exit code ${code}`);
   check("with nothing copied", !existsSync(join(strange, "data.db")));
-  await p.end("SIGTERM");
+
+  f = follower();
+  await until("the follower serves", () => health(200));
+  await same("(a follower again)");
+  const had = await remaining([], PRIMARY);
+  await p.end("SIGKILL");
+  await f.end("SIGTERM");
+  // The machines swap roles: what was the primary's gets a new directory.
+  const promoted = new Server(there, followerDir, "--http", `${FOLLOWER_IP}:8090`, "--followers", `${FOLLOWER_IP}:8091`);
+  await until("the promoted follower serves", () => health(200));
+  check("a follower becomes the primary", promoted.log.includes("from now on it is a database of its own"));
+  const anotherDir = join(root, "another");
+  mkdirSync(anotherDir);
+  copyFileSync(join(followerDir, "auth_secret.key"), join(anotherDir, "auth_secret.key"));
+  const another = new Server([], anotherDir, "--http", `${PRIMARY_IP}:8090`, "--follow", `${FOLLOWER_IP}:8091`);
+  await until("its follower serves", async () => (await fetch(`${PRIMARY}/api/health`)).ok);
+  await commits(20, 0); // through the new follower, which has the address of the old primary
+  check("with a follower of its own, which writes through it", (await remaining(there, FOLLOWER)) === had + 20);
+  await same("and has everything");
+  check("both stop", (await another.end("SIGTERM")) === 0 && (await promoted.end("SIGTERM")) === 0);
 }
 
 try {
@@ -298,7 +334,7 @@ try {
   failures.push(String(e));
   console.log(`✗ ${e}`);
 }
-if (failures.length > 0) for (const s of servers) console.log(`\n--- ${s.p.spawnargs?.join(" ") ?? s.p.pid}\n${s.log.split("\n").slice(-60).join("\n")}`);
+if (failures.length > 0) for (const s of servers) console.log(`\n--- ${s.p.spawnargs?.join(" ") ?? s.p.pid}\n${s.log.split("\n").filter((l) => !l.includes("todo_server::")).slice(-30).join("\n")}`);
 for (const s of servers) s.p.kill("SIGKILL");
 machine.kill("SIGKILL");
 rmSync(root, { recursive: true, force: true });

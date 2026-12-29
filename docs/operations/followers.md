@@ -41,14 +41,14 @@ A follower passes these requests on over its own encrypted connection. Nothing n
 | `/api/auth/*` | The primary: signing up, in, and out, refreshing a session, OAuth, administrators' sign-in. |
 | `/api/storage/upload` | The primary. |
 | `/api/storage/{id}` | The primary, which has the files. With `--storage s3://…`, the follower itself, from the bucket. |
-| `/api/admin/*` | The primary. The dashboard at `/_/` on a follower shows the primary's logs, statistics, and jobs; the tables it shows are the follower's. |
+| `/api/admin/*` | The primary. The dashboard at `/_/` on a follower shows the primary's logs, statistics, and jobs, and the tables as the follower has them. Queries that run on the follower are not in the primary's logs. |
 | Mutations and actions, also `app.mutation(..)` and `app.action(..)` in [custom routes](/operations/deploying#add-http-routes-or-startup-services) | The primary. |
 
 If the primary is far from the follower, serving large files this way costs the traffic twice. Use S3 storage, or route `/api/storage/*` to the primary in your proxy.
 
 **Client addresses.** The follower tells the primary each client's IP address, for its session records and its limits on sign-ins and uploads. Behind a proxy, [trust its client IP header](/operations/deploying#configure-client-ips-and-request-limits) as on the primary: settings from the dashboard apply to followers too. Rate limits set in the dashboard and `--max-sockets` count on each server by itself.
 
-**External JWTs.** With [external JWTs](/guide/auth), the primary creates a new user at their first request to any server. While the primary is away, users who have been there before can connect, new ones can't.
+**External JWTs.** With [external JWTs](/guide/auth), the primary creates a new user at their first request to any server. While the primary is away, users who have been there before can connect. New ones are refused as if their token were invalid.
 
 ## Health checks
 
@@ -60,7 +60,7 @@ Clients that are connected already stay on a stale follower until its connection
 
 - **The connection is lost.** Each side notices within about 15 seconds, also when the other machine vanished without a word. The follower connects again by itself and continues where it was.
 - **Calls while the primary is away.** A mutation sent through the client library waits, for up to 5 minutes, and then runs once. An action, or a mutation over plain HTTP, fails: with `primary_unavailable` if it did not run, or `primary_lost` if the connection broke while it was under way and it may have run.
-- **Signing in while the primary is away.** Clients that are signed in stay so, and their tokens go on working on the follower until they expire (15 minutes by default). A sign-in, a refresh, or an upload waits up to 5 seconds for the primary, which covers a restart or a handover, and then fails with `primary_unavailable`, or with `primary_lost` if it may have been carried out. A refresh whose answer got lost is asked for again, so a broken connection signs nobody out.
+- **Signing in while the primary is away.** Clients that are signed in stay so, and their tokens go on working on the follower until they expire (15 minutes by default). A sign-in, a refresh, or an upload waits up to 5 seconds for the primary, which covers a restart or a handover, and then fails with `primary_unavailable`, or with `primary_lost` if it may have been carried out. A refresh whose answer got lost is asked for again when the connection is back within a few seconds, so a restart or a short network failure signs nobody out.
 - **The primary restarts, or [hands over](/operations/zero-downtime) to a new process.** It knows its followers and still has the commits they lack.
 - **A follower was away for more than an hour, or is more than 1 GiB of changes behind.** The primary stops keeping commits for it. When it is back, it gets a new copy by itself, and serves nothing meanwhile. The same happens after the primary ran without `--followers` or was restored from a backup.
 - **The primary is gone for good.** There is no automatic failover. Stop a follower and start it without `--follow` (with `--followers`, for the others) to make it the primary. Commits it had not received yet are lost, as are locally stored files, so make sure that the old primary doesn't come back. For recovery without that loss, use [backups and replication](/operations/backups).

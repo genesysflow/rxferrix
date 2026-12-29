@@ -33,7 +33,6 @@ use crate::error::ClientError;
 use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::rate_limits;
-use crate::storage::StorageBackend;
 use crate::sync::protocol::ClientMessage;
 use crate::sync::worker::{self, Inbound};
 
@@ -93,10 +92,11 @@ fn passed_to_primary(app: &App) -> Router<App> {
         // Off here, whatever the primary has.
         routes = routes.route("/api/auth/admin/{*path}", axum::routing::any(StatusCode::NOT_FOUND));
     }
-    // A bucket is the same one from here.
-    routes.merge(match app.options().storage.backend {
-        StorageBackend::S3 { .. } => crate::storage::http::file_route(),
-        StorageBackend::Local(_) | StorageBackend::Custom { .. } => passed_on(&["/api/storage/{id}"]),
+    // Whatever can be presigned is a bucket, the same one from here. Other files only the primary may have.
+    routes.merge(if app.storage().presigns_downloads() {
+        crate::storage::http::file_route()
+    } else {
+        passed_on(&["/api/storage/{id}"])
     })
 }
 

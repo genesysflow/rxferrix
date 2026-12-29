@@ -307,6 +307,25 @@ async fn files_go_through_a_follower() {
     two.stop().await;
 }
 
+/// Files in a bucket are served by the follower itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_serves_a_buckets_files() {
+    let (storage, _bucket, _) = crate::storage::s3_storage().await;
+    let two = two(|| AppOptions { storage: storage.clone(), ..app_options(AuthConfig::password()) }).await;
+    let url = two.http.call("mutation", &crate::storage::app::upload_url::path(), json!({}), None).await.1;
+    let url = url["value"].as_str().unwrap().to_string();
+    let url = format!("{}{}", two.http.base, &url[url.find("/api/storage/").unwrap()..]);
+    let res = two.http.client.post(url).header("content-type", "text/plain").body("in a bucket").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let id = res.json::<Value>().await.unwrap()["storageId"].as_str().unwrap().to_string();
+    two.feed.stop().await;
+    let file = two.http.client.get(format!("{}/api/storage/{id}", two.http.base)).header("range", "bytes=3-");
+    let file = file.send().await.unwrap();
+    assert_eq!(file.status(), 206);
+    assert_eq!(file.text().await.unwrap(), "a bucket");
+    two.f.stop().await;
+}
+
 /// What the network between the servers does to a connection.
 const FINE: u8 = 0;
 /// Nothing the primary sends arrives, on connections that this has once happened to.

@@ -16,7 +16,8 @@
 //! **Lost connections.** A request that was not sent waits for the next connection ([`RECONNECT`]). One that was sent
 //! may have been carried out, and is sent again only where that does no harm: a request that reads, and
 //! `/api/auth/refresh`. The primary answers that one again for `refresh_reuse_grace` and ends the session after it, so
-//! a client left without the answer would be signed out. Every other one fails with `primary_lost`.
+//! a client left without the answer would be signed out; a connection that has gone quiet is given up soon enough for
+//! that ([`ping_after`]). Every other one fails with `primary_lost`.
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -74,6 +75,17 @@ const MAX_HEADERS: u32 = 512 << 10;
 /// is what HTTP/2's own limits are for: past those, the connection that all requests share would end.
 const MAX_CANCELED: usize = 1 << 20;
 
+/// A connection on which nothing arrives is asked for a sign of life after this long, and given up without an answer
+/// after [`give_up_after`]: in all, half of [`Timing::silence`]. By default that is 7.5 seconds, and leaves time to ask
+/// for a refresh again within its grace (10 seconds, which is also when clients give up on one).
+fn ping_after(timing: Timing) -> Duration {
+    timing.silence / 8
+}
+
+fn give_up_after(timing: Timing) -> Duration {
+    timing.silence * 3 / 8
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The primary's side
 // ---------------------------------------------------------------------------------------------------------------------
@@ -90,8 +102,8 @@ pub(super) async fn serve(app: &App, stream: TlsStream<TcpStream>, timing: Timin
         .max_header_list_size(MAX_HEADERS)
         .max_pending_accept_reset_streams(MAX_CANCELED)
         .max_local_error_reset_streams(MAX_CANCELED)
-        .keep_alive_interval(timing.heartbeat)
-        .keep_alive_timeout(timing.silence.saturating_sub(timing.heartbeat));
+        .keep_alive_interval(ping_after(timing))
+        .keep_alive_timeout(give_up_after(timing));
     let service = hyper_util::service::TowerToHyperService::new(router);
     let mut connection = std::pin::pin!(http.serve_connection(TokioIo::new(stream), service));
     tokio::select! {
@@ -165,8 +177,8 @@ async fn connected(
         .max_header_list_size(MAX_HEADERS)
         .max_pending_accept_reset_streams(MAX_CANCELED)
         .max_local_error_reset_streams(MAX_CANCELED)
-        .keep_alive_interval(timing.heartbeat)
-        .keep_alive_timeout(timing.silence.saturating_sub(timing.heartbeat))
+        .keep_alive_interval(ping_after(timing))
+        .keep_alive_timeout(give_up_after(timing))
         .keep_alive_while_idle(true)
         .handshake(TokioIo::new(stream))
         .await?;

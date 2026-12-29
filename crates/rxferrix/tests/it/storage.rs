@@ -1660,8 +1660,8 @@ pub(crate) mod fake_s3 {
     }
 }
 
-/// A served app whose files live in the fake S3 bucket, under `uploads/`.
-async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
+/// Storage in the fake S3 bucket, under `uploads/`.
+pub(crate) async fn s3_storage() -> (StorageConfig, Arc<fake_s3::Fake>, String) {
     use rxferrix::storage::object_store::aws::AmazonS3Builder;
     let (endpoint, fake) = fake_s3::start().await;
     let s3 = Arc::new(
@@ -1675,8 +1675,13 @@ async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
             .build()
             .unwrap(),
     );
-    let storage = StorageConfig::object_store(s3.clone(), "uploads").signer(s3).private(private);
-    (server_with(storage).await, fake, endpoint)
+    (StorageConfig::object_store(s3.clone(), "uploads").signer(s3), fake, endpoint)
+}
+
+/// A served app whose files live in the fake S3 bucket.
+async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
+    let (storage, fake, endpoint) = s3_storage().await;
+    (server_with(storage.private(private)).await, fake, endpoint)
 }
 
 fn query_param(url: &str, key: &str) -> Option<String> {

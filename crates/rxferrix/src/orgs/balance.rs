@@ -5,7 +5,8 @@
 //! 1. Off a server that is drained.
 //! 2. To a server of the org's group ([`super::Orgs::set_group`]), if it is on one of another.
 //! 3. Off a server that has more than its most (`serve --server-max-orgs`).
-//! 4. With [`super::OrgsConfig::balance`]: off a busy server, to one of the same group that is much less so. One org at
+//! 4. With [`super::OrgsConfig::failover`]: off the primary, which isn't covered.
+//! 5. With [`super::OrgsConfig::balance`]: off a busy server, to one of the same group that is much less so. One org at
 //!    a time, the one that evens the two out best; then nothing for [`Balance::settle`], until the servers' loads show
 //!    what it did. An org that has moved stays for [`Balance::rest`].
 //!
@@ -15,7 +16,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use super::servers::{self, OrgServer, SILENT_MS};
+use super::servers::{self, OrgServer, PRIMARY, SILENT_MS};
 use super::{Org, Registry};
 use crate::prelude::*;
 use crate::runtime::App;
@@ -52,6 +53,8 @@ struct State {
     servers: Vec<Server>,
     /// Moves under way: from, to.
     moving: Vec<(String, String)>,
+    /// Orgs have copies ([`super::failover`]), but not those of the primary: it gets one only if no other server can.
+    copies: bool,
 }
 
 struct Server {
@@ -112,7 +115,8 @@ impl<'a> Plan<'a> {
         };
         // (With several at once, they go to different ones.)
         let busy = |s: &Server| s.is.cpu + 0.05 * Self::count(&self.into, s) as f64;
-        self.state.servers.iter().filter(fits).min_by(|a, b| busy(a).total_cmp(&busy(b)))
+        let last = |s: &Server| self.state.copies && s.is.name == PRIMARY;
+        self.state.servers.iter().filter(fits).min_by(|a, b| last(a).cmp(&last(b)).then(busy(a).total_cmp(&busy(b))))
     }
 
     fn may_move(&self, org: &Org) -> bool {
@@ -146,6 +150,8 @@ impl<'a> Plan<'a> {
                     "its group"
                 } else if over > 0 && !org.pinned {
                     "its server has too many"
+                } else if self.state.copies && from.is.name == PRIMARY && !org.pinned {
+                    "the primary's orgs have no copy"
                 } else {
                     continue;
                 };
@@ -168,6 +174,9 @@ impl<'a> Plan<'a> {
             let Some(to) = self.target(from, &from.is.group).filter(|_| Self::count(&self.out, from) == 0) else {
                 continue;
             };
+            if self.state.copies && to.is.name == PRIMARY {
+                continue;
+            }
             let gap = from.is.cpu - to.is.cpu;
             if gap < balance.gap {
                 continue;
@@ -220,7 +229,8 @@ impl Balancer {
     /// Look at the servers, and begin the moves there have to be.
     pub(super) async fn round(&mut self, registry: &Registry, main: &App) -> crate::Result<()> {
         let now = main.db().clock().now_ms();
-        let Some(state) = read(main, now).await? else { return Ok(()) };
+        let copies = registry.config.failover.is_some();
+        let Some(state) = read(main, now, copies).await? else { return Ok(()) };
         // The server that an org was to move to is gone.
         for (org, to) in state.1 {
             tracing::warn!(org, to, "nothing is heard of the server that this org was to move to");
@@ -238,13 +248,13 @@ impl Balancer {
 }
 
 /// The servers, and the moves to one that is gone (org, server). `None`: there aren't several.
-async fn read(main: &App, now: f64) -> crate::Result<Option<(State, Vec<(String, String)>)>> {
+async fn read(main: &App, now: f64, copies: bool) -> crate::Result<Option<(State, Vec<(String, String)>)>> {
     main.read(|db| async move {
         let all = db.query::<OrgServer>().collect().await?;
         if all.len() < 2 {
             return Ok(None);
         }
-        let mut state = State::default();
+        let mut state = State { copies, ..Default::default() };
         let mut lost = Vec::new();
         let there = |name: &str| all.iter().any(|s| s.name == name && now - s.seen <= SILENT_MS);
         let moving = db.query::<Org>().with_index(Org::by_moving_to, |q| q.gt(Org::moving_to, None));
@@ -265,7 +275,7 @@ async fn read(main: &App, now: f64) -> crate::Result<Option<(State, Vec<(String,
             };
             let orgs = on().count().await? as usize;
             let mut may_go: Vec<Doc<Org>> = Vec::new();
-            if s.draining || s.max_orgs.is_some_and(|max| orgs > max as usize) {
+            if s.draining || (copies && s.name == PRIMARY) || s.max_orgs.is_some_and(|max| orgs > max as usize) {
                 may_go = on().take(READ).await?;
             } else {
                 let (n, g) = (name.clone(), s.group.clone());
@@ -347,7 +357,7 @@ mod tests {
         let orgs = |n: usize, on: &str| (0..n).map(|i| org(&format!("o{i}"), on)).collect::<Vec<_>>();
         let mut state = State {
             servers: vec![server("a", 0.5, orgs(9, "a")), server("b", 0.2, vec![]), server("c", 0.3, vec![])],
-            moving: vec![],
+            ..Default::default()
         };
         assert_eq!(plan(&state), [], "all is well");
         // Drained: a few at a time, not all to one server, and none while as many are on their way.
@@ -373,7 +383,7 @@ mod tests {
         quiet.is.group = "quiet".into();
         let mut paying = org("paying", "a");
         paying.group = "quiet".into();
-        let mut state = State { servers: vec![server("a", 0.1, vec![paying]), quiet], moving: vec![] };
+        let mut state = State { servers: vec![server("a", 0.1, vec![paying]), quiet], ..Default::default() };
         assert_eq!(plan(&state), [("paying".to_string(), "quiet".to_string())]);
         // Not again right after it failed.
         state.servers[0].may_go[0].move_failed_at = Some(-1000.0);
@@ -381,10 +391,26 @@ mod tests {
 
         // Too many: the rest goes, but for those that were put there.
         let mut state =
-            State { servers: vec![server("a", 0.1, orgs(5, "a")), server("b", 0.9, vec![])], moving: vec![] };
+            State { servers: vec![server("a", 0.1, orgs(5, "a")), server("b", 0.9, vec![])], ..Default::default() };
         state.servers[0].is.max_orgs = Some(3);
         state.servers[0].may_go[0].pinned = true;
         assert_eq!(plan(&state).into_iter().map(|m| m.0).collect::<Vec<_>>(), ["o1", "o2"]);
+
+        // With copies: off the primary, but for what was put there, and there only when nothing else is left.
+        let mut state = State {
+            servers: vec![server(PRIMARY, 0.1, orgs(3, PRIMARY)), server("b", 0.9, vec![])],
+            ..Default::default()
+        };
+        state.servers[0].may_go[0].pinned = true;
+        assert_eq!(plan(&state), []);
+        state.copies = true;
+        assert_eq!(plan(&state).into_iter().map(|m| m.0).collect::<Vec<_>>(), ["o1", "o2"]);
+        state.servers[0].may_go.clear();
+        state.servers[1].busiest = vec![(org("busy", "b"), 0.3)];
+        assert!(Balancer::default().plan(&state, Some(&Balance::default()), 0.0).is_empty(), "not for the load");
+        state.servers[1].is.draining = true;
+        state.servers[1].may_go = orgs(1, "b");
+        assert_eq!(plan(&state), [("o0".to_string(), PRIMARY.to_string())]);
     }
 
     /// Servers whose load is their orgs', reported late, with the balancer at work for a day: it spreads the load, and
@@ -428,7 +454,7 @@ mod tests {
                     (server.is.seen, server.busiest) = (now, busiest);
                     server
                 });
-                let state = State { servers: servers.collect(), moving: vec![] };
+                let state = State { servers: servers.collect(), ..Default::default() };
                 for m in balancer.plan(&state, Some(&balance), now) {
                     let org = &mut orgs.iter_mut().find(|(o, _)| o.name == m.org).unwrap().0;
                     (org.server, org.moved_at) = (m.to, Some(now));

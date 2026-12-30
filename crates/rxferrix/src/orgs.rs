@@ -196,7 +196,7 @@ impl OrgsConfig {
 
     /// With several servers (`serve --server-name`), keep a second copy of each org on another one, which takes the org
     /// over when its own server is gone. A write is answered once both have it: none that was is lost. The orgs of the
-    /// primary itself (`main`) aren't covered.
+    /// primary itself (`main`) aren't covered: they are moved to other servers of their group, if there are any.
     pub fn failover(mut self, failover: Failover) -> Self {
         self.failover = Some(failover);
         self
@@ -263,11 +263,14 @@ pub struct Orgs {
     db: MutationDb,
     enabled: bool,
     now: f64,
+    /// [`OrgsConfig::failover`].
+    copies: bool,
 }
 
 impl Orgs {
     pub(crate) fn new(db: MutationDb, app: &App) -> Orgs {
-        Orgs { db, enabled: app.org_registry().is_some(), now: app.db().clock().now_ms() }
+        let copies = app.org_registry().is_some_and(|registry| registry.config.failover.is_some());
+        Orgs { db, enabled: app.org_registry().is_some(), now: app.db().clock().now_ms(), copies }
     }
 
     fn check(&self) -> crate::Result<()> {
@@ -299,7 +302,7 @@ impl Orgs {
             open: false,
             next_wake: None,
             deleted: false,
-            server: servers::choose(&self.db, name, group, self.now).await?,
+            server: servers::choose(&self.db, name, group, self.now, self.copies).await?,
             epoch: 0,
             group: servers::DEFAULT_GROUP.to_string(),
             pinned: false,
@@ -823,6 +826,8 @@ impl Registry {
         let dir = org_dir(main, org)?;
         if org.from_standby {
             standby::take_over(self, main, org).await?;
+        } else {
+            standby::discard(self, main, org).await?;
         }
         let lock = crate::ops::DirLock::acquire(&dir)?;
         crate::ops::backup::finish_interrupted_restore(&dir)?;
@@ -832,6 +837,13 @@ impl Registry {
         let staged = dir.clone();
         // One staged from the org's dashboard, which had it closed for this.
         tokio::task::spawn_blocking(move || crate::ops::restore::apply_pending(&staged, storage_dir)).await??;
+        if !dir.join("data.db").exists()
+            && org.in_sync
+            && let Some(to) = servers::book(main).fail_over(&name, org.epoch).await?
+        {
+            // (A replica may lack the last commits.)
+            anyhow::bail!("its database is gone here, but `{to}` has a copy with every write: it goes on there");
+        }
         // Also one that has never been used, as far as this main database knows: it may be older than the replica.
         if !dir.join("data.db").exists() && !keep::restore(main, org, &dir).await? {
             anyhow::ensure!(!org.used, "its database is gone ({} is missing)", dir.join("data.db").display());
@@ -1433,6 +1445,11 @@ impl App {
             && !registry.started.swap(true, Ordering::SeqCst)
         {
             tokio::spawn(mirror::follow(registry.clone(), self.downgrade()));
+            if registry.config.failover.is_some()
+                && let Ok(peers) = registry.peers(self)
+            {
+                tokio::spawn(peers.end_left(self.downgrade()));
+            }
             if !registry.me.is_empty() {
                 tokio::spawn(registry.clone().run());
                 tokio::spawn(registry.clone().report());

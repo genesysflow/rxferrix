@@ -138,6 +138,14 @@
               {#if several}
                 <td class="server">
                   <span class="mono">{org.server}</span>
+                  {#if org.standby}
+                    <span
+                      class="badge"
+                      title={org.inSync
+                        ? `${org.standby} has every write, and gets the org if ${org.server} is gone.`
+                        : `${org.standby} is getting a copy. Until it has everything, the org is down if ${org.server} is.`}
+                    >{org.inSync ? `copy on ${org.standby}` : `copying to ${org.standby}`}</span>
+                  {/if}
                   {#if org.movingTo}
                     <span class="badge" title="It stays in use, but for a moment at the end.">moving to {org.movingTo}</span>
                   {:else}

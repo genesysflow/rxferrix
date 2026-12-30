@@ -206,6 +206,9 @@ export interface OrgSummary {
   movingTo: string | null;
   /** Why the last attempt to move it failed. */
   moveError: string | null;
+  /** The server that keeps a copy of it, and whether that has every write. */
+  standby: string | null;
+  inSync: boolean;
 }
 
 /** A server that shares the orgs with others (`ServerSummary` in crates/rxferrix/src/orgs/servers.rs). */

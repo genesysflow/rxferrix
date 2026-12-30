@@ -281,6 +281,8 @@ pub(super) async fn fail_over_in(db: &MutationDb, name: &str, epoch: i64, now: f
         next_wake: Some(0.0),
         moving_to: None,
         moved_at: Some(now),
+        // (Not where it was put.)
+        pinned: false,
         standby: None,
         in_sync: false,
         sync_turn: 0,
@@ -702,7 +704,7 @@ pub(super) async fn group_in(db: &MutationDb, name: &str, group: Option<&str>) -
 
 /// The server for a new org: of two of the group, the one less busy. (Of two, since what the servers report is
 /// seconds old: with the least busy of all, every org made meanwhile would go to the same.)
-pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64) -> crate::Result<String> {
+pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64, copies: bool) -> crate::Result<String> {
     let mut fit = Vec::new();
     for s in db.query::<OrgServer>().collect().await? {
         if s.group != group || s.draining || now - s.seen > SILENT_MS {
@@ -716,6 +718,10 @@ pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64) -
             }
         }
         fit.push(s.value);
+    }
+    // (The primary's have no copy: `super::failover`.)
+    if copies && fit.len() > 1 {
+        fit.retain(|s| s.name != PRIMARY);
     }
     if fit.is_empty() {
         return Ok(PRIMARY.to_string());

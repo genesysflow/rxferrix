@@ -2,14 +2,16 @@
 //! every second.
 //!
 //! - **Who keeps a copy.** Every org that has a database gets a standby, a server of the same version of the app that is
-//!   there and isn't drained: of its own group if there is one, and of those the one with the fewest copies. Another,
+//!   there and isn't drained: not the primary if there is another, of its own group if it can be, and of those the one
+//!   with the fewest copies. Another,
 //!   once nothing has been heard of it for [`GONE`].
 //! - **Who is gone.** A server that hasn't reported for [`Failover::after`]. Counted in looks of this server, not by
 //!   clocks: one that was suspended, or has just started, takes nobody for gone before it has listened for that long.
 //! - **What moves.** The orgs of such a server whose standby has every write, if that is there. The others stay
 //!   down until their server is back: their copies lack writes that were answered.
 //!
-//! The primary isn't covered: while it is down, nothing is decided. So orgs on it get no standby.
+//! The primary isn't covered: while it is down, nothing is decided. So orgs on it get no standby, and are moved off it
+//! ([`super::balance`]) while there is a member of their group.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -219,7 +221,9 @@ impl Watch {
                     && !s.draining
                     && self.is_there(&s.name)
             };
-            let by = |s: &&OrgServer| (s.group != of.group, self.copies.get(&s.name).copied().unwrap_or(0));
+            let by = |s: &&OrgServer| {
+                (s.name == PRIMARY, s.group != of.group, self.copies.get(&s.name).copied().unwrap_or(0))
+            };
             let Some(best) = servers.iter().filter(fits).min_by_key(by) else { return Ok(()) };
             *self.copies.entry(best.name.clone()).or_default() += 1;
             to.push((org, best.name.clone()));

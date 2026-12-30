@@ -11,7 +11,6 @@ use rxferrix::orgs::servers::{self, PRIMARY};
 use rxferrix::orgs::{Failover, OrgsConfig};
 use serde_json::json;
 
-use crate::follow::follower_dir;
 use crate::orgs::{app, config, until};
 use crate::orgs_servers::{Client, Primary, at, fleet, has_dir, notes, server, write_through};
 
@@ -66,7 +65,8 @@ async fn an_org_goes_to_its_standby_when_its_server_is_gone() {
     let (ann, _) = p.user("ann").await;
     p.create_on("acme", "b", &ann).await;
     let to = p.in_sync("acme").await;
-    assert!(to != "b" && copy_of(b.dir.path(), "acme").is_none());
+    assert_eq!(to, "c", "rather than the primary");
+    assert!(copy_of(b.dir.path(), "acme").is_none());
     // Files from before and after the copy, one of them deleted again, and a job that is due once it has moved.
     let org = b.f.app.org_app("acme").await.unwrap();
     let file = org.action::<app::save>(()).await.unwrap();
@@ -94,25 +94,28 @@ async fn an_org_goes_to_its_standby_when_its_server_is_gone() {
     let clients: Vec<Client> =
         futures::future::join_all(clients).await.into_iter().map(|client| client.unwrap()).collect();
     println!("the longest took {:?}", clients.iter().map(|c| c.longest).max().unwrap());
-    let has = if to == PRIMARY { p.t.app() } else { &c.f.app };
+    let has = &c.f.app;
     until("the job has run", async || notes(has, "acme").await.contains(&"later".to_string())).await;
     all_there_once(notes(has, "acme").await, &clients, &["first", "later"]);
     let url = has.org_app("acme").await.unwrap().query::<app::file_url>((file,)).await.unwrap().unwrap();
     let got = reqwest::get(format!("http://{}{}", p.addr, &url[url.find("/api/orgs/").unwrap()..])).await.unwrap();
     assert_eq!(got.bytes().await.unwrap(), &b"contents"[..]);
     assert_eq!(at(p.addr, "globex").ok("query", &app::notes::path(), json!({}), &ann).await, json!(["first"]));
-    // Those on the primary have no copy: it isn't covered. Else the other member has one.
-    if to == PRIMARY {
-        assert_eq!(p.row("acme").await.standby, None);
-    }
+    assert_eq!(p.in_sync("acme").await, PRIMARY, "the only one left");
 
     // It is back: what it had is put away, and it has copies of others.
     let b = p.member_in(dir, server("b", "default")).await;
     until("the old copies are put away", async || !b.has("acme") && !b.has("globex")).await;
-    p.moved("acme", "c").await;
-    p.in_sync("acme").await;
-    let url = c.f.app.org_app("acme").await.unwrap().query::<app::file_url>((file,)).await.unwrap().unwrap();
-    assert!(url.contains("/api/orgs/acme/"));
+    // The primary's orgs are moved to where they are covered.
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "hooli" }), &ann).await;
+    assert_ne!(p.row("hooli").await.server, PRIMARY);
+    at(p.addr, "hooli").ok("mutation", &app::add::path(), json!({ "text": "first" }), &ann).await;
+    p.moved("hooli", PRIMARY).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(p.row("hooli").await.server, PRIMARY, "an administrator wants it there");
+    p.t.mutation::<app::put_in>(("hooli".to_string(), None)).await.unwrap();
+    until("it is moved", async || p.row("hooli").await.server != PRIMARY).await;
+    p.in_sync("hooli").await;
     b.stop().await;
     c.stop().await;
 }
@@ -170,16 +173,10 @@ async fn a_server_that_lost_an_org_unawares_answers_nothing() {
 async fn a_copy_that_fell_behind_is_never_used() {
     let p = Primary::start(covered(Duration::from_secs(1))).await;
     let b = p.member("b", "default").await;
-    // (The one in the group of the org.)
-    let c = p.member_in(follower_dir(&p.t), server("c", "default")).await;
-    p.knows("c").await;
+    let c = p.member("c", "default").await;
     let (ann, _) = p.user("ann").await;
     p.create_on("acme", "b", &ann).await;
-    if p.in_sync("acme").await != "c" {
-        p.as_admin::<servers::drain>((PRIMARY.to_string(), true)).await.unwrap();
-        until("c is the standby", async || p.row("acme").await.standby.as_deref() == Some("c")).await;
-        p.in_sync("acme").await;
-    }
+    assert_eq!(p.in_sync("acme").await, "c");
     p.as_admin::<servers::drain>((PRIMARY.to_string(), true)).await.unwrap();
     let marker = copy_of(c.dir.path(), "acme").unwrap().join("standby.json");
     let made = std::fs::read(&marker).unwrap();
@@ -242,4 +239,26 @@ async fn closed_orgs_are_covered() {
         assert!(has_dir(c.dir.path(), org) && copy_of(c.dir.path(), org).is_none());
     }
     c.stop().await;
+}
+
+/// A server that comes back without its data takes nothing from an older replica while there is a copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_lost_its_disk_leaves_the_org_to_the_copy() {
+    let p = Primary::start(covered(NEVER)).await;
+    let b = p.member("b", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.create_on("acme", "b", &ann).await;
+    p.in_sync("acme").await;
+    at(p.addr, "acme").ok("mutation", &app::add::path(), json!({ "text": "last" }), &ann).await;
+    let dir = b.stop().await;
+    let place = dir.path().join("orgs").join(p.row("acme").await.dir);
+    std::fs::rename(&place, dir.path().join("lost")).unwrap();
+    let b = p.member_in(dir, server("b", "default")).await;
+    until("the org is there again", async || {
+        let (status, body) = at(p.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await;
+        assert!(status != 200 || body["value"] == json!(["first", "last"]), "{body}");
+        status == 200
+    })
+    .await;
+    b.stop().await;
 }

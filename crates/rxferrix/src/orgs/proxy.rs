@@ -29,6 +29,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::{Client, Error as ClientError};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::TlsStream;
 
 use super::servers;
@@ -62,7 +63,12 @@ pub(super) struct Peers {
     primary: Mutex<Option<String>>,
     /// When it was last logged that a server can't be reached: each request to one that is away would.
     warned: Mutex<HashMap<String, Instant>>,
+    /// Told when the org isn't on that server any more, by org and server: the WebSockets that are passed on.
+    sockets: Mutex<HashMap<(String, String), watch::Sender<bool>>>,
 }
+
+/// How often the orgs of passed-on WebSockets are looked at.
+const LOOK: Duration = Duration::from_secs(1);
 
 impl Peers {
     pub(super) fn new(main: &App) -> crate::Result<Peers> {
@@ -72,11 +78,63 @@ impl Peers {
             .pool_idle_timeout(IDLE)
             .http1_max_buf_size(MAX_HEADERS as usize)
             .build(Connector { tls: tls.clone(), timing });
-        Ok(Peers { tls, timing, client, primary: Mutex::default(), warned: Mutex::default() })
+        Ok(Peers {
+            tls,
+            timing,
+            client,
+            primary: Mutex::default(),
+            warned: Mutex::default(),
+            sockets: Mutex::default(),
+        })
     }
 
     pub(super) fn follows(&self, primary: &str) {
         *self.primary.lock().unwrap_or_else(|e| e.into_inner()) = Some(primary.to_string());
+    }
+
+    /// Resolves once `org` has been on another server than `server` for a while.
+    async fn left(&self, org: &str, server: &str) {
+        let mut left = {
+            let mut sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+            sockets
+                .entry((org.to_string(), server.to_string()))
+                .or_insert_with(|| watch::Sender::new(false))
+                .subscribe()
+        };
+        // (No sender: it was told and forgotten.)
+        let _ = left.wait_for(|left| *left).await;
+    }
+
+    /// The background task that ends WebSockets to a server that doesn't have their org any more. One that is alive ends
+    /// them itself, right away; this is for one that is gone without a word, or was suspended.
+    pub(super) async fn end_left(self: Arc<Self>, main: crate::runtime::WeakApp) {
+        let mut suspects = std::collections::HashSet::new();
+        loop {
+            tokio::time::sleep(LOOK).await;
+            let Some(main) = main.upgrade().filter(|main| !main.is_draining()) else { return };
+            let all: Vec<_> = {
+                let mut sockets = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+                sockets.retain(|_, left| left.receiver_count() > 0);
+                sockets.keys().cloned().collect()
+            };
+            let before = std::mem::take(&mut suspects);
+            for (org, server) in all {
+                let name = org.clone();
+                let Ok(row) = main.read(|db| async move { super::row(&db, &name).await }).await else { continue };
+                if row.is_some_and(|org| org.server == server) {
+                    continue;
+                }
+                let at = (org, server);
+                if before.contains(&at) {
+                    let left = self.sockets.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+                    if let Some(left) = left {
+                        left.send_replace(true);
+                    }
+                } else {
+                    suspects.insert(at);
+                }
+            }
+        }
     }
 
     fn warn(&self, server: &str, e: &crate::Error) {
@@ -246,7 +304,15 @@ pub(super) async fn pass_on(
         }
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(client) = upgrade else { return Ok(unavailable(false)) };
-            tokio::spawn(relay(main.clone(), client, hyper::upgrade::on(&mut response)));
+            let org = target.trim_start_matches("/api/orgs/").split('/').next().unwrap_or_default().to_string();
+            let peers = registry.peers(main).ok();
+            let left = async move {
+                match peers {
+                    Some(peers) => peers.left(&org, &server).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::spawn(relay(main.clone(), client, hyper::upgrade::on(&mut response), left));
         } else {
             for name in [header::CONNECTION, header::TRANSFER_ENCODING] {
                 response.headers_mut().remove(name);
@@ -258,8 +324,8 @@ pub(super) async fn pass_on(
     }
 }
 
-/// Carry a WebSocket's bytes both ways until either side ends it, or this server closes.
-async fn relay(main: App, client: OnUpgrade, server: OnUpgrade) {
+/// Carry a WebSocket's bytes both ways until either side ends it, the org has `left` that server, or this one closes.
+async fn relay(main: App, client: OnUpgrade, server: OnUpgrade, left: impl Future<Output = ()>) {
     let (client, server) = match tokio::try_join!(client, server) {
         Ok(both) => both,
         Err(e) => return tracing::debug!("a WebSocket to another server wasn't made: {e}"),
@@ -271,6 +337,7 @@ async fn relay(main: App, client: OnUpgrade, server: OnUpgrade) {
                 tracing::debug!("a WebSocket to another server ended: {e}");
             }
         }
+        _ = left => {}
         _ = main.closed() => {}
     }
 }

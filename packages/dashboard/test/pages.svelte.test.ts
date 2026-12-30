@@ -586,10 +586,12 @@ describe("Orgs page", () => {
       { ...one, name: "gone", orgs: 0, seen: now - 60_000 },
       { ...one, name: "quiet-1", group: "quiet", maxOrgs: 3, orgs: 1, busiest: [{ name: "globex", load: 0.2 }] },
     ];
-    const org = { _creationTime: now, deleted: false, open: true, used: true, nextWake: null, group: "default", movingTo: null, moveError: null };
+    const org = { _creationTime: now, deleted: false, open: true, used: true, nextWake: null, group: "default", movingTo: null, moveError: null, standby: null, inSync: false };
     const orgs = [
       { ...org, name: "acme", server: "main" },
       { ...org, name: "globex", server: "quiet-1", group: "quiet", movingTo: "main" },
+      { ...org, name: "hooli", server: "quiet-1", standby: "main", inSync: true },
+      { ...org, name: "initech", server: "quiet-1", standby: "main" },
     ];
     mounted = mount(Orgs, {
       target,
@@ -620,6 +622,9 @@ describe("Orgs page", () => {
     expect(rows("servers")[1]).toContain("Forget");
     expect(rows("servers")[2]).toContain("1 of at most 3");
     expect(rows("orgs")[1]).toContain("moving to main");
+    expect(rows("orgs")[0]).not.toContain("cop");
+    expect(rows("orgs")[2]).toContain("copy on main");
+    expect(rows("orgs")[3]).toContain("copying to main");
     expect(target.querySelector("[data-testid=orgs-status]")!.textContent).toContain("open on this server");
 
     const mutation = async () => {

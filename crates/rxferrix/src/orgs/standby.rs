@@ -987,6 +987,16 @@ pub(super) async fn take_over(registry: &Registry, main: &App, org: &Org) -> cra
     servers::book(main).took_over(&org.name, org.epoch).await
 }
 
+/// This server has `org`, which it may have been the standby of: it needs no copy.
+pub(super) async fn discard(registry: &Registry, main: &App, org: &Org) -> crate::Result<()> {
+    let place = main.dir().join(DIR).join(&org.dir);
+    if !place.exists() {
+        return Ok(());
+    }
+    let (_ours, _) = registry.kept(&org.dir).take().await;
+    tokio::task::spawn_blocking(move || remove(&place)).await?
+}
+
 /// Delete the copies that this server is no longer to keep.
 pub(super) async fn clean_up(registry: &Registry, main: &App) -> crate::Result<()> {
     let Ok(entries) = std::fs::read_dir(main.dir().join(DIR)) else { return Ok(()) };

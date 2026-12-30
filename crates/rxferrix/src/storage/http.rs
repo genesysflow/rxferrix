@@ -211,7 +211,7 @@ async fn upload(
             token_failure(problem)
         }
         Err(e) => {
-            service.delete_blob(&id.encode()).await.ok();
+            service.delete_blob_of(id, &e).await;
             internal(e)
         }
     }

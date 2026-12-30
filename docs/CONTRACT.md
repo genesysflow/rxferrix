@@ -1180,9 +1180,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
 - **Private mode** (`StorageConfig::private(true)`, `--storage-private` / `RXFERRIX_STORAGE_PRIVATE`): `GET
   /api/storage/<id>` without `exp`/`sig` is 403 `signature_required` (for unknown ids too), so only signed URLs
   work; `get_url` fails with `storage_private`. The dashboard's file list returns signed URLs (an hour, bucketed).
-- **Single use.** A token's nonce is recorded (raw table `_storage_used_upload_tokens` in `data.db`, kept until the
-  token expires) in the same transaction that inserts the file's document. A failed upload (413, a dropped
-  connection) does not use the URL up; a concurrent second upload with the same URL is refused (409).
+- **Single use.** A token's nonce is recorded (table `_used_uploads`, kept until the token expires) in the same
+  transaction that inserts the file's document. A failed upload (413, a dropped connection) does not use the URL up; a
+  concurrent second upload with the same URL is refused (409).
 - **Blob layout and consistency.** A blob is stored at `<prefix>/<storage id>` (local default `<data dir>/storage/`,
   no prefix). The id is chosen before the upload; the blob becomes visible only when complete (one `put` up to 8 MiB,
   otherwise a multipart upload completed at the end: a staged file renamed into place locally, a completed multipart

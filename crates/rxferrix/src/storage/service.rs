@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::StoredFile;
 use super::config::{StorageConfig, upload_rule};
+use super::{StoredFile, UsedUpload};
 use crate::auth::rate_limit::RateLimiter;
 use crate::id::{DocId, Id};
 use crate::runtime::App;
@@ -34,9 +34,10 @@ const PART_SIZE: usize = 8 * 1024 * 1024;
 /// Parts uploaded concurrently per multipart upload.
 const PART_CONCURRENCY: usize = 4;
 
-/// Raw SQLite table (in `data.db`, outside the catalog) of upload tokens that have been used, so each upload URL
-/// works once. Rows are written in the same transaction as the `_storage` document and kept until the token expires.
-const USED_TOKENS_TABLE: &str = "_storage_used_upload_tokens";
+/// The table that earlier versions had for [`UsedUpload`].
+const EARLIER_USED_TOKENS: &str = "_storage_used_upload_tokens";
+/// Expired [`UsedUpload`]s that an upload deletes at most.
+const MAX_PURGED: usize = 100;
 
 /// The claims of an upload URL's token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,8 +461,8 @@ impl StorageService {
         }
         let guard = InFlight { set: &self.tokens_in_flight, value: Some(token.n.clone()) };
         let used = async {
-            let snapshot = app.db().snapshot().await?;
-            snapshot.with_conn(|c| token_used(c, &token.n))
+            let nonce = token.n.clone();
+            app.read(|db| async move { token_used(&db, &nonce).await }).await
         }
         .await;
         match used {
@@ -611,37 +612,30 @@ impl StorageService {
         let table = app.db().catalog().table(StoredFile::NAME)?.clone();
         let Value::Object(fields) = serde_json::to_value(file)? else { anyhow::bail!("StoredFile is not an object") };
         let txn = app.db().begin_write().await?;
-        let inserted = txn.with_state(|s| {
-            if let Some(token) = token {
-                let now = now_s() as i64;
-                // An index seek (`ensure_schema`): nearly always nothing to delete.
-                // `USED_TOKENS_TABLE`, spelled out: no SQL string to build per upload.
-                const PURGE: &str = "DELETE FROM _storage_used_upload_tokens WHERE expires_at < ?1";
-                const MARK: &str =
-                    "INSERT OR IGNORE INTO _storage_used_upload_tokens (nonce, expires_at) VALUES (?1, ?2)";
-                s.conn().prepare_cached(PURGE)?.execute([now])?;
-                let fresh = s.conn().prepare_cached(MARK)?.execute(rusqlite::params![token.n, token.e as i64])?;
-                if fresh == 0 {
-                    return Ok(Err(TokenProblem::Used));
-                }
+        if let Some(token) = token {
+            let db = crate::db::query::MutationDb::new(txn.clone());
+            if token_used(&db, &token.n).await? {
+                txn.rollback();
+                return Ok(Err(TokenProblem::Used));
             }
+            // An index seek: nearly always there is nothing to delete.
+            let expired = db
+                .query::<UsedUpload>()
+                .with_index(UsedUpload::by_expires_at, |q| q.lt(UsedUpload::expires_at, now_s() as f64));
+            for used in expired.take(MAX_PURGED).await? {
+                db.delete(used.id).await?;
+            }
+            db.insert(UsedUpload { nonce: token.n.clone(), expires_at: token.e as f64 }).await?;
+        }
+        txn.with_state(|s| {
             s.insert_with_id(&table, id, fields, |doc| {
                 crate::private::validate_doc::<StoredFile>(&Value::Object(doc.clone())).map_err(|e| {
                     anyhow::anyhow!("inserted document {id} does not match table `{}`: {e}", StoredFile::NAME)
                 })
-            })?;
-            Ok(Ok(()))
+            })
         })?;
-        match inserted {
-            Ok(()) => {
-                txn.commit_with(|_, _| Ok(())).await.context("committing the file's document")?;
-                Ok(Ok(Id::from_doc_id(id)))
-            }
-            Err(problem) => {
-                txn.rollback();
-                Ok(Err(problem))
-            }
-        }
+        txn.commit_with(|_, _| Ok(())).await.context("committing the file's document")?;
+        Ok(Ok(Id::from_doc_id(id)))
     }
 
     /// Write `bytes` as a new file (no upload URL involved): the blob, then its document.
@@ -665,9 +659,16 @@ impl StorageService {
             Ok(Ok(id)) => Ok(id),
             Ok(Err(problem)) => anyhow::bail!("{problem}"),
             Err(e) => {
-                self.delete_blob(&id.encode()).await.ok();
+                self.delete_blob_of(id, &e).await;
                 Err(e)
             }
+        }
+    }
+
+    /// The document of this blob could not be inserted. (Unless that isn't known: then it stays for the sweep.)
+    pub(crate) async fn delete_blob_of(&self, id: DocId, e: &crate::Error) {
+        if !e.is::<crate::error::Unconfirmed>() {
+            self.delete_blob(&id.encode()).await.ok();
         }
     }
 
@@ -775,26 +776,39 @@ impl StorageService {
     }
 }
 
-fn token_used(conn: &Connection, nonce: &str) -> crate::Result<bool> {
-    let found: Option<i64> = conn
-        .query_row(&format!("SELECT 1 FROM {USED_TOKENS_TABLE} WHERE nonce = ?1"), [nonce], |r| r.get(0))
-        .optional()?;
-    Ok(found.is_some())
+async fn token_used(db: &crate::QueryDb, nonce: &str) -> crate::Result<bool> {
+    let used =
+        db.query::<UsedUpload>().with_index(UsedUpload::by_nonce, |q| q.eq(UsedUpload::nonce, nonce.to_string()));
+    Ok(used.first().await?.is_some())
 }
 
-/// Create the raw table of used upload tokens (idempotent). Runs once when the app opens.
+/// What an earlier version kept in a table of its own is in [`UsedUpload`]: other servers have that one too. Runs once
+/// when the app opens.
 pub(crate) async fn ensure_schema(app: &App) -> crate::Result<()> {
-    let txn = app.db().begin_write().await?;
-    txn.with_state(|s| {
-        s.conn().execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {USED_TOKENS_TABLE} (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) \
-             WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS {USED_TOKENS_TABLE}_by_expiry ON {USED_TOKENS_TABLE} (expires_at);"
-        ))?;
-        Ok(())
+    let snapshot = app.db().snapshot().await?;
+    let left: Vec<(String, i64)> = snapshot.with_conn(|c| {
+        let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
+        if !c.query_row(there, [EARLIER_USED_TOKENS], |r| r.get::<_, bool>(0))? {
+            return Ok(Vec::new());
+        }
+        let mut stmt =
+            c.prepare(&format!("SELECT nonce, expires_at FROM {EARLIER_USED_TOKENS} WHERE expires_at >= ?1"))?;
+        let left = stmt.query_map([now_s() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(left)
     })?;
-    txn.commit_with(|_, _| Ok(())).await?;
-    Ok(())
+    drop(snapshot);
+    if !left.is_empty() {
+        app.write(|db| async move {
+            for (nonce, expires_at) in left {
+                if !token_used(&db, &nonce).await? {
+                    db.insert(UsedUpload { nonce, expires_at: expires_at as f64 }).await?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    app.db().with_writer(|c| Ok(c.execute_batch(&format!("DROP TABLE IF EXISTS {EARLIER_USED_TOKENS}"))?)).await
 }
 
 /// The upload rate limit check for `ip`: `Err(retry_after)` when exhausted.
@@ -813,5 +827,37 @@ pub(crate) fn check_thumbnail_rate(service: &StorageService, ip: &str) -> Result
             service.limiter.check("storage_thumbnail", ip, crate::auth::rate_limit::Rule { burst, per_minute })
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod used_upload_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uploads_that_an_earlier_version_recorded_stay_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = async || App::open(dir.path(), crate::AppOptions::default()).await.unwrap();
+        let close = async |app: App| {
+            app.db().seal().await.unwrap();
+            drop(app);
+        };
+        close(open().await).await;
+        let raw = || Connection::open(dir.path().join("data.db")).unwrap();
+        let (soon, before) = (now_s() as i64 + 1000, now_s() as i64 - 1000);
+        raw()
+            .execute_batch(&format!(
+                "CREATE TABLE {EARLIER_USED_TOKENS} (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+                 INSERT INTO {EARLIER_USED_TOKENS} VALUES ('valid', {soon}), ('expired', {before});"
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            let app = open().await;
+            let used = async |nonce| app.read(|db| async move { token_used(&db, nonce).await }).await.unwrap();
+            assert!(used("valid").await && !used("expired").await && !used("other").await);
+            close(app).await;
+            let left = "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1";
+            assert_eq!(raw().query_row(left, [EARLIER_USED_TOKENS], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
     }
 }

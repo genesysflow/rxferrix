@@ -212,12 +212,17 @@ pub(crate) struct WriterShared {
 
 /// The way to the thread that commits batches left open ([`WriterShared::release_finished`]).
 #[derive(Default)]
-pub(super) struct Committer(Mutex<Option<std::sync::mpsc::Sender<Instant>>>);
+pub(super) struct Committer(Mutex<Option<std::sync::mpsc::Sender<Due>>>);
+
+/// When to commit, and the runtime of the mutation that left the batch open: `on_commit` hooks spawn tasks on it, as they
+/// do when a mutation commits the batch.
+type Due = (Instant, Option<tokio::runtime::Handle>);
 
 impl Committer {
     /// Whether the thread is there to do it.
     fn commit_at(&self, at: Instant) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(at).is_ok())
+        let due = (at, tokio::runtime::Handle::try_current().ok());
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(due).is_ok())
     }
 }
 
@@ -229,13 +234,14 @@ pub(super) struct CommitThread {
 
 impl CommitThread {
     pub(super) fn start(shared: &Arc<WriterShared>) -> anyhow::Result<CommitThread> {
-        let (tx, rx) = std::sync::mpsc::channel::<Instant>();
+        let (tx, rx) = std::sync::mpsc::channel::<Due>();
         let thread = std::thread::Builder::new().name("rxferrix-commit".into()).spawn({
             let shared = Arc::downgrade(shared);
             move || {
-                for at in rx {
+                for (at, runtime) in rx {
                     std::thread::sleep(at.saturating_duration_since(Instant::now()));
                     let Some(shared) = shared.upgrade() else { return };
+                    let _runtime = runtime.as_ref().map(|r| r.enter());
                     shared.commit_lingering();
                 }
             }

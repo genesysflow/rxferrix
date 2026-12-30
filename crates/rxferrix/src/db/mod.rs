@@ -1243,6 +1243,22 @@ mod tests {
         assert_eq!(durable(dir.path()), one_more(before, false));
     }
 
+    /// The hooks of a batch that the thread commits can spawn tasks, as deleting a file's blob does.
+    #[tokio::test]
+    async fn hooks_of_a_batch_left_open_run_in_the_runtime() {
+        let (_dir, db) = lossy(false).await;
+        expect(&db, 3).await;
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        txn.on_commit(move || {
+            let on = std::thread::current().name().map(str::to_owned);
+            tokio::spawn(async move { tx.send(on).unwrap() });
+        });
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(rx.await.unwrap().as_deref(), Some("rxferrix-commit"));
+    }
+
     /// The caller of a batch left open is gone, and so is the database right after: its write is kept, and nothing
     /// holds the file open.
     #[tokio::test]

@@ -58,12 +58,17 @@ pub fn router(app: App) -> Router {
             .merge(dashboard_ui());
     }
     routes
-        // Inside CORS, so a browser can read a 429; preflights never count.
-        .layer(axum::middleware::from_fn_with_state(app.clone(), rate_limits::limit_requests))
-        // Permissive CORS is fine: auth uses bearer tokens, never ambient cookies (the OAuth state cookie only rides
-        // on top-level navigations, which CORS doesn't govern). Administrators can restrict origins at runtime.
-        .layer(cors(&app))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), connection_close_while_draining))
+        // As one layer (the first is the outermost): each `layer` puts every route behind one more boxed service, and
+        // axum clones all of them for each request.
+        .layer((
+            axum::middleware::from_fn_with_state(app.clone(), connection_close_while_draining),
+            // Permissive CORS is fine: auth uses bearer tokens, never ambient cookies (the OAuth state cookie only
+            // rides on top-level navigations, which CORS doesn't govern). Administrators can restrict origins at
+            // runtime.
+            cors(&app),
+            // Inside CORS, so a browser can read a 429; preflights never count.
+            axum::middleware::from_fn_with_state(app.clone(), rate_limits::limit_requests),
+        ))
         .with_state(app)
 }
 

@@ -319,7 +319,8 @@ pub fn insert_document(
 ) -> anyhow::Result<i64> {
     anyhow::ensure!(table_number <= MAX_TABLE_NUMBER, "table number {table_number} is too large");
     conn.prepare_cached(INSERT_DOCUMENT)?
-        .query_row(params![&id[..], table_number, json, ts as i64, RID_TABLE_SHIFT], |r| r.get(0))
+        .execute(params![&id[..], table_number, json, ts as i64, RID_TABLE_SHIFT])
+        .map(|_| conn.last_insert_rowid())
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
                 anyhow::anyhow!("id collision: document {} already exists", data_encoding::HEXLOWER.encode(id))
@@ -329,19 +330,28 @@ pub fn insert_document(
 }
 
 /// The range is the table's own: `(t << 40, t << 40 | (2^40 - 1)]`, an upper bound that doesn't overflow for
-/// [`MAX_TABLE_NUMBER`] (`(t + 1) << 40` would).
+/// [`MAX_TABLE_NUMBER`] (`(t + 1) << 40` would). (No `RETURNING rid`: SQLite would collect it in a B-tree of its own,
+/// opened and closed for each document, which took 4% to 6% of a mutation of inserts.)
 const INSERT_DOCUMENT: &str = "INSERT INTO documents (rid, id, table_number, json, ts)
      VALUES ((SELECT IFNULL(MAX(rid), ?2 << ?5) + 1 FROM documents
               WHERE rid > ?2 << ?5 AND rid <= (?2 << ?5) | ((1 << ?5) - 1)),
-             ?1, ?2, ?3, ?4)
-     RETURNING rid";
+             ?1, ?2, ?3, ?4)";
 
-/// Overwrite an existing document and return its rid.
-pub fn update_document(conn: &Connection, id: &[u8; 16], json: &str, ts: u64) -> anyhow::Result<i64> {
-    conn.prepare_cached("UPDATE documents SET json = ?2, ts = ?3 WHERE id = ?1 RETURNING rid")?
-        .query_row(params![&id[..], json, ts as i64], |r| r.get(0))
-        .optional()?
-        .with_context(|| format!("document {} not found", data_encoding::HEXLOWER.encode(id)))
+/// [`get_document`], with the document's rid.
+pub fn get_row(conn: &Connection, id: &[u8; 16]) -> anyhow::Result<Option<(i64, String)>> {
+    Ok(conn
+        .prepare_cached("SELECT rid, json FROM documents WHERE id = ?1")?
+        .query_row([&id[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+/// Overwrite the document whose rid is `rid`.
+pub fn update_document(conn: &Connection, rid: i64, json: &str, ts: u64) -> anyhow::Result<()> {
+    let updated = conn
+        .prepare_cached("UPDATE documents SET json = ?2, ts = ?3 WHERE rid = ?1")?
+        .execute(params![rid, json, ts as i64])?;
+    anyhow::ensure!(updated == 1, "no document has rid {rid}");
+    Ok(())
 }
 
 pub fn delete_document(conn: &Connection, id: &[u8; 16]) -> anyhow::Result<()> {
@@ -543,6 +553,11 @@ fn scan_index<R>(
 mod tests {
     use super::*;
 
+    fn update(conn: &Connection, id: &[u8; 16], json: &str, ts: u64) -> anyhow::Result<()> {
+        let (rid, _) = get_row(conn, id)?.context("no such document")?;
+        update_document(conn, rid, json, ts)
+    }
+
     #[test]
     fn a_new_limit_does_not_plan_the_statement_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -610,8 +625,9 @@ mod tests {
         // The next number follows the last document of the table, also after a delete.
         delete_document(&conn, &id(2, 3)).unwrap();
         assert_eq!(insert_document(&conn, &id(2, 9), 2, "{}", 1).unwrap(), rid(2, 3));
-        assert_eq!(update_document(&conn, &id(1, 1), "{\"a\":1}", 2).unwrap(), rid(1, 1));
-        assert!(update_document(&conn, &id(1, 7), "{}", 2).is_err());
+        update(&conn, &id(1, 1), "{\"a\":1}", 2).unwrap();
+        assert_eq!(get_row(&conn, &id(1, 1)).unwrap(), Some((rid(1, 1), "{\"a\":1}".into())));
+        assert!(update_document(&conn, rid(1, 7), "{}", 2).is_err());
         // The next rid is one seek to the end of the table's range.
         assert_eq!(
             plan(&conn, INSERT_DOCUMENT),
@@ -816,11 +832,11 @@ mod tests {
                 });
                 let smalls = (1..n).filter(|i| !is_large(*i)).step_by(10);
                 let update_small = batched(&conn, &mut smalls.clone(), &|c, i| {
-                    update_document(c, &id(i), &small(1), i).unwrap();
+                    update(c, &id(i), &small(1), i).unwrap();
                 });
                 let larges = (0..n).filter(|i| is_large(*i));
                 let update_large = batched(&conn, &mut larges.clone(), &|c, i| {
-                    update_document(c, &id(i), &large[1], i).unwrap();
+                    update(c, &id(i), &large[1], i).unwrap();
                 });
                 let (query, build) = if with {
                     let t = Instant::now();
@@ -841,7 +857,7 @@ mod tests {
                     (format!("scan {scan:>9.1?}"), format!(", building the index {build:.1?}"))
                 };
                 let to_small = batched(&conn, &mut larges.clone().step_by(2), &|c, i| {
-                    update_document(c, &id(i), &small(2), i).unwrap();
+                    update(c, &id(i), &small(2), i).unwrap();
                 });
                 let delete_small =
                     batched(&conn, &mut smalls.clone().step_by(2), &|c, i| delete_document(c, &id(i)).unwrap());
@@ -886,9 +902,9 @@ mod tests {
         let (count, largest) = large_documents(&conn, 2).unwrap();
         assert_eq!((count, largest), (3, vec![(2, id(2, 1), 500_000), (3, id(3, 5), 200_000)]));
         // The index follows updates and deletes.
-        update_document(&conn, &id(2, 1), "{}", 2).unwrap();
+        update(&conn, &id(2, 1), "{}", 2).unwrap();
         delete_document(&conn, &id(3, 5)).unwrap();
-        update_document(&conn, &id(1, 0), &"y".repeat(100_000), 2).unwrap();
+        update(&conn, &id(1, 0), &"y".repeat(100_000), 2).unwrap();
         assert_eq!(large_documents(&conn, 10).unwrap(), (2, vec![(1, id(1, 0), 100_000), (1, id(1, 4), 70_000)]));
         // Only the partial index is read.
         assert_eq!(

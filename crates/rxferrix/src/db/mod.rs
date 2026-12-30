@@ -654,6 +654,7 @@ impl Database {
             // Decided here, under the writer lock (the switch only changes under it): all or nothing per transaction.
             journal: self.journal.is_enabled().then(journal::Changes::default),
             force_ts_bump: false,
+            half_written: false,
         };
         Ok(Arc::new(WriteTxn {
             state: Mutex::new(Some(state)),
@@ -1138,6 +1139,44 @@ mod tests {
         insert(&txn).await.unwrap();
         let ts = txn.commit_with(|_, _| Ok(())).await.unwrap();
         assert_eq!(ts, before.3 + 1 + !joined as u64);
+    }
+
+    /// A write that fails after its first statement leaves a document without its index entries: a mutation that
+    /// catches the error can neither write on nor commit. One that fails at the first (an id that exists) can.
+    #[tokio::test]
+    async fn a_half_written_document_is_never_committed() {
+        let (dir, db) = lossy(false).await;
+        write_one(&db).await;
+        let before = durable(dir.path());
+        db.with_writer(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER broken BEFORE INSERT ON index_entries WHEN (SELECT COUNT(*) FROM u) = 1
+                 BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+            )?)
+        })
+        .await
+        .unwrap();
+        let txn = db.begin_write().await.unwrap();
+        let failed = insert(&txn).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("broken"), "{failed:#}");
+        // (What broke is over: only the first failure keeps the rest from being written.)
+        txn.with_state(|s| Ok(s.conn().execute("INSERT INTO u VALUES (2)", [])?)).unwrap();
+        for failed in [insert(&txn).await.map(|_| 0), txn.commit_with(|_, _| Ok(())).await.map_err(Into::into)] {
+            let failed = format!("{:#}", failed.unwrap_err());
+            assert!(failed.contains("failed part way"), "{failed}");
+        }
+        assert_eq!(durable(dir.path()), before);
+
+        db.with_writer(|c| Ok(c.execute_batch("DROP TRIGGER broken")?)).await.unwrap();
+        let txn = db.begin_write().await.unwrap();
+        let table = db.catalog().table("t").unwrap().clone();
+        let id = DocId::new_random(table.number);
+        let insert = |s: &mut WriteState| s.insert_with_id(&table, id, Map::new(), |_| Ok(()));
+        txn.with_state(insert).unwrap();
+        let collision = format!("{:#}", txn.with_state(insert).unwrap_err());
+        assert!(collision.contains("already exists"), "{collision}");
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(durable(dir.path()), one_more(before, false));
     }
 
     async fn write_one(db: &Arc<Database>) -> u64 {

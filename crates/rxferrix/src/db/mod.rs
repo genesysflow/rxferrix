@@ -206,9 +206,6 @@ impl Database {
         let path = dir.join("data.db");
         crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = storage::open_writer(&path)?;
-        if options.fsync_commits {
-            writer.pragma_update(None, "synchronous", "FULL")?;
-        }
         // A negative cache_size is in KiB.
         writer.pragma_update(
             None,
@@ -237,6 +234,12 @@ impl Database {
         if options.journal {
             // Rows a previous run didn't ship count towards the bound from the start.
             journal.set_pending_bytes(journal::stats(&writer)?.map(|s| s.3).unwrap_or(0));
+        }
+        // Only now: what precedes is some 120 commits in a new database (every table and index), and none needs to wait
+        // for the disk. The sync of the first commit after them covers them all (it is one file, the WAL); before that,
+        // nothing was promised to anyone, and a setup lost with the power is made again by the next start.
+        if options.fsync_commits {
+            writer.pragma_update(None, "synchronous", "FULL")?;
         }
         let checkpointer = checkpoint::Checkpointer::start(&path)?;
         checkpoint::install_hook(&writer, checkpointer.signal());

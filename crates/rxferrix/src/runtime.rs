@@ -1402,7 +1402,8 @@ impl App {
             scheduler: crate::scheduler::Scheduler::in_action(self.clone(), identity.clone(), path),
             workflows: crate::workflow::Workflows::in_action(self.clone(), identity.clone(), path),
             olap: crate::olap::Olap::new(self.clone()),
-            env: crate::env::Env::in_action(self.clone()),
+            // An org has no variables of its own yet: the main app's.
+            env: crate::env::Env::in_action(self.main_app()),
             app: self.clone(),
             identity: identity.clone(),
         };

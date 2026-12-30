@@ -53,7 +53,7 @@ use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::Value;
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use tower::ServiceExt as _;
 
 use crate::auth::AuthFailure;
@@ -72,6 +72,8 @@ const PARALLEL: usize = 8;
 const WOKEN_IDLE: Duration = Duration::from_secs(5);
 /// How long closing an org waits for its running requests, services and actions.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// How long a request waits for others to be closed, with [`OrgsConfig::max_open`] open.
+const ROOM_WAIT: Duration = Duration::from_secs(5);
 /// An org that can't be opened for its jobs is tried again after this.
 const RETRY_WAKE_MS: f64 = 60_000.0;
 
@@ -135,10 +137,10 @@ impl OrgsConfig {
         self
     }
 
-    /// The most org databases open at once. Past it, the one unused for longest is closed first; if all are in use,
-    /// the request gets a 503. Default: 1000.
+    /// The most org databases open at once. Past it, the one unused for longest is closed first; if there is
+    /// no room within 5 seconds, the request gets a 503. Default: 1000.
     pub fn max_open(mut self, max: usize) -> Self {
-        self.max_open = max.max(1);
+        self.max_open = max.clamp(1, Semaphore::MAX_PERMITS);
         self
     }
 }
@@ -227,6 +229,7 @@ struct Open {
     app: App,
     router: Router,
     lock: crate::ops::DirLock,
+    place: OwnedSemaphorePermit,
 }
 
 struct Slot {
@@ -307,7 +310,8 @@ pub(crate) struct Registry {
     config: OrgsConfig,
     main: std::sync::OnceLock<WeakApp>,
     slots: Mutex<HashMap<Arc<str>, Arc<Slot>>>,
-    open: AtomicUsize,
+    /// As many as may be open at once; an open one holds one.
+    places: Arc<Semaphore>,
     opened: AtomicUsize,
     closed: AtomicUsize,
     /// The server is stopping: nothing is opened any more.
@@ -319,10 +323,10 @@ pub(crate) struct Registry {
 impl Registry {
     pub(crate) fn new(config: OrgsConfig) -> Registry {
         Registry {
+            places: Arc::new(Semaphore::new(config.max_open)),
             config,
             main: Default::default(),
             slots: Default::default(),
-            open: Default::default(),
             opened: Default::default(),
             closed: Default::default(),
             stopping: Default::default(),
@@ -417,25 +421,36 @@ impl Registry {
         if !exists {
             return Err(Refusal::NotFound);
         }
-        // Counted before it is open, so that opening several at once can't pass the limit together.
-        let mut open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
-        while open > self.config.max_open {
-            if !self.close_least_used().await {
-                self.open.fetch_sub(1, Ordering::SeqCst);
-                return Err(Refusal::TooMany);
-            }
-            open = self.open.load(Ordering::SeqCst);
-        }
-        match self.open_app(&main, name).await {
+        let place = self.place().await?;
+        match self.open_app(&main, name, place).await {
             Ok(opened) => {
                 *guard = Some(opened);
                 self.opened.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err(e) => {
-                self.open.fetch_sub(1, Ordering::SeqCst);
-                Err(Refusal::Failed(e.context(format!("org `{}`", slot.name))))
+            Err(e) => Err(Refusal::Failed(e.context(format!("org `{}`", slot.name)))),
+        }
+    }
+
+    /// One of the [`OrgsConfig::max_open`] places, first come first served; for it, the orgs unused for longest are
+    /// closed.
+    async fn place(self: &Arc<Self>) -> Result<OwnedSemaphorePermit, Refusal> {
+        let started = Instant::now();
+        let mut place = std::pin::pin!(self.places.clone().acquire_owned());
+        let mut pause = Duration::ZERO;
+        loop {
+            let got = tokio::time::timeout(pause, &mut place).await;
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(Refusal::Failed(anyhow::anyhow!("the server is stopping")));
             }
+            if let Ok(place) = got {
+                return place.map_err(|e| Refusal::Failed(e.into()));
+            }
+            if started.elapsed() > ROOM_WAIT {
+                return Err(Refusal::TooMany);
+            }
+            // None can be closed: they are in use, or closing for those who came first.
+            pause = if self.close_least_used().await { Duration::ZERO } else { Duration::from_millis(5) };
         }
     }
 
@@ -443,7 +458,7 @@ impl Registry {
         main.dir().join("orgs").join(name)
     }
 
-    async fn open_app(&self, main: &App, name: Arc<str>) -> crate::Result<Open> {
+    async fn open_app(&self, main: &App, name: Arc<str>, place: OwnedSemaphorePermit) -> crate::Result<Open> {
         let dir = Self::dir(main, &name);
         let lock = crate::ops::DirLock::acquire(&dir)?;
         crate::ops::backup::finish_interrupted_restore(&dir)?;
@@ -466,7 +481,7 @@ impl Registry {
             }
         }
         let router = crate::server::router(app.clone());
-        Ok(Open { app, router, lock })
+        Ok(Open { app, router, lock, place })
     }
 
     /// Close `slot` if it is open and `idle_for` long unused, and it won't have something to do within that time.
@@ -502,7 +517,7 @@ impl Registry {
     }
 
     async fn close_now(&self, mut guard: OwnedRwLockWriteGuard<Option<Open>>, name: Arc<str>) -> crate::Result<()> {
-        let Some(Open { app, router, lock }) = guard.take() else { return Ok(()) };
+        let Some(Open { app, router, lock, place }) = guard.take() else { return Ok(()) };
         app.begin_drain();
         app.scheduler_state().notify(); // its loop ends (it holds the app)
         app.begin_close();
@@ -530,7 +545,7 @@ impl Registry {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         drop(lock);
-        self.open.fetch_sub(1, Ordering::SeqCst);
+        drop(place);
         self.closed.fetch_add(1, Ordering::Relaxed);
         let main = self.main()?;
         mark(&main, &name, false, next).await?;
@@ -767,7 +782,7 @@ impl App {
     /// How many org databases are open, and were opened and closed.
     pub fn org_stats(&self) -> OrgStats {
         self.org_registry().map_or_else(Default::default, |r| OrgStats {
-            open: r.open.load(Ordering::SeqCst),
+            open: r.config.max_open - r.places.available_permits(),
             opened: r.opened.load(Ordering::Relaxed),
             closed: r.closed.load(Ordering::Relaxed),
         })

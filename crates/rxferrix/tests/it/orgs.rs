@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use rxferrix::auth::{AuthConfig, Identity};
 use rxferrix::runtime::AppOptions;
 use rxferrix::scheduler::SchedulerOptions;
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::authkit::{Http, Ws, code_of, token};
 
-mod app {
+pub mod app {
     use std::time::Duration;
 
     use rxferrix::prelude::*;
@@ -570,6 +571,54 @@ async fn a_canceled_request_doesnt_break_the_opening() {
     assert!(guest.result.is_ok(), "server code isn't asked");
     drop(org);
     until("closed", async || t.app().org_stats().open == 0).await;
+}
+
+/// More at once than may be open: they wait their turn, and only a limit that stays reached is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_wait_for_room() {
+    let t = TestApp::with_options(options(config().max_open(3))).await.unwrap();
+    t.start_scheduler().await.unwrap();
+    for n in 0..30 {
+        t.mutation::<app::create_empty>((format!("org{n}"),)).await.unwrap();
+    }
+    let all = futures::stream::iter(0..30).map(|n| {
+        let app = t.app();
+        async move { app.org_app(&format!("org{n}")).await?.mutation::<app::add>(("x".to_string(),)).await }
+    });
+    for result in all.buffer_unordered(12).collect::<Vec<_>>().await {
+        result.unwrap();
+    }
+    assert!(t.app().org_stats().open <= 3);
+    let mut held = Vec::new();
+    for n in 0..3 {
+        held.push(t.app().org_app(&format!("org{n}")).await.unwrap());
+    }
+    let refused = t.app().org_app("org3").await.map(|_| ()).unwrap_err();
+    assert!(refused.to_string().contains("too many orgs"), "{refused:#}");
+    held.pop();
+    t.app().org_app("org3").await.unwrap();
+}
+
+/// Nothing of a closed org stays behind in memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_orgs_are_gone() {
+    let t = TestApp::with_options(options(config().idle(Duration::ZERO))).await.unwrap();
+    t.start_scheduler().await.unwrap();
+    t.mutation::<app::create_empty>(("acme".to_string(),)).await.unwrap();
+    let files = || std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten();
+    let open_files = || {
+        let of_ours =
+            |f: &std::fs::DirEntry| std::fs::read_link(f.path()).is_ok_and(|p| p.starts_with(t.dir().join("orgs")));
+        files().filter(of_ours).count()
+    };
+    for n in 0..5 {
+        let org = t.app().org_app("acme").await.unwrap();
+        org.mutation::<app::add>((n.to_string(),)).await.unwrap();
+        assert!(!cfg!(target_os = "linux") || open_files() > 0);
+        drop(org);
+        until("closed", async || t.app().org_stats().open == 0).await;
+        until("its files closed", async || open_files() == 0).await;
+    }
 }
 
 #[test]

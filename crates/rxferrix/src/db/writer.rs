@@ -320,6 +320,7 @@ impl WriterShared {
                 // The caller woken last waits in a slot of this worker thread that no other thread takes tasks from,
                 // until this task gives way. That may be many commits later, each on this thread: with 2 writers
                 // on a disk that syncs in 1.2 ms, one of them waited 86 ms for the other's 60. This pushes it out.
+                // (How tokio 1.x schedules, not something it promises: if that changes, this is a wasted task, no more.)
                 runtime.spawn(std::future::ready(()));
             }
             return;

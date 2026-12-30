@@ -101,8 +101,10 @@ Release builds on one machine, from development (dates are when they were taken)
 - **Waiting for the callers of the last commit (2026-12-30, in memory with 1.2 ms added to each sync, medians of five
   runs):** writers in a loop, mutations/s before and after: 2 of them 750 and 1,446 (p99 86 and 1.5 ms), 4 2,440 and
   2,774, 16 7,400 and 9,426, 64 25.9k and 29.6k; sockets with one call in flight 4% to 20% more. Mutations arriving
-  at random times, 3,000 a second: p50 2.00 and 1.99 ms, p99 2.72 and 2.86 ms. On a real disk (encrypted btrfs, 1.1 ms per
-  sync), 2 writers 632 and 1,224 (p99 90 and 2.9 ms), 16 5,665 and 6,694, 64 19.8k and 21.9k/s (24 runs).
+  at random times, 3,000 a second: p50 2.00 and 1.99 ms, p99 2.72 and 2.86 ms; 300 and
+  1,000 a second the same before and after (seven runs). On a real disk (encrypted btrfs, 1.1 ms per
+  sync), 2 writers 632 and 1,224 (p99 90 and 2.9 ms), 16 5,665 and 6,694, 64 no clear
+  difference (19.8k and 21.9k/s, but the runs overlap).
 - **Transfers over WebSockets (2026-11-24, `bench_transfer`, encrypted btrfs with fsync, about 3 ms per fsync that
   day):** a mutation that reads two of 100,000 accounts and writes both, 64 sockets with 40 calls in flight each,
   medians of three 8-second runs. Accounts picked uniformly: 13.3k transfers/s, about 17.5k/s once the recorded

@@ -326,7 +326,7 @@ async fn send_entries(tx: &Out, entries: &[journal::JournalEntry], mut at: u64) 
         for e in entries {
             anyhow::ensure!(e.ts == at + 1, "the journal has a gap after ts {at}");
             at = e.ts;
-            write!(out, "{}\t{}\t{}\n", e.ts, e.time, e.changes)?;
+            writeln!(out, "{}\t{}\t{}", e.ts, e.time, e.changes)?;
         }
         Ok(())
     })?;
@@ -608,7 +608,10 @@ impl Registry {
             };
             if arrived {
                 let mut out = Vec::new();
-                link::frame(&mut out, |out| Ok(out.extend(ARRIVED)))?;
+                link::frame(&mut out, |out| {
+                    out.extend(ARRIVED);
+                    Ok(())
+                })?;
                 // (It asks the main database if it doesn't hear this.)
                 let _ = send_frames(&tx, out).await;
             } else {
@@ -754,6 +757,9 @@ impl Incoming {
 
 async fn ack(tx: &Out, ts: u64) -> crate::Result<()> {
     let mut out = Vec::new();
-    link::frame(&mut out, |out| Ok(out.extend(ts.to_be_bytes())))?;
+    link::frame(&mut out, |out| {
+        out.extend(ts.to_be_bytes());
+        Ok(())
+    })?;
     send_frames(tx, out).await
 }

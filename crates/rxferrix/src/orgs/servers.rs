@@ -571,7 +571,7 @@ pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64) -
         if let Some(max) = s.max_orgs {
             let on = s.name.clone();
             let has = db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, on)).count().await?;
-            if has >= max.max(0) as u64 {
+            if has >= u64::from(max) {
                 continue;
             }
         }

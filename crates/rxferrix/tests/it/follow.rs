@@ -956,6 +956,30 @@ mod bench {
                     let _ = replay.await;
                 });
             }
+            // `BENCH_FOLLOWERS` followers that acknowledge every commit and replay none.
+            "receivers" => {
+                let primary: SocketAddr = std::env::var("BENCH_FEED").unwrap().parse().unwrap();
+                pinned_runtime(&cpus("CLIENT")).block_on(async {
+                    let mut running = Vec::new();
+                    for _ in 0..env("BENCH_FOLLOWERS", 1) {
+                        let dir = tempfile::tempdir().unwrap();
+                        std::fs::copy(std::env::var("BENCH_KEY").unwrap(), dir.path().join("auth_secret.key")).unwrap();
+                        let options =
+                            FollowOptions { discard: true, stale_after: None, ..options(dir.path(), primary) };
+                        follow::copy_database(dir.path(), &options).await.unwrap();
+                        let app = App::open(dir.path(), follower_app(false)).await.unwrap();
+                        let progress = Arc::new(Progress::default());
+                        tokio::spawn(follow::follow(app.clone(), options, progress.clone()));
+                        while progress.connections.load(Ordering::Relaxed) == 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        running.push((app, dir));
+                    }
+                    println!("SAY ready");
+                    tokio::task::spawn_blocking(told).await.unwrap();
+                    running.iter().for_each(|(app, _)| app.begin_close());
+                });
+            }
             "clients" => {
                 // `BENCH_TARGETS`: `name=addr*sockets,...`
                 let targets = std::env::var("BENCH_TARGETS").unwrap();
@@ -1257,6 +1281,93 @@ mod bench {
                 }
             });
         }
+    }
+
+    /// What each follower costs the primary, without what it does itself: `BENCH_MANY` ("none,0,1,2,4,8,16"; `none` is
+    /// a server without a journal) that only acknowledge commits. `BENCH_WRITERS` (1024) tasks insert without a pause, or, with
+    /// `BENCH_RATE`, mutations arrive that often; for `BENCH_SECS` (4).
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored --nocapture"]
+    fn bench_follow_many() {
+        let runtime = pinned_runtime(&cpus("PRIMARY"));
+        let many = std::env::var("BENCH_MANY").unwrap_or_else(|_| "none,0,1,2,4,8,16".into());
+        for many in many.split(',') {
+            runtime.block_on(async {
+                let n: usize = many.parse().unwrap_or(0);
+                let role = if many == "none" { Role::Alone } else { Role::Primary };
+                let t = TestApp::with_options(AppOptions { role, ..Default::default() }).await.unwrap();
+                let feed = feed_at_if(&t, many != "none").await;
+                let mut receivers = feed.as_ref().filter(|_| n > 0).map(|feed| {
+                    let key = t.dir().join("auth_secret.key").display().to_string();
+                    let vars = [("BENCH_FEED", feed.addr.to_string()), ("BENCH_KEY", key), ("BENCH_FOLLOWERS", n.to_string())];
+                    Process::start("receivers", &vars)
+                });
+                if let (Some(r), Some(feed)) = (&mut receivers, &feed) {
+                    r.says();
+                    assert_eq!(feed.followers().len(), n);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let first = t.app().db().write_log().latest();
+                let cpu = cpu_of(std::process::id());
+                let started = Instant::now();
+                let stop = started + Duration::from_secs(env("BENCH_SECS", 4));
+                let rate = env("BENCH_RATE", 0);
+                let insert = |app: App, group: u64| async move {
+                    let args = json!({ "group": group % 10 });
+                    app.run_mutation(&bench_fns::bench_insert::path(), args, &Identity::default()).await.unwrap();
+                };
+                let writers: Vec<_> = (0..if rate == 0 { env("BENCH_WRITERS", 1024) } else { 1 })
+                    .map(|w| {
+                        let app = t.app().clone();
+                        tokio::spawn(async move {
+                            let mut tick = (rate > 0).then(|| tokio::time::interval(Duration::from_secs_f64(1.0 / rate as f64)));
+                            while Instant::now() < stop {
+                                match &mut tick {
+                                    Some(tick) => {
+                                        tick.tick().await;
+                                        tokio::spawn(insert(app.clone(), w));
+                                    }
+                                    None => insert(app.clone(), w).await,
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                // The primary's ts and that of the follower furthest behind, every millisecond.
+                let mut samples: Vec<(Instant, u64, u64)> = Vec::new();
+                let latest = || t.app().db().write_log().latest();
+                let acked = || feed.as_ref().and_then(|f| f.followers().iter().map(|(_, ts)| *ts).min()).unwrap_or(0);
+                while Instant::now() < stop {
+                    samples.push((Instant::now(), latest(), acked()));
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                futures::future::join_all(writers).await;
+                let took = started.elapsed().as_secs_f64();
+                let (commits, cpu) = ((latest() - first) as f64 / took, (cpu_of(std::process::id()) - cpu) / took);
+                let mut lags: Vec<Duration> = samples
+                    .iter()
+                    .filter(|(_, latest, acked)| n > 0 && acked < latest)
+                    .map(|(at, _, acked)| *at - samples[samples.partition_point(|(_, l, _)| l <= acked)].0)
+                    .collect();
+                lags.sort();
+                println!(
+                    "-- followers {many:>4}: {commits:.0} commits/s, {cpu:.2} cores; the last one's lag p50 {:.1?} p99 {:.1?}",
+                    percentile(&lags, 0.5),
+                    percentile(&lags, 0.99),
+                );
+                if let Some(r) = &mut receivers {
+                    r.tell("stop");
+                }
+                drop(receivers);
+                if let Some(feed) = feed {
+                    feed.stop().await;
+                }
+            });
+        }
+    }
+
+    async fn feed_at_if(t: &TestApp, on: bool) -> Option<Feed> {
+        if on { Some(feed_at(t, local()).await) } else { None }
     }
 
     /// One socket, then `BENCH_WRITERS` (1024), send one mutation after another for `BENCH_SECS` (4), to the primary or through a follower (which

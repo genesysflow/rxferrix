@@ -714,6 +714,9 @@ pub struct FollowOptions {
     /// `GET /api/health` fails while this follower is more than this far behind the primary ([`ASK`]). `None`: never.
     pub stale_after: Option<Duration>,
     pub timing: Timing,
+    /// For benchmarks of the primary: acknowledge commits without replaying them.
+    #[doc(hidden)]
+    pub discard: bool,
 }
 
 impl FollowOptions {
@@ -723,6 +726,7 @@ impl FollowOptions {
             primary: primary.into(),
             stale_after: Some(Duration::from_secs(60)),
             timing: Timing::default(),
+            discard: false,
         }
     }
 
@@ -1011,12 +1015,17 @@ async fn follow_once(
                 let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
                 let replaying = replaying.clone().lock_owned().await;
                 // Replaying a batch doesn't yield: on a thread of its own.
-                let ts = tokio::task::spawn_blocking(move || {
-                    let _replaying = replaying;
-                    runtime.block_on(app.db().replay_batch(&batch))
-                })
-                .await?
-                .context(ReplayFailed)?;
+                let last = batch.last().map_or(0, |e| e.ts);
+                let ts = if options.discard {
+                    last
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        let _replaying = replaying;
+                        runtime.block_on(app.db().replay_batch(&batch))
+                    })
+                    .await?
+                    .context(ReplayFailed)?
+                };
                 let mut ack = Vec::new();
                 link::frame(&mut ack, |out| {
                     out.extend(ts.to_be_bytes());

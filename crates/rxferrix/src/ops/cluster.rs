@@ -267,7 +267,8 @@ impl Cluster {
         write(dir, &kept)?;
         let names: Vec<String> = options.servers.iter().map(|(name, _)| name.clone()).collect();
         let (seed, after) = (rand::random(), options.after);
-        let node = Node::new(&options.name, &names, after, kept.ballot.clone(), Duration::ZERO, seed);
+        let mut node = Node::new(&options.name, &names, after, kept.ballot.clone(), Duration::ZERO, seed);
+        node.seen(terms.iter().map(|(term, _)| *term).max().unwrap_or(0));
         let view = View { term: node.term(), role: Role::Waiting };
         let (mut links, mut outgoing) = (BTreeMap::new(), Vec::new());
         for (name, address) in options.servers.iter().filter(|(name, _)| *name != options.name) {
@@ -511,6 +512,11 @@ impl Cluster {
         let began = storage::read_meta_u64(&conn, storage::META_TS)? + 1;
         conn.execute("INSERT OR IGNORE INTO _terms (term, began) VALUES (?1, ?2)", [term as i64, began as i64])?;
         let terms = storage::read_terms(&conn)?;
+        // (Else commits would count as those of another primary.)
+        anyhow::ensure!(
+            term_at(&terms, began) == term && terms.contains(&(term, began)),
+            "the database knows of a later term than {term}: {terms:?}"
+        );
         conn.close().map_err(|(_, e)| e)?;
         lock(&self.state).terms = terms;
         Ok(())

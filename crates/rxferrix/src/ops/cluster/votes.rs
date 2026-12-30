@@ -136,6 +136,8 @@ pub(crate) struct Node {
     recall: u64,
     recalled: BTreeMap<String, (Option<u64>, bool)>,
     held: bool,
+    /// The highest term of which its database has something.
+    seen: u64,
     random: u64,
 }
 
@@ -163,10 +165,17 @@ impl Node {
             recall: 0,
             recalled: BTreeMap::new(),
             held: false,
+            seen: 0,
             random: seed,
         };
         node.recall = node.random();
         node
+    }
+
+    /// Its database is from servers that had come to `term`: a term of theirs is never used again, whatever became of
+    /// what they voted.
+    pub(crate) fn seen(&mut self, term: u64) {
+        self.seen = self.seen.max(term);
     }
 
     pub(crate) fn ballot(&self) -> Option<&Ballot> {
@@ -324,10 +333,10 @@ impl Node {
                 let whole = self.recalled.iter().filter(|(name, (_, whole))| *whole && **name != self.founder);
                 let new = whole.count() + 1 < self.majority();
                 let standing = if new { Standing::New } else { Standing::Lost };
-                self.ballot = Some(Ballot { term, vote, standing });
+                self.ballot = Some(Ballot { term: term.max(self.seen), vote, standing });
             }
             None if self.me == self.founder => {
-                self.ballot = Some(Ballot { term: 1, vote, standing: Standing::Founder });
+                self.ballot = Some(Ballot { term: self.seen + 1, vote, standing: Standing::Founder });
                 self.lead(now, out);
             }
             None => {}
@@ -452,3 +461,23 @@ pub(crate) fn settled(own: u64, others: impl Iterator<Item = u64>, servers: usiz
 
 #[cfg(test)]
 mod simulation;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All servers but the first have lost everything, and that one was told to begin anew.
+    #[test]
+    fn a_new_beginning_is_a_new_term() {
+        let names = ["a", "b", "c"].map(String::from);
+        let mut a = Node::new("a", &names, Duration::from_secs(1), None, Duration::ZERO, 1);
+        a.seen(7);
+        let (last, mut out) = (Last { term: 7, ts: 100 }, Out::new());
+        a.tick(Duration::ZERO, last, &mut out);
+        let Some((_, Message::Recall { n })) = out.first().cloned() else { panic!("{out:?}") };
+        for other in ["b", "c"] {
+            a.hear(Duration::ZERO, last, other, Message::Recalled { n, term: None, whole: false }, &mut out);
+        }
+        assert_eq!((a.role(), a.term()), (Role::Primary, 8));
+    }
+}

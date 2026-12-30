@@ -43,10 +43,16 @@ impl Servers {
         std::fs::create_dir(root.path().join("files")).unwrap();
         let servers = Servers { root, children: [None, None, None], http, peers };
         for i in 0..3 {
-            std::fs::create_dir(servers.dir(i)).unwrap();
-            std::fs::write(servers.dir(i).join("auth_secret.key"), "ab".repeat(32)).unwrap();
+            servers.empty(i);
         }
         servers
+    }
+
+    /// A new disk, with the servers' key.
+    fn empty(&self, i: usize) {
+        let _ = std::fs::remove_dir_all(self.dir(i));
+        std::fs::create_dir(self.dir(i)).unwrap();
+        std::fs::write(self.dir(i).join("auth_secret.key"), "ab".repeat(32)).unwrap();
     }
 
     fn dir(&self, i: usize) -> PathBuf {
@@ -324,9 +330,7 @@ async fn a_database_of_its_own_is_never_replaced() {
     assert!(s.log(1).contains("isn't a copy of the others'"), "{}", s.logs());
     // (To begin with, all have to be there: one that isn't might know better.)
     assert!(!s.answers(0).await && !s.answers(2).await);
-    std::fs::remove_dir_all(s.dir(1)).unwrap();
-    std::fs::create_dir(s.dir(1)).unwrap();
-    std::fs::write(s.dir(1).join("auth_secret.key"), "ab".repeat(32)).unwrap();
+    s.empty(1);
     s.start(1);
     s.all_answer().await;
     assert_eq!(s.notes(2, 1).await, [7]);
@@ -344,4 +348,51 @@ async fn a_database_of_its_own_is_never_replaced() {
     s.start(0);
     assert!(!s.ends(0).await);
     assert!(s.log(0).contains("a database of its own"), "{}", s.logs());
+}
+
+/// What is left to do by hand when a majority is gone for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_server_that_is_left_begins_anew() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let terms = |s: &Servers| -> Vec<(i64, i64)> {
+        let db = rusqlite::Connection::open(s.dir(0).join("data.db")).unwrap();
+        let mut terms = db.prepare("SELECT term, began FROM _terms ORDER BY term").unwrap();
+        terms.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    // The first one isn't the primary at the end.
+    s.kill(0);
+    s.until("another one is the primary", async || s.primary() != 0 && s.answers(s.primary()).await).await;
+    s.start(0);
+    s.all_answer().await;
+    let write = async |s: &Servers, n: i64| {
+        let args = json!({ "n": n });
+        s.until("it writes", async || {
+            Http::new(s.http[0]).call("mutation", &fns::follow_write::path(), args.clone(), None).await.0 == 200
+        })
+        .await;
+    };
+    write(&s, 1).await;
+    (0..3).for_each(|i| s.kill(i));
+    let before = terms(&s);
+    assert!(before.len() >= 2, "{before:?}");
+    [1, 2].map(|i| s.empty(i));
+    (0..3).for_each(|i| s.start(i));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!s.answers(0).await, "it can't know that nobody has more");
+    // The others know by now that there were servers before.
+    (0..3).for_each(|i| s.kill(i));
+    [1, 2].map(|i| s.empty(i));
+    std::fs::remove_file(s.dir(0).join("servers.json")).unwrap();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    write(&s, 2).await;
+    for i in 0..3 {
+        s.until("all have it", async || s.notes(i, 9).await == [1, 2]).await;
+    }
+    s.kill(0);
+    let after = terms(&s);
+    assert_eq!(after[..before.len()], before);
+    assert!(after.len() == before.len() + 1 && after.last().unwrap().0 > before.last().unwrap().0, "{after:?}");
 }

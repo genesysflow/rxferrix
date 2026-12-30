@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use super::votes::Role as Voted;
 use super::{Cluster, Options};
-use crate::ops::follow::{self, Elected, Feed, FollowOptions, Incoming, NeedsCopy, Role};
+use crate::ops::follow::{self, Elected, Feed, FeedOptions, FollowOptions, Incoming, NeedsCopy, Role};
 use crate::ops::{WebOptions, tls};
 use crate::runtime::{App, AppOptions};
 
@@ -41,6 +41,7 @@ pub(crate) struct Server {
     /// Of an app with orgs: this server among those that have them, but for its id and address.
     pub(crate) org_server: Option<crate::orgs::servers::ServerOptions>,
     pub(crate) stale_after: Option<Duration>,
+    pub(crate) feed: FeedOptions,
     pub(crate) migrate: bool,
     pub(crate) on_start: Vec<StartHook>,
     pub(crate) threads: Option<usize>,
@@ -242,7 +243,7 @@ impl Server {
         };
         let ready = watch::Sender::new(false);
         let elected = Elected { cluster: cluster.clone(), term, settled, ready: ready.subscribe() };
-        let feed = Feed::serve_from(&app, self.peers, Incoming::Handed(handed), Default::default(), Some(elected));
+        let feed = Feed::serve_from(&app, self.peers, Incoming::Handed(handed), self.feed, Some(elected));
         let feed = feed.await?;
         let lost = async {
             let mut view = cluster.view();

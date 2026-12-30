@@ -80,8 +80,18 @@ pub struct OpsServeArgs {
     #[arg(value_parser = super::parse_duration)]
     pub follow_stale_after: Duration,
 
+    /// With --followers or --servers: how long the changes are kept for a server that is away. One that comes back later
+    /// gets a new copy of the database, by itself.
+    #[arg(long, env = "RXFERRIX_FOLLOWER_GRACE", value_name = "DURATION", default_value = "1h")]
+    #[arg(value_parser = super::parse_duration)]
+    pub follower_grace: Duration,
+    /// With --followers or --servers: at most how much of changes is kept for them, on the disk of each server.
+    #[arg(long, env = "RXFERRIX_FOLLOWER_MAX_PENDING", value_name = "SIZE", default_value = "1GB")]
+    #[arg(value_parser = crate::cli::parse_size)]
+    pub follower_max_pending: u64,
+
     /// One of three or more servers that elect a primary among them: `a=10.0.0.1:8091,b=10.0.0.2:8091,c=10.0.0.3:8091`,
-    /// each with its name and the address where the others reach it, the same list on every server. All answer
+    /// each with its name and the address where the others reach it, the same names on every server. All answer
     /// everything, like a primary (--followers) and those that follow it; when the primary is gone, another one takes
     /// its place, with every write that was answered: a write is answered once a majority of the servers has it on disk.
     /// The first server's database is the one they start with. All need the same `auth_secret.key`. Without
@@ -191,6 +201,11 @@ fn host_port(s: &str) -> Result<String, String> {
 }
 
 impl OpsServeArgs {
+    pub(crate) fn feed(&self) -> super::follow::FeedOptions {
+        let (grace, max_pending) = (self.follower_grace, self.follower_max_pending);
+        super::follow::FeedOptions { grace, max_pending, ..Default::default() }
+    }
+
     /// Apply metrics and backup settings to the app's options (scheduled backups become a cron).
     pub fn apply(&self, options: &mut AppOptions) {
         if self.metrics {

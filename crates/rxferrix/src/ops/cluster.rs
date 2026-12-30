@@ -45,7 +45,8 @@ pub(crate) const FILE: &str = "servers.json";
 pub struct Options {
     /// Which of `servers` this one is.
     pub name: String,
-    /// Every server's name and address, the same list everywhere. The first one's database is the one they start with.
+    /// Every server's name, the same list everywhere, and its address as this one reaches it. The first one's database
+    /// is the one they start with.
     pub servers: Vec<(String, String)>,
     /// Without a word from the primary for this long, the others elect another.
     pub after: Duration,
@@ -81,8 +82,9 @@ impl Options {
         self.servers.iter().find(|(name, _)| *name == self.name).map_or("", |(_, address)| address)
     }
 
+    /// (Not the addresses: one that changes is given to one server after another.)
     fn list(&self) -> String {
-        self.servers.iter().map(|(name, address)| format!("{name}={address}")).collect::<Vec<_>>().join(",")
+        self.servers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(",")
     }
 
     fn majority(&self) -> usize {

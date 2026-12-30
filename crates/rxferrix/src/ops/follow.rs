@@ -418,7 +418,7 @@ pub(crate) async fn accept<F>(
                 let serving = serve(protocol, stream);
                 connections.spawn(async move {
                     if let Err(e) = serving.await {
-                        tracing::warn!("another server's connection ended: {e:#}");
+                        ended(None, &e);
                     }
                 });
                 while connections.try_join_next().is_some() {}
@@ -450,10 +450,21 @@ pub(crate) async fn accept<F>(
             };
             drop(handshake);
             if let Err(e) = serve(protocol, stream).await {
-                tracing::warn!(%peer, "another server's connection ended: {e:#}");
+                ended(Some(peer), &e);
             }
         });
         while connections.try_join_next().is_some() {}
+    }
+}
+
+/// Another server's connection has come to an end.
+fn ended(peer: Option<SocketAddr>, e: &crate::Error) {
+    let peer = peer.map(tracing::field::display);
+    // (It was stopped, or killed: whoever needs it says so.)
+    let gone = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof);
+    match gone {
+        true => tracing::debug!(peer, "another server closed its connection"),
+        false => tracing::warn!(peer, "another server's connection ended: {e:#}"),
     }
 }
 

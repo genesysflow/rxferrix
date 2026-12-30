@@ -1409,7 +1409,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
         let server = crate::ops::tls::start_with(router, &listen, inherited).await?;
         let feed = match followers {
             Some(listener) => {
-                let feed = crate::ops::follow::Feed::serve(&app, listener, Default::default()).await?;
+                let feed = crate::ops::follow::Feed::serve(&app, listener, args.ops.feed()).await?;
                 tracing::info!("listening for followers on {}", feed.addr);
                 Some(feed)
             }
@@ -1579,6 +1579,7 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         web,
         hsts: !args.ops.no_hsts,
         stale_after: (!args.ops.follow_stale_after.is_zero()).then_some(args.ops.follow_stale_after),
+        feed: args.ops.feed(),
         migrate: args.migrate,
         on_start: on_start.into_iter().map(|hook| hook.0).collect(),
         threads: max_worker_threads,

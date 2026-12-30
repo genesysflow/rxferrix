@@ -393,6 +393,46 @@ async fn another_server_is_the_primary_when_it_is_gone() {
     }
 }
 
+/// The servers are told one after another where one of them is now, while they are used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_gets_another_address() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let (stop, all) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let writer = tokio::spawn(write(s.http, 0, stop.clone(), all.clone()));
+    let moves = (s.primary() + 1) % 3;
+    s.peers[moves] = free()[0];
+    // The primary at last.
+    for i in [moves, (moves + 1) % 3, (moves + 2) % 3] {
+        let before = all.load(Ordering::SeqCst);
+        s.until("writes go on", async || all.load(Ordering::SeqCst) > before + 20).await;
+        s.signal(i, "TERM");
+        assert!(s.ends(i).await);
+        s.start(i);
+        // (It is away for the primary until that one is told.)
+        for i in (0..3).filter(|i| *i != moves) {
+            s.until("the others answer", async || s.answers(i).await).await;
+        }
+    }
+    s.all_answer().await;
+    stop.store(true, Ordering::SeqCst);
+    let (done, longest) = tokio::time::timeout(Duration::from_secs(30), writer).await.unwrap().unwrap();
+    assert!(longest < Duration::from_secs(10), "{longest:?}{}", s.logs());
+    // Also the one that was moved is followed.
+    while s.primary() != moves {
+        let primary = s.primary();
+        s.signal(primary, "TERM");
+        assert!(s.ends(primary).await);
+        s.until("another primary", async || s.primary() != primary).await;
+        s.start(primary);
+        s.all_answer().await;
+    }
+    for i in 0..3 {
+        s.until("it has all", async || s.notes(i, 9).await.len() as i64 == done).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_of_its_own_is_never_replaced() {
     let mut s = Servers::new();

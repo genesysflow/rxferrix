@@ -72,13 +72,34 @@ pub struct OpsServeArgs {
     /// and pass everything else on to it: mutations and actions, signing in, files. The data directory needs the
     /// primary's `auth_secret.key`.
     #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
-    #[arg(conflicts_with_all = ["followers", "replicate_to", "backup_every", "olap"])]
+    #[arg(conflicts_with_all = ["followers", "backup_every", "olap"])]
     pub follow: Option<String>,
     /// With --follow: /api/health answers 503 while this server's data is more than this far behind the primary's (it
     /// can't reach the primary, or doesn't keep up with it). `0s`: never.
     #[arg(long, env = "RXFERRIX_FOLLOW_STALE_AFTER", value_name = "DURATION", default_value = "60s")]
     #[arg(value_parser = super::parse_duration)]
     pub follow_stale_after: Duration,
+
+    /// With --follow, for an app with a database per org: have orgs on this server too, which are then read and written
+    /// here. Every server serves every org, wherever it is, and orgs move between servers while they are used. A name
+    /// for this server that no other has, and that it keeps.
+    #[arg(long, env = "RXFERRIX_SERVER_NAME", value_name = "NAME", requires_all = ["follow", "peers"])]
+    pub server_name: Option<String>,
+    /// With --server-name: listen for the other servers on this address, e.g. `0.0.0.0:8092`. Encrypted like
+    /// --followers, and only for servers with the same `auth_secret.key`.
+    #[arg(long, env = "RXFERRIX_PEERS", value_name = "ADDR", requires = "server_name")]
+    pub peers: Option<SocketAddr>,
+    /// With --server-name: where the other servers reach --peers, if that isn't an address of one interface.
+    #[arg(long, env = "RXFERRIX_SERVER_ADDRESS", value_name = "HOST:PORT", requires = "server_name")]
+    #[arg(value_parser = host_port)]
+    pub server_address: Option<String>,
+    /// With --server-name or --followers: the group of servers this one is in (`ctx.orgs.set_group`), such as `quiet`
+    /// for few orgs that pay for it. Default: `default`, which also has the orgs that aren't in another group.
+    #[arg(long, env = "RXFERRIX_SERVER_GROUP", value_name = "GROUP")]
+    pub server_group: Option<String>,
+    /// With --server-name or --followers: the most orgs this server gets (1: one that has a server to itself).
+    #[arg(long, env = "RXFERRIX_SERVER_MAX_ORGS", value_name = "N")]
+    pub server_max_orgs: Option<u32>,
 
     /// Keep an analytics copy of the data in DuckDB (`<data dir>/olap.duckdb`) for read-only SQL from actions
     /// (`ctx.olap`). Needs a binary built with the `olap` feature.
@@ -144,7 +165,7 @@ pub struct OpsServeArgs {
 fn host_port(s: &str) -> Result<String, String> {
     match s.trim().rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0) => Ok(s.trim().to_string()),
-        _ => Err("expected HOST:PORT, the primary's --followers address".into()),
+        _ => Err("expected HOST:PORT".into()),
     }
 }
 
@@ -186,6 +207,11 @@ impl OpsServeArgs {
         if self.follow.is_some() {
             options.role = super::follow::Role::Follower;
         }
+        // (A follower's has an id too, which is in its data directory: `crate::cli::serve_follower`.)
+        if self.followers.is_some() && options.orgs.is_some() {
+            use crate::orgs::servers::PRIMARY;
+            options.org_server = Some(self.org_server(PRIMARY, PRIMARY));
+        }
         if let Some(every) = self.backup_every {
             let schedule = ScheduledBackup {
                 to: None,
@@ -195,6 +221,48 @@ impl OpsServeArgs {
             };
             options.scheduler.crons.push(schedule.cron(every));
         }
+    }
+
+    /// What this server is among those that have orgs.
+    pub(crate) fn org_server(&self, name: &str, id: &str) -> crate::orgs::servers::ServerOptions {
+        let mut server = crate::orgs::servers::ServerOptions::new(name, id);
+        server.address = self.server_address.clone().or(self.peers.map(|addr| addr.to_string()));
+        if let Some(group) = &self.server_group {
+            server.group = group.clone();
+        }
+        server.max_orgs = self.server_max_orgs;
+        server
+    }
+
+    /// What clap can't check.
+    pub(crate) fn check(&self, orgs: bool) -> crate::Result<()> {
+        use crate::orgs::{servers::PRIMARY, valid_name};
+        anyhow::ensure!(
+            self.follow.is_none() || self.replicate_to.is_none() || self.server_name.is_some(),
+            "--replicate-to with --follow is for the orgs of a server with a --server-name; the main database's \
+             replica is made by the primary"
+        );
+        if let Some(name) = &self.server_name {
+            anyhow::ensure!(orgs, "--server-name is for an app with a database per org (RxFerrix::orgs)");
+            anyhow::ensure!(
+                valid_name(name) && name != PRIMARY,
+                "--server-name: 1 to 63 lowercase letters, digits and dashes, and not `{PRIMARY}` (the primary)"
+            );
+            anyhow::ensure!(
+                self.server_address.is_some() || self.peers.is_some_and(|a| !a.ip().is_unspecified() && a.port() > 0),
+                "--peers listens on every interface: say where the other servers reach it with --server-address"
+            );
+        }
+        if self.server_group.is_some() || self.server_max_orgs.is_some() {
+            anyhow::ensure!(
+                self.server_name.is_some() || self.followers.is_some(),
+                "--server-group and --server-max-orgs are for a server among several (--server-name, --followers)"
+            );
+        }
+        if let Some(group) = &self.server_group {
+            anyhow::ensure!(valid_name(group), "--server-group: 1 to 63 lowercase letters, digits and dashes");
+        }
+        Ok(())
     }
 
     fn redirect(&self, default_on: bool) -> crate::Result<Option<SocketAddr>> {

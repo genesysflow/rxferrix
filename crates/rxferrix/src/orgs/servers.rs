@@ -17,6 +17,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use super::{Org, keep, row, valid_name};
@@ -270,10 +271,10 @@ pub async fn report(ctx: &MutationCtx, report: Report) -> Result<()> {
     report_in(&ctx.db, report, ctx.now()).await
 }
 
-#[internal_mutation]
+#[internal_action]
 #[doc(hidden)]
-pub async fn claim(ctx: &MutationCtx, name: String, server: String) -> Result<Option<Org>> {
-    claim_in(&ctx.db, &name, &server).await
+pub async fn claim(ctx: &ActionCtx, name: String, server: String) -> Result<Option<Org>> {
+    book(&ctx.app).claim(&name, &server).await
 }
 
 #[internal_mutation]
@@ -294,10 +295,10 @@ pub async fn wake_later(ctx: &MutationCtx, name: String, server: String, at: f64
     wake_later_in(&ctx.db, &name, &server, at).await
 }
 
-#[internal_mutation]
+#[internal_action]
 #[doc(hidden)]
-pub async fn arrived(ctx: &MutationCtx, name: String, to: String, epoch: i64) -> Result<bool> {
-    arrived_in(&ctx.db, &name, &to, epoch, ctx.now()).await
+pub async fn arrived(ctx: &ActionCtx, name: String, to: String, epoch: i64) -> Result<bool> {
+    book(&ctx.app).arrived(&name, &to, epoch).await
 }
 
 #[internal_mutation]
@@ -338,6 +339,16 @@ pub(super) fn book(main: &App) -> Book {
 }
 
 impl Book {
+    /// Whose an org is must outlive a power loss, also where other commits may not: two servers would have it.
+    async fn on_disk(&self) -> crate::Result<()> {
+        if self.main.options().fsync_commits {
+            return Ok(());
+        }
+        // (What a checkpoint has moved to the database file meanwhile, it has synced.)
+        let wal = self.main.dir().join("data.db-wal");
+        tokio::task::spawn_blocking(move || std::fs::File::open(wal)?.sync_all()).await?.context("syncing data.db-wal")
+    }
+
     fn now(&self) -> f64 {
         self.main.db().clock().now_ms()
     }
@@ -353,9 +364,13 @@ impl Book {
     pub(super) async fn claim(&self, name: &str, server: &str) -> crate::Result<Option<Org>> {
         let (name, server) = (name.to_string(), server.to_string());
         if self.away {
-            return self.main.mutation::<claim>((name, server)).await;
+            return self.main.action::<claim>((name, server)).await;
         }
-        self.main.write(|db| async move { claim_in(&db, &name, &server).await }).await
+        let org = self.main.write(|db| async move { claim_in(&db, &name, &server).await }).await?;
+        if org.as_ref().is_some_and(|org| org.moving_to.is_some()) {
+            self.on_disk().await?;
+        }
+        Ok(org)
     }
 
     pub(super) async fn made(&self, name: &str, epoch: i64) -> crate::Result<()> {
@@ -385,9 +400,11 @@ impl Book {
     pub(super) async fn arrived(&self, name: &str, to: &str, epoch: i64) -> crate::Result<bool> {
         let (name, to, now) = (name.to_string(), to.to_string(), self.now());
         if self.away {
-            return self.main.mutation::<arrived>((name, to, epoch)).await;
+            return self.main.action::<arrived>((name, to, epoch)).await;
         }
-        self.main.write(|db| async move { arrived_in(&db, &name, &to, epoch, now).await }).await
+        let arrived = self.main.write(|db| async move { arrived_in(&db, &name, &to, epoch, now).await }).await?;
+        self.on_disk().await?;
+        Ok(arrived)
     }
 
     pub(super) async fn gave_up(&self, name: &str, to: &str, error: String) -> crate::Result<()> {

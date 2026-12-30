@@ -74,6 +74,7 @@ pub(crate) use mirror::welcome;
 use crate::db::query::MutationDb;
 use crate::guard::Origin;
 use crate::ops::follow::Role;
+use crate::ops::replicate::ReplicationOptions;
 use crate::prelude::*;
 use crate::runtime::{App, Identity, QueryOutcome, WeakApp};
 use crate::storage::StorageBackend;
@@ -511,6 +512,8 @@ pub(crate) struct Registry {
     wake: Notify,
     /// How this server reaches the others that have orgs, once it has to.
     peers: std::sync::OnceLock<Arc<proxy::Peers>>,
+    /// [`replicates_to`](Self::replicates_to); none if it can't be used.
+    replica: std::sync::OnceLock<Option<crate::ops::backup::BackupTarget>>,
     /// The orgs that are being fetched from another server.
     fetching: Mutex<std::collections::HashSet<String>>,
     fetches: Mutex<tokio::task::JoinSet<()>>,
@@ -539,6 +542,7 @@ impl Registry {
             registered: Default::default(),
             wake: Notify::new(),
             peers: Default::default(),
+            replica: Default::default(),
             fetching: Default::default(),
             fetches: Default::default(),
             next_sweep: Default::default(),
@@ -559,6 +563,16 @@ impl Registry {
         }
         let peers = Arc::new(proxy::Peers::new(main)?);
         Ok(self.peers.get_or_init(|| peers).clone())
+    }
+
+    /// Where the orgs of a server that isn't the primary are replicated to.
+    fn replicates_to(&self, main: &App) -> Option<(ReplicationOptions, crate::ops::backup::BackupTarget)> {
+        let options = main.options().ops.replication.clone()?;
+        let made = self.replica.get_or_init(|| {
+            let built = options.build_target(main.dir());
+            built.inspect_err(|e| tracing::error!("--replicate-to: orgs aren't replicated: {e:#}")).ok()
+        });
+        made.clone().map(|target| (options, target))
     }
 
     /// This server follows the one at `primary`.

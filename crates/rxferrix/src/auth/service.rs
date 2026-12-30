@@ -25,9 +25,15 @@ use super::tables::{Admin, Session, User};
 use super::tokens::{AccessClaims, Keys, TokenError, ct_eq, random_token};
 use crate::UserError;
 use crate::id::Id;
+use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::model::StoredSettings;
 use crate::settings::rate_limits::TokenCaller;
+
+/// On a follower: how long a session that isn't known here is waited for, with a token no older than this many
+/// seconds.
+const SESSION_ARRIVES: Duration = Duration::from_secs(3);
+const NEW_TOKEN_S: u64 = 60;
 
 /// Tokens returned by every successful sign-in and refresh.
 #[derive(Debug, Clone, Serialize)]
@@ -554,8 +560,21 @@ impl AuthService {
             return Ok((authenticated, watch));
         }
         // Read before the session: the snapshot has every commit up to it (see `session_cache`).
-        let read_from = log.latest();
-        match store::session_active(app, session, principal, now).await {
+        let mut read_from = log.latest();
+        let mut found = store::session_active(app, session, principal, now).await;
+        if app.options().role == Role::Follower && now_s().saturating_sub(claims.iat) < NEW_TOKEN_S {
+            // Another server started it a moment ago, and its commit isn't here yet.
+            let mut commits = log.subscribe();
+            commits.mark_changed();
+            let deadline = tokio::time::Instant::now() + SESSION_ARRIVES;
+            while matches!(found, Ok(None))
+                && let Ok(Ok(())) = tokio::time::timeout_at(deadline, commits.changed()).await
+            {
+                read_from = log.latest();
+                found = store::session_active(app, session, principal, now).await;
+            }
+        }
+        match found {
             Ok(Some(expires_at)) => {
                 self.sessions.insert(log, by_id, *session.as_bytes(), principal, expires_at, read_from);
                 Ok((authenticated, watch))

@@ -376,3 +376,220 @@ async fn an_org_moves_while_it_is_used() {
     // It opens again from what is on the disk.
     b.f.app.close_orgs().await;
 }
+
+/// Orgs go to a server of their group by themselves, off one that is drained, and only where there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn orgs_follow_their_group_and_leave_a_drained_server() {
+    let p = Primary::start(config()).await;
+    let quiet = {
+        let mut quiet = server("quiet-1", "quiet");
+        quiet.max_orgs = Some(1);
+        p.member_in(follower_dir(&p.t), quiet).await
+    };
+    p.knows("quiet-1").await;
+    let (ann, _) = p.user("ann").await;
+    for org in ["acme", "globex"] {
+        p.http.ok("mutation", &app::create::path(), json!({ "org": org }), &ann).await;
+        at(p.addr, org).ok("mutation", &app::add::path(), json!({ "text": org }), &ann).await;
+        assert_eq!(p.row(org).await.server, "main", "the quiet server is for others");
+    }
+    let put_in = async |org: &str, group: Option<&str>| {
+        p.t.mutation::<app::put_in>((org.to_string(), group.map(String::from))).await
+    };
+    put_in("acme", Some("Quiet!")).await.assert_user_error("invalid_group");
+    // One pays for more.
+    put_in("acme", Some("quiet")).await.unwrap();
+    p.is_on("acme", "quiet-1").await;
+    assert_eq!(notes(&quiet.f.app, "acme").await, ["acme"]);
+    // There is no room for another, until there is another server.
+    put_in("globex", Some("quiet")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((p.row("globex").await.server, p.row("globex").await.moving_to), ("main".into(), None));
+    let second = p.member("quiet-2", "quiet").await;
+    p.is_on("globex", "quiet-2").await;
+    // Drained, with the only other one full: it stays, and is there to be used.
+    p.as_admin::<servers::drain>(("quiet-2".to_string(), true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(p.row("globex").await.server, "quiet-2");
+    p.as_admin::<servers::remove_server>(("quiet-2".to_string(),)).await.assert_user_error("server_has_orgs");
+    // Back among the others.
+    put_in("acme", None).await.unwrap();
+    p.is_on("acme", "main").await;
+    p.is_on("globex", "quiet-1").await;
+    assert_eq!(at(p.addr, "globex").ok("query", &app::notes::path(), json!({}), &ann).await, json!(["globex"]));
+    second.stop().await;
+    p.as_admin::<servers::remove_server>(("quiet-2".to_string(),)).await.unwrap();
+    // By hand: to where it isn't, and to no one.
+    p.begin_move("acme", "main").await.assert_user_error("already_there");
+    p.begin_move("acme", "nowhere").await.assert_user_error("server_not_found");
+    p.begin_move("nobody", "main").await.assert_user_error("org_not_found");
+    p.t.mutation::<servers::move_to>(("acme".to_string(), "quiet-1".to_string())).await.assert_user_error("unauthenticated");
+}
+
+/// A member that is stopped and started again has its orgs, their jobs, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_comes_back_to_its_orgs() {
+    let p = Primary::start(config().idle(Duration::from_millis(200))).await;
+    let b = p.member("b", "default").await;
+    let (ann, _) = p.user("ann").await;
+    for org in ["acme", "globex"] {
+        p.http.ok("mutation", &app::create::path(), json!({ "org": org }), &ann).await;
+        if p.row(org).await.server != "b" {
+            p.moved(org, "b").await;
+        }
+        at(p.addr, org).ok("mutation", &app::add::path(), json!({ "text": org }), &ann).await;
+    }
+    // A job of an org that is closed when it is due.
+    let later = json!({ "text": "later", "ms": 1500 });
+    at(p.addr, "acme").ok("mutation", &app::add_later::path(), later.clone(), &ann).await;
+    until("the org is closed", async || !p.row("acme").await.open).await;
+    assert!(p.row("acme").await.next_wake.is_some());
+    let written = async |org: &str| at(p.addr, org).ok("query", &app::notes::path(), json!({}), &ann).await;
+    let has_later = async |org: &str| {
+        let row = p.row(org).await;
+        !row.open && row.next_wake.is_none()
+    };
+    until("the job has run", async || has_later("acme").await).await;
+    assert_eq!(written("acme").await, json!(["acme", "later"]));
+
+    // Due while the server is away.
+    at(p.addr, "globex").ok("mutation", &app::add_later::path(), later, &ann).await;
+    let dir = b.stop().await;
+    let (status, body) = at(p.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await;
+    assert_eq!((status, code_of(&body)), (503, "org_unavailable"), "{body}");
+    // The directory of an org that another server has by now goes aside; one that isn't known stays.
+    let orgs = dir.path().join("orgs");
+    let acme = std::fs::read_dir(&orgs).unwrap().flatten().find(|e| e.path().file_stem().unwrap() == "acme").unwrap();
+    std::fs::create_dir(orgs.join("unknown.0")).unwrap();
+    // Under another name, or with another's: refused, and nothing of it is touched.
+    let (mut renamed, mut twin) = (server("c", "default"), server("b", "default"));
+    (renamed.id, twin.id) = ("id of b".into(), "another".into());
+    let mut dir = Some(dir);
+    for wrong in [renamed, twin] {
+        let member = p.member_in(dir.take().unwrap(), wrong).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let there = at(member.f.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await;
+        assert_eq!(there.0, 503, "{}", there.1);
+        assert!(acme.path().exists());
+        dir = Some(member.stop().await);
+    }
+    let b = p.member_in(dir.take().unwrap(), server("b", "default")).await;
+    until("the job has run", async || has_later("globex").await).await;
+    assert_eq!(written("globex").await, json!(["globex", "later"]));
+    assert_eq!(written("acme").await, json!(["acme", "later"]));
+    assert!(orgs.join("unknown.0").exists());
+    b.stop().await;
+}
+
+/// A move that can't be done leaves the org where it is, in use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_fails_changes_nothing() {
+    let p = Primary::start(config()).await;
+    let (ann, _) = p.user("ann").await;
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "acme" }), &ann).await;
+    let acme = at(p.addr, "acme");
+    acme.ok("mutation", &app::add::path(), json!({ "text": "1" }), &ann).await;
+    // Its new server has its files elsewhere.
+    let b = {
+        let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
+        let mut server = server("b", "default");
+        server.address = Some(listener.local_addr().unwrap().to_string());
+        let mut options = AppOptions { role: Role::Follower, org_server: Some(server), ..options(p.orgs.clone()) };
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        options.storage.backend = rxferrix::storage::StorageBackend::Custom { store, prefix: String::new() };
+        let dir = follower_dir(&p.t);
+        let f = follower_opened(following(dir.path(), p.feed), dir.path(), options).await;
+        Member { _listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
+    };
+    p.knows("b").await;
+    p.begin_move("acme", "b").await.unwrap();
+    until("the move fails", async || p.row("acme").await.move_error.is_some()).await;
+    let row = p.row("acme").await;
+    assert!(row.move_error.as_ref().unwrap().contains("--storage"), "{row:?}");
+    assert_eq!((row.server.as_str(), row.moving_to), ("main", None));
+    acme.ok("mutation", &app::add::path(), json!({ "text": "2" }), &ann).await;
+    assert_eq!(notes(p.t.app(), "acme").await, ["1", "2"]);
+    assert!(!b.has("acme"));
+    assert_eq!(std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count(), 0);
+
+    // It is deleted while it moves.
+    let c = p.member("c", "default").await;
+    for n in 0..20 {
+        let org = format!("gone-{n}");
+        p.http.ok("mutation", &app::create::path(), json!({ "org": org }), &ann).await;
+        at(p.addr, &org).ok("mutation", &app::add::path(), json!({ "text": "1" }), &ann).await;
+        let to = if p.row(&org).await.server == "main" { "c" } else { "main" };
+        p.begin_move(&org, to).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(n * 5)).await;
+        p.t.mutation::<app::delete>((org.clone(),)).await.unwrap();
+    }
+    until("all are gone", async || p.t.query::<app::orgs>(()).await.unwrap() == 1).await;
+    until("and their files", async || {
+        let left = |dir: &std::path::Path| (0..20).any(|n| has_dir(dir, &format!("gone-{n}")));
+        !left(p.t.dir()) && !left(c.dir.path())
+    })
+    .await;
+    c.stop().await;
+    b.stop().await;
+}
+
+/// Backups and replicas of orgs on another server than the primary.
+#[tokio::test(flavor = "multi_thread")]
+async fn orgs_are_backed_up_and_replicated_where_they_are() {
+    let bucket = tempfile::tempdir().unwrap();
+    let to = |what: &str| bucket.path().join(what).to_str().unwrap().to_string();
+    let replication = || {
+        let mut replication = rxferrix::ops::replicate::ReplicationOptions::new(to("replica"));
+        replication.every = Duration::from_millis(50);
+        Some(replication)
+    };
+    let mut p = Primary::start(config()).await;
+    let _ = &mut p;
+    let b = {
+        let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
+        let mut server = server("b", "default");
+        server.address = Some(listener.local_addr().unwrap().to_string());
+        let mut options = AppOptions { role: Role::Follower, org_server: Some(server), ..options(p.orgs.clone()) };
+        options.ops.replication = replication();
+        options.ops.backup_target = Some(to("backups"));
+        let dir = follower_dir(&p.t);
+        let f = follower_opened(following(dir.path(), p.feed), dir.path(), options).await;
+        Member { _listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
+    };
+    p.knows("b").await;
+    let (ann, _) = p.user("ann").await;
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "acme" }), &ann).await;
+    if p.row("acme").await.server != "b" {
+        p.moved("acme", "b").await;
+    }
+    at(p.addr, "acme").ok("mutation", &app::add::path(), json!({ "text": "kept" }), &ann).await;
+    let dir = p.row("acme").await.dir;
+    let schedule = rxferrix::ops::backup::ScheduledBackup {
+        to: Some(to("backups")),
+        keep: 2,
+        include_aux: false,
+        include_files: false,
+    };
+    p.t.action::<rxferrix::ops::backup::run_scheduled>((schedule,)).await.unwrap();
+    let archives = std::fs::read_dir(bucket.path().join("backups/orgs").join(&dir)).unwrap().count();
+    assert_eq!(archives, 1);
+    // Its server is lost with its disk: another of the same name gets the org from the replica.
+    until("the org is replicated", async || bucket.path().join("replica/orgs").join(&dir).exists()).await;
+    let b = b.stop().await;
+    let place = b.path().join("orgs").join(&dir);
+    std::fs::rename(&place, b.path().join("lost")).unwrap();
+    let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
+    let mut again = server("b", "default");
+    again.address = Some(listener.local_addr().unwrap().to_string());
+    let mut options = AppOptions { role: Role::Follower, org_server: Some(again), ..options(p.orgs.clone()) };
+    options.ops.replication = replication();
+    let f = follower_opened(following(b.path(), p.feed), b.path(), options).await;
+    let _listener = Listener::serve(&f.app, listener).unwrap();
+    until("the org is back", async || {
+        let (status, body) = at(p.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await;
+        status == 200 && body["value"] == json!(["kept"])
+    })
+    .await;
+    f.app.close_orgs().await;
+    f.stop().await;
+}

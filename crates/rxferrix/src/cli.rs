@@ -1212,6 +1212,7 @@ fn configure(args: &ServeArgs, app: RxFerrix) -> crate::Result<Configured> {
         orgs,
         ..Default::default()
     };
+    args.ops.check(options.orgs.is_some())?;
     args.ops.apply(&mut options);
     let listen = args.ops.listen(args.http, &args.dir)?.with_public_port(public_https_port);
     Ok(Configured {
@@ -1503,7 +1504,7 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
     use crate::ops::follow::{self, FollowOptions, NeedsCopy};
     /// Between two copies, so that a follower that can't keep up doesn't have the primary make one after another.
     const BETWEEN_COPIES: Duration = Duration::from_secs(60);
-    let Configured { options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
+    let Configured { mut options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
     if !on_start.is_empty() {
         tracing::info!("not running the app's on_start hooks: they run on the primary");
     }
@@ -1522,6 +1523,11 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
     });
     let mut follow = FollowOptions::new(follow::prepare_dir(&args.dir)?, primary);
     follow.stale_after = (!args.ops.follow_stale_after.is_zero()).then_some(args.ops.follow_stale_after);
+    if let Some(name) = &args.ops.server_name {
+        // (Not the id itself: the primary keeps this one where administrators can read it.)
+        let id = blake3::hash(format!("server {}", follow.name).as_bytes()).to_hex();
+        options.org_server = Some(args.ops.org_server(name, &id[..16]));
+    }
     let mut copied: Option<std::time::Instant> = None;
     loop {
         let rt = serve_runtime(max_worker_threads)?;
@@ -1575,6 +1581,15 @@ async fn follow_and_serve(
 ) -> crate::Result<()> {
     let app = App::open(&args.dir, options.clone()).await?;
     crate::server::warn_without_socket_limit_per_ip(&app);
+    // Before this server says that it is there.
+    let peers = match args.ops.peers {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr).await;
+            let listener = listener.with_context(|| format!("listening for other servers on {addr}"))?;
+            Some(crate::orgs::proxy::Listener::serve(&app, listener)?)
+        }
+        None => None,
+    };
     let mut following = tokio::spawn(crate::ops::follow::follow(app.clone(), follow.clone(), Default::default()));
     let mut router = crate::ops::web::router(app.clone(), web);
     if listen.is_tls() && !args.ops.no_hsts {
@@ -1604,9 +1619,12 @@ async fn follow_and_serve(
             app.begin_drain();
             pauser.close();
             tokio::time::sleep(DRAIN_GRACE).await;
+            // First: the primary is told of each, through what ends with the app.
+            app.close_orgs().await;
             app.begin_close();
         })
         .await?;
+    drop(peers);
     let ended = match ended {
         Some(r) => r,
         None => following.await,

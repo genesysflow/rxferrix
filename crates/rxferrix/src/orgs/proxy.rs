@@ -32,6 +32,7 @@ use tokio_rustls::TlsStream;
 
 use super::servers;
 use crate::auth::AuthFailure;
+use crate::ops::backup::{BackupSpec, BackupTarget};
 use crate::ops::follow::http::{CLIENT_IP, MAX_HEADERS, SEEN, outgoing};
 use crate::ops::follow::link::{Protocol, Timing, Tls};
 use crate::runtime::App;
@@ -243,10 +244,52 @@ async fn relay(main: App, client: OnUpgrade, server: OnUpgrade) {
     }
 }
 
+/// Asks a server to back up the orgs it has ([`super::keep::back_up`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct BackUp {
+    pub(super) spec: BackupSpec,
+    /// Scheduled: how many are kept.
+    pub(super) keep: Option<usize>,
+}
+
+const BACK_UP: &str = "/back-up-orgs";
+
+/// Returns the orgs it failed for.
+pub(super) async fn ask_to_back_up(main: &App, server: &str, ask: &BackUp) -> crate::Result<Vec<String>> {
+    let peers = main.org_registry().context("no orgs")?.peers(main)?;
+    let address = peers.address(main, server).await?;
+    let request = hyper::Request::post(format!("http://{address}{BACK_UP}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(HOPS, 1)
+        .body(Body::from(serde_json::to_vec(ask)?))?;
+    let response = peers.client.request(request).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(Body::new(response.into_body()), 16 << 20).await?;
+    anyhow::ensure!(status.is_success(), "{status}: {}", String::from_utf8_lossy(&body));
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn back_up(State(app): State<App>, axum::Json(ask): axum::Json<BackUp>) -> Response {
+    let done = async {
+        let target = BackupTarget::for_app(&app)?;
+        super::keep::back_up(&app, &ask.spec, &target, ask.keep).await
+    };
+    let failed = match done.await {
+        Ok(()) => Vec::new(),
+        Err(e) => match e.downcast::<super::keep::NotBackedUp>() {
+            Ok(failed) => failed.0,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        },
+    };
+    axum::Json(failed).into_response()
+}
+
 /// Answer another server's requests until its connection ends, or this server closes (then those under way).
 pub(crate) async fn serve(app: &App, stream: TlsStream<TcpStream>) -> crate::Result<()> {
     let router = Router::new()
         .nest_service("/api/orgs", axum::routing::any(super::forward).with_state(app.clone()))
+        .route(BACK_UP, axum::routing::post(back_up))
+        .with_state(app.clone())
         .layer(axum::middleware::from_fn_with_state(app.clone(), from_another_server));
     let service = hyper_util::service::TowerToHyperService::new(router);
     let mut http = hyper::server::conn::http1::Builder::new();

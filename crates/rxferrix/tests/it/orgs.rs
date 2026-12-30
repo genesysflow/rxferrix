@@ -62,6 +62,11 @@ pub mod app {
     }
 
     #[internal_mutation]
+    pub async fn put_in(ctx: &MutationCtx, org: String, group: Option<String>) -> Result<()> {
+        ctx.orgs.set_group(&org, group.as_deref()).await
+    }
+
+    #[internal_mutation]
     pub async fn delete(ctx: &MutationCtx, org: String) -> Result<bool> {
         ctx.orgs.delete(&org).await
     }

@@ -19,6 +19,7 @@ use anyhow::Context as _;
 
 use super::{Org, org_dir, org_options};
 use crate::ops::backup::{self, BackupSpec, BackupTarget, RestoreOptions, SnapshotSource};
+use crate::ops::follow::Role;
 use crate::ops::replicate::{self, PointInTime, ReplicationOptions, Replicator};
 use crate::prelude::*;
 use crate::runtime::App;
@@ -46,11 +47,14 @@ pub(crate) fn under(dir: &str) -> String {
 
 /// The replication of an org: the main database's, to a place of its own.
 pub(super) fn replication(main: &App, dir: &str) -> Option<ReplicationOptions> {
-    let replicator = main.replication()?;
-    let options = replicator.options();
-    let target = replicator.target().child(&under(dir));
+    let (options, target) = match main.replication() {
+        Some(replicator) => (replicator.options().clone(), replicator.target().clone()),
+        // Another server than the primary replicates nothing of the main database.
+        None => main.org_registry()?.replicates_to(main)?,
+    };
+    let target = target.child(&under(dir));
     let every = main.options().orgs.as_ref().and_then(|orgs| orgs.replicate_every).unwrap_or(options.every);
-    Some(ReplicationOptions { target: target.location.clone(), store: Some(target), every, ..options.clone() })
+    Some(ReplicationOptions { target: target.location.clone(), store: Some(target), every, ..options })
 }
 
 /// Restore the org's database into `dir` from its replica. False: there is none.
@@ -102,13 +106,27 @@ pub(crate) async fn back_up(
     target: &BackupTarget,
     keep: Option<usize>,
 ) -> crate::Result<()> {
-    if main.org_registry().is_none() {
-        return Ok(());
-    }
-    let orgs = main.read(|db| async move { db.query::<Org>().collect().await }).await?;
+    let Some(registry) = main.org_registry() else { return Ok(()) };
     let mut failed = Vec::new();
+    // Each server backs up its own.
+    let primary = main.options().role != Role::Follower;
+    let orgs = main.read(|db| async move { db.query::<Org>().collect().await }).await?;
+    if primary {
+        let mut others: Vec<&str> = orgs.iter().map(|org| org.server.as_str()).filter(|s| *s != registry.me).collect();
+        others.sort_unstable();
+        others.dedup();
+        let asked = others.into_iter().map(|server| async move {
+            let request = super::proxy::BackUp { spec: *spec, keep };
+            super::proxy::ask_to_back_up(main, server, &request).await.unwrap_or_else(|e| {
+                tracing::error!(server, "having another server back up its orgs failed: {e:#}");
+                vec![format!("all on the server `{server}`")]
+            })
+        });
+        failed.extend(futures::future::join_all(asked).await.into_iter().flatten());
+    }
+    let me = registry.me.clone();
     let mut running = tokio::task::JoinSet::new();
-    let mut waiting = orgs.into_iter().filter(|org| org.used && !org.deleted);
+    let mut waiting = orgs.into_iter().filter(|org| org.used && !org.deleted && org.server == me);
     loop {
         while running.len() < BACKUPS
             && let Some(org) = waiting.next()
@@ -127,12 +145,26 @@ pub(crate) async fn back_up(
             None => break,
         }
     }
-    if keep.is_some() {
+    if keep.is_some() && primary {
         forget_deleted(main, target).await?;
     }
-    anyhow::ensure!(failed.is_empty(), "backing up {} org(s) failed: {}", failed.len(), failed.join(", "));
+    if !failed.is_empty() {
+        return Err(NotBackedUp(failed).into());
+    }
     Ok(())
 }
+
+/// The orgs that [`back_up`] failed for.
+#[derive(Debug)]
+pub(super) struct NotBackedUp(pub(super) Vec<String>);
+
+impl std::fmt::Display for NotBackedUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "backing up {} org(s) failed: {}", self.0.len(), self.0.join(", "))
+    }
+}
+
+impl std::error::Error for NotBackedUp {}
 
 async fn back_up_one(
     main: &App,
@@ -236,7 +268,9 @@ pub(crate) fn list(dir: &Path) -> crate::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for org in orgs {
         let org: Org = serde_json::from_str(&org?).context("reading an org's document")?;
-        if org.used && !org.deleted {
+        // (One of another server that shares the orgs is none of this directory's.)
+        let here = org.server == super::servers::PRIMARY || self::path(dir, &org.dir).join("data.db").exists();
+        if org.used && !org.deleted && here {
             out.push((org.name, org.dir));
         }
     }

@@ -237,6 +237,13 @@ pub async fn notes_of(ctx: &rxferrix::QueryCtx, owner: i64) -> rxferrix::Result<
     Ok(of.collect().await?.into_iter().map(|d| d.value.n).collect())
 }
 
+/// It only reads.
+#[rxferrix::mutation]
+pub async fn count_of(ctx: &rxferrix::MutationCtx, owner: i64) -> rxferrix::Result<i64> {
+    let of = ctx.db.query::<Note>().with_index(Note::by_owner, |q| q.eq(Note::owner, owner));
+    Ok(of.collect().await?.len() as i64)
+}
+
 #[rxferrix::mutation]
 pub async fn note_of(ctx: &rxferrix::MutationCtx, owner: i64, n: i64) -> rxferrix::Result<()> {
     ctx.db.insert(Note { owner, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await.map(|_| ())
@@ -391,6 +398,52 @@ async fn another_server_is_the_primary_when_it_is_gone() {
         assert_eq!(there, written, "on {name}");
         assert!(s.notes(i, STARTED).await.len() >= 5, "one for each primary there was");
     }
+}
+
+/// The primary stands still, as when its machine is overloaded, and is asked in the meantime. It answers once it goes on,
+/// perhaps before it has looked at the clock: another one has been the primary for long by then, and has new writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_old_is_answered_by_a_primary_that_stood_still() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let mut late = 0;
+    for round in 0..3 {
+        let old = s.primary();
+        // (Also from the query cache.)
+        s.notes(old, 9).await;
+        s.signal(old, "STOP");
+        let asked: Vec<_> = (0..24)
+            .map(|i| {
+                let (url, query) = (format!("http://{}/api", s.http[old]), i % 3 > 0);
+                let (kind, path, args) = match query {
+                    true => ("query", notes_of::path(), json!({ "owner": 9 })),
+                    // One that writes nothing.
+                    false => ("mutation", count_of::path(), json!({ "owner": 9 })),
+                };
+                let body = json!({ "path": path, "args": args });
+                let asked = reqwest::Client::new().post(format!("{url}/{kind}")).json(&body).send();
+                tokio::spawn(async move {
+                    let answer = asked.await.ok()?;
+                    let ok = answer.status().is_success();
+                    let value = answer.json::<Value>().await.ok()?["value"].clone();
+                    ok.then(|| value.as_array().map_or_else(|| value.as_i64().unwrap(), |notes| notes.len() as i64))
+                })
+            })
+            .collect();
+        let other = (old + 1) % 3;
+        s.until("another primary", async || s.primary() != old).await;
+        s.mutate(other, fns::follow_write::path(), json!({ "n": round })).await;
+        s.signal(old, "CONT");
+        for answer in asked {
+            match answer.await.unwrap() {
+                Some(notes) => assert!(notes > round, "{notes} notes after {} were written{}", round + 1, s.logs()),
+                None => late += 1,
+            }
+        }
+        s.all_answer().await;
+    }
+    println!("{late} of 72 weren't answered");
 }
 
 #[tokio::test(flavor = "multi_thread")]

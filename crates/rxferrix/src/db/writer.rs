@@ -359,6 +359,10 @@ impl std::ops::Deref for WriterGuard {
 }
 
 impl WriterGuard {
+    pub(super) fn gate(&self) -> &Arc<super::gate::Gate> {
+        &self.shared.gate
+    }
+
     pub(super) fn writer(&self) -> &Writer {
         self.guard.as_ref().expect("held until dropped")
     }

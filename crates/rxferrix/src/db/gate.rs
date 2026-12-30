@@ -8,6 +8,9 @@
 //! What commits here and never reaches the standby was therefore never seen by anyone, and may be lost with this
 //! server.
 //!
+//! What is published may be old: another server may have the database by now, and have written. So with a *lease*
+//! ([`Gate::lease`]) nothing that was read is answered at a time when that can be ([`Gate::current`]).
+//!
 //! The main database of servers that elect their primary (`crate::ops::cluster`) is held back too: on the primary until
 //! a majority has a commit, and on the others until the primary says so ([`Gate::follow`]).
 
@@ -42,6 +45,8 @@ pub(crate) struct Gate {
     /// Nothing held back will be published any more, nor anything that commits from now on.
     failed: watch::Sender<bool>,
     state: Mutex<State>,
+    /// Until when no other server can have the database. `None`: none ever can, or that is of no concern here.
+    lease: watch::Sender<Option<Instant>>,
     /// The last commit made here, published or not.
     committed: watch::Sender<u64>,
     write_log: Arc<WriteLog>,
@@ -54,6 +59,7 @@ impl Gate {
             shut: AtomicBool::new(false),
             failed: watch::Sender::new(false),
             state: Mutex::default(),
+            lease: watch::Sender::new(None),
             committed,
             write_log,
         }
@@ -91,8 +97,10 @@ impl Gate {
         *self.committed.borrow()
     }
 
-    /// Commits don't wait any more; those held back are published.
+    /// Commits don't wait any more; those held back are published. Nor is there another server that may have the
+    /// database.
     pub(crate) fn open(&self) {
+        self.lease(None);
         let mut state = self.state();
         self.shut.store(false, Ordering::SeqCst);
         self.publish_up_to(&mut state, u64::MAX);
@@ -123,6 +131,42 @@ impl Gate {
 
     pub(crate) fn failures(&self) -> watch::Receiver<bool> {
         self.failed.subscribe()
+    }
+
+    /// What was read until now may be answered up to `until`. (An earlier time than before, or one that is past: nothing
+    /// may, before there is a later one.)
+    pub(crate) fn lease(&self, until: Option<Instant>) {
+        self.lease.send_if_modified(|lease| {
+            let new = *lease != until;
+            *lease = until;
+            new
+        });
+    }
+
+    /// There is a later [`lease`](Self::lease), if there is any.
+    pub(crate) fn renew(&self, until: Instant) {
+        self.lease.send_if_modified(|lease| {
+            let later = lease.is_some_and(|at| at < until);
+            if later {
+                *lease = Some(until);
+            }
+            later
+        });
+    }
+
+    /// Resolves once it is certain that no other server had the database when this was called, so that what was read
+    /// before is the latest there was. An error: this server has lost it.
+    pub(crate) async fn current(&self) -> anyhow::Result<()> {
+        let holds = |lease: &Option<Instant>| lease.is_none_or(|until| Instant::now() < until);
+        if holds(&self.lease.borrow()) {
+            return Ok(());
+        }
+        let (mut failures, mut leases) = (self.failures(), self.lease.subscribe());
+        tokio::select! {
+            biased;
+            _ = failures.wait_for(|failed| *failed) => Err(crate::error::Unconfirmed.into()),
+            _ = leases.wait_for(holds) => Ok(()),
+        }
     }
 
     /// A batch has committed, with `ts` the last commit's: publish it, or hold it back. Under the writer lock. Returns
@@ -177,7 +221,7 @@ fn unknown(mut member: Member) -> Member {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::super::{Database, OpenOptions};
     use crate::db::query::MutationDb;
@@ -207,6 +251,30 @@ mod tests {
             }
             txn.commit_with(|_, _| Ok(())).await
         })
+    }
+
+    #[tokio::test]
+    async fn nothing_is_answered_without_a_lease() {
+        let (_dir, db) = db();
+        shut(&db, 0).await.unwrap();
+        let waits = || {
+            let db = db.clone();
+            tokio::spawn(async move { db.settled(0).await })
+        };
+        waits().await.unwrap().unwrap();
+        db.gate().lease(Some(Instant::now()));
+        let (one, nothing_written) = (waits(), write(&db, 0));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!one.is_finished() && !nothing_written.is_finished());
+        db.gate().lease(Some(Instant::now() + Duration::from_millis(200)));
+        one.await.unwrap().unwrap();
+        nothing_written.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let late = waits();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!late.is_finished(), "it is over");
+        db.gate().fail();
+        assert!(late.await.unwrap().is_err());
     }
 
     async fn shut(db: &Database, has: u64) -> anyhow::Result<()> {

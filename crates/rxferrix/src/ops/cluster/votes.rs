@@ -25,13 +25,16 @@
 //!   term, which is later than all. Should it not come to that, this server is one that lost its disk. So there must be
 //!   a majority without it that has every commit that counts, before the old database goes.
 //!
-//! Clocks are only needed for there to be a primary at all, and for how soon the old one knows that it isn't any more:
-//! wrong ones lose nothing.
+//! Clocks are only needed for there to be a primary at all, and for how soon the old one knows that it isn't any more
+//! ([`Node::lease`]): wrong ones lose nothing. But what was read from an old primary may then not be the latest.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// The part of `after` for which a primary counts on not being replaced: another server's clock may run faster.
+const LEASE: f64 = 0.9;
 
 /// The last commit that a server has. The later one is the greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -126,9 +129,9 @@ enum State {
         term: u64,
         yes: BTreeSet<String>,
     },
-    /// When each of the others was last heard of (as the time of what it answered).
+    /// When each of the others was last heard of (as the time of what it answered), and whether it has been at all.
     Primary {
-        heard: BTreeMap<String, Duration>,
+        heard: BTreeMap<String, (Duration, bool)>,
     },
 }
 
@@ -210,6 +213,15 @@ impl Node {
         }
     }
 
+    /// As the primary: until when there can't be another one, because a majority votes for none ([`LEASE`]).
+    pub(crate) fn lease(&self) -> Option<Duration> {
+        let State::Primary { heard } = &self.state else { return None };
+        let mut answered: Vec<Duration> = heard.values().filter(|(_, there)| *there).map(|(at, _)| *at).collect();
+        answered.sort_unstable_by(|a, b| b.cmp(a));
+        // (With this one it is a majority.)
+        answered.get(self.majority() - 2).map(|at| *at + self.after.mul_f64(LEASE))
+    }
+
     /// Whether it takes commits from the primary of `term`.
     pub(crate) fn may_apply(&self, term: u64) -> bool {
         self.whole().is_some_and(|b| b.term == term)
@@ -263,7 +275,7 @@ impl Node {
     /// it did as the primary counts until then.)
     pub(crate) fn tick(&mut self, now: Duration, last: Last, out: &mut Out) {
         if let State::Primary { heard } = &self.state {
-            let there = heard.values().filter(|at| now.saturating_sub(**at) < self.after).count() + 1;
+            let there = heard.values().filter(|(at, _)| now.saturating_sub(*at) < self.after).count() + 1;
             if there < self.majority() {
                 self.step_down(now);
             } else if now >= self.next {
@@ -320,7 +332,7 @@ impl Node {
     }
 
     fn lead(&mut self, now: Duration, out: &mut Out) {
-        self.state = State::Primary { heard: self.others.iter().map(|name| (name.clone(), now)).collect() };
+        self.state = State::Primary { heard: self.others.iter().map(|name| (name.clone(), (now, false))).collect() };
         self.beat(now, out);
     }
 
@@ -497,7 +509,7 @@ impl Node {
                     && self.ballot.as_ref().is_some_and(|b| b.term == term)
                     && let Some(heard) = heard.get_mut(from)
                 {
-                    *heard = at.max(*heard);
+                    *heard = (at.max(heard.0), true);
                 }
             }
             Message::Bye { term } => {

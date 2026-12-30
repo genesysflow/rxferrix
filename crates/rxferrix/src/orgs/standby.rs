@@ -18,24 +18,29 @@
 //! none from it, and the main database doesn't let it go on alone. No clock is involved; a timeout decides when the org
 //! goes to the standby, not whether that is safe.
 //!
+//! **Nor is anything answered from what is old by then.** The owner says when it asks the standby whether it is there, and
+//! the standby says that back ([`Stamp`]). For [`lease`] after that time the owner answers what is read; the standby waits
+//! for as long after it last said so, before it has the org. (For this the clocks of both must run about as fast.)
+//!
 //! **Copies.** The first one is a snapshot, as for a move. Both note its name (a random token), and the owner journals
 //! the commits from there on. After a break, or a restart of either, the standby goes on where it was if it has the
 //! copy of that name and the journal still reaches back; else it gets a new one.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use futures::FutureExt as _;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 
 use super::moving::{
-    BATCH, BATCH_BYTES, Incoming, NEARLY, Out, Part, Place, ack, put_away, send_copy, send_entries, send_file,
+    BATCH, BATCH_BYTES, Incoming, NEARLY, Out, Part, Place, put_away, send_copy, send_entries, send_file,
 };
 use super::{Org, Registry, Slot, org_dir, org_options, row, servers};
 use crate::App;
@@ -43,11 +48,14 @@ use crate::db::journal::{Consumer, META_STANDBY, META_STANDBY_TS};
 use crate::db::{Database, dedup, journal, storage};
 use crate::ops::backup;
 use crate::ops::follow::files::stored_files;
-use crate::ops::follow::link::{Backoff, Frames, Protocol};
+use crate::ops::follow::link::{self, Backoff, Frames, Protocol};
 use crate::ops::follow::{self, Hello, Wants, Welcome};
 
 /// The standby is taken for gone when it can't be reached, or says nothing, for this long.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// How long an owner may count on its standby not to have the org, after it said that it was there. (The owner: a little
+/// less.) At most.
+const LEASE: Duration = Duration::from_secs(2);
 /// The standby says at least this often that it is there.
 const PING: Duration = Duration::from_millis(500);
 /// How long the owner tries to have it noted that it goes on alone, with writes waiting, before it closes the org.
@@ -88,9 +96,28 @@ enum Control {
     /// A new copy follows, with this name.
     Begin(String),
     /// Say that you are there.
-    Ping,
+    Ping(Stamp),
     /// Responses of the mutations in the next journal rows.
     Answers(Vec<dedup::Record>),
+}
+
+/// Milliseconds on the owner's clock since the connection began. 0: none.
+pub(super) type Stamp = u64;
+
+/// [`LEASE`], as configured.
+fn lease(registry: &Registry) -> Duration {
+    registry.config.failover.map_or(LEASE, |failover| failover.after.min(LEASE))
+}
+
+/// What the standby says: the last commit it has, and which of the owner's [`Stamp`]s it is an answer to.
+async fn say(tx: Out, ts: u64, stamp: Stamp) -> crate::Result<()> {
+    let mut out = Vec::new();
+    link::frame(&mut out, |out| {
+        out.extend(ts.to_be_bytes());
+        out.extend(stamp.to_be_bytes());
+        Ok(())
+    })?;
+    follow::send_frames(&tx, out).await
 }
 
 /// The last commit in the standby's copy.
@@ -192,6 +219,7 @@ impl Shipper {
     ) -> crate::Result<Shipper> {
         if org.in_sync {
             let shut = |_: &rusqlite::Connection| {
+                app.db().gate().lease(Some(Instant::now()));
                 app.db().gate().shut(0);
                 Ok(())
             };
@@ -497,12 +525,22 @@ impl Owner {
             _ => self.copy(standby, &mut read, tx).await?,
         };
         let (heard, mut hearing) = watch::channel((at, Instant::now()));
+        let (began, lease) = (Instant::now(), lease(&self.registry));
+        // When the standby is known to have been there last.
+        let was_there = Arc::new(Mutex::new(began));
         let mut tasks: JoinSet<crate::Result<()>> = JoinSet::new();
+        let (gate, last) = (self.app.db().shared_gate(), was_there.clone());
         tasks.spawn(async move {
             loop {
                 let frame = read.next().await?;
-                let ts = <[u8; 8]>::try_from(&frame[..]).ok().context("not a ts")?;
-                heard.send_replace((u64::from_be_bytes(ts), Instant::now()));
+                let (ts, stamp) = frame.split_first_chunk().context("not a ts")?;
+                let stamp = Stamp::from_be_bytes(stamp.try_into().context("not a stamp")?);
+                if stamp > 0 {
+                    let at = began + Duration::from_millis(stamp);
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = at;
+                    gate.renew(at + lease.mul_f64(0.9));
+                }
+                heard.send_replace((u64::from_be_bytes(*ts), Instant::now()));
             }
         });
         let mut commits = self.app.db().gate().commits();
@@ -511,6 +549,8 @@ impl Owner {
             storage: backup::local_storage_dir(self.app.dir(), &self.app.options().storage.backend),
             at,
             tx: tx.clone(),
+            began,
+            ping: PING.min(lease / 6),
         };
         tasks.spawn(feed.run(commits.clone(), hearing.clone()));
 
@@ -545,6 +585,8 @@ impl Owner {
                 }
                 Some(all) if has >= all && !self.reached => {
                     if !noted {
+                        let at = *was_there.lock().unwrap_or_else(|e| e.into_inner());
+                        self.app.db().gate().lease(Some(at + lease.mul_f64(0.9)));
                         self.note_in_sync(standby).await?;
                         noted = true;
                     }
@@ -655,6 +697,9 @@ struct Feed {
     storage: Option<PathBuf>,
     at: u64,
     tx: Out,
+    began: Instant,
+    /// How often to ask whether the standby is there.
+    ping: Duration,
 }
 
 impl Feed {
@@ -667,7 +712,14 @@ impl Feed {
         // The recorded responses that were sent, up to this row.
         let mut answers = 0;
         let mut in_flight = VecDeque::new();
+        let began = self.began;
+        let stamp = move || began.elapsed().as_millis().max(1) as Stamp;
+        let mut asked: Option<Instant> = None;
         loop {
+            if asked.is_none_or(|at| at.elapsed() >= self.ping) {
+                asked = Some(Instant::now());
+                follow::send(&self.tx, &Control::Ping(stamp())).await?;
+            }
             while in_flight.len() >= IN_FLIGHT {
                 let has = heard.borrow_and_update().0;
                 in_flight.retain(|ts| *ts > has);
@@ -678,7 +730,7 @@ impl Feed {
             if *commits.borrow_and_update() <= self.at {
                 tokio::select! {
                     r = commits.changed() => r?,
-                    _ = tokio::time::sleep(PING) => follow::send(&self.tx, &Control::Ping).await?,
+                    _ = tokio::time::sleep(self.ping) => {}
                 }
                 continue;
             }
@@ -697,7 +749,7 @@ impl Feed {
             (conn, answers) = (Some(source), row);
             // First, so that the commit finds them there.
             for (id, dir) in files.iter().filter_map(|id| Some((id, self.storage.as_ref()?))) {
-                send_file(&self.tx, Place::Storage, id.clone(), &dir.join(id)).await?;
+                send_file(&self.tx, Place::Storage, id.clone(), &dir.join(id), Some(&stamp)).await?;
             }
             if !records.is_empty() {
                 follow::send(&self.tx, &Control::Answers(records)).await?;
@@ -717,9 +769,15 @@ pub(super) struct Kept {
     /// Counts who has asked for it: whoever has it makes way.
     turn: watch::Sender<u64>,
     busy: Arc<tokio::sync::Mutex<()>>,
+    /// When it last told the owner that it is there, or may have.
+    said: Mutex<Instant>,
 }
 
 impl Kept {
+    fn said(&self) -> MutexGuard<'_, Instant> {
+        self.said.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Have whoever has the directory let go of it (what it is applying is applied before).
     async fn take(&self) -> (OwnedMutexGuard<()>, watch::Receiver<u64>) {
         self.turn.send_modify(|turn| *turn += 1);
@@ -732,7 +790,9 @@ impl Kept {
 impl Registry {
     fn kept(&self, dir: &str) -> Arc<Kept> {
         let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let new = || Arc::new(Kept { turn: watch::Sender::new(0), busy: Default::default() });
+        let new = || {
+            Arc::new(Kept { turn: watch::Sender::new(0), busy: Default::default(), said: Mutex::new(Instant::now()) })
+        };
         all.entry(dir.to_string()).or_insert_with(new).clone()
     }
 
@@ -767,7 +827,8 @@ pub(crate) async fn keep(main: &App, owner: String, copy: Copy, read: Frames, tx
         Ok(known) => known,
         Err(e) => return follow::hang_up(read, tx, &Welcome::Refused(format!("{e:#}"))).await,
     };
-    let (dir_is_ours, later) = registry.kept(&copy.dir).take().await;
+    let kept = registry.kept(&copy.dir);
+    let (dir_is_ours, later) = kept.take().await;
     // (After `stop_keeping` nobody makes this one end.)
     anyhow::ensure!(!registry.stopping.load(Ordering::SeqCst), "the server is stopping");
     let place = main.dir().join(DIR).join(&copy.dir);
@@ -780,6 +841,7 @@ pub(crate) async fn keep(main: &App, owner: String, copy: Copy, read: Frames, tx
         db: None,
         dirs: BTreeMap::new(),
         answers: Vec::new(),
+        kept,
     };
     // To its end, whatever happens to the connection: whoever wants the directory next must find it at rest.
     let task = tokio::spawn(async move {
@@ -804,6 +866,7 @@ struct Keeper {
     dirs: BTreeMap<PathBuf, ()>,
     /// Of the mutations in the next journal rows.
     answers: Vec<dedup::Record>,
+    kept: Arc<Kept>,
 }
 
 impl Keeper {
@@ -838,11 +901,14 @@ impl Keeper {
             };
             if frame[0].is_ascii_digit() {
                 has = self.apply(frame).await?;
-                ack(&tx, has).await?;
+                say(tx.clone(), has, 0).await?;
                 continue;
             }
             match serde_json::from_slice(&frame) {
-                Ok(Control::Ping) => ack(&tx, has).await?,
+                Ok(Control::Ping(stamp)) => {
+                    *self.kept.said() = Instant::now();
+                    say(tx.clone(), has, stamp).await?
+                }
                 Ok(Control::Answers(more)) => self.answers.extend(more),
                 Ok(Control::Begin(lineage)) => {
                     let at = tokio::select! {
@@ -857,7 +923,12 @@ impl Keeper {
                     let Part::File { of, path, bytes } = serde_json::from_slice(&frame)? else {
                         anyhow::bail!("a part out of order");
                     };
-                    let file = self.incoming.file(&mut read, of, &path, bytes, &mut self.dirs, Some((&tx, has)));
+                    let (kept, tx) = (self.kept.clone(), tx.clone());
+                    let progress = move |stamp| {
+                        *kept.said() = Instant::now();
+                        say(tx.clone(), has, stamp).boxed()
+                    };
+                    let file = self.incoming.file(&mut read, of, &path, bytes, &mut self.dirs, Some(&progress));
                     tokio::select! {
                         biased;
                         _ = later.changed() => return Ok(()),
@@ -961,8 +1032,14 @@ fn remove(dir: &Path) -> crate::Result<()> {
 /// `org` has come to this server because it was the standby: put its copy in place, unless that has been done.
 pub(super) async fn take_over(registry: &Registry, main: &App, org: &Org) -> crate::Result<()> {
     // From here on the server that had it can't have a commit accepted.
-    let (_ours, _) = registry.kept(&org.dir).take().await;
+    let kept = registry.kept(&org.dir);
+    let (_ours, _) = kept.take().await;
     let (dir, main_dir, name) = (org_dir(main, org)?, main.dir().to_path_buf(), org.dir.clone());
+    if read_marker(&main_dir.join(DIR).join(&name)).is_some() {
+        // And after this it answers nothing from what it has.
+        let until = *kept.said() + lease(registry);
+        tokio::time::sleep_until(until.into()).await;
+    }
     let took = tokio::task::spawn_blocking(move || -> crate::Result<bool> {
         let copy = main_dir.join(DIR).join(&name);
         if read_marker(&copy).is_none() {

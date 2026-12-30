@@ -27,6 +27,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpStream;
@@ -34,6 +35,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsStream;
 
+use super::standby::Stamp;
 use super::{CLOSE_GRACE, Open, Org, OrgApp, Registry, Slot, org_dir, org_options, servers, standby};
 use crate::App;
 use crate::db::{Database, dedup, journal, storage};
@@ -265,7 +267,7 @@ pub(super) async fn send_copy(app: &App, tx: &Out) -> crate::Result<Vec<String>>
     for file in ["data.db", "aux.db"] {
         let path = scratch.path().join(file);
         if path.exists() {
-            send_file(tx, Place::Dir, file.into(), &path).await?;
+            send_file(tx, Place::Dir, file.into(), &path, None).await?;
         }
     }
     let storage = backup::local_storage_dir(&dir, &app.options().storage.backend);
@@ -337,8 +339,15 @@ pub(super) async fn send_entries(tx: &Out, entries: &[journal::JournalEntry], mu
     Ok(at)
 }
 
-/// Send `path`; one that has been deleted meanwhile is left out.
-pub(super) async fn send_file(tx: &Out, of: Place, name: String, path: &Path) -> crate::Result<()> {
+/// Send `path`; one that has been deleted meanwhile is left out. `stamp`: what each piece begins with, if the other side
+/// is to say something as they come ([`Incoming::file`]).
+pub(super) async fn send_file(
+    tx: &Out,
+    of: Place,
+    name: String,
+    path: &Path,
+    stamp: Option<&(dyn Fn() -> Stamp + Sync)>,
+) -> crate::Result<()> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -351,8 +360,9 @@ pub(super) async fn send_file(tx: &Out, of: Place, name: String, path: &Path) ->
         let mut piece = vec![0; left.min(PIECE as u64) as usize];
         file.read_exact(&mut piece).await?;
         left -= piece.len() as u64;
-        let mut out = Vec::with_capacity(piece.len() + 4);
+        let mut out = Vec::with_capacity(piece.len() + 12);
         link::frame(&mut out, |out| {
+            out.extend(stamp.iter().flat_map(|stamp| stamp().to_be_bytes()));
             out.extend_from_slice(&piece);
             Ok(())
         })?;
@@ -374,7 +384,7 @@ async fn send_new_files(tx: &Out, dir: &Path, sent: &mut Vec<String>) -> crate::
     .await??;
     for file in new {
         let path = dir.join(&file);
-        send_file(tx, Place::Storage, file, &path).await?;
+        send_file(tx, Place::Storage, file, &path, None).await?;
     }
     *sent = all;
     Ok(())
@@ -707,7 +717,8 @@ impl Incoming {
         Ok((Arc::into_inner(db).context("the copy is still in use")?, end))
     }
 
-    /// Receive a file. `dirs`: those with new entries. `progress`: what to say now and then, as it comes.
+    /// Receive a file. `dirs`: those with new entries. `progress`: what to say now and then, as it comes, with the stamp of
+    /// the last piece.
     pub(super) async fn file(
         &self,
         read: &mut Frames,
@@ -715,7 +726,7 @@ impl Incoming {
         path: &str,
         bytes: u64,
         dirs: &mut BTreeMap<PathBuf, ()>,
-        progress: Option<(&Out, u64)>,
+        progress: Option<&(dyn Fn(Stamp) -> BoxFuture<'static, crate::Result<()>> + Sync)>,
     ) -> crate::Result<()> {
         let below = Path::new(path);
         let safe = below.components().all(|c| matches!(c, Component::Normal(_))) && !path.is_empty();
@@ -733,11 +744,16 @@ impl Incoming {
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&partial)?;
         let (mut left, mut said) = (bytes, Instant::now());
         while left > 0 {
-            let piece = read.next().await?;
+            let mut piece = read.next().await?;
+            let mut stamp = 0;
+            if progress.is_some() {
+                let (first, rest) = piece.split_first_chunk().context("a piece without a stamp")?;
+                (stamp, piece) = (Stamp::from_be_bytes(*first), rest.to_vec());
+            }
             left = left.checked_sub(piece.len() as u64).context("more than the whole file came")?;
             file = tokio::task::spawn_blocking(move || file.write_all(&piece).map(|()| file)).await??;
-            if let Some((tx, has)) = progress.filter(|_| said.elapsed() > SAY_EVERY) {
-                ack(tx, has).await?;
+            if let Some(say) = progress.filter(|_| said.elapsed() > SAY_EVERY) {
+                say(stamp).await?;
                 said = Instant::now();
             }
         }

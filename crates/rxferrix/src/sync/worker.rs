@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::SendError;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::db::dedup::IdempotencyKey;
@@ -219,6 +220,16 @@ pub(crate) fn spawn_in_org(
     (in_tx, out_rx)
 }
 
+/// Resolves once an update can be queued for the socket.
+async fn room(app: App, out: mpsc::Sender<ServerMessage>) -> Result<mpsc::OwnedPermit<ServerMessage>, SendError<()>> {
+    let permit = out.reserve_owned().await;
+    // (What it says is current. If this server has lost the database, the socket is about to end.)
+    if app.db().gate().current().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    permit
+}
+
 /// The messages up to the one that tells who a new socket is: an `Authenticate`, or whatever it asks for without one
 /// (a guest). An org is only opened for those its app lets in, so this comes before.
 async fn first_messages(main: &App, inbound: &mut mpsc::Receiver<Inbound>) -> (VecDeque<Inbound>, Identity) {
@@ -347,7 +358,7 @@ impl SyncWorker {
                     }
                     Some(()) = doorbell.recv() => self.undelivered = true,
                     // An update is only taken from the mailbox once it can be queued for the socket (see `OUT_QUEUE`).
-                    permit = self.out.clone().reserve_owned(), if self.undelivered => {
+                    permit = room(self.app.clone(), self.out.clone()), if self.undelivered => {
                         let permit = permit.map_err(|_| Fatal("connection closed".into()))?;
                         self.deliver(permit)?
                     }

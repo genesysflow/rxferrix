@@ -1150,7 +1150,9 @@ impl App {
             let latest = self.db().write_log().latest();
             let hit = self.subscriptions().cache().get(path, &args, identity, latest);
             self.inner.metrics.record_cache_lookup(hit.is_some());
-            if let Some(hit) = hit {
+            if let Some(hit) = hit
+                && self.db().gate().current().await.is_ok()
+            {
                 return QueryOutcome::Cached(hit);
             }
         }
@@ -1480,7 +1482,8 @@ impl App {
                         }
                         None => txn.rollback(),
                     }
-                    Err(e)
+                    // (It may have failed for what it read.)
+                    self.db().gate().current().await.and(Err(e))
                 }
             };
             (result, None)

@@ -441,6 +441,9 @@ impl Cluster {
             leading.gate.fail();
             state.ts = state.ts.max(leading.gate.latest());
         }
+        if let Some(leading) = &state.leading {
+            leading.gate.lease(Some(self.started + state.node.lease().unwrap_or_default()));
+        }
         if let Err(e) = Self::save(&self.dir, &mut state.kept, &state.node) {
             tracing::error!("this server can't take part in choosing the primary any more: writing {FILE}: {e:#}");
             state.broken = true;
@@ -637,6 +640,7 @@ impl Cluster {
             return None;
         }
         let from = state.terms.iter().find(|(of, _)| *of == term).map(|(_, began)| *began)?;
+        gate.lease(Some(self.started + state.node.lease().unwrap_or_default()));
         let (settled, settles) = watch::channel(0);
         state.leading = Some(Leading { term, from, gate, acked: BTreeMap::new(), settled });
         Some(settles)
@@ -700,15 +704,12 @@ impl Cluster {
     }
 
     /// As the primary of `term`, whose app is closed: have the staged restore take the place of the database. The others
-    /// go on waiting for this server, up to the end. False: it isn't the primary any more, or the restore can't be used,
+    /// go on waiting for this server, up to the end. They had everything when it was closed
+    /// ([`may_restore`](Self::may_restore)). False: it isn't the primary any more, or the restore can't be used,
     /// and nothing has changed. Else this server takes no part before [`choose`](Self::choose), or before it is started
     /// again.
     pub(crate) async fn restore(&self, term: u64, storage_dir: Option<PathBuf>) -> crate::Result<bool> {
         let _still = self.log.clone().lock_owned().await;
-        if let Err(e) = self.may_restore(0) {
-            tracing::error!("{e:#}");
-            return Ok(false);
-        }
         {
             let mut state = lock(&self.state);
             if state.broken || state.node.role() != Role::Primary || state.node.term() != term {

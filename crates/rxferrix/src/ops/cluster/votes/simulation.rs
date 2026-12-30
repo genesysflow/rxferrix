@@ -1,6 +1,7 @@
 //! Servers that crash, stand still, lose their disks and hear each other late, twice, in one direction or not at all,
 //! with the time running at another speed on each: what was answered must stay. The same with one of the rules left out
-//! must go wrong ([`Broken`]), or this proves nothing.
+//! must go wrong ([`Broken`]), or this proves nothing. When the clocks run nearly alike, what a primary may answer from
+//! what it has must also be the latest.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -25,6 +26,10 @@ enum Broken {
     ForgetsVotes,
     /// A follower shows what it has before the primary says that a majority has it.
     ShownEarly,
+    /// A primary counts on being the only one as soon as it is elected.
+    LeaseFromTheStart,
+    /// A primary answers reads as long as it doesn't know of another.
+    NoLease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,10 +99,14 @@ struct Server {
     welcome: u64,
     /// Up to where it shows commits.
     shown: u64,
+    /// When it last became the primary, by its clock.
+    elected: Duration,
 }
 
 struct Sim {
     broken: Broken,
+    /// The clocks run nearly alike.
+    even: bool,
     names: Vec<String>,
     servers: Vec<Server>,
     /// By when they arrive.
@@ -124,6 +133,7 @@ struct Sim {
 }
 
 const PACES: [f64; 5] = [0.3, 0.7, 1.0, 1.3, 2.0];
+const EVEN: [f64; 5] = [0.96, 0.98, 1.0, 1.02, 1.04];
 
 const STUCK: &str = "stuck";
 const AFTER: Duration = Duration::from_millis(1000);
@@ -134,10 +144,11 @@ fn last(log: &Option<Vec<Entry>>) -> Last {
 }
 
 impl Sim {
-    fn new(servers: usize, seed: u64, broken: Broken) -> Sim {
+    fn new(servers: usize, seed: u64, broken: Broken, even: bool) -> Sim {
         let names: Vec<String> = (0..servers).map(|i| format!("s{i}")).collect();
         let mut sim = Sim {
             broken,
+            even,
             servers: Vec::new(),
             network: Vec::new(),
             cut: vec![vec![[false; 2]; servers]; servers],
@@ -156,7 +167,7 @@ impl Sim {
             names,
         };
         for i in 0..servers {
-            let pace = PACES[sim.below(5) as usize];
+            let pace = sim.pace();
             let clock = Duration::from_millis(sim.below(1 << 20));
             // The first one had a database before there were others.
             let log = (i == 0).then(|| vec![Entry { term: 0, value: 0 }; 3]);
@@ -170,10 +181,16 @@ impl Sim {
                 follows: None,
                 welcome: 0,
                 shown: 0,
+                elected: Duration::ZERO,
             });
             sim.start(i);
         }
         sim
+    }
+
+    fn pace(&mut self) -> f64 {
+        let n = self.below(5) as usize;
+        if self.even { EVEN[n] } else { PACES[n] }
     }
 
     fn has_all(ballot: &Ballot) -> bool {
@@ -268,6 +285,7 @@ impl Sim {
                 let from = log.len() as u64 + 1;
                 (me.leads, me.follows) = (Some((term, from, BTreeMap::new())), None);
                 me.shown = 0;
+                me.elected = now;
                 let other = self.primaries.insert(term, i);
                 assert!(other.is_none_or(|o| o == i), "two primaries of term {term}");
                 self.omen = Some((self.now + 1 + self.random % 300, i, (self.random >> 20) % 12));
@@ -514,8 +532,10 @@ impl Sim {
             2 => (0..self.names.len()).for_each(|i| self.crash(i)),
             // It is slow, and its votes don't get out, while its commits do.
             3 => {
-                self.servers.iter_mut().for_each(|s| s.pace = 2.0);
-                self.servers[i].pace = 0.3;
+                if !self.even {
+                    self.servers.iter_mut().for_each(|s| s.pace = 2.0);
+                    self.servers[i].pace = 0.3;
+                }
                 self.cut[i].iter_mut().for_each(|cut| cut[0] = true);
             }
             // Only one other has heard of it.
@@ -566,8 +586,30 @@ impl Sim {
             70..80 => {
                 self.step(i, |node, now, _, out| node.resign(now, out));
             }
-            80..83 => self.servers[i].pace = PACES[self.below(5) as usize],
+            80..83 => self.servers[i].pace = self.pace(),
             _ => self.cut.iter_mut().flatten().for_each(|cut| *cut = [false; 2]),
+        }
+    }
+
+    /// If `i` answers what is read, as the primary, it has everything that anyone was shown.
+    fn read(&self, i: usize) {
+        let me = &self.servers[i];
+        let (Some(node), Some(_), Some((ts, latest))) = (&me.node, &me.leads, self.seen.last_key_value()) else {
+            return;
+        };
+        let log = me.disk.log.as_deref().unwrap_or_default();
+        // (One that goes on with a backup has less, until that takes the place of what was shown.)
+        if self.restored.iter().any(|restored| restored.first() == log.first()) {
+            return;
+        }
+        let until = match self.broken {
+            Broken::NoLease => Some(Duration::MAX),
+            Broken::LeaseFromTheStart => Some(node.lease().unwrap_or(me.elected + AFTER.mul_f64(0.9))),
+            _ => node.lease(),
+        };
+        if until.is_some_and(|until| me.clock < until) {
+            let has = log.get(*ts as usize - 1);
+            assert_eq!(has, Some(latest), "s{i} answers without commit {ts}");
         }
     }
 
@@ -592,6 +634,9 @@ impl Sim {
             }
             if me.frozen_until > now {
                 continue;
+            }
+            if self.even {
+                self.read(i);
             }
             if self.below(100) == 0 {
                 self.step(i, |node, now, last, out| node.tick(now, last, out));
@@ -665,12 +710,12 @@ impl Sim {
 /// restored.
 type Ran = (usize, usize, usize, usize, usize);
 
-fn runs(servers: usize, seeds: std::ops::Range<u64>, broken: Broken) -> Vec<Result<Ran, String>> {
+fn runs(servers: usize, seeds: std::ops::Range<u64>, broken: Broken, even: bool) -> Vec<Result<Ran, String>> {
     std::thread::scope(|scope| {
         let threads = 8;
         let (first, count) = (seeds.start, seeds.end - seeds.start);
         let run = |seed| {
-            std::panic::catch_unwind(|| Sim::new(servers, seed, broken).run()).map_err(|e| {
+            std::panic::catch_unwind(|| Sim::new(servers, seed, broken, even).run()).map_err(|e| {
                 let what = e.downcast_ref::<String>().cloned();
                 format!("seed {seed}: {}", what.unwrap_or_else(|| e.downcast_ref::<&str>().unwrap_or(&"?").to_string()))
             })
@@ -689,12 +734,21 @@ fn seeds(default: u64) -> u64 {
 
 #[test]
 fn what_was_answered_stays() {
+    nothing_goes_wrong(false);
+}
+
+#[test]
+fn what_is_read_is_the_latest() {
+    nothing_goes_wrong(true);
+}
+
+fn nothing_goes_wrong(even: bool) {
     for servers in [3, 5] {
-        let all = runs(servers, 0..seeds(150), Broken::No);
+        let all = runs(servers, 0..seeds(100), Broken::No, even);
         let failed: Vec<_> = all.iter().filter_map(|r| r.as_ref().err()).collect();
         assert!(
             failed.is_empty(),
-            "{servers} servers: {} of {}: {:#?}",
+            "{servers} servers, even: {even}: {} of {}: {:#?}",
             failed.len(),
             all.len(),
             &failed[..failed.len().min(5)]
@@ -702,7 +756,7 @@ fn what_was_answered_stays() {
         let sum =
             all.iter().flatten().fold((0, 0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4));
         println!(
-            "{servers} servers: {} runs, {} commits shown, {} primaries, {} disks lost, {} times a majority, {} backups restored",
+            "{servers} servers, even: {even}: {} runs, {} commits shown, {} primaries, {} disks lost, {} times a majority, {} backups restored",
             all.len(),
             sum.0,
             sum.1,
@@ -729,10 +783,13 @@ fn without_a_rule_it_goes_wrong() {
         (HollowVotes, 3, 0),
         (ForgetsVotes, 3, 34_000),
         (ShownEarly, 3, 0),
+        (LeaseFromTheStart, 3, 0),
+        (NoLease, 3, 0),
     ] {
         let wrong = (0..100).find_map(|i| {
             let from = begin + i * AT_ONCE;
-            let all = runs(servers, from..from + AT_ONCE, broken);
+            let even = matches!(broken, LeaseFromTheStart | NoLease);
+            let all = runs(servers, from..from + AT_ONCE, broken, even);
             let wrong: Vec<_> = all.into_iter().filter_map(Result::err).filter(|e| !e.contains(STUCK)).collect();
             wrong.first().map(|first| format!("{} of {AT_ONCE}, {first}", wrong.len()))
         });

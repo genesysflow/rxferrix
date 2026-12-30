@@ -306,8 +306,9 @@ impl Server {
         if end != End::Restoring {
             return Ok(closed);
         }
+        let may = matches!(closed, Round::Restored);
         let storage_dir = crate::ops::backup::local_storage_dir(&self.dir, &self.options.storage.backend);
-        if cluster.restore(term, storage_dir).await? {
+        if may && cluster.restore(term, storage_dir).await? {
             tracing::warn!("a backup was restored: the other servers get copies of it");
             return Ok(Round::Restored);
         }
@@ -317,7 +318,7 @@ impl Server {
         Ok(Round::Next)
     }
 
-    /// The end of a round as the primary.
+    /// The end of a round as the primary. [`Round::Restored`]: the staged restore may be applied now.
     async fn close(
         &self,
         cluster: &Arc<Cluster>,
@@ -327,6 +328,7 @@ impl Server {
         end: End,
     ) -> crate::Result<Round> {
         let stopping = end != End::Lost;
+        let mut next = if end == End::Stopping { Round::Stopped } else { Round::Next };
         match end {
             End::Lost => tracing::warn!("this server isn't the primary any more"),
             End::Stopping => {
@@ -362,8 +364,16 @@ impl Server {
                 cluster.resign();
             } else {
                 let until = Instant::now() + SERVICES;
-                while cluster.may_restore(0).is_err() && Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                loop {
+                    match cluster.may_restore(0) {
+                        Ok(()) => next = Round::Restored,
+                        Err(_) if Instant::now() < until => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue;
+                        }
+                        Err(e) => tracing::error!("{e:#}"),
+                    }
+                    break;
                 }
             }
         }
@@ -372,7 +382,7 @@ impl Server {
         }
         app.logs().flush().await?;
         tracing::info!(ts, "stopped being the primary");
-        Ok(if end == End::Stopping { Round::Stopped } else { Round::Next })
+        Ok(next)
     }
 
     /// As one of the others.

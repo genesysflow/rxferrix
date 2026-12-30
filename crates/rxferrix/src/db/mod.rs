@@ -340,7 +340,7 @@ impl Database {
         self.writer.gate.clone()
     }
 
-    /// What was read at `ts` may be answered: it is published, or nothing waits to be ([`gate`]).
+    /// What was read at `ts` may be answered: it is published, or nothing waits to be, and it is the latest ([`gate`]).
     pub(crate) async fn settled(&self, ts: u64) -> anyhow::Result<()> {
         if !self.gate().is_shut() {
             return Ok(());
@@ -348,9 +348,10 @@ impl Database {
         let mut failures = self.gate().failures();
         tokio::select! {
             biased;
-            _ = failures.wait_for(|failed| *failed) => Err(crate::error::Unconfirmed.into()),
-            _ = self.write_log.wait_for(ts) => Ok(()),
+            _ = failures.wait_for(|failed| *failed) => return Err(crate::error::Unconfirmed.into()),
+            _ = self.write_log.wait_for(ts) => {}
         }
+        self.gate().current().await
     }
 
     pub(crate) fn is_sealed(&self) -> bool {

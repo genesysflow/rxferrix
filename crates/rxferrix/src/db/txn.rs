@@ -145,9 +145,13 @@ impl WriteTxn {
         let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
         let member = Member { entry, journaled, on_commit, on_published, done, result: Ok(()) };
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish([member], meta, response)?;
+        let conn = state.take_conn();
+        let gate = conn.gate().clone();
+        conn.finish([member], meta, response)?;
         match committed.await {
-            Ok(Ok(())) => Ok(ts),
+            Ok(Ok(())) if writes => Ok(ts),
+            // (It read something, which another server may have changed.)
+            Ok(Ok(())) => gate.current().await.map(|()| ts),
             Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }

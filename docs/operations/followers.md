@@ -1,6 +1,6 @@
 # Read-only followers
 
-A follower is a second server, on another machine, with its own copy of the data. It answers queries and live subscriptions; the main server (the *primary*) stays the only one that writes. Add followers when queries and subscriptions need more CPU than one machine has. They don't make writes faster: every commit still goes through the primary, and each follower applies all of them.
+A follower is a second server, on another machine, with its own copy of the data. It answers queries and live subscriptions; the main server (the *primary*) stays the only one that writes. Add followers when queries and subscriptions need more CPU than one machine has. For an app that goes on when a machine fails, use [several servers](/operations/several-servers) that elect their primary. They don't make writes faster: every commit still goes through the primary, and each follower applies all of them.
 
 A client of a follower can do what a client of the primary can, so a load balancer can send any request to any server.
 
@@ -62,8 +62,8 @@ Clients that are connected already stay on a stale follower until its connection
 - **Calls while the primary is away.** A mutation sent through the client library waits, for up to 5 minutes, and then runs once. An action, or a mutation over plain HTTP, fails: with `primary_unavailable` if it did not run, or `primary_lost` if the connection broke while it was under way and it may have run.
 - **Signing in while the primary is away.** Clients that are signed in stay so, and their tokens go on working on the follower until they expire (15 minutes by default). A sign-in, a refresh, or an upload waits up to 5 seconds for the primary, which covers a restart or a handover, and then fails with `primary_unavailable`, or with `primary_lost` if it may have been carried out. A refresh whose answer got lost is asked for again when the connection is back within a few seconds, so a restart or a short network failure signs nobody out.
 - **The primary restarts, or [hands over](/operations/zero-downtime) to a new process.** It knows its followers and still has the commits they lack.
-- **A follower was away for more than an hour, or is more than 1 GiB of changes behind.** The primary stops keeping commits for it. When it is back, it gets a new copy by itself, and serves nothing meanwhile. The same happens after the primary ran without `--followers` or was restored from a backup.
-- **The primary is gone for good.** There is no automatic failover. Stop a follower and start it without `--follow` (with `--followers`, for the others) to make it the primary. Commits it had not received yet are lost, as are locally stored files, so make sure that the old primary doesn't come back. For recovery without that loss, use [backups and replication](/operations/backups).
+- **A follower was away for more than an hour, or is more than 1 GiB of changes behind** (`--follower-grace`, `--follower-max-pending`)**.** The primary stops keeping commits for it. When it is back, it gets a new copy by itself, and serves nothing meanwhile. The same happens after the primary ran without `--followers` or was restored from a backup.
+- **The primary is gone for good.** There is no automatic failover (for that, see [several servers](/operations/several-servers)). Stop a follower and start it without `--follow` (with `--followers`, for the others) to make it the primary. Commits it had not received yet are lost, as are locally stored files, so make sure that the old primary doesn't come back. For recovery without that loss, use [backups and replication](/operations/backups).
 
 ## Upgrade
 

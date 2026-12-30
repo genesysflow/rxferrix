@@ -1,0 +1,98 @@
+# Several servers
+
+Three or more servers can run one app together. One of them, the *primary*, does the writing. When it crashes, loses its disk, or can't be reached, the others elect a new one within seconds, and no write that was answered is lost. Each server has a copy of everything, so they need no shared disk and no other service.
+
+Use this when a machine that fails must not stop the app. If you only need more CPU for queries, [read-only followers](/operations/followers) are simpler and work with two machines.
+
+## Start them
+
+Give each server a name, and the same list to all of them. Three on different machines:
+
+```sh
+./my-app serve --dir /var/lib/my-app --http 0.0.0.0:8090 \
+  --public-url https://app.example.com \
+  --servers a=a.internal:8091,b=b.internal:8091,c=c.internal:8091 \
+  --server-name a
+```
+
+On the others, only `--server-name` differs. Before the first start, copy the first server's `auth_secret.key` into the data directory of each: it proves that they belong together, and encrypts what they send each other. (Run `./my-app serve` once by itself to have one made.) Whoever has that file can sign in as any user, so copy it over a secure channel. Let only the servers reach port 8091.
+
+- **An app that has data already** becomes the first server of the list. The others start with an empty data directory and copy it. A server that has a database of its own and isn't the first refuses to start.
+- **All must come once** before anything is answered, because an empty server can't know what a missing one has. To begin without waiting, see [below](#when-most-of-them-are-lost).
+- **Use host names** in the list. They are looked up again for each connection, so a machine can get another address without a restart. With plain addresses, restart one server after another with the new list; the one that moved is away until the primary has been told.
+
+A load balancer can send any request to any server. Queries and subscriptions are answered where they arrive; everything else goes to the primary and back, as with [followers](/operations/followers#what-the-primary-does).
+
+## What is guaranteed
+
+- **A write that was answered is kept** as long as fewer than half of the servers lose their disk: one of three, two of five. The primary answers a write, and shows it to anyone, only when more than half of the servers have it on disk. That costs a trip to the nearest of them.
+- **There is one primary at a time.** One that is cut off from the others, or stood still for a while, answers neither writes nor queries from what it has once another may have taken its place.
+- **Other servers may be a moment behind.** A query on a server that isn't the primary shows the data after some commit, usually milliseconds old. A client always sees its own writes. While a server can't reach a primary, it goes on answering queries from what it has, and `/api/health` turns 503 after `--follow-stale-after`.
+- **More than half of the servers must be there** for writes. With three, one can be away; with five, two. Two servers can't do this: neither could tell whether the other one is gone or only can't be reached.
+
+These rest on disks that keep what they were told to keep, and on not putting an old copy of a server's data directory (a machine snapshot) back into use. To go back in time, [restore a backup](#restore-a-backup). Queries on the primary also rest on clocks that run at about the same speed, to within a few percent, and that go on while a machine is paused: a virtual machine whose clock stands still during a pause can answer a query from old data in the moment it wakes up.
+
+`--primary-after` (default 5 seconds) is how long a primary may be silent before the others elect another one. Too short a time loses nothing, but makes the primary change when it was only slow.
+
+## What happens when
+
+| | |
+| --- | --- |
+| **The primary stops as usual** | It hands over its last commits, and another is elected at once. |
+| **The primary crashes** | Another one is elected after `--primary-after`. Writes through the client library wait and then run once. Other requests can fail with `primary_unavailable`, or `primary_lost` if they may have run. |
+| **A server was away for a while** | It gets the commits it lacks. After more than `--follower-grace` (1 hour), or when it lacks more than `--follower-max-pending` (1 GB), it copies the whole database again. Both happen by themselves. |
+| **A server lost its disk** | Give it an empty data directory with `auth_secret.key` and start it under the same name. It copies everything, and doesn't vote until it has. |
+| **More than half are away** | Nothing is written until enough are back. Nothing is lost. |
+| **More than half lost their disks** | [Say which one counts.](#when-most-of-them-are-lost) |
+
+## When most of them are lost
+
+If more than half of the servers lost their disks, or aren't coming back, the rest won't go on by themselves: a missing server might have writes that they lack. Decide it yourself. Stop the servers that are left, and see what each one has:
+
+```sh
+./my-app servers begin --dir /var/lib/my-app
+# This server's last commit is 48210, from 20261230T091244.120Z (term 7). A later term is newer, then a later commit.
+```
+
+On the one with the latest, run it again with `--yes`, and start all of them:
+
+```sh
+./my-app servers begin --dir /var/lib/my-app --yes
+```
+
+The others copy it. Writes that only the lost servers had are gone. Don't do this while more than half still work: they go on without help.
+
+The same command starts the servers for the first time while some are missing. Run it on the one with the data.
+
+## Add or remove servers
+
+The names in the list must be the same everywhere, so this takes a short stop:
+
+1. Stop all servers, the primary last.
+2. On the server that was the primary (`servers begin` shows which has the latest commit), run `servers begin --yes`.
+3. Start all servers with the new list.
+
+Without step 2, fewer servers could elect one that lacks the last writes.
+
+## Update the app
+
+Stop, replace, and start one server after another, the primary last. `--takeover` isn't available, as the others go on meanwhile.
+
+If only functions changed, writes pause for a moment when the primary changes. If tables, indexes, or RxFerrix itself changed, servers of the old and the new version can't follow each other: the new version takes over once more than half of the servers run it, and each server then copies the database once. Until then writes wait, so don't leave a long time between the servers.
+
+## Restore a backup
+
+Choose it in the dashboard, as [with one server](/operations/backups), and then **Restore now**. The primary puts it in place and the others copy it, whatever they had. It is refused while too few of the others are up to date, because if it went wrong they would need to have everything.
+
+With all servers stopped, `./my-app restore <archive>` on any one of them does the same: start them all afterwards, and they go on with that one.
+
+Copies on other servers are no backup: a mistake is copied too. `--backup-every` and `--replicate-to` run on whichever server is the primary, so give them a [destination](/operations/backups) that all can reach, such as S3.
+
+## What each server has
+
+- **The database, signed-in users, jobs, and the job history** are on every server. Jobs, crons, and `on_start` hooks run on the primary only, so an `on_start` hook runs again each time another one is elected.
+- **Stored files** are in every data directory. Large files are sent ahead, and each write that adds a file waits until enough servers have the file too. With `--storage s3://…` they are in the bucket only.
+- **The analytics copy** (`--olap`) is made on each server from its own data.
+- **Logs** stay on the server where a function ran. The dashboard shows those of the primary. Collect the output of each process for all of them.
+
+`--followers` and `--follow` can't be combined with `--servers`. For more query capacity, add servers to the list; up to five or seven are reasonable, as every one of them applies every write.

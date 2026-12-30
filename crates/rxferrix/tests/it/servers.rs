@@ -40,10 +40,19 @@ struct Servers {
     more_args: Vec<String>,
 }
 
-/// Addresses that nothing listens on.
+/// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
+/// that isn't started yet, or again, must find its own free.)
 fn free() -> [SocketAddr; 5] {
-    let listeners = [(); 5].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    listeners.map(|l| l.local_addr().unwrap())
+    static NEXT: std::sync::LazyLock<AtomicUsize> =
+        std::sync::LazyLock::new(|| AtomicUsize::new(std::process::id() as usize * 97));
+    [(); 5].map(|()| {
+        loop {
+            let port = 10_240 + NEXT.fetch_add(1, Ordering::SeqCst) % 22_000;
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port as u16)) {
+                return listener.local_addr().unwrap();
+            }
+        }
+    })
 }
 
 impl Servers {

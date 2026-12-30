@@ -100,6 +100,10 @@ async fn orgs_go_on_in_the_new_process() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // An org's first use asks the bucket for a replica: before it fails.
+    for name in ["acme", "globex"] {
+        until("written to", async || !notes(&old.app, name).await.is_empty()).await;
+    }
     store.mode.store(1, Ordering::SeqCst);
     let shipped = keys(&store, "/orgs/quiet.").await.len();
     add(&old.app, "quiet", "not shipped").await;

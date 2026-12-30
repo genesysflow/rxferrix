@@ -503,7 +503,7 @@ async fn closing_and_opening_under_load_loses_nothing() {
     }
     let stats = s.t.app().org_stats();
     println!("{stats:?}, {} refused, {written:?}", busy.load(Ordering::Relaxed));
-    assert!(stats.closed > 20, "it must have closed and opened often: {stats:?}");
+    assert!(stats.closed > names.len(), "orgs must have closed and opened again: {stats:?}");
     assert!(stats.open <= 3, "{stats:?}");
     for (name, written) in names.iter().zip(written.iter()) {
         let org = s.t.app().org_app(name).await.unwrap();

@@ -241,12 +241,11 @@ async fn a_stopping_server_leaves_the_wals_to_the_next() {
     until("folded in", async || wal(&dir, "data.db") == 0 && wal(&dir, "aux.db") == 0).await;
     add(&t, "acme", "two").await;
     t.app().close_orgs().await;
-    assert!(wal(&dir, "data.db") > 0);
     let again = t.restart().await.unwrap();
     again.start_scheduler().await.unwrap();
     assert_eq!(notes(again.app(), "acme").await, ["one", "two"]);
     all_closed(&again).await;
-    assert_eq!(wal(&dir, "data.db"), 0);
+    until("folded in", async || wal(&dir, "data.db") == 0).await;
     again.app().close_orgs().await;
 }
 

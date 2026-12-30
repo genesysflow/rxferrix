@@ -3494,6 +3494,7 @@ dependencies = [
  "image",
  "ipnet",
  "lettre",
+ "libc",
  "linkme",
  "mimalloc",
  "mime_guess",

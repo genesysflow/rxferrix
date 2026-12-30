@@ -265,3 +265,34 @@ async fn a_server_that_lost_its_disk_leaves_the_org_to_the_copy() {
     .await;
     b.stop().await;
 }
+
+/// A server in a list that all have (`serve --servers`) comes back under its name with a new disk: it has orgs again,
+/// and those that it had are where their copies are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_server_comes_back_with_an_empty_disk() {
+    let p = Primary::start(covered(NEVER)).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    for (org, on) in [("acme", "b"), ("globex", "c")] {
+        p.create_on(org, on, &ann).await;
+        p.in_sync(org).await;
+    }
+    b.stop().await;
+    let new = rxferrix::orgs::servers::ServerOptions { listed: true, ..server("b", "default") };
+    let b = p.member_in(crate::follow::follower_dir(&p.t), new).await;
+    for org in ["acme", "globex"] {
+        until("the org is there again", async || {
+            let (status, body) = at(p.addr, org).call("query", &app::notes::path(), json!({}), Some(&ann)).await;
+            assert!(status != 200 || body["value"] == json!(["first"]), "{body}");
+            status == 200
+        })
+        .await;
+        p.in_sync(org).await;
+    }
+    // It serves orgs like any other.
+    p.create_on("hooli", "b", &ann).await;
+    assert_eq!(notes(&b.f.app, "hooli").await, ["first"]);
+    b.stop().await;
+    c.stop().await;
+}

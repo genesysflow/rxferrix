@@ -47,6 +47,8 @@ pub struct ServerOptions {
     pub max_orgs: Option<u32>,
     /// How often it says that it is there, and how busy.
     pub report_every: Duration,
+    /// The name is this server's by a list that all have (`serve --servers`): another id than before is a new disk.
+    pub listed: bool,
 }
 
 impl ServerOptions {
@@ -58,6 +60,7 @@ impl ServerOptions {
             group: DEFAULT_GROUP.into(),
             max_orgs: None,
             report_every: Duration::from_secs(5),
+            listed: false,
         }
     }
 }
@@ -88,6 +91,7 @@ impl ServerOptions {
             address: self.address.clone(),
             group: self.group.clone(),
             max_orgs: self.max_orgs,
+            listed: self.listed,
             build: crate::ops::follow::build().to_string(),
             cpu,
             open,
@@ -138,6 +142,7 @@ pub struct Report {
     pub address: Option<String>,
     pub group: String,
     pub max_orgs: Option<u32>,
+    pub listed: bool,
     pub build: String,
     pub cpu: f64,
     pub open: u32,
@@ -158,7 +163,12 @@ async fn report_in(db: &MutationDb, r: Report, now: f64) -> crate::Result<()> {
         return Err(UserError::new("server_renamed", message).into());
     }
     let known = server(db, &r.name).await?;
-    if known.as_ref().is_some_and(|known| known.server_id != r.server_id) {
+    let another = known.as_ref().is_some_and(|known| known.server_id != r.server_id);
+    if another && r.listed {
+        // It has nothing of what it had. The orgs it was the standby of get another copy, there or elsewhere; its own
+        // go to where their copies are as they are opened (`super::Registry::open`), or say that their data is gone.
+        no_standby(db, &r.name).await?;
+    } else if another {
         let message = format!(
             "there is another server called `{}`: give this one a name of its own, or remove the other in the \
              dashboard if it is gone for good",
@@ -651,11 +661,17 @@ pub async fn remove_server(ctx: &MutationCtx, name: String) -> Result<()> {
     if ctx.db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, left)).first().await?.is_some() {
         return Err(UserError::new("server_has_orgs", "This server still has organizations").into());
     }
-    let kept = Some(name.clone());
-    for org in ctx.db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, kept)).collect().await? {
-        ctx.db.replace(org.id, Org { standby: None, in_sync: false, ..org.value }).await?;
-    }
+    no_standby(&ctx.db, &name).await?;
     ctx.db.delete(s.id).await
+}
+
+/// The server `name` has no copies any more.
+async fn no_standby(db: &MutationDb, name: &str) -> crate::Result<()> {
+    let kept = Some(name.to_string());
+    for org in db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, kept)).collect().await? {
+        db.replace(org.id, Org { standby: None, in_sync: false, ..org.value }).await?;
+    }
+    Ok(())
 }
 
 fn no_server(name: &str) -> crate::Error {

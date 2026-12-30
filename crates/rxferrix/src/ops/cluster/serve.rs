@@ -98,6 +98,7 @@ impl Server {
             // (Not the id itself: administrators can read this one.)
             let id = blake3::hash(format!("server {}", cluster.id()).as_bytes()).to_hex();
             server.id = id[..16].to_string();
+            server.listed = true;
             server.address = Some(self.cluster.address().to_string());
             self.options.org_server = Some(server);
         }

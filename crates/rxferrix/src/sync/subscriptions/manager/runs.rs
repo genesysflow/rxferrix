@@ -74,7 +74,8 @@ impl Manager {
             self.in_flight.insert(seq, self.ts);
             let lane = if q.cost_us >= SLOW_RUN_US { SLOW } else { FAST };
             let diffs = q.subscribers.iter().any(|(c, _)| self.conns.get(c).is_some_and(|c| c.mailbox.accepts_diffs()));
-            queue.lanes[lane].push_back((id, seq, q.job(diffs)));
+            queue.lanes[lane].push_back(Queued { id, seq, cost_us: q.cost_us, job: q.job(diffs) });
+            queue.cost_us[lane] += q.cost_us;
             n += 1;
         }
         drop(queue);
@@ -187,7 +188,11 @@ impl Manager {
                     continue;
                 }
                 let wanted = match lane {
-                    FAST => self.max_runners.min(queued.div_ceil(PER_SNAPSHOT_MIN)),
+                    FAST => {
+                        let cost_us = self.queue.lock().unwrap_or_else(|e| e.into_inner()).cost_us[FAST];
+                        let by_cost = usize::try_from(cost_us / PER_SNAPSHOT_US).unwrap_or(usize::MAX).min(queued);
+                        self.max_runners.min(queued.div_ceil(PER_SNAPSHOT_MIN).max(by_cost))
+                    }
                     _ => self.max_slow.min(queued),
                 };
                 while self.runners[lane] < wanted.max(1) {
@@ -308,13 +313,17 @@ impl Manager {
                         if queue.generation != generation {
                             break None;
                         }
-                        match queue.lanes[lane].pop_front() {
-                            Some((_, seq, _)) if queue.cancelled.remove(&seq) => continue,
-                            next => break next,
+                        let next = queue.lanes[lane].pop_front();
+                        if let Some(next) = &next {
+                            queue.cost_us[lane] -= next.cost_us;
+                            if queue.cancelled.remove(&next.seq) {
+                                continue;
+                            }
                         }
+                        break next;
                     }
                 };
-                let Some((id, seq, (path, args, identity, base))) = next else { break };
+                let Some(Queued { id, seq, job: (path, args, identity, base), .. }) = next else { break };
                 guard.job = Some((id, seq));
                 let Some(app) = app.upgrade() else { break };
                 let started = std::time::Instant::now();

@@ -166,6 +166,11 @@ pub(crate) const QUEUED_TOO_MUCH: &str =
 /// A generation uses one more runner (snapshot and thread) per this many queued jobs, up to the number of readers
 /// (extra snapshots are only taken from idle readers) and of runtime threads.
 const PER_SNAPSHOT_MIN: usize = 4;
+/// Or one more per this much time (µs) that the queued queries take together, by their averages, if that makes more: with
+/// the rule above alone, 10 queries of 0.5 ms ran on 3 runners, one after the other on each. Measured with
+/// `bench_ws_fanout_lists` (2026-12-30, medians of five runs), updates reached the clients after 5.3 instead of 6.2 ms;
+/// 500 µs did no better.
+const PER_SNAPSHOT_US: u64 = 1_000;
 
 /// A shared query keeps at most this many versions unless a connection watching it may still need older ones.
 const VERSIONS_KEPT: usize = 8;

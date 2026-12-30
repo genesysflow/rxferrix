@@ -457,7 +457,7 @@ pub fn is_system_path(path: &str) -> bool {
 pub(crate) fn main_only(path: &str) -> bool {
     match path.strip_prefix(SYSTEM_PREFIX).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once(':')) {
         Some(("auth", function)) => function != "me",
-        Some(("settings" | "env" | "orgs", _)) => true,
+        Some(("settings" | "env" | "orgs" | "servers", _)) => true,
         Some(("dashboard", function)) => {
             matches!(function, "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions")
         }

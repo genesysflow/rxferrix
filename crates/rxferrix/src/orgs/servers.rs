@@ -71,6 +71,31 @@ pub(crate) fn me(options: &crate::AppOptions) -> String {
     }
 }
 
+/// The same as options; `None` if there are no others, or this one may have no orgs.
+pub(super) fn mine(options: &crate::AppOptions) -> Option<ServerOptions> {
+    match (&options.org_server, options.role) {
+        (Some(server), _) => Some(server.clone()),
+        (None, Role::Primary) => Some(ServerOptions::new(PRIMARY, PRIMARY)),
+        (None, Role::Alone | Role::Follower) => None,
+    }
+}
+
+impl ServerOptions {
+    pub(super) fn report(&self, cpu: f64, open: u32, busiest: Vec<OrgLoad>) -> Report {
+        Report {
+            name: self.name.clone(),
+            server_id: self.id.clone(),
+            address: self.address.clone(),
+            group: self.group.clone(),
+            max_orgs: self.max_orgs,
+            build: crate::ops::follow::build().to_string(),
+            cpu,
+            open,
+            busiest,
+        }
+    }
+}
+
 /// How busy an org keeps its server: the part of all its processors it uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(crate = "::rxferrix::__private::ts_rs")]
@@ -82,6 +107,7 @@ pub struct OrgLoad {
 /// A server that has orgs, or may get some (in the main database).
 #[table(name = "_servers")]
 #[index(by_name = [name])]
+#[index(by_server_id = [server_id])]
 pub struct OrgServer {
     pub name: String,
     // [`ServerOptions::id`].
@@ -123,6 +149,14 @@ pub(super) async fn server(db: &crate::QueryDb, name: &str) -> crate::Result<Opt
 }
 
 async fn report_in(db: &MutationDb, r: Report, now: f64) -> crate::Result<()> {
+    let of_id = db
+        .query::<OrgServer>()
+        .with_index(OrgServer::by_server_id, |q| q.eq(OrgServer::server_id, r.server_id.clone()));
+    // (Under another name it would have none of its orgs, and take their directories for left-overs.)
+    if let Some(before) = of_id.collect().await?.into_iter().find(|s| s.name != r.name) {
+        let message = format!("this server is known as `{}`: start it with that name", before.name);
+        return Err(UserError::new("server_renamed", message).into());
+    }
     let known = server(db, &r.name).await?;
     if known.as_ref().is_some_and(|known| known.server_id != r.server_id) {
         let message = format!(
@@ -278,19 +312,19 @@ pub async fn purged(ctx: &MutationCtx, name: String, dir: String, deleted_at: f6
     purged_in(&ctx.db, &name, keep::OrgRemains { dir, deleted_at, at: Some(at) }).await
 }
 
-/// Of these directories, those whose orgs `server` has or is getting. A mutation, so that the primary answers.
+/// Of these directories, those whose orgs another server than `server` has. A mutation, so that the primary answers.
 #[internal_mutation]
 #[doc(hidden)]
-pub async fn whose(ctx: &MutationCtx, dirs: Vec<String>, server: String) -> Result<Vec<String>> {
-    let mut ours = Vec::new();
+pub async fn strays(ctx: &MutationCtx, dirs: Vec<String>, server: String) -> Result<Vec<String>> {
+    let mut strays = Vec::new();
     for dir in dirs {
         let name = dir.split_once('.').map_or("", |(name, _)| name);
         let org = row(&ctx.db, name).await?.filter(|org| org.dir == dir);
-        if org.is_some_and(|org| org.server == server || org.moving_to.as_ref() == Some(&server)) {
-            ours.push(dir);
+        if org.is_some_and(|org| org.server != server) {
+            strays.push(dir);
         }
     }
-    Ok(ours)
+    Ok(strays)
 }
 
 /// The main database's part of what this server does with its orgs: here on the primary, else sent to it.
@@ -373,8 +407,8 @@ impl Book {
         self.main.write(|db| async move { purged_in(&db, &name, remains).await }).await
     }
 
-    pub(super) async fn whose(&self, dirs: Vec<String>, server: &str) -> crate::Result<Vec<String>> {
-        self.main.mutation::<whose>((dirs, server.to_string())).await
+    pub(super) async fn strays(&self, dirs: Vec<String>, server: &str) -> crate::Result<Vec<String>> {
+        self.main.mutation::<strays>((dirs, server.to_string())).await
     }
 }
 

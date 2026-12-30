@@ -204,6 +204,8 @@ pub(crate) fn spawn_in_org(
         let (first, identity) = first_messages(&main, &mut in_rx).await;
         match crate::orgs::OrgSocket::enter(&main, name, identity).await {
             Ok(org) => run_from(org.app().unwrap_or(main), ip, in_rx, out_tx, first, Some(org)).await,
+            // The socket just ends, and the client connects again (`crate::server::handle_socket`).
+            Err(e) if e.code == crate::orgs::MOVED => {}
             Err(e) => {
                 let _ = out_tx.send(ServerMessage::FatalError { error: e.to_string() }).await;
             }

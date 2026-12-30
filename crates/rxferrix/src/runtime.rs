@@ -732,7 +732,7 @@ impl App {
             }),
         };
         if let Some(orgs) = &app.inner.orgs {
-            orgs.set_main(app.downgrade());
+            orgs.set_main(&app);
         }
         if app.options().role == crate::ops::follow::Role::Follower {
             // The other server did all of this, and its copy has it.

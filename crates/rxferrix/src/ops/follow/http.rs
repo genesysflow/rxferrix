@@ -43,9 +43,9 @@ use crate::App;
 use crate::auth::AuthFailure;
 
 /// The client's address, on a request from a follower.
-const CLIENT_IP: HeaderName = HeaderName::from_static("x-rxferrix-client-ip");
+pub(crate) const CLIENT_IP: HeaderName = HeaderName::from_static("x-rxferrix-client-ip");
 /// A ts that includes the request's commits, on an answer to a follower.
-const SEEN: HeaderName = HeaderName::from_static("x-rxferrix-seen");
+pub(crate) const SEEN: HeaderName = HeaderName::from_static("x-rxferrix-seen");
 /// Headers that are about the client's connection to this server (and those its `Connection` header names).
 const OF_THE_CONNECTION: [HeaderName; 8] = [
     header::CONNECTION,
@@ -70,7 +70,7 @@ const MAX_REFRESH_BODY: usize = 64 << 10;
 const STREAM_WINDOW: u32 = 2 << 20;
 const WINDOW: u32 = (1 << 31) - 1;
 /// What one server accepts from clients, the other must too.
-const MAX_HEADERS: u32 = 512 << 10;
+pub(crate) const MAX_HEADERS: u32 = 512 << 10;
 /// Clients that give up on requests make the follower cancel them. Many of them are no attack by the follower, which
 /// is what HTTP/2's own limits are for: past those, the connection that all requests share would end.
 const MAX_CANCELED: usize = 1 << 20;
@@ -287,7 +287,7 @@ fn lost() -> AuthFailure {
 }
 
 /// Make a client's headers those of a request to the primary.
-fn outgoing(headers: &mut HeaderMap, uri: &Uri, ip: Option<IpAddr>) {
+pub(crate) fn outgoing(headers: &mut HeaderMap, uri: &Uri, ip: Option<IpAddr>) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()

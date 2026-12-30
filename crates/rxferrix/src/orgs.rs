@@ -40,10 +40,15 @@
 //! the lock: an org is only closed while nobody is counted, and whoever comes during the closing finds it closed and
 //! opens it again.
 
+mod balance;
 mod check;
 pub(crate) mod keep;
 mod mirror;
+pub(crate) mod moving;
+pub mod proxy;
 pub mod servers;
+
+pub use balance::Balance;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -68,6 +73,7 @@ pub(crate) use mirror::welcome;
 
 use crate::db::query::MutationDb;
 use crate::guard::Origin;
+use crate::ops::follow::Role;
 use crate::prelude::*;
 use crate::runtime::{App, Identity, QueryOutcome, WeakApp};
 use crate::storage::StorageBackend;
@@ -85,6 +91,10 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const SHIP_WAIT: Duration = Duration::from_secs(10);
 /// How long a request waits for others to be closed, with [`OrgsConfig::max_open`] open.
 const ROOM_WAIT: Duration = Duration::from_secs(5);
+/// How often what moves have left is cleaned up.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+/// How long a new socket waits for its org to have moved to another server.
+const MOVE_WAIT: Duration = Duration::from_secs(15);
 /// An org that can't be opened for its jobs is tried again after this.
 const RETRY_WAKE_MS: f64 = 60_000.0;
 
@@ -92,6 +102,7 @@ const RETRY_WAKE_MS: f64 = 60_000.0;
 #[table(name = "_orgs")]
 #[index(by_name = [name])]
 #[index(by_server = [server, open])]
+#[index(by_server_group = [server, group])]
 #[index(by_next_wake = [server, next_wake])]
 #[index(by_deleted = [server, deleted])]
 #[index(by_moving_to = [moving_to])]
@@ -134,6 +145,7 @@ pub struct OrgsConfig {
     pub(crate) max_open: usize,
     pub(crate) replicate_every: Option<Duration>,
     pub(crate) migrate: bool,
+    balance: Option<Balance>,
 }
 
 impl std::fmt::Debug for OrgsConfig {
@@ -162,7 +174,15 @@ impl OrgsConfig {
             max_open: 1000,
             replicate_every: None,
             migrate: false,
+            balance: None,
         }
+    }
+
+    /// With several servers (`serve --server-name`), move orgs from busy ones to less busy ones of the same group.
+    /// Without this, orgs move only as [`Orgs::set_group`], the servers' limits and administrators say.
+    pub fn balance(mut self, balance: Balance) -> Self {
+        self.balance = Some(balance);
+        self
     }
 
     /// Close an org's database after this long without a request, socket or running action. Default: 5 minutes.
@@ -378,6 +398,8 @@ struct Slot {
     using: AtomicUsize,
     /// How long its functions have run since the last report ([`servers::Meter`]), in µs.
     busy: Arc<AtomicU64>,
+    /// Another server is fetching it ([`moving`]).
+    leaving: AtomicBool,
     /// When it was last used, from which its idle time counts.
     last_used: Mutex<Instant>,
     open: Arc<RwLock<Option<Open>>>,
@@ -484,7 +506,18 @@ pub(crate) struct Registry {
     /// A new process takes over: it ships what this one hasn't.
     handed_over: AtomicBool,
     started: AtomicBool,
+    /// The main database knows this server by its name, and no other has it ([`servers`]): it may open orgs.
+    registered: AtomicBool,
     wake: Notify,
+    /// How this server reaches the others that have orgs, once it has to.
+    peers: std::sync::OnceLock<Arc<proxy::Peers>>,
+    /// The orgs that are being fetched from another server.
+    fetching: Mutex<std::collections::HashSet<String>>,
+    fetches: Mutex<tokio::task::JoinSet<()>>,
+    /// When [`sweep`](Self::sweep) is due.
+    next_sweep: Mutex<Option<Instant>>,
+    /// Closings that the main database hasn't been told of, as it couldn't be reached: each org's epoch and next wake.
+    unnoted: Mutex<HashMap<String, (i64, Option<f64>)>>,
 }
 
 impl Registry {
@@ -503,12 +536,68 @@ impl Registry {
             stopping_since: Default::default(),
             handed_over: Default::default(),
             started: Default::default(),
+            registered: Default::default(),
             wake: Notify::new(),
+            peers: Default::default(),
+            fetching: Default::default(),
+            fetches: Default::default(),
+            next_sweep: Default::default(),
+            unnoted: Default::default(),
         }
     }
 
-    pub(crate) fn set_main(&self, main: WeakApp) {
-        let _ = self.main.set(main);
+    pub(crate) fn set_main(&self, main: &App) {
+        let _ = self.main.set(main.downgrade());
+        // The primary is who has the main database, and there is one of it.
+        self.registered.store(main.options().role != Role::Follower, Ordering::SeqCst);
+    }
+
+    /// How to reach the other servers.
+    fn peers(&self, main: &App) -> crate::Result<Arc<proxy::Peers>> {
+        if let Some(peers) = self.peers.get() {
+            return Ok(peers.clone());
+        }
+        let peers = Arc::new(proxy::Peers::new(main)?);
+        Ok(self.peers.get_or_init(|| peers).clone())
+    }
+
+    /// This server follows the one at `primary`.
+    pub(crate) fn follows(&self, primary: &str) {
+        match self.main().and_then(|main| self.peers(&main)) {
+            Ok(peers) => peers.follows(primary),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+    }
+
+    /// Resolves once the server stops.
+    async fn stops(&self) {
+        while !self.stopping.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The server that has the org `name`, if it isn't this one. While an org moves away, only after that.
+    async fn elsewhere(&self, main: &App, name: &str) -> Result<Option<String>, Refusal> {
+        let has = async || {
+            let lookup = name.to_string();
+            let org = main.read(|db| async move { row(&db, &lookup).await }).await?.filter(|org| !org.deleted);
+            org.map(|org| org.value.server).ok_or(Refusal::NotFound)
+        };
+        let mut server = has().await?;
+        let slot = self.slots().get(name).filter(|slot| slot.leaving.load(Ordering::SeqCst)).cloned();
+        if let Some(slot) = slot.filter(|_| server == self.me) {
+            let _ = tokio::time::timeout(MOVE_WAIT, slot.open.read()).await;
+            server = has().await?;
+        }
+        Ok((server != self.me).then_some(server))
+    }
+
+    /// Tell the main database that the org is closed, now or once it can be reached.
+    async fn note_closed(&self, main: &App, name: &str, epoch: i64, next: Option<f64>) {
+        if let Err(e) = servers::book(main).closed(name, epoch, next).await {
+            tracing::warn!(org = name, "noting that an org was closed, trying again: {e:#}");
+            self.unnoted.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), (epoch, next));
+        }
     }
 
     /// A new process takes over the data directory: orgs are closed without waiting for the replica.
@@ -533,6 +622,10 @@ impl Registry {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn fetching(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.fetching.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Count one more user of `name` in.
     fn lease(&self, name: &str) -> Lease {
         let mut slots = self.slots();
@@ -545,6 +638,7 @@ impl Registry {
                     leases: AtomicUsize::new(0),
                     using: AtomicUsize::new(0),
                     busy: Default::default(),
+                    leaving: Default::default(),
                     last_used: Mutex::new(Instant::now()),
                     open: Arc::new(RwLock::new(None)),
                 });
@@ -615,6 +709,9 @@ impl Registry {
         let Some(org) = org else { return Err(Refusal::NotFound) };
         if self.me.is_empty() {
             return Err(Refusal::Elsewhere(org.value.server));
+        }
+        if !self.registered.load(Ordering::SeqCst) {
+            return Err(Refusal::Failed(anyhow::anyhow!("this server isn't registered with the primary yet")));
         }
         if org.server != self.me && org.moving_to.as_deref() != Some(&self.me) {
             return Err(Refusal::Elsewhere(org.value.server));
@@ -773,13 +870,29 @@ impl Registry {
             let kept = keep_wals(app.dir());
             self.wals.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
         }
+        self.let_go(&name, app, router, lock, place).await;
+        let main = self.main()?;
+        self.note_closed(&main, &name, epoch, next).await;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The sealed app of a closed org: until nothing has its database open any more.
+    async fn let_go(
+        &self,
+        name: &str,
+        app: App,
+        router: Router,
+        lock: crate::ops::DirLock,
+        place: OwnedSemaphorePermit,
+    ) {
         let gone = app.downgrade();
         drop((app, router));
         let started = Instant::now();
         while gone.upgrade().is_some() {
             if started.elapsed() > 2 * CLOSE_GRACE {
                 // Sealed: whatever still holds it can't write to the database.
-                tracing::warn!(org = &*name, "something still uses this closed org");
+                tracing::warn!(org = name, "something still uses this closed org");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -787,10 +900,6 @@ impl Registry {
         drop(lock);
         drop(place);
         self.closed.fetch_add(1, Ordering::Relaxed);
-        let main = self.main()?;
-        servers::book(&main).closed(&name, epoch, next).await?;
-        self.wake.notify_one();
-        Ok(())
     }
 
     /// Close the org unused for longest, to make room. False: all are in use.
@@ -817,6 +926,8 @@ impl Registry {
         self.stopping.store(true, Ordering::SeqCst);
         self.wake.notify_one();
         self.stopping_since.get_or_init(Instant::now);
+        let mut fetches = std::mem::take(&mut *self.fetches.lock().unwrap_or_else(|e| e.into_inner()));
+        fetches.shutdown().await;
         let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
         // All at once: they finish while others are closed.
         for slot in &slots {
@@ -902,10 +1013,64 @@ impl Registry {
         }
     }
 
+    /// The background task that says how busy this server is, if there may be others, and on the primary decides which
+    /// orgs move.
+    async fn report(self: Arc<Self>) {
+        let (Ok(main), mut meter, mut balancer) =
+            (self.main(), servers::Meter::default(), balance::Balancer::default())
+        else {
+            return;
+        };
+        let Some(server) = servers::mine(main.options()) else { return };
+        let primary = main.options().role != Role::Follower;
+        drop(main);
+        loop {
+            let Ok(main) = self.main() else { return };
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
+            let busy = slots.iter().map(|s| (s.name.clone(), s.busy.swap(0, Ordering::Relaxed))).collect();
+            let (cpu, busiest) = meter.read(busy);
+            let open = (self.config.max_open - self.places.available_permits()) as u32;
+            let registered = self.registered.load(Ordering::SeqCst);
+            let wait = match servers::book(&main).report(server.report(cpu, open, busiest)).await {
+                Ok(()) => {
+                    if !registered {
+                        tracing::info!(name = server.name, group = server.group, "this server may have orgs");
+                        self.registered.store(true, Ordering::SeqCst);
+                        self.wake.notify_one();
+                    }
+                    server.report_every
+                }
+                Err(e) => {
+                    // (Not that the primary can't be reached.)
+                    let refused = UserError::of(&e).is_some_and(|e| e.code.starts_with("server_"));
+                    match refused {
+                        true => tracing::error!("this server can't have orgs: {e:#}"),
+                        false => tracing::warn!("telling the primary that this server is there: {e:#}"),
+                    }
+                    if registered || refused { server.report_every } else { Duration::from_millis(500) }
+                }
+            };
+            if primary && let Err(e) = balancer.round(&self, &main).await {
+                tracing::error!("deciding which orgs to move: {e:#}");
+            }
+            drop(main);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// The background task: opens closed orgs when their jobs are due, closes idle ones, deletes deleted ones.
     async fn run(self: Arc<Self>) {
         let sweep = (self.config.idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(1));
         let mut first = true;
+        while !self.registered.load(Ordering::SeqCst) && !self.me.is_empty() {
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), self.wake.notified()).await;
+        }
         loop {
             let Ok(main) = self.main() else { return };
             if self.stopping.load(Ordering::SeqCst) || main.is_draining() {
@@ -928,9 +1093,71 @@ impl Registry {
         }
     }
 
+    /// At the start and every hour: delete and put away what moves have left ([`moving`]).
+    async fn sweep(&self, main: &App, first: bool) {
+        let due = {
+            let mut next = self.next_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            let due = next.is_none_or(|at| at <= Instant::now());
+            if due {
+                *next = Some(Instant::now() + SWEEP_EVERY);
+            }
+            due
+        };
+        if !due {
+            return;
+        }
+        let dir = main.dir().to_path_buf();
+        let cleaned = tokio::task::spawn_blocking(move || moving::clean_up(&dir, first)).await;
+        let done = async {
+            cleaned??;
+            moving::put_strays_away(self, main).await
+        };
+        if let Err(e) = done.await {
+            tracing::warn!("cleaning up after orgs that have moved, again in a minute: {e:#}");
+            *self.next_sweep.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + SWEEP_EVERY / 60);
+        }
+    }
+
+    /// Fetch the orgs that are to move here.
+    async fn fetch_incoming(self: &Arc<Self>, main: &App) -> crate::Result<()> {
+        let me = Some(self.me.clone());
+        let incoming = main
+            .read(|db| async move {
+                let orgs = db.query::<Org>().with_index(Org::by_moving_to, |q| q.eq(Org::moving_to, me));
+                orgs.take(moving::FETCHES * 4).await
+            })
+            .await?;
+        for org in incoming.into_iter().filter(|org| !org.deleted) {
+            if self.fetching().len() >= moving::FETCHES || self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            if !self.fetching().insert(org.name.clone()) {
+                continue;
+            }
+            let (registry, main) = (self.clone(), main.clone());
+            let mut fetches = self.fetches.lock().unwrap_or_else(|e| e.into_inner());
+            while fetches.try_join_next().is_some() {}
+            fetches.spawn(async move {
+                registry.fetch(&main, &org).await;
+                registry.fetching().remove(&org.name);
+                registry.wake.notify_one();
+            });
+        }
+        Ok(())
+    }
+
     /// Returns when the next closed org has something to do.
     async fn round(self: &Arc<Self>, main: &App, first: bool) -> crate::Result<Option<f64>> {
+        if self.me.is_empty() {
+            return Ok(None);
+        }
         let now = main.db().clock().now_ms();
+        let unnoted = std::mem::take(&mut *self.unnoted.lock().unwrap_or_else(|e| e.into_inner()));
+        for (name, (epoch, next)) in unnoted {
+            self.note_closed(main, &name, epoch, next).await;
+        }
+        self.sweep(main, first).await;
+        self.fetch_incoming(main).await?;
         let me = self.me.clone();
         let (mut due, deleted) = main
             .read(|db| async move {
@@ -968,7 +1195,7 @@ impl Registry {
         }
         // (The primary's: what is left in the bucket is no server's.)
         let remains = match main.options().role {
-            crate::ops::follow::Role::Follower => None,
+            Role::Follower => None,
             _ => keep::delete_remains(main).await?,
         };
         let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
@@ -1108,7 +1335,10 @@ impl App {
             && !registry.started.swap(true, Ordering::SeqCst)
         {
             tokio::spawn(mirror::follow(registry.clone(), self.downgrade()));
-            tokio::spawn(registry.clone().run());
+            if !registry.me.is_empty() {
+                tokio::spawn(registry.clone().run());
+                tokio::spawn(registry.clone().report());
+            }
         }
     }
 
@@ -1160,6 +1390,9 @@ pub(crate) fn denied() -> crate::Error {
     UserError::new("org_access_denied", "You have no access to this organization").into()
 }
 
+/// [`OrgSocket::enter`]: another server has the org by now. The client finds it if it connects again.
+pub(crate) const MOVED: &str = "org_moved";
+
 /// A socket's org: open, for those let in, else not even opened (the socket is then served by the main app, which
 /// refuses everything it asks for).
 pub(crate) struct OrgSocket {
@@ -1188,7 +1421,9 @@ impl OrgSocket {
                 }
                 Err(Refusal::NotFound) => return Err(unavailable("There is no such organization")),
                 Err(Refusal::TooMany) => return Err(unavailable("The server is busy; try again")),
-                Err(Refusal::Elsewhere(_)) => return Err(unavailable("This organization is on another server")),
+                Err(Refusal::Elsewhere(_)) => {
+                    return Err(UserError::new(MOVED, "This organization is on another server"));
+                }
                 Err(Refusal::Failed(e)) => {
                     tracing::error!(org = name, "an org can't be opened: {e:#}");
                     return Err(unavailable("This organization is not available right now"));
@@ -1345,9 +1580,16 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
         None => format!("/{rest}"),
     };
     let Ok(uri) = Uri::try_from(target) else { return not_found() };
-    *request.uri_mut() = uri;
+    // (A client that speaks HTTP/2 names the host in the URI.)
+    if !request.headers().contains_key(axum::http::header::HOST)
+        && let Some(host) = request.uri().authority()
+        && let Ok(host) = axum::http::HeaderValue::from_str(host.as_str())
+    {
+        request.headers_mut().insert(axum::http::header::HOST, host);
+    }
     // What the outer router and its middleware left would confuse the inner one (its path parameters add up).
     let peer = request.extensions().get::<ConnectInfo<std::net::SocketAddr>>().cloned();
+    let hops = request.extensions().get::<proxy::Hops>().copied();
     let upgrade = request.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
     request.extensions_mut().clear();
     if let Some(peer) = peer {
@@ -1356,6 +1598,11 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     if let Some(upgrade) = upgrade {
         request.extensions_mut().insert(upgrade);
     }
+    if let Some(hops) = hops {
+        request.extensions_mut().insert(hops);
+    }
+    *request.uri_mut() = uri;
+    let there = format!("/api/orgs/{path}{}", request.uri().query().map_or(String::new(), |q| format!("?{q}")));
     let run = |router: Router, request: Request| async move {
         router.oneshot(request).await.unwrap_or_else(|never| match never {})
     };
@@ -1379,14 +1626,16 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     }
     if matches!(call, "sync" | "health") {
         // The main app's: a socket says who it is once it is open, and only then is the org opened, if it is let in.
-        let lookup = name.to_string();
-        return match main.read(|db| async move { row(&db, &lookup).await }).await {
-            Ok(Some(org)) if !org.deleted => {
+        return match registry.elsewhere(&main, name).await {
+            Ok(Some(server)) if call == "sync" => match proxy::may_send_back(&request) {
+                true => proxy::send_back(&server),
+                false => proxy::pass_on(&main, server, &there, request).await,
+            },
+            Ok(_) => {
                 request.extensions_mut().insert(SocketOrg(name.to_string()));
                 run(crate::server::org_socket_router(main), request).await
             }
-            Ok(_) => not_found(),
-            Err(e) => Refusal::Failed(e).into_response(),
+            Err(refusal) => refusal.into_response(),
         };
     }
     let mut caller = None;
@@ -1405,6 +1654,7 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     }
     let org = match registry.get(name).await {
         Ok(org) => org,
+        Err(Refusal::Elsewhere(server)) => return proxy::pass_on(&main, server, &there, request).await,
         Err(refusal) => return refusal.into_response(),
     };
     if let Some(identity) = caller

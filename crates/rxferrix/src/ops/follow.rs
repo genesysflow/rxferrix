@@ -94,29 +94,33 @@ pub enum Role {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Hello {
-    follower: String,
+pub(crate) struct Hello {
+    pub(crate) follower: String,
     /// [`build`].
-    build: String,
-    wants: Wants,
+    pub(crate) build: String,
+    pub(crate) wants: Wants,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum Wants {
+pub(crate) enum Wants {
     Copy,
     /// Every commit after this one: the ts and time of its last.
     Feed(u64, f64),
     Calls,
+    /// The database and files of this org, which is moving there (`crate::orgs::moving`).
+    Org(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum Welcome {
+pub(crate) enum Welcome {
     /// What was asked for follows.
     Go,
     /// This many bytes follow.
     Copy(u64),
     NeedsCopy(String),
     Incompatible(String),
+    /// Not now.
+    Refused(String),
 }
 
 /// This follower's database can't be continued from the primary's journal: it needs a new copy.
@@ -156,7 +160,7 @@ impl std::fmt::Display for ReplayFailed {
 impl std::error::Error for ReplayFailed {}
 
 /// What two servers must have in common: RxFerrix's version, and every table with its indexes.
-fn build() -> &'static str {
+pub(crate) fn build() -> &'static str {
     static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BUILD.get_or_init(|| {
         let mut tables: Vec<String> = crate::runtime::registered_tables()
@@ -179,7 +183,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Run `work` with a connection's frames, and a channel for those it sends, which are written (with heartbeats)
 /// meanwhile, and to the last when it ends well.
-async fn session<T>(
+pub(crate) async fn session<T>(
     stream: tokio_rustls::TlsStream<tokio::net::TcpStream>,
     timing: Timing,
     work: impl AsyncFnOnce(Frames, mpsc::Sender<Vec<u8>>) -> crate::Result<T>,
@@ -278,7 +282,22 @@ impl Feed {
             requests: Semaphore::new(REQUEST_CONNECTIONS as usize),
         });
         let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(accept(shared.clone(), listener));
+        let (tls, timing, serving) = (shared.tls.clone(), shared.options.timing, shared.clone());
+        tasks.spawn(accept(listener, tls, timing, move |protocol, stream| {
+            let shared = serving.clone();
+            async move {
+                match protocol {
+                    Protocol::Frames => {
+                        session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await
+                    }
+                    Protocol::Http => {
+                        let _serving = shared.requests.acquire().await;
+                        http::serve(&shared.app, stream, timing).await
+                    }
+                    Protocol::Orgs => crate::orgs::proxy::serve(&shared.app, stream).await,
+                }
+            }
+        }));
         tasks.spawn({
             let shared = shared.clone();
             async move {
@@ -309,7 +328,15 @@ impl Feed {
     }
 }
 
-async fn accept(shared: Arc<Shared>, listener: TcpListener) {
+/// Accept the connections of servers that have the key, and `serve` each.
+pub(crate) async fn accept<F>(
+    listener: TcpListener,
+    tls: Tls,
+    timing: Timing,
+    serve: impl Fn(Protocol, tokio_rustls::TlsStream<tokio::net::TcpStream>) -> F + Clone + Send + 'static,
+) where
+    F: Future<Output = crate::Result<()>> + Send,
+{
     // Dropped with this task: its connections end too.
     let mut connections = tokio::task::JoinSet::new();
     let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
@@ -324,26 +351,18 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
                 continue;
             }
         };
-        let shared = shared.clone();
+        let (tls, serve) = (tls.clone(), serve.clone());
         connections.spawn(async move {
-            let timing = shared.options.timing;
-            let (protocol, stream) = match shared.tls.accept(stream, timing).await {
+            let (protocol, stream) = match tls.accept(stream, timing).await {
                 Ok(accepted) => accepted,
                 Err(e) => {
-                    tracing::warn!(%peer, "refused a connection to the followers' address: {e:#}");
+                    tracing::warn!(%peer, "refused a connection to the address for other servers: {e:#}");
                     return;
                 }
             };
             drop(handshake);
-            let served = match protocol {
-                Protocol::Frames => session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await,
-                Protocol::Http => {
-                    let _serving = shared.requests.acquire().await;
-                    http::serve(&shared.app, stream, timing).await
-                }
-            };
-            if let Err(e) = served {
-                tracing::warn!(%peer, "a follower's connection ended: {e:#}");
+            if let Err(e) = serve(protocol, stream).await {
+                tracing::warn!(%peer, "another server's connection ended: {e:#}");
             }
         });
         while connections.try_join_next().is_some() {}
@@ -363,6 +382,7 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
             send(&tx, &Welcome::Go).await?;
             calls::serve(&shared.app, read, tx).await
         }
+        Wants::Org(name) => crate::orgs::moving::send(&shared.app, &name, read, tx).await,
         Wants::Copy => {
             copy(shared, &hello.follower, &tx).await?;
             read_out(read, tx).await
@@ -382,24 +402,24 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
 }
 
 /// Send this as the last message.
-async fn hang_up(read: Frames, tx: mpsc::Sender<Vec<u8>>, message: &Welcome) -> crate::Result<()> {
+pub(crate) async fn hang_up(read: Frames, tx: mpsc::Sender<Vec<u8>>, message: &Welcome) -> crate::Result<()> {
     send(&tx, message).await?;
     read_out(read, tx).await
 }
 
 /// All that there is to send is sent: wait until the other side, having read it, closes the connection. Closing it here,
 /// with a heartbeat from there not read yet, would reset it, and what is on its way be lost.
-async fn read_out(mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
+pub(crate) async fn read_out(mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
     drop(tx);
     while read.next().await.is_ok() {}
     Ok(())
 }
 
-async fn send(tx: &mpsc::Sender<Vec<u8>>, message: &impl Serialize) -> crate::Result<()> {
+pub(crate) async fn send(tx: &mpsc::Sender<Vec<u8>>, message: &impl Serialize) -> crate::Result<()> {
     send_frames(tx, link::json_frame(message)?).await
 }
 
-async fn send_frames(tx: &mpsc::Sender<Vec<u8>>, frames: Vec<u8>) -> crate::Result<()> {
+pub(crate) async fn send_frames(tx: &mpsc::Sender<Vec<u8>>, frames: Vec<u8>) -> crate::Result<()> {
     tx.send(frames).await.map_err(|_| anyhow::anyhow!("the connection ended"))
 }
 
@@ -588,7 +608,7 @@ async fn register<'a>(
 }
 
 /// A connection of its own for reading, so that a follower far behind takes none from the app's queries.
-fn read_only(path: &Path) -> crate::Result<rusqlite::Connection> {
+pub(crate) fn read_only(path: &Path) -> crate::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -736,11 +756,12 @@ impl FollowOptions {
 }
 
 /// Say what this connection is for; `Welcome::Go` or `Copy`, or the refusal as an error.
-async fn greet(read: &mut Frames, tx: &mpsc::Sender<Vec<u8>>, hello: &Hello) -> crate::Result<Welcome> {
+pub(crate) async fn greet(read: &mut Frames, tx: &mpsc::Sender<Vec<u8>>, hello: &Hello) -> crate::Result<Welcome> {
     send(tx, hello).await?;
     match read.next_json().await? {
         Welcome::NeedsCopy(reason) => Err(NeedsCopy(reason).into()),
         Welcome::Incompatible(reason) => Err(Incompatible(reason).into()),
+        Welcome::Refused(reason) => Err(anyhow::anyhow!("refused: {reason}")),
         go => Ok(go),
     }
 }
@@ -897,10 +918,14 @@ pub struct Progress {
 pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -> crate::Result<()> {
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
+    if let Some(orgs) = app.org_registry() {
+        orgs.follows(&options.primary);
+    }
     let (up_to_date, replaying) = (Arc::new(UpToDate::default()), Default::default());
     let there = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
     let (http, requests) = http::connect(&options, tls.clone(), there[0].clone());
     let calls = calls::forward(&app, &options, tls.clone(), http, up_to_date.clone(), there[1].clone())?;
+    app.start_orgs();
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
@@ -1061,7 +1086,7 @@ async fn follow_once(
     .await
 }
 
-fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
+pub(crate) fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
     let text = std::str::from_utf8(frame)?;
     text.lines()
         .map(|line| {

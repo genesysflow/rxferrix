@@ -1,0 +1,313 @@
+//! Requests to an org of another server ([`super::servers`]), passed on to it: clients use any server.
+//!
+//! **Connections.** HTTP/1.1 over the link that followers use ([`Protocol::Orgs`]): the same mutual proof of the key.
+//! They are kept for later requests; a WebSocket takes one for as long as it is open.
+//!
+//! **What the other server is told.** The client's address, how many servers the request has been through, and the ts
+//! of this one's copy of the main database: the other waits until its own copy is as new, so a session or a membership
+//! that is known here is known there. The headers count on these connections only.
+//!
+//! **While an org moves** its old server holds requests back until the org has arrived, and passes them on then. A
+//! WebSocket it sends back to where it came from ([`GO_TO`]), which connects to the new server itself: so no socket is
+//! left that goes through a server which has nothing to do with the org any more.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use hyper::upgrade::OnUpgrade;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::client::legacy::{Client, Error as ClientError};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsStream;
+
+use super::servers;
+use crate::auth::AuthFailure;
+use crate::ops::follow::http::{CLIENT_IP, MAX_HEADERS, SEEN, outgoing};
+use crate::ops::follow::link::{Protocol, Timing, Tls};
+use crate::runtime::App;
+
+/// How many servers a request has been through.
+const HOPS: HeaderName = HeaderName::from_static("x-rxferrix-hops");
+/// On an answer to another server (421): the server that has the org.
+const GO_TO: HeaderName = HeaderName::from_static("x-rxferrix-go-to");
+/// The first server, the org's old one, its new one, and one more for a move that follows at once.
+const MOST_HOPS: u8 = 4;
+/// The longest to wait for the main database's commits that the other server had.
+const CATCH_UP: Duration = Duration::from_secs(5);
+/// Unused connections are closed after this long.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// On a request from another server: how many it has been through.
+#[derive(Clone, Copy)]
+pub(super) struct Hops(u8);
+
+/// How this server reaches the others.
+pub(super) struct Peers {
+    pub(super) tls: Tls,
+    pub(super) timing: Timing,
+    client: Client<Connector, Body>,
+    /// Where the primary is, for a server that follows it.
+    primary: Mutex<Option<String>>,
+}
+
+impl Peers {
+    pub(super) fn new(main: &App) -> crate::Result<Peers> {
+        let (tls, timing) = (Tls::new(main.auth().keys.follow_key())?, Timing::default());
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(IDLE)
+            .http1_max_buf_size(MAX_HEADERS as usize)
+            .build(Connector { tls: tls.clone(), timing });
+        Ok(Peers { tls, timing, client, primary: Mutex::default() })
+    }
+
+    pub(super) fn follows(&self, primary: &str) {
+        *self.primary.lock().unwrap_or_else(|e| e.into_inner()) = Some(primary.to_string());
+    }
+
+    /// Where `server` is reached.
+    pub(super) async fn address(&self, main: &App, server: &str) -> crate::Result<String> {
+        let primary = self.primary.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(primary) = primary.filter(|_| server == servers::PRIMARY) {
+            return Ok(primary);
+        }
+        let name = server.to_string();
+        let known = main.read(|db| async move { servers::server(&db, &name).await }).await?;
+        known.and_then(|s| s.value.address).with_context(|| format!("the server `{server}` has no known address"))
+    }
+}
+
+#[derive(Clone)]
+struct Connector {
+    tls: Tls,
+    timing: Timing,
+}
+
+impl tower::Service<Uri> for Connector {
+    type Response = Link;
+    type Error = crate::Error;
+    type Future = futures::future::BoxFuture<'static, crate::Result<Link>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<crate::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let Connector { tls, timing } = self.clone();
+        Box::pin(async move {
+            let address = uri.authority().context("no address")?.as_str();
+            Ok(Link(TokioIo::new(tls.connect(address, Protocol::Orgs, timing).await?)))
+        })
+    }
+}
+
+struct Link(TokioIo<TlsStream<TcpStream>>);
+
+impl Connection for Link {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl hyper::rt::Read for Link {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for Link {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+fn unavailable(retry: bool) -> Response {
+    let mut failure = AuthFailure::new(503, "org_unavailable", "This organization is not available right now");
+    failure.retry_after = retry.then_some(Duration::from_secs(1));
+    failure.into_response()
+}
+
+/// Whether the server that sent the request can be sent to another one instead: with a WebSocket, there is no body
+/// that has been read.
+pub(super) fn may_send_back(request: &Request) -> bool {
+    request.extensions().get::<Hops>().is_some() && request.extensions().get::<OnUpgrade>().is_some()
+}
+
+pub(super) fn send_back(server: &str) -> Response {
+    let mut response = StatusCode::MISDIRECTED_REQUEST.into_response();
+    if let Ok(server) = HeaderValue::from_str(server) {
+        response.headers_mut().insert(GO_TO, server);
+    }
+    response
+}
+
+/// Pass `request` for `target` (path and query) on to `server`, and its answer back.
+pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut request: Request) -> Response {
+    let Some(registry) = main.org_registry() else { return unavailable(false) };
+    let mut hops = request.extensions().get::<Hops>().map_or(0, |hops| hops.0);
+    let ip = crate::settings::rate_limits::request_ip(main, request.extensions(), request.headers());
+    let upgrade = request.extensions_mut().remove::<OnUpgrade>();
+    let protocol = request.headers().get(header::UPGRADE).cloned().filter(|_| upgrade.is_some());
+    let (mut parts, body) = request.into_parts();
+    outgoing(&mut parts.headers, &parts.uri, ip);
+    if let Some(protocol) = &protocol {
+        parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        parts.headers.insert(header::UPGRADE, protocol.clone());
+    }
+    let mut body = Some(body);
+    loop {
+        hops += 1;
+        if hops > MOST_HOPS {
+            tracing::warn!(server, "a request for an org went from server to server without finding it");
+            return unavailable(true);
+        }
+        let sent = async {
+            let peers = registry.peers(main)?;
+            let address = peers.address(main, &server).await?;
+            let mut request = Request::new(body.take().unwrap_or_default());
+            *request.method_mut() = parts.method.clone();
+            *request.uri_mut() = Uri::try_from(format!("http://{address}{target}"))?;
+            *request.headers_mut() = parts.headers.clone();
+            request.headers_mut().insert(HOPS, HeaderValue::from(u16::from(hops)));
+            request.headers_mut().insert(SEEN, main.db().write_log().latest().into());
+            peers.client.request(request).await.map_err(|e: ClientError| crate::Error::new(e))
+        };
+        let mut response = match sent.await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::warn!(server, "passing a request on to another server: {e:#}");
+                return unavailable(true);
+            }
+        };
+        if response.status() == StatusCode::MISDIRECTED_REQUEST
+            && upgrade.is_some()
+            && let Some(next) = response.headers().get(GO_TO).and_then(|s| s.to_str().ok())
+        {
+            server = next.to_string();
+            continue;
+        }
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let Some(client) = upgrade else { return unavailable(false) };
+            tokio::spawn(relay(main.clone(), client, hyper::upgrade::on(&mut response)));
+        } else {
+            for name in [header::CONNECTION, header::TRANSFER_ENCODING] {
+                response.headers_mut().remove(name);
+            }
+            response.headers_mut().remove("keep-alive");
+        }
+        *response.version_mut() = Default::default();
+        return response.map(Body::new);
+    }
+}
+
+/// Carry a WebSocket's bytes both ways until either side ends it, or this server closes.
+async fn relay(main: App, client: OnUpgrade, server: OnUpgrade) {
+    let (client, server) = match tokio::try_join!(client, server) {
+        Ok(both) => both,
+        Err(e) => return tracing::debug!("a WebSocket to another server wasn't made: {e}"),
+    };
+    let (mut client, mut server) = (TokioIo::new(client), TokioIo::new(server));
+    tokio::select! {
+        r = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+            if let Err(e) = r {
+                tracing::debug!("a WebSocket to another server ended: {e}");
+            }
+        }
+        _ = main.closed() => {}
+    }
+}
+
+/// Answer another server's requests until its connection ends, or this server closes (then those under way).
+pub(crate) async fn serve(app: &App, stream: TlsStream<TcpStream>) -> crate::Result<()> {
+    let router = Router::new()
+        .nest_service("/api/orgs", axum::routing::any(super::forward).with_state(app.clone()))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), from_another_server));
+    let service = hyper_util::service::TowerToHyperService::new(router);
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.max_buf_size(MAX_HEADERS as usize);
+    let mut connection = std::pin::pin!(http.serve_connection(TokioIo::new(stream), service).with_upgrades());
+    let ended = tokio::select! {
+        r = &mut connection => r,
+        _ = app.closed() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    // (One that was kept for later and is closed by the other side is no news.)
+    if let Err(e) = ended {
+        tracing::debug!("a connection for another server's requests ended: {e}");
+    }
+    Ok(())
+}
+
+async fn from_another_server(State(app): State<App>, mut request: Request, next: Next) -> Response {
+    let headers = request.headers_mut();
+    let mut told = |name: HeaderName| headers.remove(name).and_then(|v| v.to_str().ok().map(str::to_string));
+    let ip: Option<IpAddr> = told(CLIENT_IP).and_then(|ip| ip.parse().ok());
+    let hops = told(HOPS).and_then(|hops| hops.parse().ok()).unwrap_or(MOST_HOPS);
+    let seen: u64 = told(SEEN).and_then(|ts| ts.parse().ok()).unwrap_or(0);
+    for name in &app.auth().current().proxy.headers {
+        headers.remove(name);
+    }
+    if let Some(ip) = ip {
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::new(ip, 0)));
+    }
+    request.extensions_mut().insert(Hops(hops));
+    if tokio::time::timeout(CATCH_UP, app.db().write_log().wait_for(seen)).await.is_err() {
+        tracing::warn!(ts = seen, "answering another server's request without the main database's latest commits");
+    }
+    next.run(request).await
+}
+
+/// Where the other servers reach this one, if it isn't the primary (which they reach where its followers do).
+/// Dropping it stops listening.
+pub struct Listener {
+    pub addr: SocketAddr,
+    _tasks: tokio::task::JoinSet<()>,
+}
+
+impl Listener {
+    pub fn serve(main: &App, listener: TcpListener) -> crate::Result<Listener> {
+        let registry = main.org_registry().context("this app has no orgs (RxFerrix::orgs)")?;
+        let peers: Arc<Peers> = registry.peers(main)?;
+        let (addr, timing, main) = (listener.local_addr()?, peers.timing, main.clone());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(crate::ops::follow::accept(listener, peers.tls.clone(), timing, move |protocol, stream| {
+            let main = main.clone();
+            async move {
+                match protocol {
+                    Protocol::Orgs => serve(&main, stream).await,
+                    Protocol::Frames => super::moving::serve(&main, stream, timing).await,
+                    Protocol::Http => anyhow::bail!("this server isn't a primary"),
+                }
+            }
+        }));
+        Ok(Listener { addr, _tasks: tasks })
+    }
+}

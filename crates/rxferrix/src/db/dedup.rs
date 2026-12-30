@@ -143,7 +143,7 @@ const ROW_BYTES: usize = 1 << 20;
 const IMPORT_ROW: usize = 256;
 
 /// One recorded response: held in memory until its batch commits, then part of that batch's row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     /// As stored: scoped to the identity ([`IdempotencyKey::scoped_to`]).
     pub session_id: String,
@@ -152,7 +152,7 @@ pub(crate) struct Record {
 }
 
 /// A response as a row holds it (`T` is `String`, or `&str` borrowed from the row).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Response<T> {
     /// What nearly all are: the mutation's value as JSON, and its commit ts.
     Success { value: T, ts: u64 },
@@ -348,7 +348,7 @@ fn has_table(conn: &Connection, name: &str) -> anyhow::Result<bool> {
     )?)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     crate::db::wall_clock_ms() as i64
 }
 
@@ -661,6 +661,21 @@ pub(crate) fn read_all(conn: &Connection) -> anyhow::Result<Vec<(i64, Record)>> 
     // Last: where both tables exist, the earlier version wrote its own after this one's (see [`import`]).
     if has_table(conn, LEGACY_TABLE)? {
         all.extend(read_legacy(conn)?);
+    }
+    Ok(all)
+}
+
+/// Those recorded since `since` (ms since the epoch).
+pub(crate) fn read_since(conn: &Connection, since: i64) -> anyhow::Result<Vec<(i64, Record)>> {
+    let mut stmt =
+        conn.prepare(&format!("SELECT created_ms, records FROM {TABLE} WHERE created_ms >= ?1 ORDER BY id"))?;
+    let mut rows = stmt.query([since])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let created_ms: i64 = row.get(0)?;
+        for (session_id, request_id, response) in decode(blob(row.get_ref(1)?))? {
+            all.push((created_ms, Record { session_id: session_id.into(), request_id, response: response.to_owned() }));
+        }
     }
     Ok(all)
 }

@@ -215,6 +215,39 @@ impl Drop for Control {
     }
 }
 
+/// From here on, keep every commit in the journal for whoever takes the database over. Returns the ts before them, and
+/// whether the journal was on already.
+pub(crate) async fn keep_journal(app: &App) -> crate::Result<(u64, bool)> {
+    let db = app.db();
+    let was_enabled = db.journal().is_enabled();
+    db.with_writer(|c| {
+        db.journal().set_enabled(true);
+        db.journal().set_consumer(Consumer::Takeover, true);
+        let ts = storage::read_meta_u64(c, storage::META_TS)?;
+        storage::write_meta(c, journal::META_TAKEOVER_TS, rusqlite::types::Value::Integer(ts as i64))?;
+        Ok((ts, was_enabled))
+    })
+    .await
+}
+
+/// Nobody does: let go of what only that was for.
+pub(crate) async fn drop_journal(app: &App, was_enabled: bool) -> crate::Result<()> {
+    let db = app.db();
+    let removed = db
+        .with_writer(|c| {
+            db.journal().set_consumer(Consumer::Takeover, false);
+            c.execute("DELETE FROM _meta WHERE k = ?1", [journal::META_TAKEOVER_TS])?;
+            if was_enabled || db.journal().others_active(Consumer::Takeover) {
+                return Ok(0);
+            }
+            db.journal().set_enabled(false);
+            journal::trim(c, u64::MAX)
+        })
+        .await?;
+    db.journal().sub_pending_bytes(removed);
+    Ok(())
+}
+
 /// One takeover, from the running server's side. Returns the connection after a handover (to be kept open while
 /// this server stops).
 #[cfg(unix)]
@@ -252,17 +285,7 @@ async fn serve_takeover(
     }
     let _release = Release(busy);
     let roles: Vec<String> = listeners.iter().map(|(r, _)| r.clone()).collect();
-    let db = app.db();
-    let was_enabled = db.journal().is_enabled();
-    let ts = db
-        .with_writer(|c| {
-            db.journal().set_enabled(true);
-            db.journal().set_consumer(Consumer::Takeover, true);
-            let ts = storage::read_meta_u64(c, storage::META_TS)?;
-            storage::write_meta(c, journal::META_TAKEOVER_TS, rusqlite::types::Value::Integer(ts as i64))?;
-            Ok(ts)
-        })
-        .await?;
+    let (ts, was_enabled) = keep_journal(app).await?;
     tracing::info!(ts, "takeover: a new process is preparing to take over; journaling commits for it");
     let reply = Reply {
         ok: true,
@@ -291,17 +314,7 @@ async fn serve_takeover(
             if let Err(e) = &other {
                 tracing::debug!("takeover connection: {e:#}");
             }
-            let removed = db
-                .with_writer(|c| {
-                    db.journal().set_consumer(Consumer::Takeover, false);
-                    if was_enabled || db.journal().others_active(Consumer::Takeover) {
-                        return Ok(0);
-                    }
-                    db.journal().set_enabled(false);
-                    journal::trim(c, u64::MAX)
-                })
-                .await?;
-            db.journal().sub_pending_bytes(removed);
+            drop_journal(app, was_enabled).await?;
             tracing::warn!("takeover: the new process gave up; this server carries on");
             Ok(None)
         }
@@ -662,22 +675,8 @@ fn open_source(path: &Path) -> crate::Result<rusqlite::Connection> {
 /// Move the copy in place of `<dir>/data.db` (the old one goes to `<staging>/previous/`), crash-safely: the marker
 /// file says a swap is under way, and [`recover`] finishes it.
 fn swap(dir: &Path, staging: &Path) -> crate::Result<()> {
-    // Nothing may hold the copy open: fold its WAL into the file first.
     let staged = staging.join("data.db");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let conn = rusqlite::Connection::open(&staged)?;
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        drop(conn);
-        if busy == 0 {
-            break;
-        }
-        anyhow::ensure!(Instant::now() < deadline, "the copy is still in use");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(staging.join(format!("data.db{suffix}")));
-    }
+    fold_wal(&staged)?;
     std::fs::write(staging.join(SWAP_MARKER), b"")?;
     crate::ops::backup::sync_dir(staging)?;
     let previous = staging.join("previous");
@@ -693,6 +692,27 @@ fn swap(dir: &Path, staging: &Path) -> crate::Result<()> {
     crate::ops::backup::sync_dir(dir)?;
     std::fs::remove_file(staging.join(SWAP_MARKER))?;
     crate::ops::backup::sync_dir(staging)?;
+    Ok(())
+}
+
+/// Fold the WAL of the copy at `staged` into it, and so onto the disk. Nothing may hold it open.
+pub(crate) fn fold_wal(staged: &Path) -> crate::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let conn = rusqlite::Connection::open(staged)?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        drop(conn);
+        if busy == 0 {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "the copy is still in use");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut name = staged.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
     Ok(())
 }
 

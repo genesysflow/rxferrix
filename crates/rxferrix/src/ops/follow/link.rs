@@ -31,20 +31,23 @@ use crate::Error;
 
 /// What a connection carries, agreed on in the handshake (ALPN): peers that speak another version don't connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Protocol {
+pub(crate) enum Protocol {
     /// Frames, as described above.
     Frames,
     /// HTTP/2, for the requests the follower passes on ([`super::http`]).
     Http,
+    /// HTTP/1.1 (which WebSockets need), for the requests to an org of the other server (`crate::orgs::proxy`).
+    Orgs,
 }
 
 impl Protocol {
-    const ALL: [Protocol; 2] = [Protocol::Frames, Protocol::Http];
+    const ALL: [Protocol; 3] = [Protocol::Frames, Protocol::Http, Protocol::Orgs];
 
     fn name(self) -> &'static [u8] {
         match self {
             Protocol::Frames => b"rxferrix-follow/1",
             Protocol::Http => b"rxferrix-follow-http/1",
+            Protocol::Orgs => b"rxferrix-orgs/1",
         }
     }
 }
@@ -196,7 +199,7 @@ impl ClientCertVerifier for SameKey {
 
 /// Both ends' TLS configuration, from the shared secret.
 #[derive(Clone)]
-pub(super) struct Tls {
+pub(crate) struct Tls {
     #[cfg(test)]
     public: Vec<u8>,
     server: Arc<rustls::ServerConfig>,
@@ -205,7 +208,7 @@ pub(super) struct Tls {
 
 impl Tls {
     /// `seed`: [`crate::auth::tokens::Keys::follow_key`].
-    pub(super) fn new(seed: &[u8; 32]) -> crate::Result<Tls> {
+    pub(crate) fn new(seed: &[u8; 32]) -> crate::Result<Tls> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(seed)
             .map_err(|e| anyhow::anyhow!("deriving the followers' key: {e}"))?;
@@ -240,7 +243,7 @@ impl Tls {
     }
 
     /// Finish the handshake of a connection made to this server; fails unless the peer has the key.
-    pub(super) async fn accept(
+    pub(crate) async fn accept(
         &self,
         stream: TcpStream,
         timing: Timing,
@@ -256,7 +259,7 @@ impl Tls {
     }
 
     /// Connect to the primary at `address` (`host:port`). Fails with [`WrongKey`] if it has another key.
-    pub(super) async fn connect(
+    pub(crate) async fn connect(
         &self,
         address: &str,
         protocol: Protocol,
@@ -286,14 +289,14 @@ impl Tls {
 }
 
 /// The frames that come in.
-pub(super) struct Frames<R = ReadHalf<TlsStream<TcpStream>>> {
+pub(crate) struct Frames<R = ReadHalf<TlsStream<TcpStream>>> {
     read: tokio::io::BufReader<R>,
     timing: Timing,
 }
 
 impl<R: AsyncRead + Unpin> Frames<R> {
     /// The next frame that isn't a heartbeat. Not cancel safe.
-    pub(super) async fn next(&mut self) -> crate::Result<Vec<u8>> {
+    pub(crate) async fn next(&mut self) -> crate::Result<Vec<u8>> {
         loop {
             let mut len = [0; 4];
             self.fill(&mut len).await?;
@@ -305,7 +308,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         }
     }
 
-    pub(super) async fn next_json<T: serde::de::DeserializeOwned>(&mut self) -> crate::Result<T> {
+    pub(crate) async fn next_json<T: serde::de::DeserializeOwned>(&mut self) -> crate::Result<T> {
         Ok(serde_json::from_slice(&self.next().await?)?)
     }
 
@@ -323,7 +326,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
 }
 
 /// Add a frame to `out`: what `write` appends.
-pub(super) fn frame(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>) -> crate::Result<()>) -> crate::Result<()> {
+pub(crate) fn frame(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>) -> crate::Result<()>) -> crate::Result<()> {
     let start = out.len();
     out.extend([0; 4]);
     if let Err(e) = write(out) {
@@ -335,20 +338,20 @@ pub(super) fn frame(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>) -> crate
     Ok(())
 }
 
-pub(super) fn json_frame(message: &impl serde::Serialize) -> crate::Result<Vec<u8>> {
+pub(crate) fn json_frame(message: &impl serde::Serialize) -> crate::Result<Vec<u8>> {
     let mut out = Vec::new();
     frame(&mut out, |out| Ok(serde_json::to_writer(out, message)?))?;
     Ok(out)
 }
 
-pub(super) fn split(stream: TlsStream<TcpStream>, timing: Timing) -> (Frames, WriteHalf<TlsStream<TcpStream>>) {
+pub(crate) fn split(stream: TlsStream<TcpStream>, timing: Timing) -> (Frames, WriteHalf<TlsStream<TcpStream>>) {
     let (read, write) = tokio::io::split(stream);
     (Frames { read: tokio::io::BufReader::with_capacity(256 << 10, read), timing }, write)
 }
 
 /// Write the frames (one or more per item, as [`frame`] makes them) that come from `frames`, and heartbeats in between,
 /// until the channel closes.
-pub(super) async fn write_frames(
+pub(crate) async fn write_frames(
     mut write: impl AsyncWrite + Unpin,
     mut frames: mpsc::Receiver<Vec<u8>>,
     timing: Timing,
@@ -379,17 +382,17 @@ pub(super) async fn write_frames(
 
 /// Waits between attempts: longer after each failure, and not the same for every follower of a primary that restarts.
 #[derive(Debug, Default)]
-pub(super) struct Backoff(u32);
+pub(crate) struct Backoff(u32);
 
 impl Backoff {
     const FIRST: Duration = Duration::from_millis(100);
-    pub(super) const MOST: Duration = Duration::from_secs(5);
+    pub(crate) const MOST: Duration = Duration::from_secs(5);
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.0 = 0;
     }
 
-    pub(super) fn next(&mut self) -> Duration {
+    pub(crate) fn next(&mut self) -> Duration {
         let most = Self::FIRST.saturating_mul(1 << self.0.min(10)).min(Self::MOST);
         self.0 += 1;
         most.mul_f64(rand::RngExt::random_range(&mut rand::rng(), 0.5..1.0))

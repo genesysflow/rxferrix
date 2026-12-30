@@ -33,9 +33,14 @@ use crate::id::{DocId, Id};
 use crate::runtime::App;
 use crate::schema::{Doc, Table};
 
-/// The storage routes, merged into the main router by `server::router`.
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/storage/upload", post(upload)).route("/api/storage/{id}", get(serve_file))
+/// The storage routes, merged into the main router by `server::router`: uploads.
+pub(crate) fn upload_route() -> Router<App> {
+    Router::new().route("/api/storage/upload", post(upload))
+}
+
+/// Files.
+pub(crate) fn file_route() -> Router<App> {
+    Router::new().route("/api/storage/{id}", get(serve_file))
 }
 
 fn failure(status: u16, code: &str, message: impl Into<String>) -> Response {

@@ -299,7 +299,36 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
     .await
 }
 
-/// The user behind an external JWT subject (`super::jwt`): the `_accounts` row `(provider = issuer,
+/// The user of an external JWT subject and their account; `Err`: the account of a user that is gone.
+async fn external_account(
+    db: QueryDb,
+    provider: String,
+    subject: String,
+) -> crate::Result<Option<Result<(Id<User>, Id<Account>), Id<Account>>>> {
+    let account = db
+        .query::<Account>()
+        .with_index(Account::by_provider_account, |q| {
+            q.eq(Account::provider, provider).eq(Account::provider_account_id, subject)
+        })
+        .first()
+        .await?;
+    Ok(match account {
+        Some(a) if db.get(a.user).await?.is_some() => Some(Ok((a.user, a.id))),
+        Some(a) => Some(Err(a.id)),
+        None => None,
+    })
+}
+
+/// The user behind an external JWT subject, if it was seen before ([`create_external_user`]).
+pub(crate) async fn find_external_user(
+    app: &App,
+    claims: &super::jwt::ExternalClaims,
+) -> crate::Result<Option<(Id<User>, Id<Account>)>> {
+    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
+    Ok(app.read(|db| external_account(db, provider, subject)).await?.and_then(|found| found.ok()))
+}
+
+/// Create the user behind an external JWT subject (`super::jwt`): the `_accounts` row `(provider = issuer,
 /// providerAccountId = subject)` links it, and is created together with a fresh `_users` row the first time the
 /// subject is seen.
 ///
@@ -309,33 +338,15 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
 /// magic links can't be used to take it over either), plus `name` and `picture`. The profile is not updated on later
 /// sign-ins (apps can do that from the claims they receive through their own functions).
 ///
-/// Returns the user id; looks up first in a snapshot so that known subjects cost no write.
-pub(crate) async fn external_user(
+/// After [`find_external_user`], so that known subjects cost no write.
+pub(crate) async fn create_external_user(
     app: &App,
     claims: &super::jwt::ExternalClaims,
 ) -> crate::Result<(Id<User>, Id<Account>)> {
-    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
-    let lookup = |db: QueryDb, provider: String, subject: String| async move {
-        let account = db
-            .query::<Account>()
-            .with_index(Account::by_provider_account, |q| {
-                q.eq(Account::provider, provider).eq(Account::provider_account_id, subject)
-            })
-            .first()
-            .await?;
-        Ok::<_, crate::Error>(match account {
-            Some(a) if db.get(a.user).await?.is_some() => Some(Ok((a.user, a.id))),
-            Some(a) => Some(Err(a.id)),
-            None => None,
-        })
-    };
-    let (p, s) = (provider.clone(), subject.clone());
-    if let Some(Ok(found)) = app.read(|db| lookup(db, p, s)).await? {
-        return Ok(found);
-    }
     let claims = claims.clone();
+    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
     app.write(|db| async move {
-        match lookup(db.share(), provider.clone(), subject.clone()).await? {
+        match external_account(db.share(), provider.clone(), subject.clone()).await? {
             Some(Ok(found)) => return Ok(found),
             // An account whose user is gone (shouldn't happen: delete_user removes accounts): replace it.
             Some(Err(stale)) => db.delete(stale).await?,

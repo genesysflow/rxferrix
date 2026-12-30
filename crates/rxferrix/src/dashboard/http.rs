@@ -98,7 +98,6 @@ use crate::scheduler::{HistoryFilter, ScheduledJob};
 /// The `/api/admin/*` routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
     database_routes()
-        .route("/api/admin/client-ip", get(client_ip))
         .route("/api/admin/impersonate", axum::routing::post(super::impersonate::impersonate))
         .route("/api/admin/orgs", get(orgs))
 }
@@ -128,6 +127,11 @@ async fn orgs(State(app): State<App>, _: AsAdmin) -> AuthResult<Response> {
         }),
         None => json!({ "enabled": false }),
     })
+}
+
+/// About the server that the caller is connected to, a follower too.
+pub(crate) fn client_ip_route() -> Router<App> {
+    Router::new().route("/api/admin/client-ip", get(client_ip))
 }
 
 /// The caller's admin session, or the failure (401 without or with a bad token, 403 for a user token).

@@ -66,6 +66,7 @@ export default defineConfig({
         items: [
           { text: "Deploy an app", link: "/operations/deploying" },
           { text: "Update a running app", link: "/operations/zero-downtime" },
+          { text: "Read-only followers", link: "/operations/followers" },
           { text: "Upgrade RxFerrix", link: "/operations/upgrading" },
           { text: "Backups and restores", link: "/operations/backups" },
           { text: "Logs and metrics", link: "/operations/monitoring" },

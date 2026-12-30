@@ -112,6 +112,9 @@ Run a command's `--help` for its full options. Always pass the same `--dir` used
 | `--metrics` | Expose Prometheus metrics at `/metrics`. |
 | `--backup-every 6h` | Enable scheduled backups. |
 | `--replicate-to LOCATION` | Enable continuous replication. |
+| `--followers ADDRESS` | Let [followers](/operations/followers) connect to this address. |
+| `--follow HOST:PORT` | Be a [follower](/operations/followers) of the server with that `--followers` address. |
+| `--follow-stale-after 60s` | With `--follow`: when `/api/health` starts to answer 503 (`0s`: never). |
 | `--olap` | Enable the analytics copy; also requires the `olap` Cargo feature. |
 | `--olap-memory 2GB`, `--olap-threads N`, `--olap-temp-limit 4GB` | DuckDB's memory, threads, and disk spill cap (defaults: a quarter of the memory, half the cores, 4 GB). |
 

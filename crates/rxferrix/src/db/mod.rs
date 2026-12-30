@@ -269,6 +269,7 @@ impl Database {
                 write_log: write_log.clone(),
                 journal: journal.clone(),
                 sealed: std::sync::atomic::AtomicBool::new(false),
+                following: std::sync::atomic::AtomicBool::new(false),
             }),
             journal,
             readers: Arc::new(ReaderPool {
@@ -337,6 +338,7 @@ impl Database {
     /// no mutation is in flight), committed if `f` succeeds. For bookkeeping outside the document model that must
     /// not race with commits (the replicator's trims and `_meta` keys, switching the journal). Doesn't bump the ts.
     pub(crate) async fn with_writer<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        self.ensure_not_following()?;
         let mut guard = self.writer.lock().await;
         if self.writer.sealed.load(Ordering::SeqCst) {
             self.writer.release(guard);
@@ -393,7 +395,7 @@ impl Database {
 
     async fn replay_with(&self, entry: &journal::JournalEntry, validate: bool) -> anyhow::Result<u64> {
         let changes = entry.parse_changes()?;
-        let txn = self.begin_write().await?;
+        let txn = self.begin_replay_or_write("").await?;
         txn.with_state(|s| self.apply_entry(s, entry, &changes, validate))?;
         let ts = txn.commit_with(|_, _| Ok(())).await?;
         anyhow::ensure!(ts == entry.ts, "replaying journal entry ts {} committed ts {ts}", entry.ts);
@@ -425,7 +427,7 @@ impl Database {
         }
         // Parsed before the writer is taken.
         let changes = entries.iter().map(|e| e.parse_changes()).collect::<anyhow::Result<Vec<_>>>()?;
-        let txn = self.begin_write().await?;
+        let txn = self.begin_replay_or_write("").await?;
         let mut commits = Vec::with_capacity(entries.len());
         txn.with_state(|s| {
             for (entry, changes) in entries.iter().zip(&changes) {
@@ -584,6 +586,23 @@ impl Database {
     /// [`Database::begin_write`] for a mutation: `label` (its path) keys how long its transactions take, so a slow
     /// one commits the open batch first instead of joining it ([`SLOW_WRITE`]).
     pub async fn begin_write_as(&self, label: &str) -> anyhow::Result<Arc<WriteTxn>> {
+        self.ensure_not_following()?;
+        self.begin_replay_or_write(label).await
+    }
+
+    /// Refuse every write but replayed commits from now on: this database follows another one (`crate::ops::follow`).
+    pub(crate) fn set_following(&self) {
+        self.writer.following.store(true, Ordering::SeqCst);
+    }
+
+    fn ensure_not_following(&self) -> anyhow::Result<()> {
+        if self.writer.following.load(Ordering::SeqCst) {
+            return Err(crate::UserError::new("read_only", "This server is a read-only follower").into());
+        }
+        Ok(())
+    }
+
+    async fn begin_replay_or_write(&self, label: &str) -> anyhow::Result<Arc<WriteTxn>> {
         let guard = self.writer.lock().await;
         if self.writer.sealed.load(Ordering::SeqCst) {
             self.writer.release(guard);

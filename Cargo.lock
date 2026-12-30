@@ -3493,6 +3493,7 @@ dependencies = [
  "hmac",
  "http-body",
  "hyper",
+ "hyper-util",
  "image",
  "ipnet",
  "lettre",

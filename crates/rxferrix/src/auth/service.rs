@@ -594,8 +594,19 @@ impl AuthService {
             _ => {
                 let (claims, generation) = self.jwt.verify_keyed(token, now).await?;
                 // Read before the user: the snapshot has every commit up to it (see `external_cache`).
-                let read_from = log.latest();
-                let (user, account) = store::external_user(app, &claims).await.map_err(failed)?;
+                let mut read_from = log.latest();
+                let mut found = store::find_external_user(app, &claims).await.map_err(failed)?;
+                if found.is_none()
+                    && let Some(primary) = app.primary().get()
+                {
+                    primary.first_sign_in(app, token).await.map_err(failed)?;
+                    read_from = log.latest();
+                    found = store::find_external_user(app, &claims).await.map_err(failed)?;
+                }
+                let (user, account) = match found {
+                    Some(found) => found,
+                    None => store::create_external_user(app, &claims).await.map_err(failed)?,
+                };
                 let expires_at = claims.expires_at;
                 let verified = Verified { claims, generation, user, account: *account.as_bytes() };
                 self.external.insert(log, watched, key, verified, read_from);

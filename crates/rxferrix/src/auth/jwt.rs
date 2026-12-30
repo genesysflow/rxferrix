@@ -25,7 +25,7 @@
 //! per provider, so a flood of forged `kid`s can't make the server hammer the provider. Fetches time out after 5s,
 //! follow no redirects, and refuse bodies over 1 MiB. When a refresh fails, the cached keys stay in use.
 //!
-//! **Users.** See `store::external_user`: the first time an `(issuer, subject)` pair is seen, a `_users` row and an
+//! **Users.** See `store::create_external_user`: the first time an `(issuer, subject)` pair is seen, a `_users` row and an
 //! `_accounts` row (`provider` = the issuer, `providerAccountId` = the subject) are created, so `ctx.auth.user_id()`
 //! is an ordinary `Id<User>` for every sign-in method and app tables can reference it.
 

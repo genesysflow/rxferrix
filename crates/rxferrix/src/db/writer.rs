@@ -155,6 +155,8 @@ pub(crate) struct WriterShared {
     pub(super) journal: Arc<journal::Journal>,
     /// Set by [`Database::seal`](super::Database::seal): no write transaction may begin any more.
     pub(super) sealed: std::sync::atomic::AtomicBool,
+    /// Only replays may write: the database follows another one ([`Database::set_following`](super::Database)).
+    pub(super) following: std::sync::atomic::AtomicBool,
 }
 
 impl WriterShared {

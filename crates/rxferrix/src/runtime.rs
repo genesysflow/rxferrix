@@ -336,6 +336,9 @@ pub struct AppOptions {
     /// Set on the app of an org. Not for app code.
     #[doc(hidden)]
     pub org: Option<crate::orgs::OrgOf>,
+    /// Whether this server may have followers, or is one (`crate::ops::follow`; `--followers`, `--follow`).
+    #[doc(hidden)]
+    pub role: crate::ops::follow::Role,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -411,6 +414,7 @@ impl Default for AppOptions {
             api: Api::Full,
             orgs: None,
             org: None,
+            role: Default::default(),
         }
     }
 }
@@ -481,6 +485,8 @@ struct AppInner {
     determinism: Option<crate::determinism::DeterminismCheck>,
     /// The analytics copy, with `AppOptions::olap.enabled` (`crate::olap`).
     olap: OnceLock<Arc<crate::olap::OlapService>>,
+    /// The server that clients' mutations and actions run on, while this one follows it (`crate::ops::follow`).
+    primary: OnceLock<crate::ops::follow::calls::Primary>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
     /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
@@ -643,7 +649,9 @@ impl App {
             skip_schema_check: options.skip_schema_check,
             // Replication and the analytics copy read every commit from the very first one in the journal
             // (`crate::ops::replicate`, `crate::olap`).
-            journal: options.ops.replication.is_some() || options.olap.enabled,
+            journal: options.ops.replication.is_some()
+                || options.olap.enabled
+                || options.role == crate::ops::follow::Role::Primary,
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
             prechecked: options.prechecked_schema.clone(),
@@ -708,6 +716,7 @@ impl App {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 determinism,
                 olap: OnceLock::new(),
+                primary: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
                 socket_count,
                 orgs,
@@ -718,6 +727,14 @@ impl App {
         if let Some(orgs) = &app.inner.orgs {
             orgs.set_main(app.downgrade());
         }
+        if app.options().role == crate::ops::follow::Role::Follower {
+            // The other server did all of this, and its copy has it.
+            app.db().set_following();
+            app.auth().reload_settings(&app).await?;
+            return Ok(app);
+        }
+        // Before anything commits: followers get every commit from here on.
+        crate::ops::follow::begin_journal(&app).await?;
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;
@@ -928,6 +945,11 @@ impl App {
         self.lookup(path, FunctionKind::Query, Origin::Client).is_ok()
     }
 
+    /// Set once, when this server starts to follow another one (`crate::ops::follow`).
+    pub(crate) fn primary(&self) -> &OnceLock<crate::ops::follow::calls::Primary> {
+        &self.inner.primary
+    }
+
     /// Look up a function of `kind`. Internal functions are only found when `origin` allows them; dev-only functions
     /// are refused (whoever calls) unless the app runs in dev mode.
     fn lookup(&self, path: &str, kind: FunctionKind, origin: Origin) -> crate::Result<&'static FunctionDef> {
@@ -983,7 +1005,7 @@ impl App {
 
     /// Run a public mutation; returns its result and commit ts.
     pub async fn run_mutation(&self, path: &str, args: Value, identity: &Identity) -> crate::Result<(Value, u64)> {
-        self.call_mutation(path, args, identity, Origin::Client, None).await.result
+        self.execute_mutation(path, args, identity, None).await.result
     }
 
     /// Run a public mutation, returning its log lines too. With an `idempotency_key`, a key seen in the last ~10
@@ -995,17 +1017,23 @@ impl App {
         identity: &Identity,
         idempotency_key: Option<&IdempotencyKey>,
     ) -> MutationRun {
-        self.call_mutation(path, args, identity, Origin::Client, idempotency_key).await
+        match self.primary().get() {
+            Some(primary) => primary.mutation(self, path, args, identity, idempotency_key).await,
+            None => self.call_mutation(path, args, identity, Origin::Client, idempotency_key).await,
+        }
     }
 
     /// Run a public action.
     pub async fn run_action(&self, path: &str, args: Value, identity: &Identity) -> crate::Result<Value> {
-        self.call_action(path, args, identity, Origin::Client).await.result
+        self.execute_action(path, args, identity).await.result
     }
 
     /// Run a public action, returning its log lines too.
     pub async fn execute_action(&self, path: &str, args: Value, identity: &Identity) -> ActionRun {
-        self.call_action(path, args, identity, Origin::Client).await
+        match self.primary().get() {
+            Some(primary) => primary.action(self, path, args, identity).await,
+            None => self.call_action(path, args, identity, Origin::Client).await,
+        }
     }
 
     /// Run a query by its typed reference (internal functions allowed): `app.query::<list>((x,))`.
@@ -1094,8 +1122,11 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<(F::Output, u64)> {
-        let (out, ts) =
-            self.call_mutation(&F::path(), serde_json::to_value(args)?, identity, origin, None).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let (out, ts) = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, true).await?,
+            None => self.call_mutation(&path, args, identity, origin, None).await.result?,
+        };
         Ok((decode_output(&out)?, ts))
     }
 
@@ -1113,7 +1144,11 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<F::Output> {
-        let out = self.call_action(&F::path(), serde_json::to_value(args)?, identity, origin).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let out = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, false).await?.0,
+            None => self.call_action(&path, args, identity, origin).await.result?,
+        };
         Ok(decode_output(&out)?)
     }
 

@@ -6,11 +6,16 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Added
 
+- **Read-only followers:** servers on other machines that answer queries and live subscriptions from their own copy of the data, for apps whose subscriptions need more CPU than one machine has. Start the main server with `serve --followers 0.0.0.0:8091` and others with `serve --follow main:8091`. A follower copies the database, then gets every commit as it happens; it sends its clients' mutations and actions to the main server and answers once it has their commits, so clients read their own writes. The connection between the servers is encrypted, and only servers with the same `auth_secret.key` get anything. Clients can use any server for everything: signing in, uploads, files, and the dashboard's API are passed on to the main server too. [Guide](docs/operations/followers.md).
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
 
 ### Performance
 
 - **Point-in-time restores and zero-downtime takeovers replay commits in batches** instead of one transaction each. Restoring 100,000 small commits from a local directory took 4 to 17 seconds on a laptop's disk and now takes 1.4 (without the final check of the restored database). A takeover keeps up with a server under heavy writes (1,024 clients inserting without a pause), where it used to run into its 30-second limit for catching up and then pause writes for longer.
+
+### Fixed
+
+- A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
 
 ## 0.28.3 - 2026-12-28
 

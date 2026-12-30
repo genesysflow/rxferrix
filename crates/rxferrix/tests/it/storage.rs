@@ -1569,6 +1569,18 @@ pub(crate) mod fake_s3 {
             }
             // A header-signed GET (object_store's own reads; presigned ones are checked below).
             Method::GET if !presigned => match objects.get(&path) {
+                // One range with both ends (`bytes=3-9`), as object_store asks.
+                Some(o) if headers.contains_key("range") => {
+                    let range = headers["range"].to_str().unwrap().strip_prefix("bytes=").unwrap();
+                    let (first, last) = range.split_once('-').unwrap();
+                    let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+                    let part = o.slice(first..(last + 1).min(o.len()));
+                    let of = format!("bytes {first}-{}/{}", first + part.len() - 1, o.len());
+                    let modified = "Thu, 01 Jan 2026 00:00:00 GMT".to_string();
+                    let headers =
+                        [("etag", "\"fake\"".to_string()), ("last-modified", modified), ("content-range", of)];
+                    (StatusCode::PARTIAL_CONTENT, headers, part).into_response()
+                }
                 Some(o) => (
                     StatusCode::OK,
                     [("etag", "\"fake\"".to_string()), ("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT".to_string())],
@@ -1660,8 +1672,8 @@ pub(crate) mod fake_s3 {
     }
 }
 
-/// A served app whose files live in the fake S3 bucket, under `uploads/`.
-async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
+/// Storage in the fake S3 bucket, under `uploads/`.
+pub(crate) async fn s3_storage() -> (StorageConfig, Arc<fake_s3::Fake>, String) {
     use rxferrix::storage::object_store::aws::AmazonS3Builder;
     let (endpoint, fake) = fake_s3::start().await;
     let s3 = Arc::new(
@@ -1675,8 +1687,13 @@ async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
             .build()
             .unwrap(),
     );
-    let storage = StorageConfig::object_store(s3.clone(), "uploads").signer(s3).private(private);
-    (server_with(storage).await, fake, endpoint)
+    (StorageConfig::object_store(s3.clone(), "uploads").signer(s3), fake, endpoint)
+}
+
+/// A served app whose files live in the fake S3 bucket.
+async fn s3_server(private: bool) -> (Server, Arc<fake_s3::Fake>, String) {
+    let (storage, fake, endpoint) = s3_storage().await;
+    (server_with(storage.private(private)).await, fake, endpoint)
 }
 
 fn query_param(url: &str, key: &str) -> Option<String> {

@@ -1354,6 +1354,12 @@ async fn follow_once(
                     // (To its end, whatever happens to the connection: the lock goes with it.)
                     tokio::task::spawn_blocking(move || {
                         let _replaying = replaying;
+                        if still.is_some() {
+                            // (No reason not to go on: only the dashboard shows it.)
+                            if let Err(e) = runtime.block_on(crate::scheduler::history::keep(&app, &batch)) {
+                                tracing::warn!("adding to the job history: {e:#}");
+                            }
+                        }
                         let ts = runtime.block_on(app.db().replay_batch_recording(&batch, responses))?;
                         if let Some((still, cluster)) = still {
                             cluster.applied(&still, ts);

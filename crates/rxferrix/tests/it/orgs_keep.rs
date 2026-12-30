@@ -228,3 +228,24 @@ async fn orgs_are_backed_up_and_restored_one_by_one() {
     assert_eq!((of(&globex).len(), archives(to.path()).len()), (0, 2));
     t.app().close_orgs().await;
 }
+
+/// Closing an org folds its WAL into the database file; closing all of them, as the server stops, leaves that to whoever
+/// opens them next, with everything written: there may be a thousand, and the next server waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_server_leaves_the_wals_to_the_next() {
+    let t = started(options(config().idle(Duration::from_millis(30)))).await;
+    let wal = |dir: &Path, file: &str| std::fs::metadata(dir.join(format!("{file}-wal"))).map_or(0, |m| m.len());
+    create(&t, "acme", "one").await;
+    all_closed(&t).await;
+    let dir = org_dir(&t, "acme");
+    until("folded in", async || wal(&dir, "data.db") == 0 && wal(&dir, "aux.db") == 0).await;
+    add(&t, "acme", "two").await;
+    t.app().close_orgs().await;
+    assert!(wal(&dir, "data.db") > 0);
+    let again = t.restart().await.unwrap();
+    again.start_scheduler().await.unwrap();
+    assert_eq!(notes(again.app(), "acme").await, ["one", "two"]);
+    all_closed(&again).await;
+    assert_eq!(wal(&dir, "data.db"), 0);
+    again.app().close_orgs().await;
+}

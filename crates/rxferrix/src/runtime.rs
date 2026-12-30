@@ -647,6 +647,7 @@ impl App {
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
             prechecked: options.prechecked_schema.clone(),
+            scratch: false,
         };
         let retention = options.log_retention.clone();
         let (db, logs) = tokio::task::spawn_blocking(move || -> crate::Result<_> {

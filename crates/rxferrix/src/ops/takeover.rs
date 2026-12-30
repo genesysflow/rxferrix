@@ -484,7 +484,7 @@ impl Staged {
                 let copy = open_source(&staging.join("data.db"))?;
                 journal_max(&copy)?
             };
-            let db = open_staged(&staging, &tables)?;
+            let db = open_staged(&staging, &tables, false)?;
             let migrating = db.catalog().migrating_tables();
             Ok(Staged { db: Some(db), dir: staging, migrating, journal_copied_to })
         })
@@ -621,12 +621,17 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
 }
 
 /// Open a copy of the database with `tables`: what a takeover does to its copy, and `check`.
-pub(crate) fn open_staged(staging: &Path, tables: &[crate::schema::TableDef]) -> crate::Result<Database> {
+/// With `scratch`, only to see whether it opens.
+pub(crate) fn open_staged(
+    staging: &Path,
+    tables: &[crate::schema::TableDef],
+    scratch: bool,
+) -> crate::Result<Database> {
     let migrations = crate::migrations::declared(tables)?;
     // The copy replays the live server's commits while it catches up, a round of them per transaction: waiting for the
     // disk after each round would only slow that down. It is a scratch copy until [`swap`], which folds its
     // WAL into the file (and so onto the disk) before moving it in place.
-    let options = OpenOptions { readers: 2, fsync_commits: false, ..Default::default() };
+    let options = OpenOptions { readers: 2, fsync_commits: false, scratch, ..Default::default() };
     Database::open_with_migrations(staging, tables, &options, &migrations)
 }
 
@@ -739,7 +744,7 @@ pub async fn check(dir: &Path) -> crate::Result<CheckReport> {
         let result = (|| {
             crate::ops::backup::snapshot_db(&dir.join("data.db"), &scratch.join("data.db"))?;
             let tables = crate::runtime::registered_tables();
-            let db = open_staged(&scratch, &tables)?;
+            let db = open_staged(&scratch, &tables, true)?;
             let migrating = db.catalog().migrating_tables();
             drop(db);
             let ts = storage::read_meta_u64(&open_source(&scratch.join("data.db"))?, storage::META_TS)?;

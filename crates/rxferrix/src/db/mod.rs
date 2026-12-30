@@ -163,6 +163,9 @@ pub struct OpenOptions {
     /// The schema check already ran on this database file (a takeover checked its copy before swapping it in,
     /// `crate::ops::takeover`): skip it, and open these tables as *migrating*.
     pub prechecked: Option<Vec<String>>,
+    /// A copy that is deleted again, never the only one of anything: nothing is synced to the disk (`fsync_commits`
+    /// is then for nothing).
+    pub scratch: bool,
 }
 
 impl Default for OpenOptions {
@@ -174,6 +177,7 @@ impl Default for OpenOptions {
             fsync_commits: true,
             writer_cache_size: DEFAULT_WRITER_CACHE_SIZE,
             prechecked: None,
+            scratch: false,
         }
     }
 }
@@ -205,7 +209,7 @@ impl Database {
         search::vector::register_extension();
         let path = dir.join("data.db");
         crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
-        let mut writer = storage::open_writer(&path)?;
+        let mut writer = storage::open_writer_as(&path, options.scratch)?;
         // A negative cache_size is in KiB.
         writer.pragma_update(
             None,
@@ -237,7 +241,7 @@ impl Database {
         }
         // Only now: what precedes is some 120 commits in a new database (every table and index), and none needs to wait
         // for the disk by itself. Together they do, once: nothing may be answered or shipped that a power loss undoes.
-        if options.fsync_commits {
+        if options.fsync_commits && !options.scratch {
             writer.pragma_update(None, "synchronous", "FULL")?;
             let wal = dir.join("data.db-wal");
             if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {

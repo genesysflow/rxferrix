@@ -151,9 +151,14 @@ fn one(
         }
         drop(conn);
         std::fs::create_dir_all(scratch)?;
-        backup::snapshot_db(&path, &scratch.join("data.db"))?;
-        let db = takeover::open_staged(scratch, tables)?;
-        Ok(Some((ts, db.catalog().migrating_tables())))
+        let copy = scratch.join("data.db");
+        backup::snapshot_as(&path, &copy, true)?;
+        let db = takeover::open_staged(scratch, tables, true)?;
+        // Closed without folding its WAL in: it is deleted.
+        let _wal = storage::keep_wal(&copy)?;
+        let migrating = db.catalog().migrating_tables();
+        drop(db);
+        Ok(Some((ts, migrating)))
     };
     let result = look();
     let _ = std::fs::remove_dir_all(scratch);

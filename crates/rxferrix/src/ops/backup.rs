@@ -177,6 +177,11 @@ static SNAPSHOTS: std::sync::Mutex<Vec<(u64, rusqlite::InterruptHandle)>> = std:
 
 /// Copy the database at `src` to `dest` (which must not exist) as a consistent snapshot, with `VACUUM INTO`.
 pub fn snapshot_db(src: &Path, dest: &Path) -> crate::Result<()> {
+    snapshot_as(src, dest, false)
+}
+
+/// [`snapshot_db`], not synced to the disk with `scratch`: for a copy that is deleted again.
+pub(crate) fn snapshot_as(src: &Path, dest: &Path, scratch: bool) -> crate::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Running(u64);
     impl Drop for Running {
@@ -185,6 +190,10 @@ pub fn snapshot_db(src: &Path, dest: &Path) -> crate::Result<()> {
         }
     }
     let conn = open_existing(src)?;
+    if scratch {
+        // Of the copy too: `VACUUM INTO` writes it the way this connection writes.
+        conn.pragma_update(None, "synchronous", "OFF")?;
+    }
     let dest_str = dest.to_str().context("backup path is not valid UTF-8")?;
     let running = Running(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).push((running.0, conn.get_interrupt_handle()));

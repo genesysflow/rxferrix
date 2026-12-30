@@ -394,6 +394,8 @@ pub(crate) struct Registry {
     openings: Semaphore,
     /// The server is stopping: nothing is opened any more.
     stopping: AtomicBool,
+    /// Connections that keep the closed orgs' WALs as they are ([`keep_wals`]), until all are closed.
+    wals: Mutex<Vec<rusqlite::Connection>>,
     /// Since when: the orgs' time to finish counts from there for all of them.
     stopping_since: std::sync::OnceLock<Instant>,
     /// A new process takes over: it ships what this one hasn't.
@@ -413,6 +415,7 @@ impl Registry {
             closed: Default::default(),
             openings: Semaphore::new(std::thread::available_parallelism().map_or(4, |n| 2 * n.get())),
             stopping: Default::default(),
+            wals: Default::default(),
             stopping_since: Default::default(),
             handed_over: Default::default(),
             started: Default::default(),
@@ -653,6 +656,11 @@ impl Registry {
                 Some(next.map_or(retry, |at| at.min(retry)))
             }
         };
+        if self.stopping.load(Ordering::SeqCst) {
+            // Many are closed at once, and the next server opens them soon: only what it needs is done.
+            let kept = keep_wals(app.dir());
+            self.wals.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
+        }
         let gone = app.downgrade();
         drop((app, router));
         let started = Instant::now();
@@ -714,6 +722,7 @@ impl Registry {
                 }
             })
             .await;
+        self.wals.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Close `slot` though it may be in use: its sockets end, and its requests get a moment to finish.
@@ -881,6 +890,14 @@ async fn mark(main: &App, name: &str, open: bool, next_wake: Option<f64>) -> cra
         Ok(())
     })
     .await
+}
+
+/// [`crate::db::storage::keep_wal`] for the databases in an org's directory.
+fn keep_wals(dir: &std::path::Path) -> Vec<rusqlite::Connection> {
+    let keep = |file: &str| {
+        crate::db::storage::keep_wal(&dir.join(file)).map_err(|e| tracing::debug!("closing an org: {e:#}")).ok()
+    };
+    ["data.db", "aux.db"].into_iter().filter_map(keep).collect()
 }
 
 /// The directory of `org`'s database.

@@ -188,6 +188,7 @@ async fn create_backup(State(app): State<App>, _: AsAdmin, body: Bytes) -> Reply
     }
     let target = BackupTarget::for_app(&app)?;
     let info = backup::create(&app, &spec, &target, false).await?;
+    crate::orgs::keep::back_up(&app, &spec, &target, None).await?;
     Ok((StatusCode::CREATED, no_store(), axum::Json(info)).into_response())
 }
 

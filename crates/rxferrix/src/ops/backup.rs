@@ -166,6 +166,11 @@ fn open_existing(path: &Path) -> crate::Result<Connection> {
     Ok(conn)
 }
 
+/// The ts of the latest commit in the database at `path`.
+pub(crate) fn ts_of(path: &Path) -> crate::Result<u64> {
+    crate::db::storage::read_meta_u64(&open_existing(path)?, crate::db::storage::META_TS)
+}
+
 /// The `VACUUM INTO` copies running in this process, by id, so that a shutdown can interrupt them
 /// ([`interrupt_snapshots`]).
 static SNAPSHOTS: std::sync::Mutex<Vec<(u64, rusqlite::InterruptHandle)>> = std::sync::Mutex::new(Vec::new());
@@ -411,7 +416,12 @@ impl BackupTarget {
 
     /// The target configured for `app`: `AppOptions::ops.backup_target` (`--backup-to`), else the destination of the
     /// `backups` setting (the dashboard; `crate::settings::backups`), else `<data dir>/backups`.
+    /// An org's is a place of its own in the main app's.
     pub fn for_app(app: &App) -> crate::Result<BackupTarget> {
+        if let Some(org) = &app.options().org {
+            let main = org.main.upgrade().context("the server is stopping")?;
+            return Ok(Self::for_app(&main)?.child(&crate::orgs::keep::under(&org.dir)));
+        }
         if let Some(t) = app.options().ops.backup_target.as_deref().filter(|t| !t.trim().is_empty()) {
             return Self::parse(t, app.dir());
         }
@@ -456,6 +466,11 @@ impl BackupTarget {
             location: format!("{}/{sub}", self.location.trim_end_matches('/')),
             prefix,
         }
+    }
+
+    /// Delete everything in the directory `sub`.
+    pub(crate) async fn delete_under(&self, sub: &str) -> crate::Result<()> {
+        super::upload::delete_under(&self.store, &self.path(sub)).await
     }
 
     /// The object store and the path of `rel` under the prefix (`crate::ops::replicate`).
@@ -619,6 +634,11 @@ pub(crate) fn name_after_prefix(name: &str) -> Option<&str> {
     name.strip_prefix(AUTO_PREFIX).or_else(|| name.strip_prefix(NAME_PREFIX))
 }
 
+/// The time in an archive's name, in ms since the epoch.
+pub(crate) fn time_from_name(name: &str) -> Option<f64> {
+    super::parse_file_timestamp(name_after_prefix(name)?.get(..20)?)
+}
+
 /// The snapshot ts embedded in a backup name by [`archive_name_with_ts`], if any (older names have none).
 pub fn ts_from_name(name: &str) -> Option<u64> {
     let stem = name.strip_suffix(EXTENSION)?;
@@ -630,8 +650,9 @@ pub fn ts_from_name(name: &str) -> Option<u64> {
 // Backups of a running app
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// One backup at a time per process.
+/// One backup at a time per process, but for the orgs' (small databases, and many).
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ORGS_RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Take a backup of `app` while it runs and store it in `target`. Writes keep committing meanwhile.
 pub async fn create(app: &App, spec: &BackupSpec, target: &BackupTarget, scheduled: bool) -> crate::Result<BackupInfo> {
@@ -645,11 +666,37 @@ pub(crate) async fn create_with_manifest(
     target: &BackupTarget,
     scheduled: bool,
 ) -> crate::Result<(BackupInfo, Manifest)> {
+    if app.org().is_some() {
+        return create_from(&SnapshotSource::of_app(app), app.dir(), app.db().clock(), spec, target, scheduled).await;
+    }
     let _one = RUNNING.lock().await;
-    let now = app.db().clock().now_ms();
+    archive(&SnapshotSource::of_app(app), app.dir(), app.db().clock(), spec, target, scheduled).await
+}
+
+/// Back up the org's database at `source`, open or not, using a directory in `work_in` meanwhile.
+pub(crate) async fn create_from(
+    source: &SnapshotSource,
+    work_in: &Path,
+    clock: &crate::db::Clock,
+    spec: &BackupSpec,
+    target: &BackupTarget,
+    scheduled: bool,
+) -> crate::Result<(BackupInfo, Manifest)> {
+    let _one = ORGS_RUNNING.acquire().await?;
+    archive(source, work_in, clock, spec, target, scheduled).await
+}
+
+async fn archive(
+    source: &SnapshotSource,
+    work_in: &Path,
+    clock: &crate::db::Clock,
+    spec: &BackupSpec,
+    target: &BackupTarget,
+    scheduled: bool,
+) -> crate::Result<(BackupInfo, Manifest)> {
+    let now = clock.now_ms();
     let name = archive_name(now, scheduled);
-    let source = SnapshotSource::of_app(app);
-    let work = tempfile::Builder::new().prefix(".rxferrix-backup-").tempdir_in(app.dir())?;
+    let work = tempfile::Builder::new().prefix(".rxferrix-backup-").tempdir_in(work_in)?;
     let local = work.path().join(&name);
     let (spec2, local2, source2) = (*spec, local.clone(), source.clone());
     let manifest = tokio::task::spawn_blocking(move || write_archive(&source2, &spec2, &local2, now)).await??;
@@ -659,7 +706,7 @@ pub(crate) async fn create_with_manifest(
     // "from before" the requested time would bring along commits from after it. Rounded up (names keep whole
     // milliseconds), and never later than the clock is now: commit times only grow, so after the clock was set back
     // they run ahead of it, and a name from the future would hold up the next snapshot and tie with it in rotation.
-    let at = now.max(manifest.commit_time.min(app.db().clock().now_ms())).ceil();
+    let at = now.max(manifest.commit_time.min(clock.now_ms())).ceil();
     let name = archive_name_with_ts(at, scheduled, manifest.ts);
     target.upload_file(&local, &name).await.with_context(|| format!("storing the backup in {}", target.location))?;
     tracing::info!(name, bytes, ts = manifest.ts, target = %target.location, "backup written");
@@ -702,6 +749,7 @@ pub async fn run_scheduled(ctx: &ActionCtx, schedule: ScheduledBackup) -> Result
     if !deleted.is_empty() {
         crate::log::info!("deleted {} old scheduled backup(s): {}", deleted.len(), deleted.join(", "));
     }
+    crate::orgs::keep::back_up(app, &spec, &target, Some(schedule.keep.max(1) as usize)).await?;
     Ok(info)
 }
 

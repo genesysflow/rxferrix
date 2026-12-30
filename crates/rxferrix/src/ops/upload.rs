@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use futures::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 use tokio::task::JoinSet;
@@ -51,6 +52,19 @@ pub(crate) async fn put_parts(store: &Arc<dyn ObjectStore>, path: &ObjectPath, s
         upload.abort().await;
     }
     sent
+}
+
+/// Delete every object below `path` (a whole path segment: not those of `<path>-more/…`).
+pub(crate) async fn delete_under(store: &Arc<dyn ObjectStore>, path: &ObjectPath) -> crate::Result<()> {
+    anyhow::ensure!(path.parts().count() > 1, "refusing to delete everything below `{path}`");
+    let found: Vec<_> = store.list(Some(path)).map_ok(|meta| meta.location).try_collect().await.context("listing")?;
+    for location in found {
+        match store.delete(&location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e).with_context(|| format!("deleting {location}")),
+        }
+    }
+    Ok(())
 }
 
 struct Upload {

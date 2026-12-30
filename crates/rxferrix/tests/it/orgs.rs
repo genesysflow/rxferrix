@@ -171,17 +171,22 @@ pub mod app {
         ctx.storage.generate_upload_url().await
     }
 
+    #[internal_action(org)]
+    pub async fn save(ctx: &ActionCtx) -> Result<Id<rxferrix::storage::StoredFile>> {
+        ctx.storage.store(b"contents".to_vec(), None).await
+    }
+
     #[query(org)]
     pub async fn file_url(ctx: &QueryCtx, id: Id<rxferrix::storage::StoredFile>) -> Result<Option<String>> {
         ctx.storage.get_url(id).await
     }
 }
 
-fn config() -> OrgsConfig {
+pub fn config() -> OrgsConfig {
     OrgsConfig::new::<app::can_open>()
 }
 
-fn options(orgs: OrgsConfig) -> AppOptions {
+pub fn options(orgs: OrgsConfig) -> AppOptions {
     AppOptions {
         dev: true,
         fsync_commits: false,
@@ -231,14 +236,14 @@ impl Server {
     }
 }
 
-fn org_dir(t: &TestApp, name: &str) -> std::path::PathBuf {
+pub fn org_dir(t: &TestApp, name: &str) -> std::path::PathBuf {
     let orgs = t.dir().join("orgs");
     let entries = std::fs::read_dir(&orgs).into_iter().flatten().flatten();
     let named = |dir: &std::path::PathBuf| dir.file_stem().is_some_and(|stem| stem == name);
     entries.map(|entry| entry.path()).find(named).unwrap_or(orgs.join(name))
 }
 
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     let started = Instant::now();
     while !done().await {
         assert!(started.elapsed() < Duration::from_secs(20), "waited too long: {what}");
@@ -450,7 +455,7 @@ async fn sockets_end_with_their_org() {
     until("deleted", async || !s.dir("acme").exists()).await;
 }
 
-async fn recv_until(ws: &mut Ws, is: impl Fn(&Value) -> bool) -> Value {
+pub async fn recv_until(ws: &mut Ws, is: impl Fn(&Value) -> bool) -> Value {
     let next = async {
         loop {
             let m = ws.recv().await;

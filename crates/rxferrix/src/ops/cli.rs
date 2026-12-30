@@ -244,6 +244,10 @@ pub struct BackupArgs {
     /// Store the archive in a directory, file:///dir or s3://bucket/prefix instead.
     #[arg(long, value_name = "LOCATION")]
     pub to: Option<String>,
+    /// Back up only this org's database (an app with a database per org). Without it, the main database and every org's
+    /// are backed up, each in an archive of its own (`orgs/<directory>/` of the destination).
+    #[arg(long, value_name = "NAME")]
+    pub org: Option<String>,
     /// Include aux.db (the execution log and the job history).
     #[arg(long)]
     pub with_aux: bool,
@@ -258,9 +262,20 @@ pub struct BackupArgs {
     pub storage: Option<String>,
 }
 
+/// The database of the data directory `dir`, or of the org whose directory is `org`.
+fn source_of(dir: &std::path::Path, org: Option<&str>, storage: &StorageConfig) -> SnapshotSource {
+    let Some(org) = org else { return SnapshotSource::new(dir, storage) };
+    let storage_dir = match &storage.backend {
+        crate::storage::StorageBackend::Local(Some(shared)) => Some(crate::orgs::keep::path(shared, org)),
+        backend => backup::local_storage_dir(&crate::orgs::keep::path(dir, org), backend),
+    };
+    SnapshotSource { dir: crate::orgs::keep::path(dir, org), storage_dir }
+}
+
 pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()> {
     let storage = storage_config(args.storage.as_deref(), storage)?;
-    let source = SnapshotSource::new(&args.dir, &storage);
+    let org = args.org.as_deref().map(|name| crate::orgs::keep::find(&args.dir, name)).transpose()?;
+    let source = source_of(&args.dir, org.as_deref(), &storage);
     let spec =
         BackupSpec { include_aux: args.with_aux, include_files: args.with_files, include_secret: args.include_secret };
     if spec.include_secret {
@@ -274,6 +289,9 @@ pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()>
         (Some(out), _) => {
             let manifest = backup::write_archive(&source, &spec, out, now)?;
             println!("Wrote {} (ts {}, {} bytes)", out.display(), manifest.ts, std::fs::metadata(out)?.len());
+            if org.is_none() && crate::orgs::keep::list(&args.dir).is_ok_and(|orgs| !orgs.is_empty()) {
+                eprintln!("note: this is the main database only; without --out, every org's is backed up too");
+            }
         }
         (None, to) => {
             let target = match to {
@@ -282,11 +300,27 @@ pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()>
             };
             let work = tempfile::Builder::new().prefix(".rxferrix-backup-").tempdir_in(&args.dir)?;
             let local = work.path().join(&name);
-            let manifest = backup::write_archive(&source, &spec, &local, now)?;
-            let bytes = std::fs::metadata(&local)?.len();
-            let name = backup::archive_name_with_ts(now, false, manifest.ts);
-            runtime()?.block_on(target.upload_file(&local, &name))?;
-            println!("Wrote {name} to {} (ts {}, {bytes} bytes)", target.location, manifest.ts);
+            let runtime = runtime()?;
+            let write = |source: &SnapshotSource, target: &BackupTarget| {
+                let _ = std::fs::remove_file(&local);
+                let manifest = backup::write_archive(source, &spec, &local, now)?;
+                let bytes = std::fs::metadata(&local)?.len();
+                let name = backup::archive_name_with_ts(now, false, manifest.ts);
+                runtime.block_on(target.upload_file(&local, &name))?;
+                println!("Wrote {name} to {} (ts {}, {bytes} bytes)", target.location, manifest.ts);
+                Ok::<_, crate::Error>(())
+            };
+            if let Some(dir) = &org {
+                return write(&source, &target.child(&crate::orgs::keep::under(dir)));
+            }
+            write(&source, &target)?;
+            // After the main database: every org it lists has its database by then.
+            for (_, dir) in crate::orgs::keep::list(&args.dir)? {
+                let source = source_of(&args.dir, Some(&dir), &storage);
+                if source.dir.join("data.db").exists() {
+                    write(&source, &target.child(&crate::orgs::keep::under(&dir)))?;
+                }
+            }
         }
     }
     Ok(())
@@ -322,6 +356,10 @@ pub struct RestoreArgs {
     /// Data directory.
     #[arg(long, default_value = "fx_data")]
     pub dir: PathBuf,
+    /// Restore only this org's database (an app with a database per org), from an archive of it, or with --from the
+    /// location the whole server replicates to. The server may go on running if the org isn't open.
+    #[arg(long, value_name = "NAME")]
+    pub org: Option<String>,
     /// Where to put restored file blobs. Default: the local storage directory (<dir>/storage).
     #[arg(long, value_name = "DIR")]
     pub storage_dir: Option<PathBuf>,
@@ -330,8 +368,12 @@ pub struct RestoreArgs {
     pub skip_verify: bool,
 }
 
-pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<()> {
-    let storage_dir = args.storage_dir.clone().or_else(|| backup::local_storage_dir(&args.dir, &storage.backend));
+pub fn run_restore(mut args: RestoreArgs, storage: StorageConfig) -> crate::Result<()> {
+    let org = args.org.as_deref().map(|name| crate::orgs::keep::find(&args.dir, name)).transpose()?;
+    let storage_dir = args.storage_dir.clone().or_else(|| source_of(&args.dir, org.as_deref(), &storage).storage_dir);
+    if let Some(org) = &org {
+        args.dir = crate::orgs::keep::path(&args.dir, org);
+    }
     let options = RestoreOptions { storage_dir, skip_verify: args.skip_verify };
     if args.cancel {
         let _lock = super::DirLock::acquire(&args.dir)
@@ -424,7 +466,12 @@ fn time_str(ms: f64) -> String {
 /// `restore --from <replica> [--to-ts N | --to-time T] [--generation G] [--list]`.
 async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreOptions) -> crate::Result<()> {
     super::backup::create_private_dir_all(&args.dir)?;
-    let target = BackupTarget::parse(from, &args.dir)?;
+    let mut target = BackupTarget::parse(from, &args.dir)?;
+    if args.org.is_some()
+        && let Some(dir) = args.dir.file_name().and_then(|dir| dir.to_str())
+    {
+        target = target.child(&crate::orgs::keep::under(dir));
+    }
     if args.list {
         let generations = super::replicate::list_generations(&target).await?;
         if generations.is_empty() {

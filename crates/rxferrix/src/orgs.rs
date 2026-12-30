@@ -39,6 +39,7 @@
 //! the lock: an org is only closed while nobody is counted, and whoever comes during the closing finds it closed and
 //! opens it again.
 
+pub(crate) mod keep;
 mod mirror;
 
 use std::collections::HashMap;
@@ -109,6 +110,7 @@ pub struct OrgsConfig {
     access_args: Arc<dyn Fn(String) -> crate::Result<Value> + Send + Sync>,
     pub(crate) idle: Duration,
     pub(crate) max_open: usize,
+    pub(crate) replicate_every: Option<Duration>,
     pub(crate) migrate: bool,
 }
 
@@ -136,6 +138,7 @@ impl OrgsConfig {
             access_args: Arc::new(|org| Ok(serde_json::to_value(F::Args::from((org,)))?)),
             idle: Duration::from_secs(5 * 60),
             max_open: 1000,
+            replicate_every: None,
             migrate: false,
         }
     }
@@ -143,6 +146,14 @@ impl OrgsConfig {
     /// Close an org's database after this long without a request, socket or running action. Default: 5 minutes.
     pub fn idle(mut self, idle: impl Into<Duration>) -> Self {
         self.idle = idle.into();
+        self
+    }
+
+    /// With `serve --replicate-to`, how often an org's new commits are shipped. Default: as the main database's
+    /// (`--replicate-every`, 1 second). Each org that is written to makes an upload of its own that often, which a
+    /// bucket may charge for: with many busy orgs, a longer interval costs less and can lose more with the server.
+    pub fn replicate_every(mut self, every: impl Into<Duration>) -> Self {
+        self.replicate_every = Some(every.into());
         self
     }
 
@@ -158,6 +169,7 @@ impl OrgsConfig {
 #[derive(Clone)]
 pub struct OrgOf {
     pub(crate) name: Arc<str>,
+    pub(crate) dir: Arc<str>,
     pub(crate) main: WeakApp,
     pub(crate) mirror: Arc<mirror::Mirror>,
 }
@@ -469,13 +481,19 @@ impl Registry {
         let dir = org_dir(main, org)?;
         let lock = crate::ops::DirLock::acquire(&dir)?;
         crate::ops::backup::finish_interrupted_restore(&dir)?;
-        if !dir.join("data.db").exists() {
+        let options = org_options(main, org);
+        let storage_dir = crate::ops::backup::local_storage_dir(&dir, &options.storage.backend);
+        let staged = dir.clone();
+        // One staged from the org's dashboard, which had it closed for this.
+        tokio::task::spawn_blocking(move || crate::ops::restore::apply_pending(&staged, storage_dir)).await??;
+        // Also one that has never been used, as far as this main database knows: it may be older than the replica.
+        if !dir.join("data.db").exists() && !keep::restore(main, org, &dir).await? {
             anyhow::ensure!(!org.used, "its database is gone ({} is missing)", dir.join("data.db").display());
             create(main, &dir).await?;
         }
         // Before anything can be scheduled in it: after a crash, the next server looks into the orgs that were open.
         mark(main, &name, true, None).await?;
-        let app = App::open(&dir, org_options(main, org)).await?;
+        let app = App::open(&dir, options).await?;
         app.db().clock().advance(main.db().clock().offset());
         mirror::refresh(&app, &[]).await?;
         let pending = app.complete_empty_migrations().await?;
@@ -534,6 +552,7 @@ impl Registry {
         app.scheduler_state().notify(); // its loop ends (it holds the app)
         app.begin_close();
         tokio::join!(app.stop_tasks(CLOSE_GRACE), app.finish_running_actions(CLOSE_GRACE));
+        let shipped = keep::ship(&app).await;
         let next = async {
             app.logs().flush().await?;
             app.db().seal().await?;
@@ -545,6 +564,13 @@ impl Registry {
             tracing::error!(org = &*name, "closing an org: {e:#}");
             Some(app.db().clock().now_ms() + RETRY_WAKE_MS)
         });
+        let next = match shipped {
+            true => next,
+            false => {
+                let retry = app.db().clock().now_ms() + RETRY_WAKE_MS;
+                Some(next.map_or(retry, |at| at.min(retry)))
+            }
+        };
         let gone = app.downgrade();
         drop((app, router));
         let started = Instant::now();
@@ -612,6 +638,11 @@ impl Registry {
         self.close(guard, slot.name.clone()).await
     }
 
+    /// Whether an administrator asked for the org to be closed, to apply a staged restore when it opens again.
+    fn restarts(&self, slot: &Slot) -> bool {
+        slot.open.try_read().is_ok_and(|open| open.as_ref().is_some_and(|o| o.app.options().ops.restart.is_requested()))
+    }
+
     /// Delete the files of a deleted org, then its row.
     async fn purge(self: &Arc<Self>, main: &App, org: Doc<Org>) -> crate::Result<()> {
         // Held until the row is gone: nobody opens it meanwhile (`open_in` finds it deleted, then missing).
@@ -628,8 +659,13 @@ impl Registry {
             _ => Ok(()),
         })
         .await??;
-        main.write(|db| async move { db.delete(org.id).await }).await?;
-        tracing::info!(org = org.value.name, "deleted an org");
+        let remains = keep::remains(main, &org.dir);
+        main.write(|db| async move {
+            db.insert(remains).await?;
+            db.delete(org.id).await
+        })
+        .await?;
+        tracing::info!(org = &*slot.name, "deleted an org");
         Ok(())
     }
 
@@ -714,9 +750,16 @@ impl Registry {
                 tracing::error!(org = name, "deleting an org failed: {e:#}");
             }
         }
+        let remains = keep::delete_remains(main).await?;
         let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
         futures::stream::iter(slots)
             .for_each_concurrent(PARALLEL, |slot| async move {
+                if self.restarts(&slot) {
+                    if let Err(e) = self.close_in_use(&slot).await {
+                        tracing::error!(org = &*slot.name, "closing an org for a restore failed: {e:#}");
+                    }
+                    return;
+                }
                 let name = slot.name.clone();
                 if let Err(e) = self.close_idle(slot, self.config.idle).await {
                     tracing::error!(org = &*name, "closing an idle org failed: {e:#}");
@@ -729,6 +772,7 @@ impl Registry {
             Ok(next.and_then(|org| org.next_wake))
         })
         .await
+        .map(|next| next.into_iter().chain(remains).reduce(f64::min))
     }
 }
 
@@ -773,10 +817,13 @@ fn org_options(main: &App, org: &Org) -> crate::AppOptions {
     let (name, dir) = (org.name.as_str(), org.dir.as_str());
     let mut options = main.options().clone();
     options.orgs = None;
-    options.org = Some(OrgOf { name: name.into(), main: main.downgrade(), mirror: Default::default() });
-    // Not for orgs yet: these would all write to the main database's targets.
-    options.ops.replication = None;
+    options.org =
+        Some(OrgOf { name: name.into(), dir: dir.into(), main: main.downgrade(), mirror: Default::default() });
+    options.ops.replication = keep::replication(main, dir);
+    // `BackupTarget::for_app` has its place in the main app's.
     options.ops.backup_target = None;
+    options.ops.restart = crate::ops::RestartHandle::new(Some(0));
+    // Not for orgs: one analytics database is the main one's.
     options.olap = Default::default();
     options.prechecked_schema = None;
     let base = options.auth.public_url.as_deref().unwrap_or_default().trim_end_matches('/').to_string();
@@ -784,7 +831,8 @@ fn org_options(main: &App, org: &Org) -> crate::AppOptions {
     if let Some(url) = &mut options.storage.public_url {
         *url = format!("{}/api/orgs/{name}", url.trim_end_matches('/'));
     }
-    let under = |prefix: &str| if prefix.is_empty() { format!("orgs/{dir}") } else { format!("{prefix}/orgs/{dir}") };
+    let under =
+        |prefix: &str| if prefix.is_empty() { keep::under(dir) } else { format!("{prefix}/{}", keep::under(dir)) };
     match &mut options.storage.backend {
         StorageBackend::Local(None) => {}
         StorageBackend::Local(Some(path)) => *path = path.join("orgs").join(dir),

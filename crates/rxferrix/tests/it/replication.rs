@@ -183,9 +183,9 @@ fn store_target(store: Arc<dyn ObjectStore>, prefix: &str) -> BackupTarget {
 /// An in-memory store that fails on request: `0` works, `1` fails every call, `2` stores puts but reports them as
 /// failed (an upload whose answer was lost: the replicator must not trim, and the retry overlaps).
 #[derive(Debug, Default)]
-struct FlakyStore {
-    inner: InMemory,
-    mode: AtomicU8,
+pub struct FlakyStore {
+    pub inner: InMemory,
+    pub mode: AtomicU8,
 }
 
 impl fmt::Display for FlakyStore {

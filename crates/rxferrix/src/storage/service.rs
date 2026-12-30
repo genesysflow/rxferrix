@@ -574,6 +574,12 @@ impl StorageService {
         self.delete_thumbnails(id).await
     }
 
+    /// Delete everything stored under `sub`, a directory below this storage's place (`crate::orgs`).
+    pub(crate) async fn delete_under(&self, sub: &str) -> crate::Result<()> {
+        let path = if self.prefix.is_empty() { sub.to_string() } else { format!("{}/{sub}", self.prefix) };
+        crate::ops::upload::delete_under(&self.store, &ObjectPath::from(path)).await
+    }
+
     /// Delete a blob in the background (after the deleting transaction committed). A failure is logged; the sweep
     /// removes the blob later.
     pub(crate) fn delete_blob_later(self: &Arc<Self>, id: String) {

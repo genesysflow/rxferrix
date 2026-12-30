@@ -87,6 +87,10 @@ INSERT OR IGNORE INTO _meta (k, v) VALUES ('ts', 0);
 -- its blob can be kept for a while (`StorageConfig::keep_deleted`): point-in-time restores to before the deletion find
 -- it. Removed when the document comes back.
 CREATE TABLE IF NOT EXISTS _storage_deleted (id BLOB PRIMARY KEY, deleted_at REAL NOT NULL) WITHOUT ROWID;
+
+-- The terms (`crate::ops::cluster`) and the ts of the first commit of each: a commit is of the latest term that began at
+-- or before its ts.
+CREATE TABLE IF NOT EXISTS _terms (term INTEGER PRIMARY KEY, began INTEGER NOT NULL);
 "
 );
 
@@ -318,6 +322,24 @@ pub fn write_batch_meta(conn: &Connection, ts: u64, time: f64, last_creation_tim
         "INSERT INTO _meta (k, v) VALUES (?1, ?2), (?3, ?4), (?5, ?6) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
     )?
     .execute(params![META_TS, ts as i64, META_TIME, time, META_LAST_CREATION_TIME, last_creation_time])?;
+    Ok(())
+}
+
+/// `_terms`: `(term, the ts of its first commit)`.
+pub(crate) type Terms = Vec<(u64, u64)>;
+
+pub(crate) fn read_terms(conn: &Connection) -> anyhow::Result<Terms> {
+    let mut stmt = conn.prepare("SELECT term, began FROM _terms ORDER BY term")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn write_terms(conn: &Connection, terms: &Terms) -> anyhow::Result<()> {
+    conn.execute("DELETE FROM _terms", [])?;
+    let mut stmt = conn.prepare("INSERT INTO _terms (term, began) VALUES (?1, ?2)")?;
+    for (term, began) in terms {
+        stmt.execute(params![*term as i64, *began as i64])?;
+    }
     Ok(())
 }
 

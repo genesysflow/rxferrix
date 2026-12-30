@@ -342,6 +342,9 @@ pub struct AppOptions {
     /// Whether this server may have followers, or is one (`crate::ops::follow`; `--followers`, `--follow`).
     #[doc(hidden)]
     pub role: crate::ops::follow::Role,
+    /// Its role may change: it is one of several servers that elect their primary (`crate::ops::cluster`; `--servers`).
+    #[doc(hidden)]
+    pub elects: bool,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -419,6 +422,7 @@ impl Default for AppOptions {
             org: None,
             org_server: None,
             role: Default::default(),
+            elects: false,
         }
     }
 }
@@ -641,6 +645,13 @@ impl App {
     /// [`AppOptions::skip_schema_check`]).
     pub async fn open(dir: impl AsRef<Path>, options: AppOptions) -> crate::Result<App> {
         crate::log::ensure_installed();
+        // A commit that the others don't get would make its history another one than theirs, and nobody would notice.
+        anyhow::ensure!(
+            options.elects || options.org.is_some() || !crate::ops::cluster::is_one(dir.as_ref()),
+            "this is the data directory of one of several servers (--servers), which all have the same database: do it \
+             in the dashboard, or on the running servers. To have the database by itself from now on, delete {}",
+            dir.as_ref().join(crate::ops::cluster::FILE).display()
+        );
         let registry = registry()?;
         let tables = registered_tables();
         let migrations = crate::migrations::declared(&tables)?;
@@ -663,6 +674,7 @@ impl App {
             journal: options.ops.replication.is_some()
                 || options.olap.enabled
                 || options.role == crate::ops::follow::Role::Primary
+                || options.elects
                 || crate::orgs::standby::may_have_one(&options),
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
@@ -743,6 +755,11 @@ impl App {
             orgs.set_main(&app);
         }
         if app.options().role == crate::ops::follow::Role::Follower {
+            if app.options().elects {
+                // For the others, when this server is the primary.
+                crate::ops::follow::begin_journal(&app).await?;
+                app.db().gate().follow();
+            }
             // The other server did all of this, and its copy has it.
             app.db().set_following();
             app.auth().reload_settings(&app).await?;

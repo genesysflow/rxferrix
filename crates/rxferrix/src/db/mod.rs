@@ -336,6 +336,10 @@ impl Database {
         &self.writer.gate
     }
 
+    pub(crate) fn shared_gate(&self) -> Arc<gate::Gate> {
+        self.writer.gate.clone()
+    }
+
     /// What was read at `ts` may be answered: it is published, or nothing waits to be ([`gate`]).
     pub(crate) async fn settled(&self, ts: u64) -> anyhow::Result<()> {
         if !self.gate().is_shut() {
@@ -347,6 +351,10 @@ impl Database {
             _ = failures.wait_for(|failed| *failed) => Err(crate::error::Unconfirmed.into()),
             _ = self.write_log.wait_for(ts) => Ok(()),
         }
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.writer.sealed.load(Ordering::SeqCst)
     }
 
     /// Refuse every write from now on, once the ones in flight have committed: what a server does before it lets go
@@ -379,6 +387,11 @@ impl Database {
     /// not race with commits (the replicator's trims and `_meta` keys, switching the journal). Doesn't bump the ts.
     pub(crate) async fn with_writer<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
         self.ensure_not_following()?;
+        self.keep_books(f).await
+    }
+
+    /// The same, also while this database follows another one: for what isn't part of what it follows.
+    pub(crate) async fn keep_books<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
         let mut guard = self.writer.lock().await;
         if self.writer.sealed.load(Ordering::SeqCst) {
             self.writer.release(guard);
@@ -540,6 +553,16 @@ impl Database {
             s.apply_change(&table, change.id, change.doc.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Commit nothing: a ts of its own, which followers get like any other. Returns it once it is published.
+    pub(crate) async fn commit_nothing(&self) -> anyhow::Result<u64> {
+        let txn = self.begin_write().await?;
+        txn.with_state(|s| {
+            s.force_ts_bump = true;
+            Ok(())
+        })?;
+        txn.commit_with(|_, _| Ok(())).await
     }
 
     /// Open a read snapshot at the latest committed ts.
@@ -716,6 +739,7 @@ impl Database {
             state: Mutex::new(Some(state)),
             catalog: self.catalog.clone(),
             on_commit: Mutex::new(Vec::new()),
+            on_published: Mutex::new(Vec::new()),
             deadline: Mutex::new(None),
         }))
     }

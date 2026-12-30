@@ -1,0 +1,382 @@
+//! A server among several that elect their primary, from its start to its end ([`Server::run`]): it is one thing after
+//! another, a *round* each. In a round the app is open as the primary's or as a follower's, on a runtime of its own, of
+//! which nothing is left when the next one begins: the database is opened by one at a time, and replaced by none that is
+//! open. A follower's round goes on when another server becomes the primary; it ends when this one does, or needs a new
+//! copy.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use futures::future::BoxFuture;
+use tokio::sync::watch;
+
+use super::votes::Role as Voted;
+use super::{Cluster, Options};
+use crate::ops::follow::{self, Elected, Feed, FollowOptions, Incoming, NeedsCopy, Role};
+use crate::ops::{WebOptions, tls};
+use crate::runtime::{App, AppOptions};
+
+/// At the end of a round, clients whose request is under way get their answer.
+const DRAIN: Duration = Duration::from_millis(100);
+/// How long background tasks and running actions may take to end.
+const SERVICES: Duration = Duration::from_secs(5);
+/// After a copy that didn't come to its end, and between two copies.
+const COPY_AGAIN: Duration = Duration::from_secs(5);
+
+pub(crate) type StartHook = Box<dyn FnOnce(App) -> BoxFuture<'static, crate::Result<()>> + Send>;
+
+pub(crate) struct Server {
+    pub(crate) dir: PathBuf,
+    pub(crate) cluster: Options,
+    /// Where the other servers' connections come in.
+    pub(crate) peers: SocketAddr,
+    /// But for its role and what it is to the others.
+    pub(crate) options: AppOptions,
+    pub(crate) listen: tls::Listen,
+    pub(crate) web: WebOptions,
+    pub(crate) hsts: bool,
+    /// Of an app with orgs: this server among those that have them, but for its id and address.
+    pub(crate) org_server: Option<crate::orgs::servers::ServerOptions>,
+    pub(crate) stale_after: Option<Duration>,
+    pub(crate) migrate: bool,
+    pub(crate) on_start: Vec<StartHook>,
+    pub(crate) threads: Option<usize>,
+}
+
+/// Why it came to an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Stopped,
+    /// It isn't the primary any more, and its start hooks have run: they can't once more in this process.
+    StartAgain,
+}
+
+enum Round {
+    Stopped,
+    Next,
+    NeedsCopy,
+}
+
+impl Server {
+    /// Until `stopped`. Blocks: not to be called on a runtime.
+    pub(crate) fn run(mut self, mut stopped: watch::Receiver<bool>) -> crate::Result<Ended> {
+        anyhow::ensure!(
+            self.options.fsync_commits,
+            "--servers: a server that says it has a commit must have it after a power loss too (no --fsync-commits=false)"
+        );
+        // For the votes: it lives as long as the server does, whatever the app does.
+        let outer = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let cluster = outer.block_on(async {
+            let listener = tokio::net::TcpListener::bind(self.peers).await;
+            let listener = listener.with_context(|| format!("listening for other servers on {}", self.peers))?;
+            Cluster::start(&self.dir, self.cluster.clone(), listener).await
+        })?;
+        self.options.elects = true;
+        if let Some(mut server) = self.org_server.take().filter(|_| self.options.orgs.is_some()) {
+            server.name = self.cluster.name.clone();
+            // (Not the id itself: administrators can read this one.)
+            let id = blake3::hash(format!("server {}", cluster.id()).as_bytes()).to_hex();
+            server.id = id[..16].to_string();
+            server.address = Some(self.cluster.address().to_string());
+            self.options.org_server = Some(server);
+        }
+        let had_hooks = !self.on_start.is_empty();
+        let mut needs_copy = false;
+        let ended = loop {
+            let runtime = crate::cli::serve_runtime(self.threads)?;
+            let round = runtime.block_on(self.round(&cluster, needs_copy, &mut stopped));
+            // Waits for its blocking tasks and drops all others: no connection to the database is left.
+            drop(runtime);
+            match round {
+                Ok(Round::Stopped) => break Ok(Ended::Stopped),
+                Ok(Round::Next) if had_hooks && self.on_start.is_empty() => break Ok(Ended::StartAgain),
+                Ok(Round::Next) => needs_copy = false,
+                Ok(Round::NeedsCopy) => needs_copy = true,
+                Err(e) => break Err(e),
+            }
+        };
+        // (Also after an error: the others need not wait to find out.)
+        cluster.resign();
+        outer.block_on(async {
+            tokio::time::sleep(DRAIN).await;
+            cluster.stop().await;
+        });
+        ended
+    }
+
+    async fn round(
+        &mut self,
+        cluster: &Arc<Cluster>,
+        needs_copy: bool,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> crate::Result<Round> {
+        let mut view = cluster.view();
+        let known = {
+            // (systemd: a unit with `Type=notify` has a time limit for starting.)
+            let status = "STATUS=waiting for a primary\nEXTEND_TIMEOUT_USEC=60000000";
+            crate::ops::takeover::sd_notify(status);
+            tokio::select! {
+                known = view.wait_for(|view| view.role != Voted::Waiting) => known?.clone(),
+                _ = stopped.wait_for(|s| *s) => return Ok(Round::Stopped),
+            }
+        };
+        if known.role == Voted::Primary {
+            return self.lead(cluster, known.term, stopped).await;
+        }
+        if needs_copy || !cluster.has_copy() || !self.dir.join("data.db").exists() {
+            cluster.may_copy()?;
+            let options = FollowOptions::elected(cluster.clone());
+            crate::ops::takeover::sd_notify("STATUS=copying the database\nEXTEND_TIMEOUT_USEC=60000000");
+            let copied = tokio::select! {
+                copied = follow::copy_from_elected(&self.dir, &options, cluster) => copied,
+                _ = stopped.wait_for(|s| *s) => return Ok(Round::Stopped),
+            };
+            if let Err(e) = copied {
+                anyhow::ensure!(!e.is::<follow::WrongKey>(), e);
+                tracing::warn!("no copy of the primary's database yet: {e:#}");
+                return Ok(tokio::select! {
+                    _ = tokio::time::sleep(COPY_AGAIN.min(cluster.options.after)) => {
+                        if needs_copy { Round::NeedsCopy } else { Round::Next }
+                    }
+                    _ = stopped.wait_for(|s| *s) => Round::Stopped,
+                });
+            }
+        }
+        self.follow(cluster, stopped).await
+    }
+
+    async fn listen(&self, app: &App) -> crate::Result<tls::RunningServer> {
+        let mut router = crate::ops::web::router(app.clone(), &self.web);
+        if self.listen.is_tls() && self.hsts {
+            router = tls::with_hsts(router);
+        }
+        let server = tls::start_with(router, &self.listen, Vec::new()).await?;
+        let scheme = if server.https { "https" } else { "http" };
+        tracing::info!("rxferrix listening on {scheme}://{} (data: {})", server.addr, self.dir.display());
+        crate::ops::takeover::sd_notify(&format!("READY=1\nSTATUS=serving\nMAINPID={}", std::process::id()));
+        Ok(server)
+    }
+
+    /// As the primary of `term`.
+    async fn lead(
+        &mut self,
+        cluster: &Arc<Cluster>,
+        term: u64,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> crate::Result<Round> {
+        let started = Instant::now();
+        // (Kept until the end: whoever connects waits for the app.)
+        let handed = cluster.serve();
+        {
+            let cluster = cluster.clone();
+            tokio::task::spawn_blocking(move || cluster.begin(term)).await??;
+        }
+        let mut options = self.options.clone();
+        options.role = Role::Primary;
+        let app = App::open(&self.dir, options).await?;
+        cluster.opened()?;
+        // What has committed so far no one has seen; from here on nobody will before a majority has it.
+        let shut = |_: &rusqlite::Connection| {
+            app.db().gate().shut(0);
+            Ok(())
+        };
+        app.db().with_writer(shut).await?;
+        let Some(settled) = cluster.lead(term, app.db().shared_gate()) else {
+            return self.close(cluster, app, None, None, false).await;
+        };
+        let ready = watch::Sender::new(false);
+        let elected = Elected { cluster: cluster.clone(), term, settled, ready: ready.subscribe() };
+        let feed = Feed::serve_from(&app, self.peers, Incoming::Handed(handed), Default::default(), Some(elected));
+        let feed = feed.await?;
+        let lost = async {
+            let mut view = cluster.view();
+            let _ = view.wait_for(|view| view.role != Voted::Primary || view.term != term).await;
+        };
+        tokio::pin!(lost);
+        // Earlier commits, whose servers may all be gone, are settled by one of this term.
+        let confirmed = tokio::select! {
+            ts = app.db().commit_nothing() => match ts {
+                Ok(_) => true,
+                Err(e) if e.is::<crate::error::Unconfirmed>() => false,
+                Err(e) => return Err(e),
+            },
+            () = &mut lost => false,
+            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), true).await,
+        };
+        if !confirmed {
+            return self.close(cluster, app, None, Some(feed), false).await;
+        }
+        let serving = async {
+            crate::auth::warn_without_mailer(&app);
+            crate::server::warn_without_socket_limit_per_ip(&app);
+            if app.org_registry().is_some() {
+                // Orgs from before there were several servers.
+                crate::orgs::servers::adopt(&app, &cluster.options.servers[0].0).await?;
+            }
+            let pending = if self.migrate { Vec::new() } else { app.complete_empty_migrations().await? };
+            for hook in std::mem::take(&mut self.on_start) {
+                hook(app.clone()).await.context("an on_start hook failed")?;
+            }
+            app.start_scheduler().await?;
+            if self.migrate {
+                crate::cli::migrate_in_background(&app);
+            } else if !pending.is_empty() {
+                tracing::warn!(
+                    ?pending,
+                    "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
+                );
+            }
+            ready.send_replace(true);
+            Ok::<_, crate::Error>(())
+        };
+        tokio::select! {
+            served = serving => match served {
+                Err(e) if e.is::<crate::error::Unconfirmed>() => {
+                    return self.close(cluster, app, None, Some(feed), false).await;
+                }
+                served => served?,
+            },
+            () = &mut lost => return self.close(cluster, app, None, Some(feed), false).await,
+            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), true).await,
+        }
+        let server = self.listen(&app).await?;
+        tracing::info!(term, took = ?started.elapsed(), "serving as the primary");
+        let stopping = tokio::select! {
+            () = &mut lost => false,
+            _ = stopped.wait_for(|s| *s) => true,
+        };
+        self.close(cluster, app, Some(server), Some(feed), stopping).await
+    }
+
+    /// The end of a round as the primary.
+    async fn close(
+        &self,
+        cluster: &Arc<Cluster>,
+        app: App,
+        server: Option<tls::RunningServer>,
+        feed: Option<Feed>,
+        stopping: bool,
+    ) -> crate::Result<Round> {
+        if stopping {
+            tracing::info!("shutting down");
+            crate::ops::takeover::sd_notify("STOPPING=1");
+        } else {
+            tracing::warn!("this server isn't the primary any more");
+        }
+        let closing = async {
+            app.begin_drain();
+            if stopping {
+                tokio::time::sleep(DRAIN).await;
+            }
+            app.close_orgs().await;
+            app.begin_close();
+            crate::ops::backup::interrupt_snapshots();
+        };
+        match server {
+            Some(server) => {
+                let pauser = server.pauser();
+                let closing = async {
+                    pauser.close();
+                    closing.await;
+                };
+                server.run_until(closing).await?;
+            }
+            None => closing.await,
+        }
+        let grace = if stopping { SERVICES } else { cluster.options.after.min(SERVICES) };
+        tokio::join!(app.stop_tasks(grace), app.finish_running_actions(grace));
+        let ts = app.db().seal().await?;
+        if stopping {
+            // The others get the last commits, so that whoever is elected next has them, and at once.
+            let _ = tokio::time::timeout(cluster.options.after, app.db().write_log().wait_for(ts)).await;
+            crate::ops::replicate::flush(&app, Duration::from_secs(15)).await;
+            cluster.resign();
+        }
+        if let Some(feed) = feed {
+            feed.stop().await;
+        }
+        app.logs().flush().await?;
+        tracing::info!(ts, "stopped being the primary");
+        Ok(if stopping { Round::Stopped } else { Round::Next })
+    }
+
+    /// As one of the others.
+    async fn follow(&self, cluster: &Arc<Cluster>, stopped: &mut watch::Receiver<bool>) -> crate::Result<Round> {
+        let handed = cluster.serve();
+        let mut options = self.options.clone();
+        options.role = Role::Follower;
+        let app = App::open(&self.dir, options).await?;
+        cluster.opened()?;
+        let mut follow = FollowOptions::elected(cluster.clone());
+        follow.stale_after = self.stale_after;
+        let confirmed = watch::Sender::new(false);
+        let mut confirms = confirmed.subscribe();
+        let mut following = tokio::spawn(follow::follow_from(app.clone(), follow, Default::default(), confirmed));
+        let elected = async {
+            let mut view = cluster.view();
+            let _ = view.wait_for(|view| view.role == Voted::Primary).await;
+        };
+        tokio::pin!(elected);
+        let mut ended = None;
+        let mut stopping = false;
+        // Until then what is here may be commits that nobody else has.
+        let ready = tokio::select! {
+            r = confirms.wait_for(|c| *c) => r.is_ok(),
+            r = &mut following => { ended = Some(r); false }
+            () = &mut elected => false,
+            _ = stopped.wait_for(|s| *s) => { stopping = true; false }
+        };
+        if ready {
+            crate::server::warn_without_socket_limit_per_ip(&app);
+            let _peers = match app.org_registry() {
+                Some(_) => {
+                    let incoming = Incoming::Handed(handed);
+                    Some(crate::orgs::proxy::Listener::serve_from(&app, self.peers, incoming)?)
+                }
+                None => None,
+            };
+            let server = self.listen(&app).await?;
+            let pauser = server.pauser();
+            let closing = async {
+                tokio::select! {
+                    _ = stopped.wait_for(|s| *s) => {
+                        tracing::info!("shutting down");
+                        crate::ops::takeover::sd_notify("STOPPING=1");
+                        stopping = true;
+                    }
+                    () = &mut elected => {}
+                    r = &mut following => ended = Some(r),
+                }
+                app.begin_drain();
+                pauser.close();
+                if stopping {
+                    tokio::time::sleep(DRAIN).await;
+                }
+                // First: the primary is told of each, through what ends with the app.
+                app.close_orgs().await;
+                app.begin_close();
+            };
+            server.run_until(closing).await?;
+        } else {
+            app.begin_close();
+        }
+        let ended = match ended {
+            Some(r) => r,
+            None => following.await,
+        };
+        app.logs().flush().await?;
+        app.db().seal().await?;
+        match ended? {
+            _ if stopping => Ok(Round::Stopped),
+            Ok(()) => Ok(Round::Next),
+            Err(e) if e.is::<NeedsCopy>() => {
+                tracing::warn!("{e:#}");
+                Ok(Round::NeedsCopy)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}

@@ -93,7 +93,7 @@ async fn read_frame<T: serde::de::DeserializeOwned>(read: &mut Frames) -> crate:
 
 /// Run a follower's calls until its connection ends.
 pub(super) async fn serve(app: &App, mut read: Frames, out: mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Reply)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Option<Reply>)>();
     let requests = async {
         loop {
             let (id, request) = read_frame::<Request>(&mut read).await?;
@@ -102,7 +102,7 @@ pub(super) async fn serve(app: &App, mut read: Frames, out: mpsc::Sender<Vec<u8>
             tokio::spawn(async move {
                 let reply = match request {
                     Ok(request) => run(&app, request).await,
-                    Err(e) => Reply::error(&Error::new(e).context("reading a call"), Vec::new(), 0),
+                    Err(e) => Some(Reply::error(&Error::new(e).context("reading a call"), Vec::new(), 0)),
                 };
                 let _ = tx.send((id, reply));
             });
@@ -111,15 +111,18 @@ pub(super) async fn serve(app: &App, mut read: Frames, out: mpsc::Sender<Vec<u8>
         Ok::<_, Error>(())
     };
     let replies = async {
-        while let Some((id, reply)) = rx.recv().await {
-            let mut frames = Vec::new();
-            frame(id, &reply, &mut frames)?;
-            while frames.len() < WRITE_BYTES
-                && let Ok((id, reply)) = rx.try_recv()
-            {
-                frame(id, &reply, &mut frames)?;
+        while let Some(first) = rx.recv().await {
+            let (mut frames, mut next, mut lost) = (Vec::new(), Some(first), false);
+            while let Some((id, reply)) = next {
+                match reply {
+                    Some(reply) => frame(id, &reply, &mut frames)?,
+                    None => lost = true,
+                }
+                next = if frames.len() < WRITE_BYTES { rx.try_recv().ok() } else { None };
             }
             send_frames(&out, frames).await?;
+            // The follower takes it for lost with the connection, and asks the next primary.
+            anyhow::ensure!(!lost, "this server isn't the primary any more");
         }
         Ok(())
     };
@@ -129,7 +132,8 @@ pub(super) async fn serve(app: &App, mut read: Frames, out: mpsc::Sender<Vec<u8>
     }
 }
 
-async fn run(app: &App, request: Request) -> Reply {
+/// `None`: what became of it isn't known here.
+async fn run(app: &App, request: Request) -> Option<Reply> {
     let Request { path, args, user, admin, session, call } = request;
     let identity = Identity { user_id: user, admin_id: admin, session_id: session };
     let latest = || app.db().write_log().latest();
@@ -159,9 +163,10 @@ async fn run(app: &App, request: Request) -> Reply {
         }
     };
     match result {
-        Ok((value, ts)) => Reply { response: StoredResponse::Success { value, ts }, log_lines, seen: ts },
+        Ok((value, ts)) => Some(Reply { response: StoredResponse::Success { value, ts }, log_lines, seen: ts }),
+        Err(e) if e.is::<crate::error::Unconfirmed>() || app.db().is_sealed() => None,
         // It wrote nothing (a mutation), but why it failed may be a commit the follower lacks.
-        Err(e) => Reply::error(&e, log_lines, latest()),
+        Err(e) => Some(Reply::error(&e, log_lines, latest())),
     }
 }
 
@@ -276,6 +281,7 @@ impl Primary {
             session: identity.session_id.clone(),
             call,
         };
+        let repeats = matches!(request.call, Kind::Mutation(Some(_)));
         let (tx, rx) = oneshot::channel();
         let pending = Pending { request, since: Instant::now(), sent: false, reply: tx };
         if self.calls.send(pending).is_err() {
@@ -285,6 +291,8 @@ impl Primary {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => return (Err(e.into()), Vec::new()),
             // Dropped with the connection, as this server closes.
+            // (The client's socket ends too, and it asks another server, which has the primary find out.)
+            Err(_) if repeats => return (Err(crate::error::Unconfirmed.into()), Vec::new()),
             Err(_) => {
                 let e = UserError::new("primary_lost", "This server is closing: the call may or may not have run");
                 return (Err(e.into()), Vec::new());
@@ -321,7 +329,13 @@ pub(super) fn forward(
         let (unanswered, mut next_id, mut backoff) = (Unanswered::default(), 0, Backoff::default());
         loop {
             let started = Instant::now();
-            let Err(e) = connected(&options, &tls, &unanswered, &mut next_id, &mut rx).await;
+            // (Until there is a primary, calls wait like those below.)
+            let (address, term) = tokio::select! {
+                to = options.primary() => to,
+                () = waiting(&unanswered, &mut next_id, &mut rx) => unreachable!(),
+            };
+            let connection = connected(&options, &tls, (&address, term), &unanswered, &mut next_id, &mut rx);
+            let Err(e) = options.while_primary(term, connection).await;
             tracing::warn!("no connection to the primary for calls, connecting again: {e:#}");
             for (_, call) in lock(&unanswered).extract_if(.., |_, call| !call.may_repeat()) {
                 call.fail();
@@ -330,37 +344,41 @@ pub(super) fn forward(
                 backoff.reset();
             }
             // Meanwhile, a call that can't wait is answered.
-            let wait = tokio::time::sleep(backoff.next());
-            tokio::pin!(wait);
-            loop {
-                tokio::select! {
-                    _ = &mut wait => break,
-                    _ = there.notified() => break,
-                    call = rx.recv() => match call {
-                        Some(call) if call.may_repeat() => {
-                            next_id += 1;
-                            lock(&unanswered).insert(next_id, call);
-                        }
-                        Some(call) => call.fail(),
-                        None => std::future::pending().await,
-                    }
-                }
+            tokio::select! {
+                () = options.pause(&mut backoff, term) => {}
+                _ = there.notified() => {}
+                () = waiting(&unanswered, &mut next_id, &mut rx) => unreachable!(),
             }
         }
     })
+}
+
+/// While there is no connection: calls that may be sent later wait for that, others are answered. Never ends.
+async fn waiting(unanswered: &Unanswered, next_id: &mut u64, rx: &mut mpsc::UnboundedReceiver<Pending>) {
+    loop {
+        match rx.recv().await {
+            Some(call) if call.may_repeat() => {
+                *next_id += 1;
+                lock(unanswered).insert(*next_id, call);
+            }
+            Some(call) => call.fail(),
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// Connect, repeat what is unanswered in its order, and send calls and take replies until the connection fails.
 async fn connected(
     options: &FollowOptions,
     tls: &Tls,
+    (address, term): (&str, u64),
     unanswered: &Unanswered,
     next_id: &mut u64,
     rx: &mut mpsc::UnboundedReceiver<Pending>,
 ) -> crate::Result<Infallible> {
-    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
+    let stream = tls.connect(address, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
-        greet(&mut read, &tx, &options.hello(Wants::Calls)).await?;
+        greet(&mut read, &tx, &options.hello(Wants::Calls, term)).await?;
         let mut out = Vec::new();
         for (id, call) in lock(unanswered).iter_mut() {
             call.sent = true;

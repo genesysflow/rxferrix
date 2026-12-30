@@ -560,8 +560,11 @@ async fn admit(
 
 fn failure_response(app: &App, e: &crate::Error, log_lines: Vec<String>) -> Response {
     if e.is::<crate::error::Unconfirmed>() {
-        let message = "This organization went to another server just now";
-        return crate::auth::AuthFailure::new(503, "org_unavailable", message).into_response();
+        let (code, message) = match app.org() {
+            Some(_) => ("org_unavailable", "This organization went to another server just now"),
+            None => ("primary_lost", "Another server became the primary just now: the call may or may not have run"),
+        };
+        return crate::auth::AuthFailure::new(503, code, message).into_response();
     }
     error_response(&ClientError::from_anyhow(e, app.options().dev), log_lines)
 }

@@ -253,7 +253,7 @@ impl MutationStorage {
         self.db.delete(id).await?;
         if self.service.config.keep_deleted.is_none() {
             let service = self.service.clone();
-            self.db.txn().on_commit(move || service.delete_blob_later(id.as_str()));
+            self.db.txn().on_published(move || service.delete_blob_later(id.as_str()));
         }
         Ok(())
     }

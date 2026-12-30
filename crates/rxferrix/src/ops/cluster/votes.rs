@@ -135,6 +135,7 @@ pub(crate) struct Node {
     /// For what `Recall` asked: each other server's term, if it has one, and whether it has a database that counts.
     recall: u64,
     recalled: BTreeMap<String, (Option<u64>, bool)>,
+    held: bool,
     random: u64,
 }
 
@@ -161,6 +162,7 @@ impl Node {
             next: now,
             recall: 0,
             recalled: BTreeMap::new(),
+            held: false,
             random: seed,
         };
         node.recall = node.random();
@@ -250,7 +252,7 @@ impl Node {
         if self.ballot.is_none() {
             self.next = now + self.after / 5;
             self.all(Message::Recall { n: self.recall }, out);
-        } else if self.whole().is_some() && now >= self.bound {
+        } else if self.whole().is_some() && now >= self.bound && !self.held {
             self.ask(now, last, true, out);
         }
     }
@@ -281,6 +283,11 @@ impl Node {
     fn beat(&mut self, now: Duration, out: &mut Out) {
         self.next = now + self.after / 10;
         self.all(Message::Beat { term: self.term(), at: now }, out);
+    }
+
+    /// Whether it lets others be the primary.
+    pub(crate) fn hold(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// As the primary: stop being it, so that another one can be elected at once.

@@ -7,6 +7,9 @@
 //!
 //! What commits here and never reaches the standby was therefore never seen by anyone, and may be lost with this
 //! server.
+//!
+//! The main database of servers that elect their primary (`crate::ops::cluster`) is held back too: on the primary until
+//! a majority has a commit, and on the others until the primary says so ([`Gate::follow`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +19,12 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use super::writer::{Lost, Member, finish_members};
-use crate::writelog::WriteLog;
+use crate::writelog::{CommitEntry, WriteLog};
 
 struct Held {
     ts: u64,
     since: Instant,
+    entries: Vec<CommitEntry>,
     members: Vec<Member>,
 }
 
@@ -29,6 +33,8 @@ struct State {
     /// The standby has every commit up to this one.
     has: u64,
     held: VecDeque<Held>,
+    /// Whoever commits is told at once, and only the entries are held back.
+    follows: bool,
 }
 
 pub(crate) struct Gate {
@@ -71,6 +77,18 @@ impl Gate {
     pub(crate) fn shut(&self, has: u64) {
         self.state().has = has;
         self.shut.store(true, Ordering::SeqCst);
+    }
+
+    /// The commits made here are another server's: it says which of them may be published ([`has`](Self::has)). For whom
+    /// replays them, they are done when they are on this disk.
+    pub(crate) fn follow(&self) {
+        self.state().follows = true;
+        self.shut(0);
+    }
+
+    /// The last commit made here, published or not.
+    pub(crate) fn latest(&self) -> u64 {
+        *self.committed.borrow()
     }
 
     /// Commits don't wait any more; those held back are published.
@@ -116,10 +134,12 @@ impl Gate {
         if *self.failed.borrow() {
             members = members.into_iter().map(unknown).collect();
         } else if hold {
-            state.held.push_back(Held { ts, since: Instant::now(), members });
-            members = Vec::new();
+            let entries = members.iter_mut().filter_map(|m| m.entry.take()).collect();
+            let held = if state.follows { Vec::new() } else { std::mem::take(&mut members) };
+            state.held.push_back(Held { ts, since: Instant::now(), entries, members: held });
         } else {
             self.write_log.append_all(members.iter_mut().filter_map(|m| m.entry.take()));
+            members.iter_mut().for_each(published);
         }
         drop(state);
         self.committed.send_if_modified(|latest| {
@@ -133,9 +153,17 @@ impl Gate {
     fn publish_up_to(&self, state: &mut State, ts: u64) {
         while state.held.front().is_some_and(|held| held.ts <= ts) {
             let mut held = state.held.pop_front().expect("just seen");
-            self.write_log.append_all(held.members.iter_mut().filter_map(|m| m.entry.take()));
+            self.write_log.append_all(held.entries.into_iter());
+            held.members.iter_mut().for_each(published);
             finish_members(held.members);
         }
+    }
+}
+
+/// Now that it can't be lost any more: what it does outside the database ([`super::txn::WriteTxn::on_published`]).
+fn published(member: &mut Member) {
+    if member.result.is_ok() {
+        member.on_published.drain(..).for_each(|hook| hook());
     }
 }
 

@@ -29,6 +29,7 @@ pub struct WriteTxn {
     /// Run after a successful `COMMIT`, before its write-log entries are published; dropped on rollback (see
     /// [`WriteTxn::on_commit`]).
     pub(super) on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    pub(super) on_published: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
     pub(super) deadline: Mutex<Option<Arc<Deadline>>>,
 }
@@ -86,12 +87,17 @@ impl WriteTxn {
         self.with_state(|s| Ok(s.now)).unwrap_or(0.0)
     }
 
-    /// Run `f` once this transaction has committed (never if it rolls back). Used for side effects outside the
-    /// database that must follow the commit, e.g. deleting a stored file's blob. `f` runs synchronously right after
+    /// Run `f` once this transaction has committed (never if it rolls back). `f` runs synchronously right after
     /// `COMMIT`, under the writer lock and before the batch's write-log entries are published, so it should only
     /// update in-memory state or hand work off (e.g. `tokio::spawn`), never wait for the writer.
     pub(crate) fn on_commit(&self, f: impl FnOnce() + Send + 'static) {
         self.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    /// The same once the commit can't be lost with this server any more either ([`super::gate`]): for what can't be
+    /// undone, such as deleting a stored file's blob.
+    pub(crate) fn on_published(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_published.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
     /// Commit. Returns the new ts, or the current ts if no document was written (then ts is not bumped), once the
@@ -123,6 +129,7 @@ impl WriteTxn {
         let mut state = state.context("the mutation's transaction has already finished")?;
         let (done, committed) = tokio::sync::oneshot::channel();
         let on_commit = std::mem::take(&mut *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()));
+        let on_published = std::mem::take(&mut *self.on_published.lock().unwrap_or_else(|e| e.into_inner()));
         let writes = !state.writes.is_empty() || state.force_ts_bump;
         let ts = state.prev_ts + u64::from(writes);
         let response = before_commit(&state.conn, ts)?;
@@ -136,7 +143,7 @@ impl WriteTxn {
             _ => 0,
         };
         let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
-        let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
+        let member = Member { entry, journaled, on_commit, on_published, done, result: Ok(()) };
         let meta = (ts, state.now, state.last_creation_time);
         state.take_conn().finish([member], meta, response)?;
         match committed.await {
@@ -166,7 +173,14 @@ impl WriteTxn {
             .map(|ReplayedCommit { entry, journaled }| {
                 let (done, wait) = tokio::sync::oneshot::channel();
                 committed = Some(wait);
-                Member { entry: Some(entry), journaled, on_commit: Vec::new(), done, result: Ok(()) }
+                Member {
+                    entry: Some(entry),
+                    journaled,
+                    on_commit: Vec::new(),
+                    on_published: Vec::new(),
+                    done,
+                    result: Ok(()),
+                }
             })
             .collect();
         let meta = (ts, state.now, state.last_creation_time);

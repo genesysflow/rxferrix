@@ -690,6 +690,30 @@ pub(super) async fn start_move(db: &MutationDb, name: &str, to: &str, pin: bool,
     db.replace(org.id, next).await
 }
 
+/// The orgs that were on the only server are on the server `name`, which has their files: it was that one.
+pub(crate) async fn adopt(main: &App, name: &str) -> crate::Result<()> {
+    loop {
+        let to = name.to_string();
+        let left = main
+            .write(|db| async move {
+                let of = db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, PRIMARY.to_string()));
+                let orgs = of.take(1000).await?;
+                let left = !orgs.is_empty();
+                for org in orgs {
+                    db.replace(org.id, Org { server: to.clone(), ..org.value }).await?;
+                }
+                if !left && let Some(server) = server(&db, PRIMARY).await? {
+                    db.delete(server.id).await?;
+                }
+                Ok(left)
+            })
+            .await?;
+        if !left {
+            return Ok(());
+        }
+    }
+}
+
 pub(super) async fn group_in(db: &MutationDb, name: &str, group: Option<&str>) -> crate::Result<()> {
     let group = group.unwrap_or(DEFAULT_GROUP);
     if !valid_name(group) {
@@ -704,7 +728,15 @@ pub(super) async fn group_in(db: &MutationDb, name: &str, group: Option<&str>) -
 
 /// The server for a new org: of two of the group, the one less busy. (Of two, since what the servers report is
 /// seconds old: with the least busy of all, every org made meanwhile would go to the same.)
-pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64, copies: bool) -> crate::Result<String> {
+/// Without any, `me`, the one that has the main database.
+pub(super) async fn choose(
+    db: &MutationDb,
+    name: &str,
+    group: &str,
+    now: f64,
+    copies: bool,
+    me: &str,
+) -> crate::Result<String> {
     let mut fit = Vec::new();
     for s in db.query::<OrgServer>().collect().await? {
         if s.group != group || s.draining || now - s.seen > SILENT_MS {
@@ -724,7 +756,7 @@ pub(super) async fn choose(db: &MutationDb, name: &str, group: &str, now: f64, c
         fit.retain(|s| s.name != PRIMARY);
     }
     if fit.is_empty() {
-        return Ok(PRIMARY.to_string());
+        return Ok(me.to_string());
     }
     let hash = blake3::hash(name.as_bytes());
     let pick = |at: usize| u32::from_le_bytes(hash.as_bytes()[at..at + 4].try_into().expect("4 bytes")) as usize;

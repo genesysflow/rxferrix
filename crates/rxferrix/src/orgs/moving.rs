@@ -594,8 +594,12 @@ impl Registry {
         backup::create_private_dir_all(&staging)?;
         let storage = backup::local_storage_dir(&staging, &org_options(main, org).storage.backend);
         let incoming = Incoming { staging, storage };
-        let hello =
-            Hello { follower: self.me.clone(), build: follow::build().into(), wants: Wants::Org(org.name.clone()) };
+        let hello = Hello {
+            follower: self.me.clone(),
+            build: follow::build().into(),
+            wants: Wants::Org(org.name.clone()),
+            member: None,
+        };
         let stream = peers.tls.connect(&address, Protocol::Frames, peers.timing).await?;
         follow::session(stream, peers.timing, async |mut read, tx| {
             follow::greet(&mut read, &tx, &hello).await?;

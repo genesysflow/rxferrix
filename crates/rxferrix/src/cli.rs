@@ -1148,7 +1148,7 @@ async fn lock_dir(
 }
 
 /// The runtime `serve` runs on: a thread per core, at most `max_threads`, or `TOKIO_WORKER_THREADS` of them.
-fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::Runtime> {
+pub(crate) fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if let Some(max) = max_threads
         && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
@@ -1157,6 +1157,16 @@ fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::
         builder.worker_threads(cores.min(max).max(1));
     }
     builder.enable_all().build()
+}
+
+pub(crate) fn migrate_in_background(app: &App) {
+    let app = app.clone();
+    tokio::spawn(async move {
+        match app.run_pending_migrations(Default::default()).await {
+            Ok(reports) => reports.iter().for_each(|r| tracing::info!("migration {}", describe_report(r))),
+            Err(e) => tracing::error!("running migrations failed: {e:#}"),
+        }
+    });
 }
 
 /// What `serve` runs, from the command line and the app.
@@ -1258,6 +1268,9 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     if let Some(primary) = args.ops.follow.clone() {
         return serve_follower(args, configured, primary);
     }
+    if !args.ops.servers.is_empty() {
+        return serve_among(args, configured);
+    }
     let Configured { mut options, listen, web, on_start, public_url, lock_wait, max_worker_threads } = configured;
     let api = options.api;
     let rt = serve_runtime(max_worker_threads)?;
@@ -1343,13 +1356,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
         }
         app.start_scheduler().await?;
         if args.migrate {
-            let app = app.clone();
-            tokio::spawn(async move {
-                match app.run_pending_migrations(Default::default()).await {
-                    Ok(reports) => reports.iter().for_each(|r| tracing::info!("migration {}", describe_report(r))),
-                    Err(e) => tracing::error!("running migrations failed: {e:#}"),
-                }
-            });
+            migrate_in_background(&app);
         } else if !pending.is_empty() {
             tracing::warn!(
                 ?pending,
@@ -1495,6 +1502,66 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     // An administrator asked for a restart (`--restart-exit-code`): the supervisor starts the server again.
     if let Some(code) = exit_code {
         std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// `serve --servers`: one of several servers, of which one is the primary at a time.
+fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
+    use crate::ops::cluster::serve::{Ended, Server};
+    let Configured { options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
+    anyhow::ensure!(args.takeover.is_none(), "--takeover isn't for --servers: stop one server at a time");
+    let cluster = args.ops.cluster()?;
+    anyhow::ensure!(
+        !matches!(options.storage.backend, crate::storage::StorageBackend::Local(None)),
+        "--servers needs --storage: a bucket, or a directory that all servers share. Files in this server's data \
+         directory would be gone with it"
+    );
+    let signals = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let mut stop = None;
+    let Some(lock) = signals.block_on(lock_dir(&args.dir, lock_wait, &mut stop))? else {
+        tracing::info!("told to stop while waiting for the data directory");
+        return Ok(());
+    };
+    crate::ops::backup::finish_interrupted_restore(&args.dir)?;
+    anyhow::ensure!(
+        crate::ops::restore::pending(&args.dir)?.is_none(),
+        "a restore is staged: apply it (start once without --servers, with {} removed) or cancel it first",
+        crate::ops::cluster::FILE
+    );
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    signals.spawn(async move {
+        stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal())).await;
+        stopping.send_replace(true);
+    });
+    let server = Server {
+        dir: args.dir.clone(),
+        peers: args.ops.peers_address(&cluster)?,
+        org_server: options.orgs.is_some().then(|| args.ops.org_server("", "")),
+        cluster,
+        options,
+        listen,
+        web,
+        hsts: !args.ops.no_hsts,
+        stale_after: (!args.ops.follow_stale_after.is_zero()).then_some(args.ops.follow_stale_after),
+        migrate: args.migrate,
+        on_start: on_start.into_iter().map(|hook| hook.0).collect(),
+        threads: max_worker_threads,
+    };
+    let ended = server.run(stopped)?;
+    drop(lock);
+    if ended == Ended::StartAgain {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            tracing::info!("starting again, not as the primary");
+            let mut args = std::env::args_os();
+            let name = args.next().unwrap_or_default();
+            // (Only comes back if it fails.)
+            return Err(std::process::Command::new(std::env::current_exe()?).arg0(name).args(args).exec().into());
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("this server isn't the primary any more: start it again");
     }
     Ok(())
 }

@@ -151,6 +151,7 @@ pub(super) struct Member {
     pub(super) entry: Option<CommitEntry>,
     pub(super) journaled: u64,
     pub(super) on_commit: Vec<Box<dyn FnOnce() + Send>>,
+    pub(super) on_published: Vec<Box<dyn FnOnce() + Send>>,
     pub(super) done: tokio::sync::oneshot::Sender<Result<(), Lost>>,
     /// Set by [`WriterShared::commit_batch`].
     pub(super) result: Result<(), Lost>,

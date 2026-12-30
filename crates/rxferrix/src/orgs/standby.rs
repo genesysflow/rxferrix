@@ -428,6 +428,7 @@ impl Owner {
                 lineage: known.as_ref().map(|l| l.name.clone()),
                 seen: main.db().write_log().latest(),
             }),
+            member: None,
         };
         let address = peers.address(&main, standby).await?;
         drop(main);

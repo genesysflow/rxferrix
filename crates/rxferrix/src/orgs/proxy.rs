@@ -35,6 +35,7 @@ use tokio_rustls::TlsStream;
 use super::servers;
 use crate::auth::AuthFailure;
 use crate::ops::backup::{BackupSpec, BackupTarget};
+use crate::ops::follow::Incoming;
 use crate::ops::follow::http::{CLIENT_IP, MAX_HEADERS, SEEN, outgoing};
 use crate::ops::follow::link::{Protocol, Timing, Tls};
 use crate::runtime::App;
@@ -435,17 +436,22 @@ pub struct Listener {
 
 impl Listener {
     pub fn serve(main: &App, listener: TcpListener) -> crate::Result<Listener> {
+        let addr = listener.local_addr()?;
+        Listener::serve_from(main, addr, Incoming::Listener(listener))
+    }
+
+    pub(crate) fn serve_from(main: &App, addr: SocketAddr, incoming: Incoming) -> crate::Result<Listener> {
         let registry = main.org_registry().context("this app has no orgs (RxFerrix::orgs)")?;
         let peers: Arc<Peers> = registry.peers(main)?;
-        let (addr, timing, main) = (listener.local_addr()?, peers.timing, main.clone());
+        let (timing, main) = (peers.timing, main.clone());
         let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(crate::ops::follow::accept(listener, peers.tls.clone(), timing, move |protocol, stream| {
+        tasks.spawn(crate::ops::follow::accept(incoming, peers.tls.clone(), timing, move |protocol, stream| {
             let main = main.clone();
             async move {
                 match protocol {
                     Protocol::Orgs => serve(&main, stream).await,
                     Protocol::Frames => super::moving::serve(&main, stream, timing).await,
-                    Protocol::Http => anyhow::bail!("this server isn't a primary"),
+                    Protocol::Http | Protocol::Votes => anyhow::bail!("this server isn't a primary"),
                 }
             }
         }));

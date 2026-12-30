@@ -350,6 +350,16 @@ struct UploadQuery {
     name: Option<String>,
 }
 
+/// The others would go on with the database there was.
+fn one_server(app: &App) -> Result<(), Failure> {
+    if app.options().elects {
+        let message = "This server is one of several (--servers), which all have the same database: stop them, and start \
+                       with the restored one";
+        return Err(crate::UserError::new("restore_unavailable", message).into());
+    }
+    Ok(())
+}
+
 /// `POST /api/admin/restore?name=<file name>` with a backup archive as the body: stage it.
 async fn stage_upload(
     State(app): State<App>,
@@ -363,6 +373,7 @@ async fn stage_upload(
     if source.is_empty() {
         source = "uploaded archive".into();
     }
+    one_server(&app)?;
     if restore::pending(app.dir()).ok().flatten().is_some() {
         return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }
@@ -415,6 +426,7 @@ async fn stage_point_in_time(State(app): State<App>, AsAdmin(admin): AsAdmin, bo
             return Err(AuthFailure::new(400, "invalid_request", "toTime must be an RFC 3339 string or ms").into());
         }
     };
+    one_server(&app)?;
     if restore::pending(app.dir()).ok().flatten().is_some() {
         return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }

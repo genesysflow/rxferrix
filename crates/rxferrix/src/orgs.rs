@@ -265,12 +265,15 @@ pub struct Orgs {
     now: f64,
     /// [`OrgsConfig::failover`].
     copies: bool,
+    /// This server, which has the main database at the moment.
+    me: String,
 }
 
 impl Orgs {
     pub(crate) fn new(db: MutationDb, app: &App) -> Orgs {
         let copies = app.org_registry().is_some_and(|registry| registry.config.failover.is_some());
-        Orgs { db, enabled: app.org_registry().is_some(), now: app.db().clock().now_ms(), copies }
+        let me = servers::me(app.options());
+        Orgs { db, enabled: app.org_registry().is_some(), now: app.db().clock().now_ms(), copies, me }
     }
 
     fn check(&self) -> crate::Result<()> {
@@ -302,7 +305,7 @@ impl Orgs {
             open: false,
             next_wake: None,
             deleted: false,
-            server: servers::choose(&self.db, name, group, self.now, self.copies).await?,
+            server: servers::choose(&self.db, name, group, self.now, self.copies, &self.me).await?,
             epoch: 0,
             group: servers::DEFAULT_GROUP.to_string(),
             pinned: false,
@@ -606,8 +609,9 @@ impl Registry {
 
     pub(crate) fn set_main(&self, main: &App) {
         let _ = self.main.set(main.downgrade());
-        // The primary is who has the main database, and there is one of it.
-        self.registered.store(main.options().role != Role::Follower, Ordering::SeqCst);
+        // The primary is who has the main database, and there is one of it. (An elected one is one of several names.)
+        let registered = main.options().role != Role::Follower && !main.options().elects;
+        self.registered.store(registered, Ordering::SeqCst);
     }
 
     /// How to reach the other servers.

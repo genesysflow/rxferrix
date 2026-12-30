@@ -80,13 +80,29 @@ pub struct OpsServeArgs {
     #[arg(value_parser = super::parse_duration)]
     pub follow_stale_after: Duration,
 
+    /// One of three or more servers that elect a primary among them: `a=10.0.0.1:8091,b=10.0.0.2:8091,c=10.0.0.3:8091`,
+    /// each with its name and the address where the others reach it, the same list on every server. All answer
+    /// everything, like a primary (--followers) and those that follow it; when the primary is gone, another one takes
+    /// its place, with every write that was answered: a write is answered once a majority of the servers has it on disk.
+    /// The first server's database is the one they start with. All need the same `auth_secret.key`, and file storage
+    /// that they share (--storage).
+    #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
+    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow", "backup_every", "olap"])]
+    pub servers: Vec<(String, String)>,
+    /// With --servers: how long the primary may be silent before the others elect another one. Too short a time loses
+    /// nothing, but has them change for no reason.
+    #[arg(long, env = "RXFERRIX_PRIMARY_AFTER", value_name = "DURATION", default_value = "5s")]
+    #[arg(value_parser = super::parse_duration)]
+    pub primary_after: Duration,
+
     /// With --follow, for an app with a database per org: have orgs on this server too, which are then read and written
     /// here. Every server serves every org, wherever it is, and orgs move between servers while they are used. A name
-    /// for this server that no other has, and that it keeps.
-    #[arg(long, env = "RXFERRIX_SERVER_NAME", value_name = "NAME", requires_all = ["follow", "peers"])]
+    /// for this server that no other has, and that it keeps. With --servers: which of them this is.
+    #[arg(long, env = "RXFERRIX_SERVER_NAME", value_name = "NAME")]
     pub server_name: Option<String>,
     /// With --server-name: listen for the other servers on this address, e.g. `0.0.0.0:8092`. Encrypted like
-    /// --followers, and only for servers with the same `auth_secret.key`.
+    /// --followers, and only for servers with the same `auth_secret.key`. With --servers, this isn't needed: by default
+    /// the port of this server's address in the list, on every interface.
     #[arg(long, env = "RXFERRIX_PEERS", value_name = "ADDR", requires = "server_name")]
     pub peers: Option<SocketAddr>,
     /// With --server-name: where the other servers reach --peers, if that isn't an address of one interface.
@@ -162,6 +178,11 @@ pub struct OpsServeArgs {
     pub restart_exit_code: Option<i32>,
 }
 
+fn server(s: &str) -> Result<(String, String), String> {
+    let (name, address) = s.trim().split_once('=').ok_or("expected NAME=HOST:PORT")?;
+    Ok((name.trim().to_string(), host_port(address)?))
+}
+
 fn host_port(s: &str) -> Result<String, String> {
     match s.trim().rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0) => Ok(s.trim().to_string()),
@@ -223,6 +244,24 @@ impl OpsServeArgs {
         }
     }
 
+    /// `--servers`, `--server-name` and `--primary-after`.
+    pub(crate) fn cluster(&self) -> crate::Result<super::cluster::Options> {
+        let options = super::cluster::Options {
+            name: self.server_name.clone().unwrap_or_default(),
+            servers: self.servers.clone(),
+            after: self.primary_after,
+        };
+        options.check()?;
+        Ok(options)
+    }
+
+    /// With `--servers`: where to listen for the others.
+    pub(crate) fn peers_address(&self, cluster: &super::cluster::Options) -> crate::Result<SocketAddr> {
+        let port = cluster.address().rsplit_once(':').and_then(|(_, port)| port.parse().ok());
+        let port: u16 = port.context("--servers: this server's address has no port")?;
+        Ok(self.peers.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port))))
+    }
+
     /// What this server is among those that have orgs.
     pub(crate) fn org_server(&self, name: &str, id: &str) -> crate::orgs::servers::ServerOptions {
         let mut server = crate::orgs::servers::ServerOptions::new(name, id);
@@ -242,7 +281,13 @@ impl OpsServeArgs {
             "--replicate-to with --follow is for the orgs of a server with a --server-name; the main database's \
              replica is made by the primary"
         );
-        if let Some(name) = &self.server_name {
+        if !self.servers.is_empty() {
+            self.cluster()?;
+        } else if let Some(name) = &self.server_name {
+            anyhow::ensure!(
+                self.follow.is_some() && self.peers.is_some(),
+                "--server-name is for --servers, or for --follow with --peers"
+            );
             anyhow::ensure!(orgs, "--server-name is for an app with a database per org (RxFerrix::orgs)");
             anyhow::ensure!(
                 valid_name(name) && name != PRIMARY,
@@ -873,8 +918,8 @@ mod tests {
         assert_eq!(ops.org_server("quiet-1", "id").address.as_deref(), Some("b.internal:8092"));
 
         // A name goes with both; `main` is the primary's.
-        assert!(member(&[]).is_err());
-        assert!(parse(&["--server-name", "b", "--peers", "10.0.0.3:8092"]).is_err());
+        refused(member(&[]).unwrap(), "--server-name is for");
+        refused(parse(&["--server-name", "b"]).unwrap(), "--server-name is for");
         assert!(parse(&["--follow", "main:8091", "--peers", "10.0.0.3:8092"]).is_err());
         for name in ["main", "Quiet", "a b"] {
             let args = ["--follow", "main:8091", "--server-name", name, "--peers", "10.0.0.3:8092"];
@@ -890,5 +935,34 @@ mod tests {
         // Only a server with orgs of its own has something to replicate next to the primary.
         refused(parse(&["--follow", "main:8091", "--replicate-to", "/r"]).unwrap(), "made by the primary");
         member(&["--peers", "10.0.0.3:8092", "--replicate-to", "/r"]).unwrap().check(true).unwrap();
+    }
+
+    #[test]
+    fn flags_of_servers_that_elect_their_primary() {
+        let three = "a=10.0.0.1:8091,b=10.0.0.2:8091,c=[::1]:8092";
+        let one = |name, servers| parse(&["--servers", servers, "--server-name", name]);
+        let ops = one("b", three).unwrap();
+        ops.check(false).unwrap();
+        ops.check(true).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.address(), cluster.after), ("10.0.0.2:8091", Duration::from_secs(5)));
+        assert_eq!(ops.peers_address(&cluster).unwrap().to_string(), "0.0.0.0:8091");
+        let ops = parse(&["--servers", three, "--server-name", "c", "--peers", "10.0.0.3:9000"]).unwrap();
+        assert_eq!(ops.peers_address(&ops.cluster().unwrap()).unwrap().to_string(), "10.0.0.3:9000");
+
+        for (name, servers, why) in [
+            ("d", three, "doesn't have this server"),
+            ("a", "a=x:1,b=y:1", "three or more"),
+            ("a", "a=x:1,b=y:1,a=z:1", "twice"),
+            ("a", "a=x:1,b=y:1,main=z:1", "`main`"),
+        ] {
+            let e = one(name, servers).unwrap().check(false).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        assert!(one("a", "a,b=y:1,c=z:1").is_err());
+        assert!(parse(&["--servers", three]).is_err());
+        for other in [["--followers", "10.0.0.1:8091"], ["--follow", "main:8091"]] {
+            assert!(parse(&[&["--servers", three, "--server-name", "a"], &other[..]].concat()).is_err());
+        }
     }
 }

@@ -148,14 +148,15 @@ pub(super) fn connect(
         let mut backoff = Backoff::default();
         loop {
             let started = Instant::now();
-            let Err(e) = connected(&options, &tls, &tx).await;
+            let (address, term) = options.primary().await;
+            let Err(e) = options.while_primary(term, connected(&options, &tls, &address, &tx)).await;
             tx.send_replace(None);
             tracing::warn!("no connection to the primary for requests, connecting again: {e:#}");
             if started.elapsed() > Backoff::MOST * 2 {
                 backoff.reset();
             }
             tokio::select! {
-                _ = tokio::time::sleep(backoff.next()) => {}
+                () = options.pause(&mut backoff, term) => {}
                 _ = there.notified() => {}
             }
         }
@@ -166,10 +167,11 @@ pub(super) fn connect(
 async fn connected(
     options: &FollowOptions,
     tls: &Tls,
+    address: &str,
     tx: &watch::Sender<Option<SendRequest<Body>>>,
 ) -> crate::Result<Infallible> {
     let timing = options.timing;
-    let stream = tls.connect(&options.primary, Protocol::Http, timing).await?;
+    let stream = tls.connect(address, Protocol::Http, timing).await?;
     let (requests, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .initial_stream_window_size(STREAM_WINDOW)

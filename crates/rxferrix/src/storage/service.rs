@@ -739,7 +739,10 @@ impl StorageService {
                 }
                 Ok((out, kept))
             })?;
+            let ts = snapshot.ts;
             drop(snapshot);
+            // A deletion that may still be lost with this server doesn't count.
+            app.db().settled(ts).await?;
             stats.kept += kept;
             for (id, path, thumbnail, _) in orphans {
                 if self.blobs_in_flight.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {

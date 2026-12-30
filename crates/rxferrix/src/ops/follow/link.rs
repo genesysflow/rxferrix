@@ -38,16 +38,19 @@ pub(crate) enum Protocol {
     Http,
     /// HTTP/1.1 (which WebSockets need), for the requests to an org of the other server (`crate::orgs::proxy`).
     Orgs,
+    /// Frames, about who is the primary (`crate::ops::cluster`).
+    Votes,
 }
 
 impl Protocol {
-    const ALL: [Protocol; 3] = [Protocol::Frames, Protocol::Http, Protocol::Orgs];
+    const ALL: [Protocol; 4] = [Protocol::Frames, Protocol::Http, Protocol::Orgs, Protocol::Votes];
 
     fn name(self) -> &'static [u8] {
         match self {
             Protocol::Frames => b"rxferrix-follow/1",
             Protocol::Http => b"rxferrix-follow-http/1",
             Protocol::Orgs => b"rxferrix-orgs/1",
+            Protocol::Votes => b"rxferrix-votes/1",
         }
     }
 }

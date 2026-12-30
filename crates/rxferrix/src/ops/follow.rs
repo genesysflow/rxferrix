@@ -42,11 +42,13 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::App;
+use crate::db::dedup;
 use crate::db::journal::{self, Consumer, JournalEntry};
 use crate::db::storage;
+use crate::ops::cluster::Cluster;
 
 pub(crate) mod calls;
 pub(crate) mod http;
@@ -58,6 +60,11 @@ pub use link::{Timing, WrongKey};
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
 const BATCH: usize = 4096;
 const BATCH_BYTES: usize = 8 << 20;
+/// What a server gets that elects its primary, besides the journal rows. The recorded responses (JSON) of the mutations in
+/// the next ones ([`dedup`]).
+const ANSWERS: u8 = b'a';
+/// Up to where a majority has the commits, and up to where every server has them (two `u64`).
+const SETTLED: u8 = b'!';
 /// A follower's frame that asks for the primary's latest ts, and the first byte of the answer (journal rows begin with a
 /// digit).
 const ASK: &[u8] = b"?";
@@ -99,6 +106,17 @@ pub(crate) struct Hello {
     /// [`build`].
     pub(crate) build: String,
     pub(crate) wants: Wants,
+    /// Of a server that elects its primary (`super::cluster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<Member>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Member {
+    /// The term whose primary it takes the other server for.
+    term: u64,
+    /// Its last commit's ([`Wants::Feed`]).
+    last: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,8 +251,21 @@ struct Follower {
     connection: Result<u64, Instant>,
 }
 
+/// The primary's side of a server that was elected.
+pub(crate) struct Elected {
+    pub(crate) cluster: Arc<Cluster>,
+    pub(crate) term: u64,
+    /// Up to where a majority has the commits.
+    pub(crate) settled: watch::Receiver<u64>,
+    /// Whether what is here is settled: before that, the others get commits, and nothing else.
+    pub(crate) ready: watch::Receiver<bool>,
+}
+
 struct Shared {
     app: App,
+    elected: Option<Elected>,
+    /// The lowest commit that a follower is at.
+    floor: AtomicU64,
     options: FeedOptions,
     tls: Tls,
     followers: Mutex<HashMap<String, Follower>>,
@@ -247,6 +278,13 @@ struct Shared {
 
 pub async fn listen(addr: SocketAddr) -> crate::Result<TcpListener> {
     TcpListener::bind(addr).await.with_context(|| format!("listening for followers on {addr}"))
+}
+
+/// Where the connections of other servers come from.
+pub(crate) enum Incoming {
+    Listener(TcpListener),
+    /// Whoever has the listener has accepted them (`super::cluster`).
+    Handed(mpsc::Receiver<crate::ops::cluster::Handed>),
 }
 
 /// The primary's side of its followers. Dropping it stops serving them.
@@ -264,9 +302,27 @@ impl Feed {
 
     /// Serve the followers that connect to `listener`. The app must be opened as a [`Role::Primary`].
     pub async fn serve(app: &App, listener: TcpListener, options: FeedOptions) -> crate::Result<Feed> {
-        anyhow::ensure!(app.options().role == Role::Primary, "the app must be opened with `Role::Primary`");
         let addr = listener.local_addr()?;
-        let known = app.db().with_writer(|c| read_meta::<BTreeMap<String, u64>>(c, META_NAMES)).await?;
+        Feed::serve_from(app, addr, Incoming::Listener(listener), options, None).await
+    }
+
+    pub(crate) async fn serve_from(
+        app: &App,
+        addr: SocketAddr,
+        incoming: Incoming,
+        options: FeedOptions,
+        elected: Option<Elected>,
+    ) -> crate::Result<Feed> {
+        anyhow::ensure!(app.options().role == Role::Primary, "the app must be opened with `Role::Primary`");
+        let mut known = app.db().with_writer(|c| read_meta::<BTreeMap<String, u64>>(c, META_NAMES)).await?;
+        if let Some(elected) = &elected {
+            // Wherever each of the others is, what they were all sent is there: it was kept for this.
+            let kept = |c: &rusqlite::Connection| storage::read_meta_u64(c, journal::META_FOLLOWERS_TS);
+            let kept = app.db().with_writer(kept).await? + 1;
+            let options = &elected.cluster.options;
+            let others = options.servers.iter().filter(|(name, _)| *name != options.name);
+            known = Some(others.map(|(name, _)| (name.clone(), kept)).collect());
+        }
         let gone = Instant::now();
         let shared = Arc::new(Shared {
             app: app.clone(),
@@ -281,13 +337,18 @@ impl Feed {
             ),
             connections: AtomicU64::new(0),
             copying: Semaphore::new(1),
+            elected,
+            floor: AtomicU64::new(0),
             requests: Semaphore::new(REQUEST_CONNECTIONS as usize),
         });
         let mut tasks = tokio::task::JoinSet::new();
         let (tls, timing, serving) = (shared.tls.clone(), shared.options.timing, shared.clone());
-        tasks.spawn(accept(listener, tls, timing, move |protocol, stream| {
+        tasks.spawn(accept(incoming, tls, timing, move |protocol, stream| {
             let shared = serving.clone();
             async move {
+                if protocol != Protocol::Frames {
+                    shared.ready().await;
+                }
                 match protocol {
                     Protocol::Frames => {
                         session(stream, timing, async |read, tx| welcome(&shared, read, tx).await).await
@@ -297,6 +358,7 @@ impl Feed {
                         http::serve(&shared.app, stream, timing).await
                     }
                     Protocol::Orgs => crate::orgs::proxy::serve(&shared.app, stream).await,
+                    Protocol::Votes => Ok(()),
                 }
             }
         }));
@@ -332,15 +394,31 @@ impl Feed {
 
 /// Accept the connections of servers that have the key, and `serve` each.
 pub(crate) async fn accept<F>(
-    listener: TcpListener,
+    incoming: Incoming,
     tls: Tls,
     timing: Timing,
     serve: impl Fn(Protocol, tokio_rustls::TlsStream<tokio::net::TcpStream>) -> F + Clone + Send + 'static,
 ) where
-    F: Future<Output = crate::Result<()>> + Send,
+    F: Future<Output = crate::Result<()>> + Send + 'static,
 {
     // Dropped with this task: its connections end too.
     let mut connections = tokio::task::JoinSet::new();
+    let listener = match incoming {
+        Incoming::Listener(listener) => listener,
+        Incoming::Handed(mut handed) => {
+            while let Some((protocol, stream)) = handed.recv().await {
+                let serving = serve(protocol, stream);
+                connections.spawn(async move {
+                    if let Err(e) = serving.await {
+                        tracing::warn!("another server's connection ended: {e:#}");
+                    }
+                });
+                while connections.try_join_next().is_some() {}
+            }
+            // (The app has gone on to another round, and this ends with it.)
+            return std::future::pending().await;
+        }
+    };
     let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
     loop {
         let handshake = handshakes.clone().acquire_owned().await.expect("never closed");
@@ -379,6 +457,15 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
         tracing::warn!(follower = hello.follower, "a follower of another version of the app: {reason}");
         return hang_up(read, tx, &Welcome::Incompatible(reason)).await;
     }
+    if let Some(elected) = &shared.elected
+        && !matches!(hello.wants, Wants::Org(_) | Wants::StandBy(_))
+        && let Err(reason) = elected.expects(&hello)
+    {
+        return hang_up(read, tx, &Welcome::Refused(reason)).await;
+    }
+    if !matches!(hello.wants, Wants::Copy | Wants::Feed(..)) {
+        shared.ready().await;
+    }
     match hello.wants {
         Wants::Calls => {
             send(&tx, &Welcome::Go).await?;
@@ -390,17 +477,45 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
             copy(shared, &hello.follower, &tx).await?;
             read_out(read, tx).await
         }
-        Wants::Feed(ts, time) => match register(shared, &hello.follower, Some((ts, time))).await? {
+        Wants::Feed(ts, time) => match register(shared, &hello.follower, Some((ts, time)), hello.member).await? {
             Err(reason) => {
                 tracing::warn!(follower = hello.follower, "a follower needs a new copy: {reason}");
                 hang_up(read, tx, &Welcome::NeedsCopy(reason)).await
             }
             Ok(connected) => {
                 send(&tx, &Welcome::Go).await?;
+                if let Some(elected) = &shared.elected {
+                    send(&tx, &elected.cluster.terms()).await?;
+                }
                 tracing::info!(follower = hello.follower, ts, "a follower is connected");
                 feed(shared, connected, read, tx).await
             }
         },
+    }
+}
+
+impl Elected {
+    /// Whether a server is one of the others, and takes this one for what it is.
+    fn expects(&self, hello: &Hello) -> Result<(), String> {
+        let options = &self.cluster.options;
+        let known = hello.follower != options.name && options.servers.iter().any(|(name, _)| *name == hello.follower);
+        match hello.member {
+            _ if !known => Err(format!("`{}` is not in its --servers", hello.follower)),
+            Some(member) if member.term == self.term => Ok(()),
+            _ => Err("it is the primary of another term".into()),
+        }
+    }
+}
+
+impl Shared {
+    /// Resolves once this server knows that what it has is settled.
+    async fn ready(&self) {
+        if let Some(elected) = &self.elected {
+            // (Without a sender it never will be, and this connection ends with the app.)
+            if elected.ready.clone().wait_for(|ready| *ready).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 }
 
@@ -440,7 +555,7 @@ fn write_meta(c: &rusqlite::Connection, key: &str, value: &impl Serialize) -> cr
 /// that isn't a primary (any more) lets go of what it kept for followers: its commits would leave a gap.
 pub(crate) async fn begin_journal(app: &App) -> crate::Result<()> {
     let journal = app.db().journal();
-    let primary = app.options().role == Role::Primary;
+    let primary = app.options().role == Role::Primary || app.options().elects;
     app.db()
         .with_writer(|c| {
             let from: Option<(u64, f64)> = read_meta(c, META_FROM)?;
@@ -525,6 +640,7 @@ async fn release(shared: &Shared, released: &mut Option<Released>) -> crate::Res
                         followers.remove(&name);
                     }
                     _ => {
+                        shared.floor.store(floor, Ordering::Relaxed);
                         write_meta(c, META_NAMES, &left.0)?;
                         return Ok(left);
                     }
@@ -552,6 +668,9 @@ impl Connected<'_> {
             Some(f) if f.connection == Ok(self.id) => f.acked = f.acked.max(ts),
             _ => anyhow::bail!("the follower {} isn't waited for on this connection any more", self.name),
         }
+        if let Some(elected) = &self.shared.elected {
+            elected.cluster.acked(elected.term, &self.name, ts)?;
+        }
         Ok(())
     }
 }
@@ -572,7 +691,13 @@ async fn register<'a>(
     shared: &'a Shared,
     name: &str,
     at: Option<(u64, f64)>,
+    member: Option<Member>,
 ) -> crate::Result<Result<Connected<'a>, String>> {
+    if let (Some(elected), Some(member), Some((ts, _))) = (&shared.elected, member, at)
+        && crate::ops::cluster::term_at(&elected.cluster.terms(), ts) != member.last
+    {
+        return Ok(Err(format!("commit {ts} there was made in term {}: it is another one here", member.last)));
+    }
     let id = shared.connections.fetch_add(1, Ordering::Relaxed);
     let at = shared
         .app
@@ -626,7 +751,7 @@ async fn copy(shared: &Shared, name: &str, tx: &mpsc::Sender<Vec<u8>>) -> crate:
     let started = Instant::now();
     // First, so that no commit made after the copy is let go of. (Until the follower has the feed, it holds back rows
     // like one that is away.)
-    let Ok(connected) = register(shared, name, None).await? else { anyhow::bail!("a copy was refused") };
+    let Ok(connected) = register(shared, name, None, None).await? else { anyhow::bail!("a copy was refused") };
     tracing::info!(follower = name, "copying the database for a follower");
     let app_dir = shared.app.dir().to_path_buf();
     let copied = tokio::task::spawn_blocking(move || -> crate::Result<_> {
@@ -688,18 +813,64 @@ async fn feed(
     };
     let feed = async {
         let mut at = connected.at;
-        let mut commits = shared.app.db().write_log().subscribe();
+        // (Also those that aren't published yet: it is the followers that they wait for.)
+        let mut commits = shared.app.db().gate().commits();
+        let mut settled = shared.elected.as_ref().map(|elected| elected.settled.clone());
+        let mut answers = 0;
+        if shared.elected.is_some() {
+            // It has them on its disk, and may be the one a majority lacked.
+            connected.acked(at)?;
+        }
+        let mut told = None;
         let mut conn = Some(read_only(&shared.app.dir().join("data.db"))?);
         loop {
+            if let Some(settled) = &mut settled {
+                let now = (*settled.borrow_and_update(), shared.floor.load(Ordering::Relaxed));
+                if told != Some(now) {
+                    let mut out = Vec::new();
+                    link::frame(&mut out, |out| {
+                        out.push(SETTLED);
+                        out.extend(now.0.to_be_bytes());
+                        out.extend(now.1.to_be_bytes());
+                        Ok(())
+                    })?;
+                    send_frames(&tx, out).await?;
+                    told = Some(now);
+                }
+                if *commits.borrow_and_update() <= at {
+                    tokio::select! {
+                        r = commits.changed() => r?,
+                        r = settled.changed() => r?,
+                    }
+                    continue;
+                }
+            }
             commits.wait_for(|latest| *latest > at).await?;
-            let source = conn.take().expect("put back after each read");
-            let (source, entries) = tokio::task::spawn_blocking(move || {
-                let entries = journal::read_after(&source, at, BATCH, BATCH_BYTES);
-                (source, entries)
+            let (source, with_answers) = (conn.take().expect("put back after each read"), settled.is_some());
+            let (source, read) = tokio::task::spawn_blocking(move || {
+                let read = journal::read_after(&source, at, BATCH, BATCH_BYTES).and_then(|entries| {
+                    let last = entries.last().map_or(at, |e| e.ts);
+                    let read = if with_answers {
+                        dedup::read_between(&source, answers, at, last)?
+                    } else {
+                        Default::default()
+                    };
+                    Ok((entries, read))
+                });
+                (source, read)
             })
             .await?;
             conn = Some(source);
-            let entries = entries?;
+            let (entries, (records, row)) = read?;
+            answers = row;
+            if !records.is_empty() {
+                let mut out = Vec::new();
+                link::frame(&mut out, |out| {
+                    out.push(ANSWERS);
+                    Ok(serde_json::to_writer(out, &records)?)
+                })?;
+                send_frames(&tx, out).await?;
+            }
             anyhow::ensure!(!entries.is_empty(), "commits after ts {at} are not in the journal");
             let mut out = Vec::new();
             link::frame(&mut out, |out| {
@@ -740,7 +911,15 @@ pub struct FollowOptions {
     /// For benchmarks of the primary: acknowledge commits without replaying them.
     #[doc(hidden)]
     pub discard: bool,
+    /// The primary is whoever was elected, instead of `primary`.
+    #[doc(hidden)]
+    pub cluster: Option<Elections>,
 }
+
+/// [`FollowOptions::cluster`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct Elections(pub(crate) Arc<Cluster>);
 
 impl FollowOptions {
     pub fn new(name: impl Into<String>, primary: impl Into<String>) -> FollowOptions {
@@ -750,11 +929,55 @@ impl FollowOptions {
             stale_after: Some(Duration::from_secs(60)),
             timing: Timing::default(),
             discard: false,
+            cluster: None,
         }
     }
 
-    fn hello(&self, wants: Wants) -> Hello {
-        Hello { follower: self.name.clone(), build: build().into(), wants }
+    /// Of a server that elects its primary.
+    pub(crate) fn elected(cluster: Arc<Cluster>) -> FollowOptions {
+        let name = cluster.options.name.clone();
+        FollowOptions { cluster: Some(Elections(cluster)), ..FollowOptions::new(name, "") }
+    }
+
+    /// `term`: of the primary that this is said to ([`primary`](Self::primary)).
+    fn hello(&self, wants: Wants, term: u64) -> Hello {
+        let member = self.cluster.as_ref().map(|Elections(cluster)| Member { term, last: cluster.last().term });
+        Hello { follower: self.name.clone(), build: build().into(), wants, member }
+    }
+
+    /// Where the primary is, once there is one, and its term.
+    pub(crate) async fn primary(&self) -> (String, u64) {
+        match &self.cluster {
+            Some(Elections(cluster)) => cluster.primary().await,
+            None => (self.primary.clone(), 0),
+        }
+    }
+
+    /// `work` with the primary of `term`, until there is another one.
+    pub(crate) async fn while_primary<T>(
+        &self,
+        term: u64,
+        work: impl Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        let Some(Elections(cluster)) = &self.cluster else { return work.await };
+        tokio::select! {
+            r = work => r,
+            () = cluster.after(term) => Err(anyhow::anyhow!("there is another primary")),
+        }
+    }
+
+    /// Before it is tried again to reach the primary of `term`: a while, or until there is another one.
+    pub(crate) async fn pause(&self, backoff: &mut Backoff, term: u64) {
+        let another = async {
+            match &self.cluster {
+                Some(Elections(cluster)) => cluster.after(term).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(backoff.next()) => {}
+            () = another => backoff.reset(),
+        }
     }
 }
 
@@ -870,16 +1093,43 @@ pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result
     }
 }
 
+/// The same for a server that elects its primary: what it has stays there until the copy is whole.
+pub(crate) async fn copy_from_elected(dir: &Path, options: &FollowOptions, cluster: &Cluster) -> crate::Result<()> {
+    let (address, term) = options.primary().await;
+    options.while_primary(term, fetch(dir, options, &cluster.tls, (&address, term), &mut false)).await?;
+    cluster.replace(&dir.join(PARTIAL), term).await
+}
+
 async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut bool) -> crate::Result<()> {
-    let path = dir.join("data.db");
-    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
+    fetch(dir, options, tls, (&options.primary, 0), began).await?;
+    // (An earlier database's, if it was removed by hand: SQLite would take them for this one's.)
+    for old in ["data.db-wal", "data.db-shm"] {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+    write_marker(dir, &Marker { id: options.name.clone(), build: build().into() })?;
+    std::fs::rename(dir.join(PARTIAL), dir.join("data.db"))?;
+    crate::ops::backup::sync_dir(dir)
+}
+
+/// A copy that isn't whole yet, or not in its place.
+const PARTIAL: &str = "data.db.partial";
+
+/// Get a copy into [`PARTIAL`], from the primary at that address and of that term.
+async fn fetch(
+    dir: &Path,
+    options: &FollowOptions,
+    tls: &Tls,
+    (address, term): (&str, u64),
+    began: &mut bool,
+) -> crate::Result<()> {
+    let stream = tls.connect(address, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
-        let Welcome::Copy(bytes) = greet(&mut read, &tx, &options.hello(Wants::Copy)).await? else {
+        let Welcome::Copy(bytes) = greet(&mut read, &tx, &options.hello(Wants::Copy, term)).await? else {
             anyhow::bail!("the primary sent no copy");
         };
         *began = true;
         tracing::info!(bytes, "copying the primary's database");
-        let partial = dir.join("data.db.partial");
+        let partial = dir.join(PARTIAL);
         crate::ops::backup::create_private_file(&partial)?;
         let mut file = tokio::fs::OpenOptions::new().write(true).truncate(true).open(&partial).await?;
         let mut left = bytes;
@@ -888,16 +1138,7 @@ async fn copy_once(dir: &Path, options: &FollowOptions, tls: &Tls, began: &mut b
             left = left.checked_sub(piece.len() as u64).context("more than the whole copy came")?;
             file.write_all(&piece).await?;
         }
-        file.sync_all().await?;
-        // (An earlier database's, if it was removed by hand: SQLite would take them for this one's.)
-        for old in ["data.db-wal", "data.db-shm"] {
-            let _ = std::fs::remove_file(dir.join(old));
-        }
-        write_marker(dir, &Marker { id: options.name.clone(), build: build().into() })?;
-        std::fs::rename(&partial, &path)?;
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
+        Ok(file.sync_all().await?)
     })
     .await
 }
@@ -919,30 +1160,58 @@ pub struct Progress {
 /// can't be replayed; the app then closes ([`App::begin_close`]: its clients reconnect, to another server), since what
 /// it serves would only grow older.
 pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -> crate::Result<()> {
+    follow_from(app, options, progress, watch::Sender::new(false)).await
+}
+
+/// `confirmed`: set once what the database had when the app was opened is known to be the primary's too (with an elected
+/// one: known to be settled). Before that, nobody should see it.
+pub(crate) async fn follow_from(
+    app: App,
+    options: FollowOptions,
+    progress: Arc<Progress>,
+    confirmed: watch::Sender<bool>,
+) -> crate::Result<()> {
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
     let tls = Tls::new(app.auth().keys.follow_key())?;
-    if let Some(orgs) = app.org_registry() {
+    if let Some(orgs) = app.org_registry()
+        && options.cluster.is_none()
+    {
         orgs.follows(&options.primary);
     }
+    let opened_at = app.db().gate().latest();
+    let settled = watch::Sender::new(0);
     let (up_to_date, replaying) = (Arc::new(UpToDate::default()), Default::default());
     let there = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
     let (http, requests) = http::connect(&options, tls.clone(), there[0].clone());
     let calls = calls::forward(&app, &options, tls.clone(), http, up_to_date.clone(), there[1].clone())?;
-    app.start_orgs();
+    let starting = async {
+        if options.cluster.is_some() {
+            settled.subscribe().wait_for(|ts| *ts >= opened_at).await?;
+        }
+        app.start_orgs();
+        confirmed.send_replace(true);
+        std::future::pending::<crate::Result<()>>().await
+    };
     let replaying = async {
         let mut backoff = Backoff::default();
         loop {
             let before = progress.connections.load(Ordering::Relaxed);
-            let connection = follow_once(&app, &options, &tls, &up_to_date, &there, &progress, &replaying);
-            let Err(e) = connection.await else { continue };
-            if e.is::<NeedsCopy>() || e.is::<Incompatible>() || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
+            let (address, term) = options.primary().await;
+            let from = (address.as_str(), term);
+            let connection =
+                follow_once(&app, &options, &tls, from, &up_to_date, &there, &progress, &replaying, &settled);
+            let Err(e) = options.while_primary(term, connection).await else { continue };
+            // (With an elected one it goes on: this server votes, whatever version of the app it runs, and may be
+            // upgraded next.)
+            let other_version = e.is::<Incompatible>() && options.cluster.is_none();
+            if e.is::<NeedsCopy>() || other_version || e.is::<WrongKey>() || e.is::<ReplayFailed>() {
                 return e;
             }
             if progress.connections.load(Ordering::Relaxed) > before {
                 backoff.reset();
             }
             tracing::warn!("no feed from the primary, connecting again: {e:#}");
-            tokio::time::sleep(backoff.next()).await;
+            options.pause(&mut backoff, term).await;
         }
     };
     tokio::select! {
@@ -952,6 +1221,7 @@ pub async fn follow(app: App, options: FollowOptions, progress: Arc<Progress>) -
         }
         never = calls => match never {},
         never = requests => match never {},
+        r = starting => r,
         e = watch_settings(&app) => Err(e),
         _ = app.closed() => Ok(()),
     }
@@ -982,61 +1252,88 @@ async fn watch_settings(app: &App) -> crate::Error {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn follow_once(
     app: &App,
     options: &FollowOptions,
     tls: &Tls,
+    (address, term): (&str, u64),
     up_to_date: &UpToDate,
     there: &[Arc<tokio::sync::Notify>],
     progress: &Progress,
     replaying: &Arc<tokio::sync::Mutex<()>>,
+    settled: &watch::Sender<u64>,
 ) -> crate::Result<()> {
     // A batch of the previous connection may still be replayed, whatever happened to that one: what this follower has is
     // known once it is done.
     drop(replaying.lock().await);
     let snapshot = app.db().snapshot().await?;
-    let hello = options.hello(Wants::Feed(snapshot.ts, snapshot.time));
+    let hello = options.hello(Wants::Feed(snapshot.ts, snapshot.time), term);
     drop(snapshot);
-    let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await?;
+    let stream = tls.connect(address, Protocol::Frames, options.timing).await?;
     session(stream, options.timing, async |mut read, tx| {
         greet(&mut read, &tx, &hello).await?;
+        if let Some(Elections(cluster)) = &options.cluster {
+            let terms: storage::Terms = read.next_json().await?;
+            let still = cluster.applying(term).await.context("there is a later term")?;
+            app.db().keep_books(|c| storage::write_terms(c, &terms)).await?;
+            cluster.knows(&still, terms);
+        }
         there.iter().for_each(|there| there.notify_one());
         progress.connections.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(primary = options.primary, "following the primary");
+        tracing::info!(primary = address, "following the primary");
         // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
-        let (batches, mut rx) = mpsc::channel::<Vec<JournalEntry>>(64);
+        let (batches, mut rx) = mpsc::channel::<Batch>(64);
+        let floor = AtomicU64::new(0);
         let (answers, mut answered) = mpsc::channel::<u64>(1);
         let reader = async {
+            let mut responses = Vec::new();
             loop {
                 let frame = read.next().await?;
+                match frame.split_first() {
+                    Some((&ANSWERS, records)) => {
+                        responses.extend(serde_json::from_slice::<Vec<dedup::Record>>(records)?);
+                        continue;
+                    }
+                    Some((&SETTLED, at)) => {
+                        let (all, kept) = at.split_first_chunk().context("a malformed mark")?;
+                        let all = u64::from_be_bytes(*all);
+                        app.db().gate().has(all);
+                        settled.send_replace(all);
+                        floor.store(u64::from_be_bytes(kept.try_into()?), Ordering::Relaxed);
+                        continue;
+                    }
+                    _ => {}
+                }
                 if let Some((&LATEST, ts)) = frame.split_first() {
                     // (One at a time is asked for.)
                     let _ = answers.try_send(u64::from_be_bytes(ts.try_into().context("a malformed answer")?));
                     continue;
                 }
-                if batches.send(decode(&frame)?).await.is_err() {
+                if batches.send((decode(&frame)?, std::mem::take(&mut responses))).await.is_err() {
                     return Ok::<_, crate::Error>(());
                 }
             }
         };
         let replayer = async {
-            let mut next: Option<Vec<JournalEntry>> = None;
+            let mut next: Option<Batch> = None;
             loop {
-                let Some(mut batch) = (match next.take() {
+                let Some((mut batch, mut responses)) = (match next.take() {
                     Some(b) => Some(b),
                     None => rx.recv().await,
                 }) else {
                     return Ok(());
                 };
                 let mut bytes: usize = batch.iter().map(|e| e.changes.len()).sum();
-                while let Ok(more) = rx.try_recv() {
+                while let Ok((more, answers)) = rx.try_recv() {
                     let more_bytes: usize = more.iter().map(|e| e.changes.len()).sum();
                     if batch.len() + more.len() > BATCH || bytes + more_bytes > BATCH_BYTES {
-                        next = Some(more);
+                        next = Some((more, answers));
                         break;
                     }
                     bytes += more_bytes;
                     batch.extend(more);
+                    responses.extend(answers);
                 }
                 progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 progress.batches.fetch_add(1, Ordering::Relaxed);
@@ -1047,9 +1344,21 @@ async fn follow_once(
                 let ts = if options.discard {
                     last
                 } else {
+                    // Not once this server has voted for another primary: what it has must not grow then.
+                    let still = match &options.cluster {
+                        Some(Elections(cluster)) => {
+                            Some((cluster.applying(term).await.context("there is a later term")?, cluster.clone()))
+                        }
+                        None => None,
+                    };
+                    // (To its end, whatever happens to the connection: the lock goes with it.)
                     tokio::task::spawn_blocking(move || {
                         let _replaying = replaying;
-                        runtime.block_on(app.db().replay_batch(&batch))
+                        let ts = runtime.block_on(app.db().replay_batch_recording(&batch, responses))?;
+                        if let Some((still, cluster)) = still {
+                            cluster.applied(&still, ts);
+                        }
+                        Ok::<_, crate::Error>(ts)
                     })
                     .await?
                     .context(ReplayFailed)?
@@ -1080,14 +1389,35 @@ async fn follow_once(
             #[allow(unreachable_code)]
             Ok::<_, crate::Error>(())
         };
+        // The journal here is for when this server is the primary: what all others have can go.
+        let releasing = async {
+            let mut released = 0;
+            loop {
+                tokio::time::sleep(RELEASE_EVERY).await;
+                let floor = floor.load(Ordering::Relaxed).min(app.db().write_log().latest());
+                if floor > released + 1 {
+                    let journal = app.db().journal();
+                    let release =
+                        |c: &rusqlite::Connection| journal::release(c, journal, Consumer::Followers, floor - 1);
+                    app.db().keep_books(release).await?;
+                    released = floor - 1;
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, crate::Error>(())
+        };
         tokio::select! {
             r = reader => r,
             r = replayer => r,
             r = asking => r,
+            r = releasing => r,
         }
     })
     .await
 }
+
+/// Commits, and the recorded responses that go with them.
+type Batch = (Vec<JournalEntry>, Vec<dedup::Record>);
 
 pub(crate) fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
     let text = std::str::from_utf8(frame)?;
@@ -1113,7 +1443,7 @@ mod tests {
         let options = FollowOptions::new("f", feed.addr.to_string());
         let tls = Tls::new(t.app().auth().keys.follow_key()).unwrap();
         for wants in [Wants::Copy, Wants::Feed(1, 1.0), Wants::Calls] {
-            let hello = Hello { build: "0.0.1-other".into(), ..options.hello(wants) };
+            let hello = Hello { build: "0.0.1-other".into(), ..options.hello(wants, 0) };
             let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await.unwrap();
             let e = session(stream, options.timing, async |mut read, tx| {
                 let e = greet(&mut read, &tx, &hello).await.unwrap_err();

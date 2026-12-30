@@ -187,7 +187,7 @@ pub(super) async fn pass_on(
     mut server: String,
     target: &str,
     mut request: Request,
-) -> Result<Response, Request> {
+) -> Result<Response, Box<Request>> {
     let Some(registry) = main.org_registry() else { return Ok(unavailable(false)) };
     let mut hops = request.extensions().get::<Hops>().map_or(0, |hops| hops.0);
     let ip = crate::settings::rate_limits::request_ip(main, request.extensions(), request.headers());
@@ -235,7 +235,7 @@ pub(super) async fn pass_on(
             let mut request = Request::from_parts(parts, Body::empty());
             *request.headers_mut() = headers;
             request.extensions_mut().insert(client);
-            return Err(request);
+            return Err(request.into());
         }
         if response.status() == StatusCode::MISDIRECTED_REQUEST
             && upgrade.is_some()

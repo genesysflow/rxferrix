@@ -1647,7 +1647,7 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
                 }
                 match proxy::pass_on(&main, server, &there, request).await {
                     Ok(response) => return response,
-                    Err(ours) => request = ours,
+                    Err(ours) => request = *ours,
                 }
             }
             Ok(_) => {}

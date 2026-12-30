@@ -191,7 +191,9 @@ pub(crate) fn snapshot_as(src: &Path, dest: &Path, scratch: bool) -> crate::Resu
     }
     let conn = open_existing(src)?;
     if scratch {
-        // Of the copy too: `VACUUM INTO` writes it the way this connection writes.
+        // Of the copy too: `VACUUM INTO` writes it the way this connection writes. So it must not be the one that folds
+        // the source's WAL in, as the last connection to close does: without a sync, a power loss would tear the source.
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         conn.pragma_update(None, "synchronous", "OFF")?;
     }
     let dest_str = dest.to_str().context("backup path is not valid UTF-8")?;
@@ -1329,6 +1331,27 @@ pub(crate) fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy made without syncing may be the last to let go of the database it copies: it must leave its WAL alone,
+    /// not fold it in without a sync.
+    #[test]
+    fn an_unsynced_copy_never_folds_the_sources_wal_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, copy) = (dir.path().join("data.db"), dir.path().join("copy.db"));
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);").unwrap();
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+        drop(db);
+        let wal = || std::fs::metadata(dir.path().join("data.db-wal")).map_or(0, |m| m.len());
+        let left = wal();
+        assert!(left > 0);
+        snapshot_as(&source, &copy, true).unwrap();
+        assert_eq!(wal(), left);
+        let copied: i64 = Connection::open(&copy).unwrap().query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(copied, 1);
+        snapshot_as(&source, &dir.path().join("other.db"), false).unwrap();
+        assert_eq!(wal(), 0, "a synced one may");
+    }
 
     #[tokio::test]
     async fn a_second_read_gets_the_version_of_the_first_or_nothing() {

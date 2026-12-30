@@ -957,3 +957,26 @@ async fn a_lost_database_isnt_replaced_by_an_empty_one() {
     std::fs::rename(t.dir().join("elsewhere"), &dir).unwrap();
     assert_eq!(t.app().org_app("acme").await.unwrap().query::<app::notes>(()).await.unwrap(), ["x"]);
 }
+
+/// The rate limits set in the dashboard, which are the main database's, count what is sent to an org's URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limits_apply_to_orgs() {
+    let s = Server::start(options(config())).await;
+    let app = s.t.app().clone();
+    app.auth().create_admin(&app, "admin@example.com", "admin password".into()).await.unwrap();
+    let admin = token(&s.http.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let (ann, _) = s.user("ann").await;
+    s.create("acme", &ann).await;
+    let acme = org(s.addr, "acme");
+    let limit = async |label: &str| {
+        let rules = json!([{ "label": label, "maxRequests": 2, "intervalSecs": 3600, "audience": "all" }]);
+        let settings = json!({ "rateLimits": { "enabled": true, "rules": rules } });
+        s.http.ok("action", "_system/settings:update", settings, &admin).await;
+    };
+    let add = async |token: &str| acme.call("mutation", &app::add::path(), json!({ "text": "x" }), Some(token)).await.0;
+    for label in ["/api/mutation".to_string(), app::add::path()] {
+        limit(&label).await;
+        assert_eq!((add(&ann).await, add(&ann).await, add(&ann).await), (200, 200, 429), "{label}");
+        assert_eq!(add(&admin).await, 200, "{label}: never an administrator");
+    }
+}

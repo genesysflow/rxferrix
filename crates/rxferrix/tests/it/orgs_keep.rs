@@ -249,3 +249,27 @@ async fn a_stopping_server_leaves_the_wals_to_the_next() {
     assert_eq!(wal(&dir, "data.db"), 0);
     again.app().close_orgs().await;
 }
+
+/// A restore over an org whose WAL a stopped server left behind: what is in that WAL must not come back over the
+/// restored file, and is kept with the file it belongs to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_replaces_the_wal_a_stopped_server_left() {
+    let to = tempfile::tempdir().unwrap();
+    let t = started(options(config())).await;
+    create(&t, "acme", "one").await;
+    let archive = to.path().join("acme.tar.zst");
+    let dir = org_dir(&t, "acme");
+    let source = rxferrix::ops::backup::SnapshotSource::new(&dir, &StorageConfig::default());
+    rxferrix::ops::backup::write_archive(&source, &Default::default(), &archive, 1e12).unwrap();
+    add(&t, "acme", "two").await;
+    t.app().close_orgs().await;
+    let wal = |dir: &Path| std::fs::metadata(dir.join("data.db-wal")).map_or(0, |m| m.len());
+    let left = wal(&dir);
+    assert!(left > 0);
+    let report = rxferrix::ops::backup::restore(&archive, &dir, &Default::default()).await.unwrap();
+    assert_eq!((wal(&dir), wal(&report.previous.unwrap())), (0, left));
+    let again = t.restart().await.unwrap();
+    again.start_scheduler().await.unwrap();
+    assert_eq!(notes(again.app(), "acme").await, ["one"]);
+    again.app().close_orgs().await;
+}

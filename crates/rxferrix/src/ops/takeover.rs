@@ -383,22 +383,15 @@ pub async fn take_over_with(
         migrating = ?staged.migrating,
         "takeover: the copy opens with this version; catching up"
     );
-    let catching_up = Instant::now();
-    while staged.catch_up(dir, false).await.map_err(abort)? >= ROUND {
-        if catching_up.elapsed() >= CATCH_UP_LIMIT {
-            tracing::warn!(
-                "takeover: still catching up after {CATCH_UP_LIMIT:?} (writes outpace the replay); handing over now \
-                 and replaying the rest with the old server stopped"
-            );
-            break;
-        }
-    }
+    staged.catch_up_while_served(dir).await.map_err(abort)?;
 
     // Those written to since.
     let orgs = check_orgs(dir, tables, orgs).await.map_err(abort)?;
     if orgs.orgs() > 0 {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracing::info!(orgs = orgs.orgs(), migrating = ?orgs.migrating, elapsed_ms, "takeover: every org opens too");
+        // What the main database got while they were checked, not left to the pause.
+        staged.catch_up_while_served(dir).await.map_err(abort)?;
     }
 
     if !same_netns {
@@ -493,6 +486,22 @@ impl Staged {
 
     fn db(&self) -> &Database {
         self.db.as_ref().expect("open until finished")
+    }
+
+    /// [`Staged::catch_up`] until little is left, with the running server still writing (for at most
+    /// [`CATCH_UP_LIMIT`]).
+    async fn catch_up_while_served(&self, dir: &Path) -> crate::Result<()> {
+        let started = Instant::now();
+        while self.catch_up(dir, false).await? >= ROUND {
+            if started.elapsed() >= CATCH_UP_LIMIT {
+                tracing::warn!(
+                    "takeover: still catching up after {CATCH_UP_LIMIT:?} (writes outpace the replay); handing over \
+                     now and replaying the rest with the old server stopped"
+                );
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Replay the journal rows of `<dir>/data.db` written after the copy's ts. One round of up to [`ROUND`] rows,

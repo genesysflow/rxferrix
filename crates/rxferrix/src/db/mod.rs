@@ -1161,7 +1161,7 @@ mod tests {
         assert!(format!("{failed:#}").contains("broken"), "{failed:#}");
         // (What broke is over: only the first failure keeps the rest from being written.)
         txn.with_state(|s| Ok(s.conn().execute("INSERT INTO u VALUES (2)", [])?)).unwrap();
-        for failed in [insert(&txn).await.map(|_| 0), txn.commit_with(|_, _| Ok(())).await.map_err(Into::into)] {
+        for failed in [insert(&txn).await.map(|_| 0), txn.commit_with(|_, _| Ok(())).await] {
             let failed = format!("{:#}", failed.unwrap_err());
             assert!(failed.contains("failed part way"), "{failed}");
         }
@@ -1228,6 +1228,19 @@ mod tests {
             }
             assert!(round < 100, "never joined");
         }
+    }
+
+    /// The thread comes for the batch while the mutation that left it open still has the lock (its thread was paused
+    /// right there): it isn't left open for good.
+    #[tokio::test]
+    async fn a_batch_left_open_commits_though_the_lock_was_let_go_late() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        expect(&db, 3).await;
+        db.writer.lock.lock().await.linger.pause = MAX_LINGER * 20;
+        let ts = tokio::time::timeout(Duration::from_secs(20), write_one(&db)).await.expect("left open");
+        assert_eq!(ts, before.3 + 1);
+        assert_eq!(durable(dir.path()), one_more(before, false));
     }
 
     /// The caller of a batch left open is gone, and so is the database right after: its write is kept, and nothing

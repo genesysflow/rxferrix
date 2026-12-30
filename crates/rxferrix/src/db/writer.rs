@@ -52,6 +52,9 @@ pub(super) struct Linger {
     /// because of that.
     misses: u32,
     skip: u32,
+    /// Between telling the thread and letting go of the lock.
+    #[cfg(test)]
+    pub(super) pause: Duration,
 }
 
 impl Linger {
@@ -342,8 +345,14 @@ impl WriterShared {
             let first = batch.lingering.is_none();
             let until = batch.lingering.get_or_insert((now + wait, writer.linger.expected())).0;
             if now < until && (!first || self.committer.commit_at(until)) {
+                #[cfg(test)]
+                std::thread::sleep(writer.linger.pause);
                 drop(guard);
                 // (Whoever began to wait since continues the batch, or commits it when giving up.)
+                if Instant::now() >= until {
+                    // The thread may have come while this one still had the lock: it doesn't wait for it.
+                    self.commit_lingering();
+                }
                 return;
             }
         }

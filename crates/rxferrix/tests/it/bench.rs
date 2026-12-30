@@ -365,6 +365,36 @@ async fn hammer(app: &rxferrix::App, writers: usize, secs: f64, idempotent: bool
     WriteRun { count: latencies.len() as u64, elapsed, latencies }
 }
 
+/// Mutations that begin at random times, `rate` per second on average, whether or not earlier ones have finished.
+async fn arrivals(app: &rxferrix::App, rate: f64, secs: f64, make: MakeCall) -> WriteRun {
+    let started = Instant::now();
+    let (mut at, mut tasks) = (0.0, Vec::new());
+    while at < secs {
+        at += -(1.0 - rand::random::<f64>()).ln() / rate;
+        let begins = started + Duration::from_secs_f64(at);
+        // Closer than the timer's millisecond.
+        while Instant::now() < begins {
+            if begins - Instant::now() > Duration::from_millis(3) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        let (app, (path, args)) = (app.clone(), make(tasks.len(), 0));
+        tasks.push(tokio::spawn(async move {
+            app.execute_mutation(&path, args, &Identity::default(), None).await.result.unwrap();
+            begins.elapsed()
+        }));
+    }
+    let mut latencies = Vec::new();
+    for task in tasks {
+        latencies.push(task.await.unwrap());
+    }
+    let elapsed = started.elapsed();
+    latencies.sort();
+    WriteRun { count: latencies.len() as u64, elapsed, latencies }
+}
+
 fn call(path: String, args: serde_json::Value) -> (String, serde_json::Value) {
     (path, args)
 }
@@ -500,13 +530,13 @@ async fn subscribers(app: &rxferrix::App, clients: u64, queries: u64) -> Vec<tok
 ///
 /// Mutations are serialized: each holds the writer lock for its whole run, so throughput is about 1 / (time per
 /// mutation) however many writers there are, and latency grows with the queue. Scenarios: a one-insert mutation at
-/// 1 to 64 concurrent writers; with idempotency keys (the WebSocket path); with 64 KiB of arguments (`bigargs`); 10
+/// 1 to 64 concurrent writers; the same arriving at random times; with idempotency keys (the WebSocket path); with 64 KiB of arguments (`bigargs`); 10
 /// inserts per mutation; read 100 documents
 /// (an index range) then insert; every writer incrementing one counter (checked: no lost updates); with continuous
 /// replication's journal; with 100 subscribed clients; and fast writers queued behind a mutation that awaits 20 ms. In-process
 /// (`App::execute_mutation`): no JSON over a socket. SQLite runs in WAL mode with `synchronous = FULL`, so a commit
 /// waits for fsync: point `TMPDIR` at a real disk to measure that (`BENCH_FSYNC=0`: `NORMAL`, it doesn't). Tunable:
-/// `BENCH_SECS` (2 per scenario), `BENCH_ONLY` (scenarios: insert, idempotent, bigargs, many, scan, counter, replication,
+/// `BENCH_SECS` (2 per scenario), `BENCH_ONLY` (scenarios: insert, arrivals, idempotent, bigargs, many, scan, counter, replication,
 /// subscribers, slow), `BENCH_WRITERS` (for insert: 1,4,16,64).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "benchmark; run with --release --ignored --nocapture"]
@@ -526,6 +556,13 @@ async fn bench_writes() {
         for writers in writers {
             let run = hammer(t.app(), writers, secs, false, insert.clone()).await;
             println!("[writes] insert, {writers} writers: {}", run.line());
+        }
+    }
+    if wanted("arrivals") {
+        let t = write_app(Default::default()).await;
+        for rate in [300.0, 1000.0, 3000.0, 10_000.0] {
+            let run = arrivals(t.app(), rate, secs, insert.clone()).await;
+            println!("[writes] insert, {rate} arriving per second at random times: {}", run.line());
         }
     }
     if wanted("idempotent") {

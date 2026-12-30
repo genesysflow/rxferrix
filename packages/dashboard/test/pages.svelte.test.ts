@@ -18,6 +18,7 @@ import Functions from "../src/pages/Functions.svelte";
 import Login from "../src/pages/Login.svelte";
 import Logs from "../src/pages/Logs.svelte";
 import Migrations from "../src/pages/Migrations.svelte";
+import Orgs from "../src/pages/Orgs.svelte";
 import Overview from "../src/pages/Overview.svelte";
 import Settings from "../src/pages/Settings.svelte";
 import UserSessions from "../src/pages/UserSessions.svelte";
@@ -559,6 +560,88 @@ describe("Workflows page", () => {
     server.transition({ ts: 2 });
     await settle();
     expect(toast).toHaveBeenCalledWith("Workflow canceled", "info");
+    client.close();
+  });
+});
+
+describe("Orgs page", () => {
+  it("shows the servers, moves an org to another, and drains one", async () => {
+    const server = new FakeServer();
+    const client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
+    const toast = vi.fn();
+    const ctx: DashboardContext = {
+      auth: { getAccessToken: async () => "token" } as unknown as DashboardContext["auth"],
+      tables: [],
+      documents: () => undefined,
+      tableByNumber: () => undefined,
+      toast,
+    };
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ enabled: true, open: 1, maxOpen: 1000 }))));
+    const now = Date.now();
+    const one = { group: "default", address: null, maxOrgs: null, draining: false, seen: now, cpu: 0.25, orgs: 1, open: 1, busiest: [] };
+    const fleet = [
+      { ...one, name: "main" },
+      { ...one, name: "gone", orgs: 0, seen: now - 60_000 },
+      { ...one, name: "quiet-1", group: "quiet", maxOrgs: 3, orgs: 1, busiest: [{ name: "globex", load: 0.2 }] },
+    ];
+    const org = { _creationTime: now, deleted: false, open: true, used: true, nextWake: null, group: "default", movingTo: null, moveError: null };
+    const orgs = [
+      { ...org, name: "acme", server: "main" },
+      { ...org, name: "globex", server: "quiet-1", group: "quiet", movingTo: "main" },
+    ];
+    mounted = mount(Orgs, {
+      target,
+      props: { route: { page: "orgs", rest: [], params: new URLSearchParams() } },
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await settle();
+    const added = server
+      .drain()
+      .flatMap((m) => (m.type === "ModifyQuerySet" ? m.modifications : []))
+      .filter((m) => m.type === "Add");
+    const id = (path: string) => added.find((m) => m.udfPath === path)!.queryId;
+    const answer = (value: unknown[]) => [
+      { type: "QueryUpdated" as const, queryId: id("_system/orgs/servers:list_servers"), value: value as never },
+      { type: "QueryUpdated" as const, queryId: id("_system/orgs:list"), value: { page: orgs, isDone: true, continueCursor: "end" } },
+    ];
+    server.transition({ querySet: 1, ts: 1 }, answer(fleet));
+    await settle();
+    const rows = (table: string) =>
+      [...target.querySelectorAll(`[data-testid=${table}] tbody tr`)].map((r) => r.textContent!.replace(/\s+/g, " ").trim());
+    expect(rows("servers")).toHaveLength(3);
+    expect(rows("servers")[0]).toBe("maindefault1 25%upDrain");
+    expect(rows("servers")[1]).toContain("not there");
+    expect(rows("servers")[1]).toContain("Forget");
+    expect(rows("servers")[2]).toContain("1 of at most 3");
+    expect(rows("orgs")[1]).toContain("moving to main");
+    expect(target.querySelector("[data-testid=orgs-status]")!.textContent).toContain("open on this server");
+
+    const mutation = async () => {
+      await settle();
+      const call = server.drain().find((m) => m.type === "Mutation");
+      if (call?.type !== "Mutation") throw new Error("no mutation");
+      server.push({ type: "MutationResponse", requestId: call.requestId, success: true, result: null, ts: 2 });
+      server.transition({ ts: 2 });
+      await settle();
+      return call;
+    };
+    const select = target.querySelector<HTMLSelectElement>("select[aria-label='Move acme']")!;
+    // Not where it is, and not to a server that is away.
+    expect([...select.options].map((o) => [o.value, o.disabled])).toEqual([["", false], ["gone", true], ["quiet-1", false]]);
+    select.value = "quiet-1";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(await mutation()).toMatchObject({ udfPath: "_system/orgs/servers:move_to", args: { name: "acme", to: "quiet-1" } });
+    expect(toast).toHaveBeenLastCalledWith("Moving acme to quiet-1");
+
+    button("Drain").click();
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(await mutation()).toMatchObject({ udfPath: "_system/orgs/servers:drain", args: { name: "main", on: true } });
     client.close();
   });
 });

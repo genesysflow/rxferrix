@@ -840,6 +840,8 @@ async fn system_functions_of_the_main_database_arent_an_orgs() {
         ("action", "_system/settings:get", json!({})),
         ("mutation", "_system/dashboard:delete_user", json!({ "user": ann_id })),
         ("query", "_system/dashboard:my_sessions", json!({})),
+        ("query", "_system/orgs/servers:list_servers", json!({})),
+        ("mutation", "_system/orgs/servers:move_to", json!({ "name": "acme", "to": "main" })),
     ] {
         let (status, body) = acme.call(kind, path, args, Some(&admin)).await;
         assert_eq!(status, 404, "{path} {body}");

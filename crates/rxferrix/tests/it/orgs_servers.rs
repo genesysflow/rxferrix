@@ -226,15 +226,18 @@ struct Client {
     longest: Duration,
     sockets: usize,
     lagged_close: usize,
+    /// How often no socket was given.
+    refused: usize,
 }
 
 async fn write_through(url: String, token: String, name: String, stop: Arc<AtomicBool>) -> Client {
-    let mut done = Client { acked: Vec::new(), longest: Duration::ZERO, sockets: 0, lagged_close: 0 };
+    let mut done = Client { acked: Vec::new(), longest: Duration::ZERO, sockets: 0, lagged_close: 0, refused: 0 };
     let mut n = 0u64;
     let mut since = None;
     'sockets: loop {
         done.sockets += 1;
         let Ok((mut ws, _)) = tokio_tungstenite::connect_async(format!("{url}/api/sync")).await else {
+            done.refused += 1;
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         };
@@ -365,6 +368,7 @@ async fn an_org_moves_while_it_is_used() {
     assert_eq!(there, BTreeMap::new(), "nothing else");
     for c in &clients {
         assert_eq!(c.lagged_close, 0, "each is told to connect again at once");
+        assert_eq!(c.refused, 0, "and can");
         assert!(c.sockets >= 8, "{} sockets", c.sockets);
     }
     // Its files came along, and nothing is left behind but the copy that is put away.
@@ -378,6 +382,9 @@ async fn an_org_moves_while_it_is_used() {
     assert!(b.has("acme") && !c.has("acme") && !has_dir(p.t.dir(), "acme"));
     assert!(p.t.dir().join("orgs-moved").exists());
     assert_eq!(std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count(), 0);
+    // No server made a key of its own for it.
+    let dirs = std::fs::read_dir(b.dir.path().join("orgs")).unwrap();
+    assert!(dirs.map(|dir| dir.unwrap().path().join("auth_secret.key")).all(|key| !key.exists()));
     // It opens again from what is on the disk.
     b.f.app.close_orgs().await;
 }

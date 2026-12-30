@@ -1640,17 +1640,21 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     }
     if matches!(call, "sync" | "health") {
         // The main app's: a socket says who it is once it is open, and only then is the org opened, if it is let in.
-        return match registry.elsewhere(&main, name).await {
-            Ok(Some(server)) if call == "sync" => match proxy::may_send_back(&request) {
-                true => proxy::send_back(&server),
-                false => proxy::pass_on(&main, server, &there, request).await,
-            },
-            Ok(_) => {
-                request.extensions_mut().insert(SocketOrg(name.to_string()));
-                run(crate::server::org_socket_router(main), request).await
+        match registry.elsewhere(&main, name).await {
+            Ok(Some(server)) if call == "sync" => {
+                if proxy::may_send_back(&request) {
+                    return proxy::send_back(&server);
+                }
+                match proxy::pass_on(&main, server, &there, request).await {
+                    Ok(response) => return response,
+                    Err(ours) => request = ours,
+                }
             }
-            Err(refusal) => refusal.into_response(),
-        };
+            Ok(_) => {}
+            Err(refusal) => return refusal.into_response(),
+        }
+        request.extensions_mut().insert(SocketOrg(name.to_string()));
+        return run(crate::server::org_socket_router(main), request).await;
     }
     let mut caller = None;
     if matches!(call, "query" | "mutation" | "action") {
@@ -1668,7 +1672,9 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     }
     let org = match registry.get(name).await {
         Ok(org) => org,
-        Err(Refusal::Elsewhere(server)) => return proxy::pass_on(&main, server, &there, request).await,
+        Err(Refusal::Elsewhere(server)) => {
+            return proxy::pass_on(&main, server, &there, request).await.unwrap_or_else(|_| not_found());
+        }
         Err(refusal) => return refusal.into_response(),
     };
     if let Some(identity) = caller

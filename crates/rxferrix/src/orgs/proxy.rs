@@ -180,14 +180,21 @@ pub(super) fn send_back(server: &str) -> Response {
     response
 }
 
-/// Pass `request` for `target` (path and query) on to `server`, and its answer back.
-pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut request: Request) -> Response {
-    let Some(registry) = main.org_registry() else { return unavailable(false) };
+/// Pass `request` for `target` (path and query) on to `server`, and its answer back. A WebSocket that turns out to be
+/// for this server, to which its org has just moved, is given back (`Err`).
+pub(super) async fn pass_on(
+    main: &App,
+    mut server: String,
+    target: &str,
+    mut request: Request,
+) -> Result<Response, Request> {
+    let Some(registry) = main.org_registry() else { return Ok(unavailable(false)) };
     let mut hops = request.extensions().get::<Hops>().map_or(0, |hops| hops.0);
     let ip = crate::settings::rate_limits::request_ip(main, request.extensions(), request.headers());
-    let upgrade = request.extensions_mut().remove::<OnUpgrade>();
+    let mut upgrade = request.extensions_mut().remove::<OnUpgrade>();
     let protocol = request.headers().get(header::UPGRADE).cloned().filter(|_| upgrade.is_some());
     let (mut parts, body) = request.into_parts();
+    let headers = parts.headers.clone();
     outgoing(&mut parts.headers, &parts.uri, ip);
     if let Some(protocol) = &protocol {
         parts.headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -198,7 +205,7 @@ pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut re
         hops += 1;
         if hops > MOST_HOPS {
             tracing::warn!(server, "a request for an org went from server to server without finding it");
-            return unavailable(true);
+            return Ok(unavailable(true));
         }
         let sent = async {
             let peers = registry.peers(main)?;
@@ -218,9 +225,18 @@ pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut re
                     Ok(peers) => peers.warn(&server, &e),
                     Err(e) => tracing::error!("reaching other servers: {e:#}"),
                 }
-                return unavailable(true);
+                return Ok(unavailable(true));
             }
         };
+        if response.status() == StatusCode::MISDIRECTED_REQUEST
+            && let Some(next) = response.headers().get(GO_TO).and_then(|s| s.to_str().ok())
+            && let Some(client) = upgrade.take_if(|_| next == registry.me)
+        {
+            let mut request = Request::from_parts(parts, Body::empty());
+            *request.headers_mut() = headers;
+            request.extensions_mut().insert(client);
+            return Err(request);
+        }
         if response.status() == StatusCode::MISDIRECTED_REQUEST
             && upgrade.is_some()
             && let Some(next) = response.headers().get(GO_TO).and_then(|s| s.to_str().ok())
@@ -229,7 +245,7 @@ pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut re
             continue;
         }
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let Some(client) = upgrade else { return unavailable(false) };
+            let Some(client) = upgrade else { return Ok(unavailable(false)) };
             tokio::spawn(relay(main.clone(), client, hyper::upgrade::on(&mut response)));
         } else {
             for name in [header::CONNECTION, header::TRANSFER_ENCODING] {
@@ -238,7 +254,7 @@ pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut re
             response.headers_mut().remove("keep-alive");
         }
         *response.version_mut() = Default::default();
-        return response.map(Body::new);
+        return Ok(response.map(Body::new));
     }
 }
 

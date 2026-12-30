@@ -157,7 +157,7 @@ pub(crate) fn local_storage_dir(dir: &Path, backend: &StorageBackend) -> Option<
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// Open an existing database for reading (and `VACUUM INTO`) without creating it.
-fn open_existing(path: &Path) -> crate::Result<Connection> {
+pub(crate) fn open_existing(path: &Path) -> crate::Result<Connection> {
     anyhow::ensure!(path.exists(), "{} does not exist", path.display());
     crate::db::search::vector::register_extension();
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)

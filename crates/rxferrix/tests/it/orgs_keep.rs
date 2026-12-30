@@ -16,7 +16,7 @@ use rxferrix::testing::TestApp;
 use crate::orgs::{app, config, options, org_dir, until};
 use crate::replication::FlakyStore;
 
-fn replicated(orgs: OrgsConfig, store: &Arc<FlakyStore>) -> AppOptions {
+pub fn replicated(orgs: OrgsConfig, store: &Arc<FlakyStore>) -> AppOptions {
     let mut options = options(orgs);
     let mut replication = ReplicationOptions::with_target(BackupTarget::object_store(store.clone(), "replica"));
     replication.every = Duration::from_millis(50);
@@ -48,7 +48,7 @@ async fn all_closed(t: &TestApp) {
 }
 
 /// The keys of the store that contain `part`.
-async fn keys(store: &FlakyStore, part: &str) -> Vec<String> {
+pub async fn keys(store: &FlakyStore, part: &str) -> Vec<String> {
     let all: Vec<_> = store.inner.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
     all.into_iter().filter(|key| key.contains(part)).collect()
 }

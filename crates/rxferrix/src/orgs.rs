@@ -39,6 +39,7 @@
 //! the lock: an org is only closed while nobody is counted, and whoever comes during the closing finds it closed and
 //! opens it again.
 
+mod check;
 pub(crate) mod keep;
 mod mirror;
 
@@ -60,6 +61,7 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, S
 use tower::ServiceExt as _;
 
 use crate::auth::AuthFailure;
+pub(crate) use check::Checked;
 pub(crate) use mirror::welcome;
 
 use crate::db::query::MutationDb;
@@ -77,6 +79,8 @@ const PARALLEL: usize = 8;
 const WOKEN_IDLE: Duration = Duration::from_secs(5);
 /// How long closing an org waits for its running requests, services and actions.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// How long closing an org waits for its last commits to be shipped; when the server stops, all of them together.
+const SHIP_WAIT: Duration = Duration::from_secs(10);
 /// How long a request waits for others to be closed, with [`OrgsConfig::max_open`] open.
 const ROOM_WAIT: Duration = Duration::from_secs(5);
 /// An org that can't be opened for its jobs is tried again after this.
@@ -338,8 +342,15 @@ pub(crate) struct Registry {
     places: Arc<Semaphore>,
     opened: AtomicUsize,
     closed: AtomicUsize,
+    /// How many are opened at once: more would only take turns on the processor. After a restart, the clients of all
+    /// of them come back together.
+    openings: Semaphore,
     /// The server is stopping: nothing is opened any more.
     stopping: AtomicBool,
+    /// Since when: the orgs' time to finish counts from there for all of them.
+    stopping_since: std::sync::OnceLock<Instant>,
+    /// A new process takes over: it ships what this one hasn't.
+    handed_over: AtomicBool,
     started: AtomicBool,
     wake: Notify,
 }
@@ -353,7 +364,10 @@ impl Registry {
             slots: Default::default(),
             opened: Default::default(),
             closed: Default::default(),
+            openings: Semaphore::new(std::thread::available_parallelism().map_or(4, |n| 2 * n.get())),
             stopping: Default::default(),
+            stopping_since: Default::default(),
+            handed_over: Default::default(),
             started: Default::default(),
             wake: Notify::new(),
         }
@@ -361,6 +375,16 @@ impl Registry {
 
     pub(crate) fn set_main(&self, main: WeakApp) {
         let _ = self.main.set(main);
+    }
+
+    /// A new process takes over the data directory: orgs are closed without waiting for the replica.
+    pub(crate) fn hand_over(&self) {
+        self.handed_over.store(true, Ordering::SeqCst);
+    }
+
+    /// What is left of `wait`, for which an org may keep its closing waiting.
+    fn left(&self, wait: Duration) -> Duration {
+        self.stopping_since.get().map_or(wait, |since| wait.saturating_sub(since.elapsed()))
     }
 
     fn main(&self) -> crate::Result<App> {
@@ -493,7 +517,10 @@ impl Registry {
         }
         // Before anything can be scheduled in it: after a crash, the next server looks into the orgs that were open.
         mark(main, &name, true, None).await?;
+        let opening = self.openings.acquire().await?;
         let app = App::open(&dir, options).await?;
+        check::note(&app).await?;
+        drop(opening);
         app.db().clock().advance(main.db().clock().offset());
         mirror::refresh(&app, &[]).await?;
         let pending = app.complete_empty_migrations().await?;
@@ -551,8 +578,12 @@ impl Registry {
         app.begin_drain();
         app.scheduler_state().notify(); // its loop ends (it holds the app)
         app.begin_close();
-        tokio::join!(app.stop_tasks(CLOSE_GRACE), app.finish_running_actions(CLOSE_GRACE));
-        let shipped = keep::ship(&app).await;
+        let grace = self.left(CLOSE_GRACE);
+        tokio::join!(app.stop_tasks(grace), app.finish_running_actions(grace));
+        let shipped = match self.handed_over.load(Ordering::SeqCst) {
+            true => keep::is_shipped(&app).await,
+            false => keep::ship(&app, self.left(CLOSE_GRACE + SHIP_WAIT).min(SHIP_WAIT)).await,
+        };
         let next = async {
             app.logs().flush().await?;
             app.db().seal().await?;
@@ -614,7 +645,17 @@ impl Registry {
     async fn close_all(self: &Arc<Self>) {
         self.stopping.store(true, Ordering::SeqCst);
         self.wake.notify_one();
+        self.stopping_since.get_or_init(Instant::now);
         let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
+        // All at once: they finish while others are closed.
+        for slot in &slots {
+            if let Ok(open) = slot.open.try_read()
+                && let Some(open) = &*open
+            {
+                open.app.begin_drain();
+                open.app.begin_close();
+            }
+        }
         futures::stream::iter(slots)
             .for_each_concurrent(PARALLEL * 4, |slot| async move {
                 if let Err(e) = self.close_in_use(&slot).await {
@@ -631,7 +672,8 @@ impl Registry {
             open.app.begin_close();
         }
         let started = Instant::now();
-        while slot.leases.load(Ordering::SeqCst) > 0 && started.elapsed() < CLOSE_GRACE {
+        let grace = self.left(CLOSE_GRACE);
+        while slot.leases.load(Ordering::SeqCst) > 0 && started.elapsed() < grace {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let guard = slot.open.clone().write_owned().await;

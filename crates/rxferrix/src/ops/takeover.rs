@@ -13,7 +13,8 @@
 //!    block writers) and opens the copy with its own tables: catalog reconcile (new and changed indexes, search and
 //!    vector indexes and aggregates are built here), the schema check, migration coverage. It also rebuilds the job
 //!    history in `aux.db`, which both processes share, if an earlier version laid it out differently (the running
-//!    server can use the rebuilt table). Any failure: it closes the socket, which the running server takes as
+//!    server can use the rebuilt table). With orgs, a copy of each org's database is opened too, unless it was last
+//!    opened with the same tables (`crate::orgs`). Any failure: it closes the socket, which the running server takes as
 //!    "abandoned" (journal back off), and exits with the report.
 //! 3. It replays the journal rows written since the copy into it (`Database::replay_batch_checked`: each document must
 //!    match the new types unless its table is migrating), until it has nearly caught up.
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::journal::{self, Consumer};
 use crate::db::{Database, OpenOptions, storage};
 use crate::ops::DirLock;
+use crate::orgs::Checked;
 use crate::runtime::App;
 
 /// The control socket in the data directory.
@@ -276,6 +278,9 @@ async fn serve_takeover(
             sockets_taken.store(sockets, std::sync::atomic::Ordering::SeqCst);
             conn.send(&Reply { ok: true, roles, ..Default::default() }, &fds).await?;
             tracing::info!(sockets, "takeover: handing over to the new process");
+            if let Some(orgs) = app.org_registry() {
+                orgs.hand_over();
+            }
             handover.notify_one();
             Ok(Some(conn))
         }
@@ -362,7 +367,9 @@ pub async fn take_over_with(
         clear_staging(&dir.join(STAGING_DIR));
         e.context("this version can't take over (the running server carries on, unaffected)")
     };
-    let staged = Staged::create(dir, tables).await.map_err(abort)?;
+    let staged = Staged::create(dir, tables.clone()).await.map_err(abort)?;
+    // Before the running server is told to stop, and while it still serves: this can take a while with many orgs.
+    let orgs = check_orgs(dir, tables.clone(), Checked::default()).await.map_err(abort)?;
     // The job history in `aux.db` (not copied: both processes use the same file) is rebuilt now if an earlier version
     // laid it out differently, while the running server still serves, rather than after the handover.
     let aux = dir.join("aux.db");
@@ -385,6 +392,13 @@ pub async fn take_over_with(
             );
             break;
         }
+    }
+
+    // Those written to since.
+    let orgs = check_orgs(dir, tables, orgs).await.map_err(abort)?;
+    if orgs.orgs() > 0 {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(orgs = orgs.orgs(), migrating = ?orgs.migrating, elapsed_ms, "takeover: every org opens too");
     }
 
     if !same_netns {
@@ -435,6 +449,16 @@ pub async fn take_over_with(
 #[cfg(not(unix))]
 pub async fn take_over(_dir: &Path, _wanted: &[(String, std::net::SocketAddr)]) -> crate::Result<Incoming> {
     anyhow::bail!("`serve --takeover` needs a Unix system")
+}
+
+/// Check the orgs that `checked` hasn't, or that have changed since ([`Checked::run`]).
+async fn check_orgs(dir: &Path, tables: Vec<crate::schema::TableDef>, mut checked: Checked) -> crate::Result<Checked> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        checked.run(&dir, &dir.join(STAGING_DIR).join("orgs"), &tables)?;
+        Ok(checked)
+    })
+    .await?
 }
 
 /// The new version's copy of the database, being caught up.
@@ -597,7 +621,7 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
 }
 
 /// Open a copy of the database with `tables`: what a takeover does to its copy, and `check`.
-fn open_staged(staging: &Path, tables: &[crate::schema::TableDef]) -> crate::Result<Database> {
+pub(crate) fn open_staged(staging: &Path, tables: &[crate::schema::TableDef]) -> crate::Result<Database> {
     let migrations = crate::migrations::declared(tables)?;
     // The copy replays the live server's commits while it catches up, a round of them per transaction: waiting for the
     // disk after each round would only slow that down. It is a scratch copy until [`swap`], which folds its
@@ -696,6 +720,9 @@ pub struct CheckReport {
     pub ts: u64,
     /// Tables that open as migrating (documents waiting for a `#[migration]`).
     pub migrating: Vec<String>,
+    /// The orgs whose databases were checked too, and the tables that open as migrating in some, with in how many.
+    pub orgs: usize,
+    pub orgs_migrating: std::collections::BTreeMap<String, usize>,
     /// How long opening the copy took (index builds, the schema check): roughly what a takeover's preparation costs.
     pub elapsed: Duration,
 }
@@ -711,11 +738,15 @@ pub async fn check(dir: &Path) -> crate::Result<CheckReport> {
         std::fs::create_dir_all(&scratch)?;
         let result = (|| {
             crate::ops::backup::snapshot_db(&dir.join("data.db"), &scratch.join("data.db"))?;
-            let db = open_staged(&scratch, &crate::runtime::registered_tables())?;
+            let tables = crate::runtime::registered_tables();
+            let db = open_staged(&scratch, &tables)?;
             let migrating = db.catalog().migrating_tables();
             drop(db);
             let ts = storage::read_meta_u64(&open_source(&scratch.join("data.db"))?, storage::META_TS)?;
-            Ok(CheckReport { ts, migrating, elapsed: started.elapsed() })
+            let mut checked = Checked::default();
+            checked.run(&dir, &scratch.join("orgs"), &tables)?;
+            let (orgs, orgs_migrating) = (checked.orgs(), checked.migrating);
+            Ok(CheckReport { ts, migrating, orgs, orgs_migrating, elapsed: started.elapsed() })
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         result

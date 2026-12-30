@@ -737,6 +737,12 @@ fn check(args: CheckArgs) -> crate::Result<()> {
         report.ts,
         report.elapsed
     );
+    if report.orgs > 0 {
+        println!("and the databases of its {} org(s)", report.orgs);
+    }
+    for (table, orgs) in &report.orgs_migrating {
+        println!("migrating in {orgs} org(s): {table}");
+    }
     if !report.migrating.is_empty() {
         println!("migrating (documents waiting for their #[migration]): {}", report.migrating.join(", "));
         println!(
@@ -1155,7 +1161,6 @@ fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::
 fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     let RxFerrix { auth, storage, scheduler, web, guard, on_start, api, mut orgs, .. } = app;
     if let Some(orgs) = &mut orgs {
-        anyhow::ensure!(args.takeover.is_none(), "--takeover doesn't work with orgs yet");
         orgs.migrate = args.migrate;
     }
     let max_sockets = args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS);

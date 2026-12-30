@@ -23,8 +23,6 @@ use crate::ops::replicate::{self, PointInTime, ReplicationOptions, Replicator};
 use crate::prelude::*;
 use crate::runtime::App;
 
-/// How long closing an org waits for its last commits to be shipped.
-const SHIP_WAIT: Duration = Duration::from_secs(10);
 /// How many orgs are backed up at once.
 const BACKUPS: usize = 4;
 
@@ -68,14 +66,22 @@ pub(super) async fn restore(main: &App, org: &Org, dir: &Path) -> crate::Result<
     Ok(true)
 }
 
-/// Ship every commit of `app` before it is closed. False: some couldn't be.
-pub(super) async fn ship(app: &App) -> bool {
+/// Whether every commit of `app` is in its replica, if it has one.
+pub(super) async fn is_shipped(app: &App) -> bool {
+    match app.replication() {
+        Some(replicator) => replicator.status(app).await.lag_commits == 0,
+        None => true,
+    }
+}
+
+/// Ship every commit of `app` before it is closed, in at most `wait`. False: some couldn't be.
+pub(super) async fn ship(app: &App, wait: Duration) -> bool {
     let Some(replicator) = app.replication() else { return true };
     let all = async |r: &Arc<Replicator>| {
         r.sync_now(app).await?;
         r.flush(app).await
     };
-    match tokio::time::timeout(SHIP_WAIT, all(replicator)).await {
+    match tokio::time::timeout(wait, all(replicator)).await {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {
             tracing::warn!(org = app.org(), "an org is closed with commits that aren't replicated yet: {e:#}");

@@ -164,23 +164,11 @@ enum Event {
     SlowPermit(Option<OwnedSemaphorePermit>),
 }
 
-/// A query waiting for a runner.
-struct Queued {
-    id: SharedId,
-    /// Job sequence number.
-    seq: u64,
-    /// About how long it runs ([`SharedQuery::cost_us`]).
-    cost_us: u64,
-    job: Job,
-}
-
-/// Queries waiting for a runner, per lane. Runners only take jobs while
+/// Queries waiting for a runner, per lane, as `(query, job sequence number, job)`. Runners only take jobs while
 /// `generation` is the generation of their snapshot: a job always runs at the newest generation.
 struct JobQueue {
     generation: u64,
-    lanes: [VecDeque<Queued>; 2],
-    /// The `cost_us` of the jobs in each lane together.
-    cost_us: [u64; 2],
+    lanes: [VecDeque<(SharedId, u64, Job)>; 2],
     /// Jobs of dropped queries, by sequence number: runners skip them when they come up (finding them in a lane to
     /// remove them would cost the queue's length per dropped query). A job already running when its query was dropped
     /// is taken off when its result comes in.
@@ -328,7 +316,6 @@ impl Manager {
             queue: Arc::new(Mutex::new(JobQueue {
                 generation: 0,
                 lanes: [VecDeque::new(), VecDeque::new()],
-                cost_us: [0, 0],
                 cancelled: Default::default(),
             })),
             runners: [0, 0],

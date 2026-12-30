@@ -272,13 +272,30 @@ pub(crate) fn new_job_span() -> u64 {
 }
 
 /// Run the database call `f` (synchronous: SQLite on this thread) and count its time as the current execution's
-/// database time ([`ExecTrace::db_us`]): two [`ticks`] reads and an add per call.
+/// database time ([`ExecTrace::db_us`]): two [`ticks`] reads and an add per call. A call within `f` is part of it, not
+/// counted again.
 #[inline]
 pub(crate) fn timed_db<R>(f: impl FnOnce() -> R) -> R {
+    struct Timing;
+    impl Drop for Timing {
+        fn drop(&mut self) {
+            TIMING.set(false);
+        }
+    }
+    if TIMING.replace(true) {
+        return f();
+    }
+    let timing = Timing;
     let began = ticks();
     let out = f();
     count_db_time(began);
+    drop(timing);
     out
+}
+
+thread_local! {
+    /// This thread is inside [`timed_db`].
+    static TIMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The end of a database call that began at `began` ([`ticks`]). Apart from [`timed_db`] so that its callers, some of

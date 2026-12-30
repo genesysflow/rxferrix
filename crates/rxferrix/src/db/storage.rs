@@ -507,6 +507,29 @@ pub fn scan_index_keys(
     scan_index(conn, index_id, range, order, cursor, limit, false, |row| row.get(0))
 }
 
+/// [`scan_index_batch`], each document's JSON passed to `read` where SQLite has it instead of copied out. Returns how
+/// many there were, and the key of the last one if that is `limit` (what the next batch continues after).
+pub fn scan_index_documents(
+    conn: &Connection,
+    index_id: IndexId,
+    range: &KeyRange,
+    order: Order,
+    cursor: Option<&[u8]>,
+    limit: usize,
+    read: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<(usize, Option<Vec<u8>>)> {
+    let (mut count, mut last) = (0, None);
+    scan_index_rows(conn, index_id, range, order, cursor, limit, true, &mut |row| {
+        read(row.get_ref(1)?.as_str()?)?;
+        count += 1;
+        if count == limit {
+            last = Some(row.get(0)?);
+        }
+        Ok(())
+    })?;
+    Ok((count, last))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_index<R>(
     conn: &Connection,
@@ -518,6 +541,25 @@ fn scan_index<R>(
     documents: bool,
     read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
 ) -> anyhow::Result<Vec<R>> {
+    let mut out = Vec::new();
+    scan_index_rows(conn, index_id, range, order, cursor, limit, documents, &mut |row| {
+        out.push(read(row)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_index_rows(
+    conn: &Connection,
+    index_id: IndexId,
+    range: &KeyRange,
+    order: Order,
+    cursor: Option<&[u8]>,
+    limit: usize,
+    documents: bool,
+    read: &mut dyn FnMut(&rusqlite::Row<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     // The effective bounds: the cursor replaces the bound on the side the scan has already consumed.
     let (lower, lower_inclusive, upper) = match (order, cursor) {
         (Order::Asc, Some(c)) => (c, false, range.end.as_deref()),
@@ -542,11 +584,10 @@ fn scan_index<R>(
         // ?3 is unused but numbered parameters must all be bound.
         None => stmt.query(params![index_id, lower, rusqlite::types::Null, limit as i64])?,
     };
-    let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        out.push(read(row)?);
+        read(row)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

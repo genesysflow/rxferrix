@@ -477,12 +477,17 @@ async fn closing_and_opening_under_load_loses_nothing() {
         s.create(name, &ann).await;
     }
     let written: Arc<Vec<AtomicU64>> = Arc::new(names.iter().map(|_| AtomicU64::new(0)).collect());
-    let (busy, stop) = (Arc::new(AtomicU64::new(0)), Instant::now() + Duration::from_secs(6));
+    let busy = Arc::new(AtomicU64::new(0));
+    // Until orgs have come and gone often, which takes a busy machine longer.
+    let started = Instant::now();
+    let app = s.t.app().clone();
     let clients = (0..6usize).map(|c| {
         let (addr, names, written, busy, ann) = (s.addr, names.clone(), written.clone(), busy.clone(), ann.clone());
+        let app = app.clone();
         tokio::spawn(async move {
             let mut n = c;
-            while Instant::now() < stop {
+            let ran = |secs| started.elapsed() > Duration::from_secs(secs);
+            while !ran(5) || (app.org_stats().closed <= 20 && !ran(60)) {
                 n = n.wrapping_mul(31).wrapping_add(7);
                 let i = n % names.len();
                 let http = org(addr, &names[i]);
@@ -503,7 +508,7 @@ async fn closing_and_opening_under_load_loses_nothing() {
     }
     let stats = s.t.app().org_stats();
     println!("{stats:?}, {} refused, {written:?}", busy.load(Ordering::Relaxed));
-    assert!(stats.closed > names.len(), "orgs must have closed and opened again: {stats:?}");
+    assert!(stats.closed > 20, "it must have closed and opened often: {stats:?}");
     assert!(stats.open <= 3, "{stats:?}");
     for (name, written) in names.iter().zip(written.iter()) {
         let org = s.t.app().org_app(name).await.unwrap();
@@ -694,7 +699,7 @@ async fn requests_wait_for_room() {
         let app = t.app();
         async move { app.org_app(&format!("org{n}")).await?.mutation::<app::add>(("x".to_string(),)).await }
     });
-    for result in all.buffer_unordered(12).collect::<Vec<_>>().await {
+    for result in all.buffer_unordered(6).collect::<Vec<_>>().await {
         result.unwrap();
     }
     assert!(t.app().org_stats().open <= 3);

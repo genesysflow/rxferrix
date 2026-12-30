@@ -153,7 +153,7 @@ impl Gate {
     fn publish_up_to(&self, state: &mut State, ts: u64) {
         while state.held.front().is_some_and(|held| held.ts <= ts) {
             let mut held = state.held.pop_front().expect("just seen");
-            self.write_log.append_all(held.entries.into_iter());
+            self.write_log.append_all(held.entries);
             held.members.iter_mut().for_each(published);
             finish_members(held.members);
         }

@@ -298,12 +298,12 @@ async fn another_server_is_the_primary_when_it_is_gone() {
         assert!(longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
         written.extend((0..done).map(|n| i as i64 * 1_000_000 + n));
     }
-    for i in 0..3 {
+    for (i, name) in NAMES.iter().enumerate() {
         // (`follow_write`'s owner.) Each answered write is there once.
         s.until("it has all", async || s.notes(i, 9).await.len() >= written.len()).await;
         let mut there = s.notes(i, 9).await;
         there.sort();
-        assert_eq!(there, written, "on {}", NAMES[i]);
+        assert_eq!(there, written, "on {name}");
         assert!(s.notes(i, STARTED).await.len() >= 5, "one for each primary there was");
     }
 }

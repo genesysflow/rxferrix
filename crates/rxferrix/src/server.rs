@@ -50,6 +50,9 @@ pub fn router(app: App) -> Router {
     if app.org().is_some() {
         // Reached through the main app's router (`crate::orgs::forward`), which has the sign-in endpoints and what
         // every request goes through.
+        if api == Api::Full {
+            routes = routes.merge(crate::dashboard::http::database_routes()).merge(crate::ops::http::database_routes());
+        }
         return routes.with_state(app);
     }
     if api != Api::Off {
@@ -77,7 +80,11 @@ pub fn router(app: App) -> Router {
 
 /// The sign-in endpoints alone, for requests to an org's (`crate::orgs::forward`).
 pub(crate) fn auth_router(app: App) -> Router {
-    crate::auth::http::routes().with_state(app)
+    let mut routes = crate::auth::http::routes();
+    if app.options().api == Api::Full {
+        routes = routes.merge(crate::auth::http::admin_routes());
+    }
+    routes.with_state(app)
 }
 
 /// What an org's URL has that doesn't open the org by itself (`crate::orgs::forward`): `app` is the main app.

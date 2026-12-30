@@ -4,7 +4,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { diffFields, omitted, summarize } from "../lib/diff.js";
   import { formatBytes, formatRelative, formatTime, pretty } from "../lib/format.js";
-  import { href, router, type Route } from "../lib/router.svelte.js";
+  import { href, ORG, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
@@ -17,7 +17,8 @@
    */
   let { route }: { route: Route } = $props();
   const ctx = dashboardContext();
-  const me = useQuery(dashboard.me, () => ({}));
+  // An org's database has no administrators of its own.
+  const me = useQuery(dashboard.me, () => (ORG ? "skip" : {}));
 
   const PRESETS = [
     { id: "1h", label: "Last hour", ms: 3_600_000 },

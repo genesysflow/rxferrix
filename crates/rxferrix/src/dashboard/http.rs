@@ -48,6 +48,12 @@
 //!   as `_system/scheduler:run_job_now` does for a finished job in `_scheduled_jobs`: `{ "id": "<new job id>" }`; 404
 //!   `not_found` when the history has no such job.
 //!
+//! - `GET /api/admin/orgs`: the org databases of an app with [`crate::RxFerrix::orgs`]: `{ enabled, open, maxOpen, opened,
+//!   closed }`, or `{ enabled: false }`. `_system/orgs:list` has the orgs.
+//!
+//! The endpoints about one database (not `client-ip`, `impersonate`, `orgs`, nor the analytics copy's) are also at
+//! `/api/orgs/<name>/api/admin/...`, for that org's.
+//!
 //! `excludeBackground` (here and in `LogFilter`) leaves out scheduled jobs (crons and workflow steps included) and the
 //! functions they call: what is left is what clients ran.
 //! - `GET /api/admin/client-ip`: the caller's IP as RxFerrix resolves it, to check the trusted proxy headers
@@ -91,6 +97,14 @@ use crate::scheduler::{HistoryFilter, ScheduledJob};
 
 /// The `/api/admin/*` routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
+    database_routes()
+        .route("/api/admin/client-ip", get(client_ip))
+        .route("/api/admin/impersonate", axum::routing::post(super::impersonate::impersonate))
+        .route("/api/admin/orgs", get(orgs))
+}
+
+/// Those about one database, which an org's has too (`crate::orgs`).
+pub(crate) fn database_routes() -> Router<App> {
     Router::new()
         .route("/api/admin/logs", get(logs).delete(clear_logs))
         .route("/api/admin/logs/stream", get(logs_stream))
@@ -104,8 +118,16 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/reruns", get(reruns))
         .route("/api/admin/job-history", get(job_history))
         .route("/api/admin/job-history/retry", axum::routing::post(retry_from_history))
-        .route("/api/admin/client-ip", get(client_ip))
-        .route("/api/admin/impersonate", axum::routing::post(super::impersonate::impersonate))
+}
+
+async fn orgs(State(app): State<App>, _: AsAdmin) -> AuthResult<Response> {
+    let stats = app.org_registry().map(|registry| (app.org_stats(), registry.max_open()));
+    reply(match stats {
+        Some((stats, max)) => json!({
+            "enabled": true, "open": stats.open, "maxOpen": max, "opened": stats.opened, "closed": stats.closed,
+        }),
+        None => json!({ "enabled": false }),
+    })
 }
 
 /// The caller's admin session, or the failure (401 without or with a bad token, 403 for a user token).
@@ -127,6 +149,8 @@ pub(crate) async fn require_admin_watched(
         )));
     };
     let failure = |e| Box::new(crate::auth::http::token_failure(e));
+    // An org's administrators are the main database's.
+    let app = &app.main_app();
     let (auth, session) = if watch {
         app.auth().authenticate_watched(app, token).await.map_err(failure)?
     } else {

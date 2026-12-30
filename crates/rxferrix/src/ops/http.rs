@@ -53,6 +53,14 @@ pub fn metrics_routes() -> Router<App> {
 
 /// The administrators' routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
+    database_routes()
+        .route("/api/admin/olap", get(olap_status))
+        .route("/api/admin/olap/rebuild", post(olap_rebuild))
+        .route("/api/admin/olap/query", post(olap_query))
+}
+
+/// Those about one database, which an org's has too (`crate::orgs`).
+pub(crate) fn database_routes() -> Router<App> {
     Router::new()
         .route("/api/admin/backups", get(list_backups).post(create_backup))
         .route("/api/admin/backups/{name}", get(download_backup).delete(delete_backup))
@@ -60,9 +68,6 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/restore", get(get_restore).post(stage_upload).delete(cancel_restore))
         .route("/api/admin/restore/restart", post(restart))
         .route("/api/admin/restore/point-in-time", post(stage_point_in_time))
-        .route("/api/admin/olap", get(olap_status))
-        .route("/api/admin/olap/rebuild", post(olap_rebuild))
-        .route("/api/admin/olap/query", post(olap_query))
         .route("/api/admin/replication", get(replication_status))
         .route("/api/admin/replication/snapshot", post(replication_snapshot))
         .route("/api/admin/export/{table}", get(export_table))

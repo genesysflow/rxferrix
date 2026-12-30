@@ -191,6 +191,32 @@ export const dashboard = {
   mySessions: q<Record<string, never>, AdminSessionSummary[]>("my_sessions"),
 } as const;
 
+/** An org of an app with a database per org (`OrgSummary` in crates/rxferrix/src/orgs.rs). */
+export interface OrgSummary {
+  name: string;
+  _creationTime: number;
+  used: boolean;
+  open: boolean;
+  nextWake: number | null;
+  deleted: boolean;
+}
+
+/** `GET /api/admin/orgs`. */
+export interface OrgsStatus {
+  open: number;
+  maxOpen: number;
+  /** Databases opened and closed since the server started. */
+  opened: number;
+  closed: number;
+}
+
+export const orgs = {
+  list: makeFunctionReference<"query", { search?: string | null; paginationOpts: PaginationOpts }, PaginationResult<OrgSummary>>(
+    "query",
+    "_system/orgs:list",
+  ),
+};
+
 /** A stored file (`FileSummary` in crates/rxferrix/src/storage/mod.rs). */
 export interface FileSummary {
   _id: string;

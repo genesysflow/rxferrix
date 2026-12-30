@@ -844,6 +844,73 @@ async fn system_functions_of_the_main_database_arent_an_orgs() {
     s.t.app().close_orgs().await;
 }
 
+/// The dashboard of one org: the administrators' endpoints below its URL are about its database alone, and only for
+/// them; what is about the server stays with the main one.
+#[tokio::test(flavor = "multi_thread")]
+async fn administrators_look_into_an_org() {
+    let mut options = options(config());
+    let to = tempfile::tempdir().unwrap();
+    options.ops.backup_target = Some(to.path().to_str().unwrap().into());
+    let s = Server::start(options).await;
+    let app = s.t.app();
+    app.auth().create_admin(app, "admin@example.com", "admin password".into()).await.unwrap();
+    let (ann, _) = s.user("ann").await;
+    for name in ["acme", "acorn", "globex"] {
+        s.create(name, &ann).await;
+    }
+    let acme = org(s.addr, "acme");
+    // Its sign-in works at the org's URL too.
+    let admin = token(&acme.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let page = json!({ "search": "ac", "paginationOpts": { "numItems": 10, "cursor": null } });
+    let listed = s.http.ok("query", "_system/orgs:list", page.clone(), &admin).await;
+    let names: Vec<&str> = listed["page"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!((names, &listed["page"][0]["used"]), (vec!["acme", "acorn"], &json!(false)));
+    let (_, refused) = s.http.call("query", "_system/orgs:list", page.clone(), Some(&ann)).await;
+    assert_eq!(code_of(&refused), "forbidden");
+    let status = s.http.get("/api/admin/orgs", Some(&admin)).await.1;
+    assert_eq!((&status["enabled"], &status["open"]), (&json!(true), &json!(0)));
+
+    // Refused before the org is opened.
+    for (token, expected) in [(None, 401), (Some(ann.as_str()), 403)] {
+        assert_eq!(acme.get("/api/admin/logs", token).await.0, expected);
+    }
+    assert_eq!(org(s.addr, "none").get("/api/admin/logs", Some(&admin)).await.0, 404);
+    assert_eq!(s.t.app().org_stats().opened, 0);
+
+    assert_eq!(acme.call("query", "_system/orgs:list", page, Some(&admin)).await.0, 404);
+    acme.ok("mutation", &app::add::path(), json!({ "text": "one" }), &ann).await;
+    app.org_app("acme").await.unwrap().logs().flush().await.unwrap();
+    let (code, logs) = acme.get("/api/admin/logs?excludeSystem=true", Some(&admin)).await;
+    let paths: Vec<&str> = logs["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!((code, paths), (200, vec![app::add::path().as_str()]));
+    let counts = acme.get("/api/admin/stats/table-documents", Some(&admin)).await.1;
+    assert_eq!((&counts["documents"]["org_notes"], &counts["documents"]["_orgs"]), (&json!(1), &json!(0)));
+    for path in ["client-ip", "orgs", "olap"] {
+        assert_eq!(acme.get(&format!("/api/admin/{path}"), Some(&admin)).await.0, 404, "{path}");
+    }
+
+    // A backup of it alone, restored while the others are used: it closes for it, and opens again.
+    let (code, made) = acme.post("/api/admin/backups", Some(&admin), json!({})).await;
+    assert_eq!(code, 201, "{made}");
+    acme.ok("mutation", &app::add::path(), json!({ "text": "two" }), &ann).await;
+    let name = made["name"].as_str().unwrap();
+    let (code, staged) = acme.post(&format!("/api/admin/backups/{name}/restore"), Some(&admin), json!({})).await;
+    assert_eq!((code, &staged["restart"]["available"]), (200, &json!(true)), "{staged}");
+    assert!(s.http.get("/api/admin/restore", Some(&admin)).await.1["pendingRestore"].is_null());
+    let globex = s.t.app().org_app("globex").await.unwrap();
+    let (code, body) = acme.post("/api/admin/restore/restart", Some(&admin), json!({})).await;
+    assert!((200..300).contains(&code), "{code} {body}");
+    until("restored", async || {
+        let (code, body) = acme.get("/api/admin/restore", Some(&admin)).await;
+        code == 200 && body["pendingRestore"].is_null()
+    })
+    .await;
+    assert_eq!(acme.ok("query", &app::notes::path(), json!({}), &ann).await, json!(["one"]));
+    globex.mutation::<app::add>(("still open".to_string(),)).await.unwrap();
+    drop(globex);
+    s.t.app().close_orgs().await;
+}
+
 /// A second org of a deleted one's name has nothing of the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_can_be_used_again() {

@@ -47,6 +47,8 @@ const MAX_LABEL: usize = 256;
 
 /// Paths no rule applies to: the dashboard, its API and sign-in, health checks and metrics scrapes.
 fn exempt_path(path: &str) -> bool {
+    // An org's URL has the same below its name.
+    let path = path.strip_prefix("/api/orgs/").and_then(|p| p.find('/').map(|at| &p[at..])).unwrap_or(path);
     path == "/_"
         || path.starts_with("/_/")
         || path.starts_with("/api/admin/")
@@ -486,10 +488,18 @@ mod tests {
 
     #[test]
     fn dashboard_and_probes_are_exempt() {
-        for p in ["/_", "/_/settings", "/api/admin/stats", "/api/auth/admin/signin", "/api/health", "/metrics"] {
+        for p in [
+            "/_",
+            "/_/settings",
+            "/api/admin/stats",
+            "/api/auth/admin/signin",
+            "/api/health",
+            "/metrics",
+            "/api/orgs/acme/api/admin/stats",
+        ] {
             assert!(exempt_path(p), "{p}");
         }
-        for p in ["/api/query", "/_app", "/api/healthz", "/"] {
+        for p in ["/api/query", "/_app", "/api/healthz", "/", "/api/orgs/acme/api/query", "/api/orgs/acme"] {
             assert!(!exempt_path(p), "{p}");
         }
     }

@@ -83,10 +83,10 @@ pub(super) async fn refresh(app: &App, more: &[DocId]) -> crate::Result<()> {
         let catalog = app.db().catalog();
         let written = txn.with_state(|state| {
             for (table, id) in gone {
-                state.delete(&*catalog.table(table)?, id)?;
+                state.delete(catalog.table(table)?, id)?;
             }
             for (table, (id, fields, at)) in put {
-                state.put_imported(&*catalog.table(table)?, id, fields, Some(at), true, |_| Ok(()))?;
+                state.put_imported(catalog.table(table)?, id, fields, Some(at), true, |_| Ok(()))?;
             }
             Ok(())
         });

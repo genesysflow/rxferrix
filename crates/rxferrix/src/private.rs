@@ -452,16 +452,15 @@ pub fn is_system_path(path: &str) -> bool {
 }
 
 /// Whether the system function at `path` is about what only the main database of an app with orgs has: accounts,
-/// sessions, settings and environment variables. The others (documents, jobs, files, migrations, the audit log, and the
-/// signed-in user, whose document is copied) work in an org's too.
+/// sessions, settings, environment variables and the list of orgs. The others (documents, jobs, files, migrations, the
+/// audit log, and users, whose documents are copied) work in an org's too.
 pub(crate) fn main_only(path: &str) -> bool {
     match path.strip_prefix(SYSTEM_PREFIX).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once(':')) {
         Some(("auth", function)) => function != "me",
-        Some(("settings" | "env", _)) => true,
-        Some(("dashboard", function)) => matches!(
-            function,
-            "users" | "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions"
-        ),
+        Some(("settings" | "env" | "orgs", _)) => true,
+        Some(("dashboard", function)) => {
+            matches!(function, "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions")
+        }
         _ => false,
     }
 }

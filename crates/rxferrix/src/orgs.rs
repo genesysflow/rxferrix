@@ -28,7 +28,8 @@
 //! tables; a function runs in the main database, or, marked `org` (`#[query(org)]`), in the org's it was called on.
 //!
 //! **Clients** use an org through `<server>/api/orgs/<name>`: an ordinary server URL for the client libraries. Its
-//! `/api/auth/*` is the main database's, and so are the access tokens.
+//! `/api/auth/*` is the main database's, and so are the access tokens. Administrators find each org's data, jobs, logs
+//! and backups in the dashboard, at `/_/orgs/<name>`.
 //!
 //! **Opened when used, closed when idle.** A request opens the org's database if it isn't open (~15 ms). After
 //! [`OrgsConfig::idle`] without a request, socket or running action it is closed, and what it would do next by itself
@@ -237,6 +238,52 @@ impl Orgs {
     }
 }
 
+/// An org in the dashboard's list.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(crate = "::rxferrix::__private::ts_rs", rename_all = "camelCase")]
+pub struct OrgSummary {
+    pub name: String,
+    #[serde(rename = "_creationTime")]
+    #[ts(rename = "_creationTime")]
+    pub creation_time: f64,
+    /// Its database has been made.
+    pub used: bool,
+    /// Its database is open.
+    pub open: bool,
+    /// While it is closed: when its next scheduled job or cron is due (ms since the epoch).
+    pub next_wake: Option<f64>,
+    /// It is being deleted.
+    pub deleted: bool,
+}
+
+/// The orgs by name, those that start with `search` if given (administrators only). Paginated and live.
+#[query]
+pub async fn list(
+    ctx: &QueryCtx,
+    search: Option<String>,
+    pagination_opts: PaginationOpts,
+) -> Result<PaginationResult<OrgSummary>> {
+    ctx.auth.require_admin()?;
+    let prefix = search.unwrap_or_default().trim().to_lowercase();
+    let end = format!("{prefix}{}", char::MAX);
+    let named = ctx.db.query::<Org>().with_index(Org::by_name, |q| q.gte(Org::name, prefix).lt(Org::name, end));
+    let page = named.paginate(pagination_opts).await?;
+    let summary = |org: Doc<Org>| OrgSummary {
+        creation_time: org.creation_time,
+        used: org.used,
+        open: org.open,
+        next_wake: org.next_wake,
+        deleted: org.deleted,
+        name: org.value.name,
+    };
+    Ok(PaginationResult {
+        page: page.page.into_iter().map(summary).collect(),
+        is_done: page.is_done,
+        continue_cursor: page.continue_cursor,
+    })
+}
+
 /// An org's app, kept open for as long as this is held ([`App::org_app`]): run its functions with
 /// `org.mutation::<F>(..)` & co. as server code (no access check).
 #[derive(Clone)]
@@ -385,6 +432,10 @@ impl Registry {
     /// What is left of `wait`, for which an org may keep its closing waiting.
     fn left(&self, wait: Duration) -> Duration {
         self.stopping_since.get().map_or(wait, |since| wait.saturating_sub(since.elapsed()))
+    }
+
+    pub(crate) fn max_open(&self) -> usize {
+        self.config.max_open
     }
 
     fn main(&self) -> crate::Result<App> {
@@ -1178,7 +1229,15 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     if call.starts_with("auth/") {
         return run(crate::server::auth_router(main), request).await;
     }
-    if !(matches!(call, "sync" | "health" | "query" | "mutation" | "action") || call.starts_with("storage/")) {
+    if call.starts_with("admin/") {
+        // Before the org is opened, as below.
+        if main.options().api != crate::Api::Full {
+            return not_found();
+        }
+        if let Err(failure) = crate::dashboard::http::require_admin(&main, request.headers()).await {
+            return failure.into_response();
+        }
+    } else if !(matches!(call, "sync" | "health" | "query" | "mutation" | "action") || call.starts_with("storage/")) {
         return not_found();
     }
     let Some(registry) = main.org_registry().cloned() else { return not_found() };

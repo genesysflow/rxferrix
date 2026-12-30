@@ -87,7 +87,7 @@ pub struct OpsServeArgs {
     /// The first server's database is the one they start with. All need the same `auth_secret.key`, and file storage
     /// that they share (--storage).
     #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
-    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow", "backup_every", "olap"])]
+    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow", "olap"])]
     pub servers: Vec<(String, String)>,
     /// With --servers: how long the primary may be silent before the others elect another one. Too short a time loses
     /// nothing, but has them change for no reason.
@@ -283,6 +283,11 @@ impl OpsServeArgs {
         );
         if !self.servers.is_empty() {
             self.cluster()?;
+            anyhow::ensure!(
+                self.backup_every.is_none() || self.backup_to.as_ref().is_some_and(|to| !to.trim().is_empty()),
+                "--backup-every with --servers needs --backup-to: a bucket, or a directory that all servers share. The \
+                 primary makes the backups, and which server that is changes"
+            );
         } else if let Some(name) = &self.server_name {
             anyhow::ensure!(
                 self.follow.is_some() && self.peers.is_some(),
@@ -960,6 +965,13 @@ mod tests {
             assert!(e.contains(why), "{e}");
         }
         assert!(one("a", "a,b=y:1,c=z:1").is_err());
+        // Backups go to where the next primary finds them.
+        let backups = |to: &[&str]| {
+            let args = ["--servers", three, "--server-name", "a", "--backup-every", "1h"];
+            parse(&[&args, to].concat()).unwrap().check(false)
+        };
+        assert!(backups(&[]).unwrap_err().to_string().contains("needs --backup-to"));
+        backups(&["--backup-to", "s3://bucket/backups"]).unwrap();
         assert!(parse(&["--servers", three]).is_err());
         for other in [["--followers", "10.0.0.1:8091"], ["--follow", "main:8091"]] {
             assert!(parse(&[&["--servers", three, "--server-name", "a"], &other[..]].concat()).is_err());

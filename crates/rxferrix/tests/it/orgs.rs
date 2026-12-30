@@ -315,6 +315,9 @@ async fn sockets_follow_their_org_and_their_access() {
         .await;
     let refused = recv_until(&mut theirs, |m| m["type"] == "MutationResponse").await;
     assert_eq!(refused["errorData"]["code"], "org_access_denied", "{refused}");
+    theirs.send(json!({ "type": "Action", "requestId": 2, "udfPath": app::report::path(), "args": {} })).await;
+    let refused = recv_until(&mut theirs, |m| m["type"] == "ActionResponse").await;
+    assert_eq!(refused["errorData"]["code"], "org_access_denied", "{refused}");
     assert_eq!(acme_app.query::<app::notes>(()).await.unwrap(), ["here"]);
 
     // Let in: the server ends the socket, and the next one gets the data.

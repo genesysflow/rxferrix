@@ -537,6 +537,11 @@ async fn actions_reach_the_other_database_and_files_stay_in_theirs() {
     let url = acme.ok("mutation", &app::upload_url::path(), json!({}), &ann).await;
     let url = url.as_str().unwrap();
     assert!(url.starts_with("/api/orgs/acme/api/storage/"), "{url}");
+    // Signed for this org only.
+    for elsewhere in [url.replace("/orgs/acme/", "/orgs/globex/"), url.replace("/api/orgs/acme/", "/")] {
+        let sent = s.http.client.post(format!("{}{elsewhere}", s.http.base)).body("contents").send().await.unwrap();
+        assert_eq!(sent.status(), 403, "{elsewhere}");
+    }
     let sent = s.http.client.post(format!("{}{url}", s.http.base)).body("contents").send().await.unwrap();
     assert_eq!(sent.status(), 200);
     let id = sent.json::<Value>().await.unwrap()["storageId"].clone();

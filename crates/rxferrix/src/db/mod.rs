@@ -236,10 +236,14 @@ impl Database {
             journal.set_pending_bytes(journal::stats(&writer)?.map(|s| s.3).unwrap_or(0));
         }
         // Only now: what precedes is some 120 commits in a new database (every table and index), and none needs to wait
-        // for the disk. The sync of the first commit after them covers them all (it is one file, the WAL); before that,
-        // nothing was promised to anyone, and a setup lost with the power is made again by the next start.
+        // for the disk by itself. Together they do, once: nothing may be answered or shipped that a power loss undoes.
         if options.fsync_commits {
             writer.pragma_update(None, "synchronous", "FULL")?;
+            let wal = dir.join("data.db-wal");
+            if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+                std::fs::OpenOptions::new().write(true).open(&wal)?.sync_all().context("syncing the database")?;
+                crate::ops::backup::sync_dir(dir)?;
+            }
         }
         let checkpointer = checkpoint::Checkpointer::start(&path)?;
         checkpoint::install_hook(&writer, checkpointer.signal());

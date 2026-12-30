@@ -86,6 +86,8 @@ Choose it in the dashboard, as [with one server](/operations/backups), and then 
 
 With all servers stopped, `./my-app restore <archive>` on any one of them does the same: start them all afterwards, and they go on with that one.
 
+In an app with a database per organization, this is refused for the main database: an old one says of each organization that it is where it was back then.
+
 Copies on other servers are no backup: a mistake is copied too. `--backup-every` and `--replicate-to` run on whichever server is the primary, so give them a [destination](/operations/backups) that all can reach, such as S3.
 
 ## What each server has

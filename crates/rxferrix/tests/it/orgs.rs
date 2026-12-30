@@ -779,8 +779,12 @@ async fn orgs_have_the_variables_and_users_of_the_main_database() {
     let bobs = acme.ok("query", "_system/auth:me", json!({}), &bob).await;
     assert_eq!((&bobs["_id"], &bobs["name"]), (&json!(bob_id), &json!("Bob")));
     acme.ok("mutation", &app::add::path(), json!({ "text": "hi" }), &bob).await;
-    let (authors, first) = ws.subscribe(&app::authors::path(), json!({})).await;
-    assert_eq!(first, json!(["Bob"]));
+    let (authors, mut names) = ws.subscribe(&app::authors::path(), json!({})).await;
+    if names == json!([]) {
+        // Another connection's write can be a moment behind the first answer.
+        names = ws.next_value(authors).await;
+    }
+    assert_eq!(names, json!(["Bob"]));
     // Accounts aren't an org's to change.
     let (status, body) = acme.call("mutation", &app::delete_user::path(), json!({ "user": ann_id }), Some(&ann)).await;
     assert_eq!(status, 500, "{body}");

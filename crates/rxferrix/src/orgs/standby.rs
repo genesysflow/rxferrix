@@ -373,6 +373,9 @@ impl Owner {
                 Ok(Err(e)) => tracing::warn!(org = self.name, "an org's standby is away, and so is the primary: {e:#}"),
                 Err(_) => tracing::warn!(org = self.name, "an org's standby is away, and the primary doesn't answer"),
             }
+            if self.registry.stopping.load(Ordering::SeqCst) {
+                return None;
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         None

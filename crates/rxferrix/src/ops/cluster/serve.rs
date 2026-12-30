@@ -60,6 +60,24 @@ enum Round {
     NeedsCopy,
 }
 
+/// The end of `app`, whose HTTP server takes no connections any more.
+async fn close_orgs(app: &App, stopping: bool) {
+    let closing = app.close_orgs();
+    tokio::pin!(closing);
+    if stopping {
+        tokio::time::sleep(DRAIN).await;
+        // First: the primary is told of each, through what ends with the app.
+        if tokio::time::timeout(SERVICES, &mut closing).await.is_ok() {
+            return app.begin_close();
+        }
+    }
+    // There is no primary to tell, and there won't be one before this has ended. Nor will there be a word on whether
+    // the last commits here count, which reading them waits for.
+    app.db().gate().fail();
+    app.begin_close();
+    closing.await;
+}
+
 impl Server {
     /// Until `stopped`. Blocks: not to be called on a runtime.
     pub(crate) fn run(mut self, mut stopped: watch::Receiver<bool>) -> crate::Result<Ended> {
@@ -89,7 +107,9 @@ impl Server {
             let runtime = crate::cli::serve_runtime(self.threads)?;
             let round = runtime.block_on(self.round(&cluster, needs_copy, &mut stopped));
             // Waits for its blocking tasks and drops all others: no connection to the database is left.
+            tracing::debug!("a round has ended");
             drop(runtime);
+            tracing::debug!("nothing is left of it");
             match round {
                 Ok(Round::Stopped) => break Ok(Ended::Stopped),
                 Ok(Round::Next) if had_hooks && self.on_start.is_empty() => break Ok(Ended::StartAgain),
@@ -268,11 +288,7 @@ impl Server {
         }
         let closing = async {
             app.begin_drain();
-            if stopping {
-                tokio::time::sleep(DRAIN).await;
-            }
-            app.close_orgs().await;
-            app.begin_close();
+            close_orgs(&app, stopping).await;
             crate::ops::backup::interrupt_snapshots();
         };
         match server {
@@ -282,7 +298,7 @@ impl Server {
                     pauser.close();
                     closing.await;
                 };
-                server.run_until(closing).await?;
+                server.run_until_for(closing, cluster.options.after.min(tls::DRAIN_TIMEOUT)).await?;
             }
             None => closing.await,
         }
@@ -352,21 +368,19 @@ impl Server {
                 }
                 app.begin_drain();
                 pauser.close();
-                if stopping {
-                    tokio::time::sleep(DRAIN).await;
-                }
-                // First: the primary is told of each, through what ends with the app.
-                app.close_orgs().await;
-                app.begin_close();
+                close_orgs(&app, stopping).await;
             };
-            server.run_until(closing).await?;
+            server.run_until_for(closing, cluster.options.after.min(tls::DRAIN_TIMEOUT)).await?;
         } else {
+            app.db().gate().fail();
             app.begin_close();
         }
+        tracing::debug!("no clients are left");
         let ended = match ended {
             Some(r) => r,
             None => following.await,
         };
+        tracing::debug!("not following any more");
         app.logs().flush().await?;
         app.db().seal().await?;
         match ended? {

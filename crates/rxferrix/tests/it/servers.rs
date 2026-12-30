@@ -377,13 +377,17 @@ async fn one_server_that_is_left_begins_anew() {
     (0..3).for_each(|i| s.kill(i));
     let before = terms(&s);
     assert!(before.len() >= 2, "{before:?}");
-    [1, 2].map(|i| s.empty(i));
+    for i in [1, 2] {
+        s.empty(i);
+    }
     (0..3).for_each(|i| s.start(i));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!s.answers(0).await, "it can't know that nobody has more");
     // The others know by now that there were servers before.
     (0..3).for_each(|i| s.kill(i));
-    [1, 2].map(|i| s.empty(i));
+    for i in [1, 2] {
+        s.empty(i);
+    }
     std::fs::remove_file(s.dir(0).join("servers.json")).unwrap();
     (0..3).for_each(|i| s.start(i));
     s.all_answer().await;

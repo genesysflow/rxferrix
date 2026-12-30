@@ -31,6 +31,7 @@ A link that starts with `/` is relative to this directory and leaves out the ext
 | [operations/deploying.md](operations/deploying.md) | Deploy, configure TLS and proxies, and add HTTP routes. |
 | [operations/zero-downtime.md](operations/zero-downtime.md) | Update a running app. |
 | [operations/followers.md](operations/followers.md) | Serve queries and subscriptions from other machines. |
+| [operations/several-servers.md](operations/several-servers.md) | Go on when a machine fails: servers that elect their primary. |
 | [operations/backups.md](operations/backups.md) | Back up, replicate, and restore. |
 | [operations/monitoring.md](operations/monitoring.md) | Read logs and metrics. |
 | [operations/upgrading.md](operations/upgrading.md), [CHANGELOG.md](CHANGELOG.md) | Move to another RxFerrix version. |

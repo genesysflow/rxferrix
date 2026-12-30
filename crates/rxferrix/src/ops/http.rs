@@ -156,15 +156,15 @@ async fn metrics(State(app): State<App>, headers: HeaderMap) -> Response {
 /// `GET /api/admin/restore` report them.
 fn restore_state(app: &App) -> crate::Result<serde_json::Value> {
     let restart = &app.options().ops.restart;
-    Ok(json!({
+    let mut state = json!({
         "pendingRestore": restore::pending(app.dir())?.map(restore::PendingRestore::public),
-        // With `servers`, it isn't a restart: this one of several servers puts the backup in place, and goes on.
-        "restart": {
-            "available": restart.exit_code().is_some(),
-            "exitCode": restart.exit_code(),
-            "servers": app.options().elects && app.options().org.is_none(),
-        },
-    }))
+        "restart": { "available": restart.exit_code().is_some(), "exitCode": restart.exit_code() },
+    });
+    if app.options().elects && app.options().org.is_none() {
+        // It isn't a restart: this one of several servers puts the backup in place, and goes on.
+        state["restart"]["servers"] = json!(true);
+    }
+    Ok(state)
 }
 
 async fn list_backups(State(app): State<App>, _: AsAdmin) -> Reply {

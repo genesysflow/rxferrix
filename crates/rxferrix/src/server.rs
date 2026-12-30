@@ -47,8 +47,18 @@ pub fn router(app: App) -> Router {
             .route("/api/query", post(http_query))
             .route("/api/mutation", post(http_mutation))
             .route("/api/action", post(http_action))
-            .merge(crate::auth::http::routes())
             .merge(crate::storage::http::routes());
+    }
+    if app.org().is_some() {
+        // Reached through the main app's router (`crate::orgs::forward`), which has the sign-in endpoints and what
+        // every request goes through.
+        return routes.with_state(app);
+    }
+    if api != Api::Off {
+        routes = routes.merge(crate::auth::http::routes());
+        if app.org_registry().is_some() {
+            routes = routes.nest_service("/api/orgs", axum::routing::any(crate::orgs::forward).with_state(app.clone()));
+        }
     }
     if api == Api::Full {
         routes = routes
@@ -65,6 +75,11 @@ pub fn router(app: App) -> Router {
         .layer(cors(&app))
         .layer(axum::middleware::from_fn_with_state(app.clone(), connection_close_while_draining))
         .with_state(app)
+}
+
+/// The sign-in endpoints alone, for requests to an org's (`crate::orgs::forward`).
+pub(crate) fn auth_router(app: App) -> Router {
+    crate::auth::http::routes().with_state(app)
 }
 
 /// While the server drains before stopping (`App::begin_drain`), every response asks the client to close the
@@ -284,6 +299,7 @@ async fn sync_handler(
     extensions: axum::http::Extensions,
     headers: HeaderMap,
 ) -> Response {
+    let org = extensions.get::<crate::orgs::SocketLease>().cloned();
     // The client IP the connection's mutations and actions are rate limited by.
     let (ip, from_header) = rate_limits::request_client(&app, &extensions, &headers);
     let slot = match SocketSlot::take(&app, ip, from_header) {
@@ -301,7 +317,10 @@ async fn sync_handler(
     ws.read_buffer_size(READ_BUFFER_SIZE)
         .max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot))
+        .on_upgrade(move |socket| async move {
+            handle_socket(app, socket, ip, slot).await;
+            drop(org);
+        })
 }
 
 /// Wire a socket to a sync worker: a reader loop parses frames into the worker's input; a writer task serializes the

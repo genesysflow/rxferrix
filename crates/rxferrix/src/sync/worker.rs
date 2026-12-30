@@ -20,7 +20,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::db::dedup::IdempotencyKey;
 use crate::error::ClientError;
-use crate::runtime::{App, Identity};
+use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::sync::protocol::{
     ClientMessage, QueryId, QuerySetModification, QueryValue, RequestId, ServerMessage, StateModification, StateVersion,
 };
@@ -162,6 +162,11 @@ pub struct SyncWorker {
     /// Fires when the authenticated session ends (sign-out, revocation, ...): the socket then ends with `AuthError`
     /// right away instead of at token expiry (`crate::auth::revocation`).
     session_watch: Option<crate::auth::SessionWatch>,
+    /// On an org's socket: whether its identity may use the org, once that was asked ([`crate::orgs`]).
+    access: Option<crate::orgs::Access>,
+    /// Without access: the answers to query set changes, by the version they belong to (the manager gets none of the
+    /// queries).
+    refused: Vec<(u64, StateModification)>,
     /// When the client last sent anything ([`SILENCE_LIMIT`]).
     last_heard: Instant,
     /// One permit per running mutation or action ([`MAX_IN_FLIGHT`]).
@@ -225,6 +230,8 @@ async fn run_from(
         auth_expires_at: None,
         auth_error: None,
         session_watch: None,
+        access: None,
+        refused: Vec::new(),
         last_heard: Instant::now(),
         in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
         held: Default::default(),
@@ -280,6 +287,10 @@ impl SyncWorker {
                         }
                         self.send(ServerMessage::Ping).await?
                     }
+                    // The client connects again, and gets what it may see then.
+                    _ = crate::orgs::Access::changed(&mut self.access) => {
+                        return Err(Fatal("access to the organization has changed".into()));
+                    }
                     _ = sleep_until_opt(auth_expiry) => {
                         self.auth_error = Some("access token expired".into());
                         return Err(Fatal("access token expired".into()));
@@ -327,6 +338,10 @@ impl SyncWorker {
         debug_assert!(end.ts >= self.sent.ts, "transitions must not go back in time");
         let start = std::mem::replace(&mut self.sent, end);
         let mut modifications = update.into_modifications();
+        if !self.refused.is_empty() {
+            let answered = self.refused.iter().take_while(|(version, _)| *version <= end.query_set).count();
+            modifications.extend(self.refused.drain(..answered).map(|(_, m)| m));
+        }
         if self.diffs {
             // Every modification reaches the client in order on this connection, so after this Transition the client
             // has exactly the values recorded here.
@@ -365,6 +380,7 @@ impl SyncWorker {
                         self.query_set
                     )));
                 }
+                let allowed = self.allowed().await;
                 let mut forwarded = Vec::with_capacity(modifications.len());
                 // About what the forwarded modifications hold, for the manager's queue (`MAX_QUEUED_MODIFY_BYTES`).
                 const ENTRY_BYTES: usize = 32;
@@ -390,6 +406,16 @@ impl SyncWorker {
                             }
                             self.live.insert(*query_id, size);
                             self.live_args_bytes += size;
+                            if !allowed {
+                                let error = ClientError::from_anyhow(&crate::orgs::denied(), self.app.options().dev);
+                                let failed = StateModification::QueryFailed {
+                                    query_id: *query_id,
+                                    error,
+                                    log_lines: Vec::new(),
+                                };
+                                self.refused.push((new_version, failed));
+                                continue;
+                            }
                             bytes += ENTRY_BYTES + size + udf_path.len();
                             forwarded.push(m);
                         }
@@ -397,6 +423,11 @@ impl SyncWorker {
                             // Removing an id that isn't live is harmless (e.g. a client racing a reconnect); ignore it.
                             if let Some(size) = self.live.remove(query_id) {
                                 self.live_args_bytes -= size;
+                                if !allowed {
+                                    let removed = StateModification::QueryRemoved { query_id: *query_id };
+                                    self.refused.push((new_version, removed));
+                                    continue;
+                                }
                                 bytes += ENTRY_BYTES;
                                 forwarded.push(m);
                             }
@@ -417,9 +448,10 @@ impl SyncWorker {
                 // An invalid, expired or revoked token ends the socket with AuthError (the client refreshes and
                 // reconnects); a valid one becomes this socket's identity until it expires. Query results may depend
                 // on who is asking: the manager moves every subscription to the shared query for the new identity.
+                let accounts = self.app.main_app();
                 let (identity, expires_at, watch) = match token {
                     None => (Identity::default(), None, None),
-                    Some(token) => match self.app.auth().authenticate_watched(&self.app, &token).await {
+                    Some(token) => match accounts.auth().authenticate_watched(&accounts, &token).await {
                         Ok((a, watch)) => (a.identity, Some(deadline(a.expires_at)), watch),
                         Err(e) => {
                             self.auth_error = Some(e.to_string());
@@ -431,6 +463,16 @@ impl SyncWorker {
                 self.auth_expires_at = expires_at;
                 self.session_watch = watch;
                 self.identity_version = base_version + 1;
+                if self.app.org().is_some() {
+                    let access = crate::orgs::Access::enter(&self.app, &self.identity).await;
+                    let before = self.access.replace(access);
+                    // What it asked for until now was answered for the other access: it connects again and asks anew.
+                    if !self.live.is_empty()
+                        && before.is_some_and(|b| Some(b.allowed) != self.access.as_ref().map(|a| a.allowed))
+                    {
+                        return Err(Fatal("access to the organization has changed".into()));
+                    }
+                }
                 self.conn.authenticate(self.identity_version, identity).await?;
             }
             msg @ (ClientMessage::Mutation { .. } | ClientMessage::Action { .. }) => {
@@ -451,6 +493,17 @@ impl SyncWorker {
             ClientMessage::Pong => {}
         }
         Ok(())
+    }
+
+    /// Whether the socket's identity may use the app: an org's asks the app's access query (once per identity).
+    async fn allowed(&mut self) -> bool {
+        if self.app.org().is_none() {
+            return true;
+        }
+        if self.access.is_none() {
+            self.access = Some(crate::orgs::Access::enter(&self.app, &self.identity).await);
+        }
+        self.access.as_ref().is_some_and(|a| a.allowed)
     }
 
     /// Count a mutation or action against the function rate limits; over the limit, answer it with `rate_limited`
@@ -492,7 +545,10 @@ impl SyncWorker {
                 let key = session_id.map(|session_id| IdempotencyKey { session_id, request_id });
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await;
+                    let run = match app.admits(&identity).await {
+                        true => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
+                        false => MutationRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
+                    };
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);
                     let _ = tx.send(Completion::Mutation { request_id, result, log_lines });
@@ -501,7 +557,10 @@ impl SyncWorker {
             ClientMessage::Action { request_id, udf_path, args } => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = app.execute_action(&udf_path, args, &identity).await;
+                    let run = match app.admits(&identity).await {
+                        true => app.execute_action(&udf_path, args, &identity).await,
+                        false => ActionRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
+                    };
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);
                     let _ = tx.send(Completion::Action { request_id, result, log_lines });

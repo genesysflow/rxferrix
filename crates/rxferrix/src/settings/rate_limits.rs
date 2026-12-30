@@ -273,7 +273,8 @@ pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
 
 fn take(app: &App, rule: &Compiled, ip: Option<IpAddr>) -> std::result::Result<(), RateLimited> {
     let ip = client_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
-    app.auth()
+    app.main_app()
+        .auth()
         .request_limiter
         .take((rule.id, ip), rule.burst, rule.per_sec)
         .map_err(|retry_after| RateLimited { retry_after })
@@ -287,6 +288,7 @@ pub(crate) fn check_function(
     identity: &Identity,
     ip: impl FnOnce() -> Option<IpAddr>,
 ) -> std::result::Result<(), RateLimited> {
+    let app = &app.main_app();
     if !app.auth().function_limits_on() || identity.admin_id.is_some() || path.starts_with("_system/") {
         return Ok(());
     }
@@ -310,7 +312,7 @@ pub(crate) fn request_client(
     headers: &axum::http::HeaderMap,
 ) -> (Option<IpAddr>, bool) {
     let peer = parts.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let current = app.auth().current();
+    let current = app.main_app().auth().current();
     let (ip, header) = crate::auth::http::client_ip(&current.proxy, headers, peer);
     (ip, header.is_some())
 }

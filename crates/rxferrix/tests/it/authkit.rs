@@ -92,7 +92,12 @@ pub struct Ws {
 
 impl Ws {
     pub async fn connect(addr: SocketAddr) -> Ws {
-        let (stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
+        Self::connect_to(&format!("ws://{addr}")).await
+    }
+
+    /// [`Ws::connect`] to the server (or org) at `base`.
+    pub async fn connect_to(base: &str) -> Ws {
+        let (stream, _) = tokio_tungstenite::connect_async(format!("{base}/api/sync")).await.unwrap();
         let mut ws = Ws { stream, next_query: 0, query_set: 0, identity: 0 };
         let session = format!("s-{}", rand::random::<u64>());
         ws.send(json!({ "type": "Connect", "sessionId": session, "connectionCount": 0, "lastCloseReason": null }))

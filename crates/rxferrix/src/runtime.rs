@@ -39,19 +39,26 @@ pub struct QueryCtx {
     pub storage: crate::storage::QueryStorage,
     /// Environment variables, set from the dashboard; reading one makes the query depend on it (`crate::env`).
     pub env: crate::env::Env,
+    org: Option<Arc<str>>,
     dev: bool,
 }
 
 impl QueryCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.org.as_deref()
+    }
+
     /// A query context over `db` (e.g. a mutation's transaction: a workflow's query steps), with no identity.
     pub(crate) fn internal(
         db: QueryDb,
         storage: crate::storage::QueryStorage,
         sbox: Arc<crate::auth::secretbox::SecretBox>,
+        org: Option<Arc<str>>,
         dev: bool,
     ) -> QueryCtx {
         let env = crate::env::Env::in_db(db.share(), sbox);
-        QueryCtx { db, auth: Auth::new(Identity::anonymous()), storage, env, dev }
+        QueryCtx { db, auth: Auth::new(Identity::anonymous()), storage, env, org, dev }
     }
 
     /// The commit time (ms since the epoch) of the snapshot the query runs at. Deterministic per ts.
@@ -84,11 +91,19 @@ pub struct MutationCtx {
     pub env: crate::env::Env,
     /// Delete users and end sessions, in this mutation's transaction (`crate::auth::users`).
     pub users: crate::auth::Users,
+    /// Create and delete orgs, in this mutation's transaction (`crate::orgs`; main database only).
+    pub orgs: crate::orgs::Orgs,
+    org: Option<Arc<str>>,
     now: f64,
     dev: bool,
 }
 
 impl MutationCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.org.as_deref()
+    }
+
     /// The time (ms since the epoch) this mutation commits at.
     pub fn now(&self) -> f64 {
         self.now
@@ -118,6 +133,22 @@ pub struct ActionCtx {
 }
 
 impl ActionCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.app.org()
+    }
+
+    /// The app of the org `name`, to run functions in its database: `ctx.org_app("acme").await?.mutation::<F>(args)`.
+    /// Server code: nothing asks whether the caller may ([`crate::RxFerrix::orgs`]).
+    pub async fn org_app(&self, name: &str) -> crate::Result<crate::orgs::OrgApp> {
+        self.app.org_app(name).await
+    }
+
+    /// The app of the main database (itself, outside an org): `ctx.main_app().mutation::<record_usage>(args)`.
+    pub fn main_app(&self) -> App {
+        self.app.main_app()
+    }
+
     /// True when the app runs in dev mode (`rxferrix serve --dev`, and `TestApp`).
     pub fn is_dev(&self) -> bool {
         self.app.options().dev
@@ -141,7 +172,7 @@ impl ActionCtx {
     /// The server's mailer, the one auth emails use (`--smtp-url`, `AuthConfig::mailer`, SMTP from the dashboard's
     /// settings; the dev log mailer in `--dev`), or `None` when email isn't configured.
     pub fn mailer(&self) -> Option<Arc<dyn crate::auth::Mailer>> {
-        self.app.auth().mailer()
+        self.app.main_app().auth().mailer()
     }
 
     /// Send an email through the server's mailer: `ctx.send_email(Email::new(to, subject, text).html(html))`. A
@@ -300,6 +331,11 @@ pub struct AppOptions {
     pub max_sockets_per_ip: Option<usize>,
     /// Which of RxFerrix's own endpoints the server has ([`Api`]). Default: all of them.
     pub api: Api,
+    /// A database per organization ([`crate::orgs`]). Default: none.
+    pub orgs: Option<crate::orgs::OrgsConfig>,
+    /// Set on the app of an org. Not for app code.
+    #[doc(hidden)]
+    pub org: Option<crate::orgs::OrgOf>,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -373,6 +409,8 @@ impl Default for AppOptions {
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_sockets_per_ip: None,
             api: Api::Full,
+            orgs: None,
+            org: None,
         }
     }
 }
@@ -446,7 +484,9 @@ struct AppInner {
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
     /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
-    socket_count: crate::server::SocketCount,
+    socket_count: Arc<crate::server::SocketCount>,
+    /// The orgs' apps, with `AppOptions::orgs`.
+    orgs: Option<Arc<crate::orgs::Registry>>,
     /// `--dev`'s warnings about integers past 2^53 in results ([`crate::precision`]).
     unsafe_ints: crate::precision::UnsafeIntWarnings,
     /// The app's background tasks ([`App::spawn`]).
@@ -642,6 +682,12 @@ impl App {
         )?;
         let storage = Arc::new(storage);
         let readers = db.readers();
+        // The orgs' sockets count with the main app's.
+        let socket_count = match options.org.as_ref().and_then(|org| org.main.upgrade()) {
+            Some(main) => main.inner.socket_count.clone(),
+            None => Default::default(),
+        };
+        let orgs = options.orgs.clone().map(|config| Arc::new(crate::orgs::Registry::new(config)));
         let app = App {
             inner: Arc::new(AppInner {
                 db,
@@ -662,11 +708,15 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
-                socket_count: Default::default(),
+                socket_count,
+                orgs,
                 unsafe_ints: Default::default(),
                 tasks: Default::default(),
             }),
         };
+        if let Some(orgs) = &app.inner.orgs {
+            orgs.set_main(app.downgrade());
+        }
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;
@@ -683,6 +733,10 @@ impl App {
             let _ = app.inner.replication.set(r);
         }
         Ok(app)
+    }
+
+    pub(crate) fn org_registry(&self) -> Option<&Arc<crate::orgs::Registry>> {
+        self.inner.orgs.as_ref()
     }
 
     pub(crate) fn downgrade(&self) -> WeakApp {
@@ -891,6 +945,15 @@ impl App {
             )
             .into());
         }
+        // Without orgs (a test of an org's functions on a plain app) they run in the one database there is.
+        let (in_org, has_orgs) = (self.org().is_some(), self.inner.orgs.is_some());
+        if (in_org || has_orgs) && def.org != in_org && !crate::private::is_system_path(path) {
+            let message = match def.org {
+                true => format!("'{path}' runs in an org's database: call it on /api/orgs/<name>"),
+                false => format!("'{path}' runs in the main database, not in an org's (it isn't marked `org`)"),
+            };
+            return Err(FunctionNotFound::new("wrong_database", message).into());
+        }
         if def.handler.kind() != kind {
             return Err(FunctionNotFound::new(
                 "function_not_found",
@@ -1046,6 +1109,10 @@ impl App {
         Ok(decode_output(&out)?)
     }
 
+    fn org_name(&self) -> Option<Arc<str>> {
+        self.options().org.as_ref().map(|org| org.name.clone())
+    }
+
     /// The guard to run for a call of `def` at `path` from `origin`, if any ([`crate::guard`]).
     fn guard_for(&self, def: &FunctionDef, path: &str, origin: Origin) -> Option<(Guard, GuardedFunction)> {
         let guard = self.options().guard.as_ref().filter(|_| origin.guarded(path, def.visibility))?;
@@ -1136,7 +1203,7 @@ impl App {
         let db = self.db_at(snapshot.clone());
         let storage = crate::storage::QueryStorage::new(db.share(), self.storage().clone());
         let env = crate::env::Env::in_db(db.share(), self.env_box());
-        QueryCtx { db, auth, storage, env, dev: self.options().dev }
+        QueryCtx { db, auth, storage, env, org: self.org_name(), dev: self.options().dev }
     }
 
     /// The context of a guard that reads `db`.
@@ -1248,6 +1315,8 @@ impl App {
             workflows: crate::workflow::Workflows::in_mutation(txn.clone(), path, pools),
             env: crate::env::Env::in_db(MutationDb::new(txn.clone()).share(), self.env_box()),
             users: crate::auth::Users::new(MutationDb::new(txn.clone())),
+            orgs: crate::orgs::Orgs::new(MutationDb::new(txn.clone()), self),
+            org: self.org_name(),
             now: txn.now(),
             dev: self.options().dev,
         };

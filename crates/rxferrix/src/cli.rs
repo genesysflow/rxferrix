@@ -389,6 +389,7 @@ pub struct RxFerrix {
     max_sockets_per_ip: Option<usize>,
     lock_wait: Option<Duration>,
     max_worker_threads: Option<usize>,
+    orgs: Option<crate::orgs::OrgsConfig>,
 }
 
 /// What [`RxFerrix::on_start`] runs.
@@ -540,6 +541,13 @@ impl RxFerrix {
         self
     }
 
+    /// Give every organization a database of its own: `.orgs(OrgsConfig::new::<can_open>())`, where the query
+    /// `can_open` of the main database says who may use an org. See [`crate::orgs`].
+    pub fn orgs(mut self, config: crate::orgs::OrgsConfig) -> Self {
+        self.orgs = Some(config);
+        self
+    }
+
     /// Run `hook` when `serve` starts, once the app is open and before the scheduler runs or the server accepts a
     /// connection: start background services that live as long as the server, clear state a previous run left
     /// behind. An error stops `serve` before it listens. Repeated calls run in order.
@@ -640,6 +648,7 @@ impl RxFerrix {
             scheduler: self.scheduler,
             guard: self.guard,
             api: self.api,
+            orgs: self.orgs,
             max_sockets: self.max_sockets.unwrap_or(base.max_sockets),
             max_sockets_per_ip: self.max_sockets_per_ip.or(base.max_sockets_per_ip),
             ..base
@@ -1144,7 +1153,11 @@ fn serve_runtime(max_threads: Option<usize>) -> std::io::Result<tokio::runtime::
 }
 
 fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
-    let RxFerrix { auth, storage, scheduler, web, guard, on_start, api, .. } = app;
+    let RxFerrix { auth, storage, scheduler, web, guard, on_start, api, mut orgs, .. } = app;
+    if let Some(orgs) = &mut orgs {
+        anyhow::ensure!(args.takeover.is_none(), "--takeover doesn't work with orgs yet");
+        orgs.migrate = args.migrate;
+    }
     let max_sockets = args.max_sockets.or(app.max_sockets).unwrap_or(crate::runtime::DEFAULT_MAX_SOCKETS);
     let max_sockets_per_ip = args.max_sockets_per_ip.or(app.max_sockets_per_ip);
     let lock_wait = args.lock_wait.or(app.lock_wait).unwrap_or_default();
@@ -1214,6 +1227,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             storage,
             scheduler,
             guard,
+            orgs,
             ..Default::default()
         };
         args.ops.apply(&mut options);
@@ -1385,6 +1399,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
                 }
                 tokio::time::sleep(DRAIN_GRACE).await;
                 app.begin_close();
+                app.close_orgs().await;
                 // A backup or replication snapshot still copying the database would hold it open long after this.
                 crate::ops::backup::interrupt_snapshots();
             })

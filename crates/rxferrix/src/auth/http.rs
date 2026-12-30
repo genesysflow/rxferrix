@@ -199,7 +199,10 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub async fn identity_from_headers(app: &App, headers: &HeaderMap) -> Result<Identity, AuthFailure> {
     match bearer_token(headers) {
         None => Ok(Identity::default()),
-        Some(token) => app.auth().authenticate(app, token).await.map(|a| a.identity).map_err(token_failure),
+        Some(token) => {
+            let accounts = app.main_app();
+            accounts.auth().authenticate(&accounts, token).await.map(|a| a.identity).map_err(token_failure)
+        }
     }
 }
 

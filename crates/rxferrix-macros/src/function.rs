@@ -241,6 +241,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let macro_name = kind.macro_name(internal);
     let mut errors = Errors::default();
     let mut dev_only = false;
+    let mut org = false;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("dev_only") && kind != FnKind::Workflow {
             if dev_only {
@@ -251,11 +252,21 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             }
             dev_only = true;
             Ok(())
+        } else if meta.path.is_ident("org") && kind != FnKind::Workflow {
+            if org {
+                return Err(meta.error("duplicate `org`"));
+            }
+            if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                return Err(meta.error(format_args!("`org` takes no value: write `#[{macro_name}(org)]`")));
+            }
+            org = true;
+            Ok(())
         } else if kind == FnKind::Workflow {
             Err(meta.error("#[workflow] takes no arguments"))
         } else {
             Err(meta.error(format_args!(
-                "unknown #[{macro_name}] argument; the only one is `dev_only` (refused unless the server runs with --dev)"
+                "unknown #[{macro_name}] argument; there are `dev_only` (refused unless the server runs with --dev) and `org` (runs in \
+                 an org's database)"
             )))
         }
     });
@@ -591,6 +602,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 name: #name_str,
                 visibility: ::rxferrix::__private::Visibility::#visibility,
                 dev_only: #dev_only,
+                org: #org,
                 docs: #docs,
                 handler: ::rxferrix::__private::Handler::#variant(#body),
                 ts: #ts,

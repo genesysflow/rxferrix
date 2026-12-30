@@ -43,6 +43,7 @@ mod model;
 mod oauth_presets;
 mod olap;
 mod ops;
+mod orgs;
 mod pagination;
 mod patches;
 mod query_cache;

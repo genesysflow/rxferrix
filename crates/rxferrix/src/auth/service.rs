@@ -310,7 +310,15 @@ pub(crate) fn now_s() -> u64 {
 impl AuthService {
     /// Load the server secret from `dir` and set up mail, OAuth and limits from `config`.
     pub fn new(dir: &Path, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
-        let keys = Keys::load_or_create(dir)?;
+        Self::with_keys(Keys::load_or_create(dir)?, config, dev)
+    }
+
+    /// [`AuthService::new`] for the org whose directory is `dir`: it has no secret of its own ([`Keys::of_org`]).
+    pub(crate) fn for_org(&self, dir: &str, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
+        Self::with_keys(self.keys.of_org(dir), config, dev)
+    }
+
+    fn with_keys(keys: Keys, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
         for p in config.oauth.iter().filter(|p| !p.is_configured()) {
             tracing::warn!("auth: OAuth provider `{}` has no client id/secret configured; it is disabled", p.id);
         }

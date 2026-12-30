@@ -646,7 +646,14 @@ impl App {
         let migrations = crate::migrations::declared(&tables)?;
         let dir = dir.as_ref().to_path_buf();
         let data_dir = dir.clone();
-        let auth = crate::auth::AuthService::new(&dir, options.auth.clone(), options.dev)?;
+        let auth = match &options.org {
+            Some(org) => {
+                crate::ops::backup::create_private_dir_all(&dir)?;
+                let main = org.main.upgrade().context("the app of this org has been dropped")?;
+                main.auth().for_org(&org.dir, options.auth.clone(), options.dev)?
+            }
+            None => crate::auth::AuthService::new(&dir, options.auth.clone(), options.dev)?,
+        };
         let scheduler = crate::scheduler::SchedulerState::new(&options)?;
         let open_options = crate::db::OpenOptions {
             readers: options.readers,

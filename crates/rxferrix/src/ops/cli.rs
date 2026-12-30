@@ -846,4 +846,49 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn flags_of_a_server_with_orgs() {
+        let member = |rest: &[&str]| {
+            let name = ["--follow", "main:8091", "--server-name", "quiet-1"];
+            parse(&name.iter().chain(rest).copied().collect::<Vec<_>>())
+        };
+        let refused = |ops: OpsServeArgs, why: &str| {
+            let e = ops.check(true).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+
+        let ops = member(&["--peers", "10.0.0.3:8092", "--server-group", "quiet", "--server-max-orgs", "1"]).unwrap();
+        ops.check(true).unwrap();
+        let server = ops.org_server("quiet-1", "id");
+        assert_eq!((server.name.as_str(), server.id.as_str(), server.group.as_str()), ("quiet-1", "id", "quiet"));
+        assert_eq!((server.address.as_deref(), server.max_orgs), (Some("10.0.0.3:8092"), Some(1)));
+        // Not for an app without orgs.
+        assert!(ops.check(false).is_err());
+
+        // The others have to be told an address that leads here.
+        refused(member(&["--peers", "0.0.0.0:8092"]).unwrap(), "--server-address");
+        let ops = member(&["--peers", "0.0.0.0:8092", "--server-address", "b.internal:8092"]).unwrap();
+        ops.check(true).unwrap();
+        assert_eq!(ops.org_server("quiet-1", "id").address.as_deref(), Some("b.internal:8092"));
+
+        // A name goes with both; `main` is the primary's.
+        assert!(member(&[]).is_err());
+        assert!(parse(&["--server-name", "b", "--peers", "10.0.0.3:8092"]).is_err());
+        assert!(parse(&["--follow", "main:8091", "--peers", "10.0.0.3:8092"]).is_err());
+        for name in ["main", "Quiet", "a b"] {
+            let args = ["--follow", "main:8091", "--server-name", name, "--peers", "10.0.0.3:8092"];
+            refused(parse(&args).unwrap(), "--server-name: 1 to 63");
+        }
+
+        // The primary has a group and a limit as well; a server alone doesn't, nor does a plain follower.
+        parse(&["--followers", "10.0.0.1:8091", "--server-max-orgs", "5"]).unwrap().check(true).unwrap();
+        refused(parse(&["--server-group", "quiet"]).unwrap(), "among several");
+        refused(parse(&["--follow", "main:8091", "--server-max-orgs", "5"]).unwrap(), "among several");
+        refused(member(&["--peers", "10.0.0.3:8092", "--server-group", "Very quiet"]).unwrap(), "--server-group");
+
+        // Only a server with orgs of its own has something to replicate next to the primary.
+        refused(parse(&["--follow", "main:8091", "--replicate-to", "/r"]).unwrap(), "made by the primary");
+        member(&["--peers", "10.0.0.3:8092", "--replicate-to", "/r"]).unwrap().check(true).unwrap();
+    }
 }

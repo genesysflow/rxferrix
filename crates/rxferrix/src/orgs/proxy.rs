@@ -11,10 +11,11 @@
 //! WebSocket it sends back to where it came from ([`GO_TO`]), which connects to the new server itself: so no socket is
 //! left that goes through a server which has nothing to do with the org any more.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::Router;
@@ -59,6 +60,8 @@ pub(super) struct Peers {
     client: Client<Connector, Body>,
     /// Where the primary is, for a server that follows it.
     primary: Mutex<Option<String>>,
+    /// When it was last logged that a server can't be reached: each request to one that is away would.
+    warned: Mutex<HashMap<String, Instant>>,
 }
 
 impl Peers {
@@ -69,11 +72,20 @@ impl Peers {
             .pool_idle_timeout(IDLE)
             .http1_max_buf_size(MAX_HEADERS as usize)
             .build(Connector { tls: tls.clone(), timing });
-        Ok(Peers { tls, timing, client, primary: Mutex::default() })
+        Ok(Peers { tls, timing, client, primary: Mutex::default(), warned: Mutex::default() })
     }
 
     pub(super) fn follows(&self, primary: &str) {
         *self.primary.lock().unwrap_or_else(|e| e.into_inner()) = Some(primary.to_string());
+    }
+
+    fn warn(&self, server: &str, e: &crate::Error) {
+        const EVERY: Duration = Duration::from_secs(10);
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.get(server).is_none_or(|at| at.elapsed() >= EVERY) {
+            warned.insert(server.to_string(), Instant::now());
+            tracing::warn!(server, "passing a request on to another server: {e:#}");
+        }
     }
 
     /// Where `server` is reached.
@@ -202,7 +214,10 @@ pub(super) async fn pass_on(main: &App, mut server: String, target: &str, mut re
         let mut response = match sent.await {
             Ok(response) => response,
             Err(e) => {
-                tracing::warn!(server, "passing a request on to another server: {e:#}");
+                match registry.peers(main) {
+                    Ok(peers) => peers.warn(&server, &e),
+                    Err(e) => tracing::error!("reaching other servers: {e:#}"),
+                }
                 return unavailable(true);
             }
         };

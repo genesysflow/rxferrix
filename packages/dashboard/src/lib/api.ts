@@ -199,6 +199,30 @@ export interface OrgSummary {
   open: boolean;
   nextWake: number | null;
   deleted: boolean;
+  /** The server that has it, and the group of servers it belongs on. */
+  server: string;
+  group: string;
+  /** The server it is being moved to. */
+  movingTo: string | null;
+  /** Why the last attempt to move it failed. */
+  moveError: string | null;
+}
+
+/** A server that shares the orgs with others (`ServerSummary` in crates/rxferrix/src/orgs/servers.rs). */
+export interface ServerSummary {
+  name: string;
+  group: string;
+  address: string | null;
+  maxOrgs: number | null;
+  /** Its orgs are moved elsewhere, and it gets no others. */
+  draining: boolean;
+  /** When it was last heard of. */
+  seen: number;
+  /** The part of its processors in use, 0 to 1. */
+  cpu: number;
+  orgs: number;
+  open: number;
+  busiest: { name: string; load: number }[];
 }
 
 /** `GET /api/admin/orgs`. */
@@ -215,6 +239,13 @@ export const orgs = {
     "query",
     "_system/orgs:list",
   ),
+};
+
+export const servers = {
+  list: makeFunctionReference<"query", Record<string, never>, ServerSummary[]>("query", "_system/orgs/servers:list_servers"),
+  moveTo: makeFunctionReference<"mutation", { name: string; to: string }, null>("mutation", "_system/orgs/servers:move_to"),
+  drain: makeFunctionReference<"mutation", { name: string; on: boolean }, null>("mutation", "_system/orgs/servers:drain"),
+  remove: makeFunctionReference<"mutation", { name: string }, null>("mutation", "_system/orgs/servers:remove_server"),
 };
 
 /** A stored file (`FileSummary` in crates/rxferrix/src/storage/mod.rs). */

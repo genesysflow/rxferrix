@@ -53,6 +53,7 @@ pub struct Keys {
     hash: [u8; 32],
     storage: [u8; 32],
     follow: [u8; 32],
+    orgs: [u8; 32],
     settings: Arc<SecretBox>,
 }
 
@@ -90,11 +91,19 @@ impl Keys {
             hash: blake3::derive_key("rxferrix auth v1 stored token hash key", secret),
             storage: blake3::derive_key("rxferrix storage v1 upload url HMAC key", secret),
             follow: blake3::derive_key("rxferrix followers v1 Ed25519 link key seed", secret),
+            orgs: blake3::derive_key("rxferrix orgs v1 server secret", secret),
             settings: Arc::new(SecretBox::new(blake3::derive_key(
                 "rxferrix settings v1 XChaCha20-Poly1305 secret encryption key",
                 secret,
             ))),
         }
+    }
+
+    /// The keys of the org whose directory is `dir`. They follow from this app's, which every server of the app has:
+    /// what an org signed (the URLs of its files) is good on any server it moves to. Another org's are others, also
+    /// one's that had its name before (`dir` is never used again).
+    pub(crate) fn of_org(&self, dir: &str) -> Keys {
+        Keys::from_secret(blake3::keyed_hash(&self.orgs, dir.as_bytes()).as_bytes())
     }
 
     /// The HMAC-SHA256 key that signs file upload URLs (`crate::storage`).

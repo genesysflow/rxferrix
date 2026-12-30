@@ -308,6 +308,7 @@ async fn an_org_moves_while_it_is_used() {
     let org = p.t.app().org_app("acme").await.unwrap();
     let file = org.action::<app::save>(()).await.unwrap();
     org.mutation::<app::add_later>(("later".to_string(), 1500)).await.unwrap();
+    let upload = org.mutation::<app::upload_url>(()).await.unwrap();
     drop(org);
     let stop = Arc::new(AtomicBool::new(false));
     let clients: Vec<_> = (0..12)
@@ -370,6 +371,10 @@ async fn an_org_moves_while_it_is_used() {
     let url = app.org_app("acme").await.unwrap().query::<app::file_url>((file,)).await.unwrap().unwrap();
     let got = reqwest::get(format!("http://{}{}", c.f.addr, &url[url.find("/api/orgs/").unwrap()..])).await.unwrap();
     assert_eq!(got.bytes().await.unwrap(), &b"contents"[..]);
+    // What the org signed on another server is good on this one.
+    let upload = format!("http://{}{}", c.f.addr, &upload[upload.find("/api/orgs/").unwrap()..]);
+    let sent = reqwest::Client::new().post(upload).body("more").send().await.unwrap();
+    assert_eq!(sent.status(), 200);
     assert!(b.has("acme") && !c.has("acme") && !has_dir(p.t.dir(), "acme"));
     assert!(p.t.dir().join("orgs-moved").exists());
     assert_eq!(std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count(), 0);
@@ -423,7 +428,9 @@ async fn orgs_follow_their_group_and_leave_a_drained_server() {
     p.begin_move("acme", "main").await.assert_user_error("already_there");
     p.begin_move("acme", "nowhere").await.assert_user_error("server_not_found");
     p.begin_move("nobody", "main").await.assert_user_error("org_not_found");
-    p.t.mutation::<servers::move_to>(("acme".to_string(), "quiet-1".to_string())).await.assert_user_error("unauthenticated");
+    p.t.mutation::<servers::move_to>(("acme".to_string(), "quiet-1".to_string()))
+        .await
+        .assert_user_error("unauthenticated");
 }
 
 /// A member that is stopped and started again has its orgs, their jobs, and nothing else.

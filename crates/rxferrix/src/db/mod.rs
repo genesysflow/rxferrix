@@ -146,6 +146,15 @@ pub struct Database {
     writer: Arc<WriterShared>,
 }
 
+/// Waits for a database file to be closed ([`Database::closed`]).
+pub(crate) struct Closed(pub(crate) tokio::sync::watch::Receiver<()>);
+
+impl Closed {
+    pub(crate) async fn wait(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
 /// Options for [`Database::open_with`].
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -264,6 +273,7 @@ impl Database {
                     last_commit: Duration::ZERO,
                     checkpoint: checkpointer.signal().clone(),
                     batch_guard,
+                    open: Default::default(),
                 })),
                 waiting: AtomicUsize::new(0),
                 durations: Mutex::new(std::collections::HashMap::new()),
@@ -285,6 +295,13 @@ impl Database {
             ann,
             _checkpointer: checkpointer,
         })
+    }
+
+    /// Told when the database is closed, with everything that writes to its files. That is after the last handle on
+    /// it is gone: dropping it takes a moment, on whichever thread does. SQLite deletes a WAL by its path when the last
+    /// connection closes, so before that nothing else may be put there.
+    pub(crate) async fn closed(&self) -> Closed {
+        Closed(self.writer.lock().await.open.subscribe())
     }
 
     /// The HNSW vector indexes ([`search::ann`]).
@@ -1003,6 +1020,29 @@ mod tests {
         let db = Database::open_with(dir.path(), &[], &OpenOptions::default()).unwrap();
         let v = db.with_writer(|c| storage::read_meta_u64(c, "probe")).await.unwrap();
         assert_eq!(v, 599);
+    }
+
+    /// Whoever puts another file in its place waits for that ([`Database::closed`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_is_told_when_the_files_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = |file: &str| dir.path().join(format!("{file}-wal")).exists();
+        for _ in 0..20 {
+            let db = Arc::new(Database::open_with(dir.path(), &[], &OpenOptions::default()).unwrap());
+            let logs = crate::exec_log::Logs::open(&dir.path().join("aux.db"), Default::default()).unwrap();
+            db.with_writer(|c| storage::write_meta(c, "probe", 1i64.into())).await.unwrap();
+            assert!(left("data.db") && left("aux.db"));
+            let (data, log) = (db.closed().await, logs.closed());
+            // The last handle is dropped elsewhere.
+            let (other, weak) = (db.clone(), Arc::downgrade(&db));
+            drop((db, logs));
+            let closing = tokio::task::spawn_blocking(move || drop(other));
+            data.wait().await;
+            assert!(weak.upgrade().is_none() && !left("data.db"));
+            log.wait().await;
+            assert!(!left("aux.db"));
+            closing.await.unwrap();
+        }
     }
 
     #[tokio::test]

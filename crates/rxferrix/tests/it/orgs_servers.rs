@@ -390,7 +390,8 @@ async fn an_org_moves_while_it_is_used() {
     assert_eq!(sent.status(), 200);
     assert!(b.has("acme") && !c.has("acme") && !has_dir(p.t.dir(), "acme"));
     assert!(p.t.dir().join("orgs-moved").exists());
-    assert_eq!(std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count(), 0);
+    let incoming = || std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count();
+    until("what had arrived is deleted", async || incoming() == 0).await;
     // No server made a key of its own for it.
     let dirs = std::fs::read_dir(b.dir.path().join("orgs")).unwrap();
     assert!(dirs.map(|dir| dir.unwrap().path().join("auth_secret.key")).all(|key| !key.exists()));

@@ -40,6 +40,8 @@ pub(crate) struct Writer {
     /// What the connection's commit and rollback hooks read ([`batch_guard`]): whether `batch` is open, and whether
     /// its transaction is gone. Dropped after `conn`.
     pub(super) batch_guard: Arc<batch_guard::BatchGuard>,
+    /// Dropped last, when `conn` is closed ([`super::Database::closed`]).
+    pub(super) open: tokio::sync::watch::Sender<()>,
 }
 
 impl std::ops::Deref for Writer {

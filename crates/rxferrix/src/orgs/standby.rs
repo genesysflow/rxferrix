@@ -191,7 +191,11 @@ impl Shipper {
         org: &Org,
     ) -> crate::Result<Shipper> {
         if org.in_sync {
-            app.db().with_writer(|_| Ok(app.db().gate().shut(0))).await?;
+            let shut = |_: &rusqlite::Connection| {
+                app.db().gate().shut(0);
+                Ok(())
+            };
+            app.db().with_writer(shut).await?;
         }
         let (ready, mut usable) = watch::channel(!org.in_sync);
         let syncing = Arc::new(AtomicBool::new(false));

@@ -645,6 +645,7 @@ impl std::panic::RefUnwindSafe for ClearLock {}
 pub struct Logs {
     tx: SyncSender<Msg>,
     shared: Arc<Shared>,
+    closed: tokio::sync::watch::Receiver<()>,
 }
 
 impl std::fmt::Debug for Logs {
@@ -679,13 +680,22 @@ impl Logs {
             reader: Mutex::new(None),
             clearing: ClearLock::default(),
         });
+        let (open, closed) = tokio::sync::watch::channel(());
         let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("rxferrix-exec-log".into())
-            .spawn(move || writer_loop(conn, rx, thread_shared, retention))
+            .spawn(move || {
+                writer_loop(conn, rx, thread_shared, retention);
+                drop(open);
+            })
             .context("spawning the execution log writer")?;
-        Ok(Logs { tx, shared })
+        Ok(Logs { tx, shared, closed })
+    }
+
+    /// Told when the log's writer has closed its file, a moment after the last handle is gone.
+    pub(crate) fn closed(&self) -> crate::db::Closed {
+        crate::db::Closed(self.closed.clone())
     }
 
     /// Record an execution. Never blocks: if the writer is behind (its queue is full, or holds

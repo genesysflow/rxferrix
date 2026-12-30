@@ -181,6 +181,14 @@ mod tests {
         })
     }
 
+    async fn shut(db: &Database, has: u64) -> anyhow::Result<()> {
+        let shut = |_: &rusqlite::Connection| {
+            db.gate().shut(has);
+            Ok(())
+        };
+        db.with_writer(shut).await
+    }
+
     async fn committed(db: &Database, ts: u64) {
         db.gate().commits().wait_for(|latest| *latest >= ts).await.unwrap();
     }
@@ -189,7 +197,7 @@ mod tests {
     async fn commits_are_published_once_the_other_server_has_them() {
         let (_dir, db) = db();
         assert_eq!(write(&db, 1).await.unwrap().unwrap(), 1);
-        db.with_writer(|_| Ok(db.gate().shut(1))).await.unwrap();
+        shut(&db, 1).await.unwrap();
         db.settled(1).await.unwrap();
         // In order, one after the other: the writer goes on.
         let first = write(&db, 1);
@@ -233,7 +241,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn after_it_failed_nothing_is_confirmed_or_shown() {
         let (_dir, db) = db();
-        db.with_writer(|_| Ok(db.gate().shut(0))).await.unwrap();
+        shut(&db, 0).await.unwrap();
         let held = write(&db, 1);
         committed(&db, 1).await;
         let read = tokio::spawn({
@@ -293,7 +301,7 @@ mod tests {
         write().await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(10), applied(1)).await.unwrap();
 
-        db.with_writer(|_| Ok(db.gate().shut(1))).await.unwrap();
+        shut(&db, 1).await.unwrap();
         let (second, third) = (write(), write());
         committed(&db, 3).await;
         db.gate().has(2);

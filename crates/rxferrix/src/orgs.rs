@@ -976,16 +976,12 @@ impl Registry {
         lock: crate::ops::DirLock,
         place: OwnedSemaphorePermit,
     ) {
-        let gone = app.downgrade();
+        let (data, logs) = (app.db().closed().await, app.logs().closed());
         drop((app, router));
-        let started = Instant::now();
-        while gone.upgrade().is_some() {
-            if started.elapsed() > 2 * CLOSE_GRACE {
-                // Sealed: whatever still holds it can't write to the database.
-                tracing::warn!(org = name, "something still uses this closed org");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        // (Sealed: whatever still holds it after that can't write to the database.)
+        let closed = futures::future::join(data.wait(), logs.wait());
+        if tokio::time::timeout(2 * CLOSE_GRACE, closed).await.is_err() {
+            tracing::warn!(org = name, "something still uses this closed org");
         }
         drop(lock);
         drop(place);

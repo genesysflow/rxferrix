@@ -157,7 +157,10 @@ async fn a_server_that_lost_an_org_unawares_answers_nothing() {
     let clients: Vec<Client> =
         futures::future::join_all(clients).await.into_iter().map(|client| client.unwrap()).collect();
     let acked: usize = clients.iter().map(|c| c.acked.len()).sum();
-    println!("{times} times, {acked} writes, the longest took {:?}", clients.iter().map(|c| c.longest).max().unwrap());
+    let longest = clients.iter().map(|c| c.longest).max().unwrap();
+    println!("{times} times, {acked} writes, the longest took {longest:?}");
+    // (An org also comes back to a server that is still closing what it had: nothing may hold that up.)
+    assert!(longest < Duration::from_secs(5), "{longest:?}");
     let on = p.row("acme").await.server;
     let has = [(PRIMARY, p.t.app()), ("b", &b.f.app), ("c", &c.f.app), ("d", &d.f.app)];
     let has = has.into_iter().find(|(name, _)| *name == on).unwrap().1;

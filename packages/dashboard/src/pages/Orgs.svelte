@@ -84,7 +84,7 @@
   </header>
   <div class="body">
     {#if status}
-      <p class="muted" data-testid="orgs-status">{status.open} of at most {status.maxOpen} databases open</p>
+      <p class="muted" data-testid="orgs-status">{status.open} of at most {status.maxOpen} databases open{several ? " on this server" : ""}</p>
     {/if}
     {#if several}
       <table class="grid collection servers" data-testid="servers">

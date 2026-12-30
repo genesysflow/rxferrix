@@ -73,6 +73,7 @@ static __RXFERRIX_FN_mine: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
     name: "mine",
     visibility: ::rxferrix::__private::Visibility::Public,
     dev_only: false,
+    org: false,
     docs: "",
     handler: ::rxferrix::__private::Handler::Query(|__rxferrix_ctx, __rxferrix_args| ::std::boxed::Box::pin(async move {
         let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<

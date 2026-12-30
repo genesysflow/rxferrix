@@ -378,7 +378,7 @@ fn dev_only_action() {
 fn dev_only_errors() {
     insta::assert_snapshot!(
         "fn_err_dev_only",
-        [quote!(dev_only, dev_only), quote!(dev_only = true), quote!(internal)]
+        [quote!(dev_only, dev_only), quote!(dev_only = true), quote!(org, org), quote!(org = true), quote!(internal)]
             .into_iter()
             .map(|attr| func_err(
                 FnKind::Mutation,

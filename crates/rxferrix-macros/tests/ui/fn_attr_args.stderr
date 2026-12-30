@@ -1,4 +1,4 @@
-error: unknown #[query] argument; the only one is `dev_only` (refused unless the server runs with --dev)
+error: unknown #[query] argument; there are `dev_only` (refused unless the server runs with --dev) and `org` (runs in an org's database)
  --> tests/ui/fn_attr_args.rs:5:9
   |
 5 | #[query(public)]

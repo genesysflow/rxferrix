@@ -5,7 +5,9 @@
 //! defines `pwrite`, `fsync`, `ftruncate` and `unlink` itself (which is why it is a test binary of its own), and SQLite, linked
 //! into it, calls these. They keep, next to the real files, what a disk that lost power would hold: what was
 //! synced, and any part of what wasn't. At random moments that image becomes a data directory, which must then open.
-#![cfg(all(target_os = "linux", target_pointer_width = "64"))]
+//!
+//! glibc only: musl's `pwrite64` is a macro, so SQLite calls other names there.
+#![cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;

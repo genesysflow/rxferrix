@@ -655,6 +655,7 @@ impl StorageService {
             Err(e) => anyhow::bail!("storing a file failed: {e:?}"),
         };
         let file = StoredFile { sha256, size, content_type, created_by, filename };
+        app.spread_file(id, size).await;
         match self.insert_file(app, id, &file, None).await {
             Ok(Ok(id)) => Ok(id),
             Ok(Err(problem)) => anyhow::bail!("{problem}"),
@@ -763,7 +764,7 @@ impl StorageService {
         let forget = |c: &Connection| {
             Ok(c.prepare_cached("DELETE FROM _storage_deleted WHERE deleted_at < ?1")?.execute([forget_before])?)
         };
-        app.db().with_writer(forget).await?;
+        app.db().keep_books(forget).await?;
         if stats.deleted > 0 || stats.thumbnails > 0 {
             tracing::info!(
                 "storage sweep: deleted {} orphaned blob(s) and {} thumbnail(s) of {} scanned",

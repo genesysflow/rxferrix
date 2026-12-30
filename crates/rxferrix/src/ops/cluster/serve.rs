@@ -135,6 +135,10 @@ impl Server {
         stopped: &mut watch::Receiver<bool>,
     ) -> crate::Result<Round> {
         let mut view = cluster.view();
+        let files = follow::files::place(&self.dir, &self.options);
+        if let Some(files) = files.clone() {
+            tokio::task::spawn_blocking(move || follow::files::tidy(&files)).await??;
+        }
         let known = {
             // (systemd: a unit with `Type=notify` has a time limit for starting.)
             let status = "STATUS=waiting for a primary\nEXTEND_TIMEOUT_USEC=60000000";
@@ -152,7 +156,7 @@ impl Server {
             let options = FollowOptions::elected(cluster.clone());
             crate::ops::takeover::sd_notify("STATUS=copying the database\nEXTEND_TIMEOUT_USEC=60000000");
             let copied = tokio::select! {
-                copied = follow::copy_from_elected(&self.dir, &options, cluster) => copied,
+                copied = follow::copy_from_elected(&self.dir, files.as_deref(), &options, cluster) => copied,
                 _ = stopped.wait_for(|s| *s) => return Ok(Round::Stopped),
             };
             if let Err(e) = copied {

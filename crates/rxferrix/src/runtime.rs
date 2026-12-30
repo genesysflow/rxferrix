@@ -495,6 +495,8 @@ struct AppInner {
     olap: OnceLock<Arc<crate::olap::OlapService>>,
     /// The server that clients' mutations and actions run on, while this one follows it (`crate::ops::follow`).
     primary: OnceLock<crate::ops::follow::calls::Primary>,
+    /// Where uploaded files are sent ahead of their commits, on an elected primary (`crate::ops::follow::files`).
+    file_spread: OnceLock<crate::ops::follow::files::Spread>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
     /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
@@ -744,6 +746,7 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 primary: OnceLock::new(),
+                file_spread: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
                 socket_count,
                 orgs,
@@ -792,6 +795,21 @@ impl App {
 
     pub(crate) fn downgrade(&self) -> WeakApp {
         WeakApp(Arc::downgrade(&self.inner))
+    }
+
+    pub(crate) fn set_file_spread(&self, spread: crate::ops::follow::files::Spread) {
+        let _ = self.inner.file_spread.set(spread);
+    }
+
+    pub(crate) fn file_spread(&self) -> Option<&crate::ops::follow::files::Spread> {
+        self.inner.file_spread.get()
+    }
+
+    /// A file has been written, and its document will be: what the other servers must have for that, they get now.
+    pub(crate) async fn spread_file(&self, id: crate::id::DocId, size: u64) {
+        if let Some(spread) = self.file_spread() {
+            spread.send(&id.encode(), size).await;
+        }
     }
 
     /// The analytics copy, when the app runs with `AppOptions::olap.enabled` (`--olap`).

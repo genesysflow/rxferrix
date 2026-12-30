@@ -1518,11 +1518,6 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
     let Configured { options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
     anyhow::ensure!(args.takeover.is_none(), "--takeover isn't for --servers: stop one server at a time");
     let cluster = args.ops.cluster()?;
-    anyhow::ensure!(
-        !matches!(options.storage.backend, crate::storage::StorageBackend::Local(None)),
-        "--servers needs --storage: a bucket, or a directory that all servers share. Files in this server's data \
-         directory would be gone with it"
-    );
     let signals = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let mut stop = None;
     let Some(lock) = signals.block_on(lock_dir(&args.dir, lock_wait, &mut stop))? else {

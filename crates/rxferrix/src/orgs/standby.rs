@@ -42,9 +42,9 @@ use crate::App;
 use crate::db::journal::{Consumer, META_STANDBY, META_STANDBY_TS};
 use crate::db::{Database, dedup, journal, storage};
 use crate::ops::backup;
+use crate::ops::follow::files::stored_files;
 use crate::ops::follow::link::{Backoff, Frames, Protocol};
 use crate::ops::follow::{self, Hello, Wants, Welcome};
-use crate::storage::StoredFile;
 
 /// The standby is taken for gone when it can't be reached, or says nothing, for this long.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -706,16 +706,6 @@ impl Feed {
             in_flight.push_back(self.at);
         }
     }
-}
-
-/// The files whose documents a commit wrote (true) or deleted (false).
-fn stored_files(entry: &journal::JournalEntry) -> crate::Result<Vec<(String, bool)>> {
-    let table = <StoredFile as crate::schema::Table>::NAME;
-    if !entry.changes.contains(table) {
-        return Ok(Vec::new());
-    }
-    let changes = entry.parse_raw_changes()?;
-    Ok(changes.into_iter().filter(|c| c.table == table).map(|c| (c.id, c.doc.is_some())).collect())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

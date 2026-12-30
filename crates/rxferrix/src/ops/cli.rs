@@ -84,8 +84,8 @@ pub struct OpsServeArgs {
     /// each with its name and the address where the others reach it, the same list on every server. All answer
     /// everything, like a primary (--followers) and those that follow it; when the primary is gone, another one takes
     /// its place, with every write that was answered: a write is answered once a majority of the servers has it on disk.
-    /// The first server's database is the one they start with. All need the same `auth_secret.key`, and file storage
-    /// that they share (--storage).
+    /// The first server's database is the one they start with. All need the same `auth_secret.key`. Without
+    /// --storage, each has all stored files in its data directory.
     #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
     #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow", "olap"])]
     pub servers: Vec<(String, String)>,

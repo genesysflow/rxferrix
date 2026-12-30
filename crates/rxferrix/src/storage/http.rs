@@ -202,6 +202,7 @@ async fn upload(
     };
     let filename = params.filename.as_deref().and_then(sanitize_filename);
     let file = StoredFile { sha256, size, content_type, created_by: token.b.clone(), filename };
+    app.spread_file(id, size).await;
     match service.insert_file(&app, id, &file, Some(&token)).await {
         Ok(Ok(id)) => {
             ([(header::CACHE_CONTROL, "no-store")], axum::Json(json!({ "storageId": id.as_str() }))).into_response()

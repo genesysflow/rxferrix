@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use rxferrix::ops::follow::Role;
+use rxferrix::scheduler::SchedulerOptions;
+use rxferrix::storage::{StorageConfig, StorageId};
 use rxferrix::{App, AppOptions, FunctionRef, RxFerrix};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -22,12 +24,16 @@ use crate::replication::pitr::Note;
 const NAMES: [&str; 3] = ["a", "b", "c"];
 /// Of the notes a start hook leaves; `n` is whose.
 const STARTED: i64 = 77;
+/// Of those that a job leaves.
+const LATER: i64 = 78;
 
 struct Servers {
     root: tempfile::TempDir,
     children: [Option<Child>; 3],
     http: [SocketAddr; 3],
     peers: [SocketAddr; 3],
+    /// They have a directory for files that is all of theirs.
+    shared: bool,
 }
 
 /// Addresses that nothing listens on.
@@ -41,7 +47,7 @@ impl Servers {
     fn new() -> Servers {
         let (root, http, peers) = (tempfile::tempdir().unwrap(), free(), free());
         std::fs::create_dir(root.path().join("files")).unwrap();
-        let servers = Servers { root, children: [None, None, None], http, peers };
+        let servers = Servers { root, children: [None, None, None], http, peers, shared: true };
         for i in 0..3 {
             servers.empty(i);
         }
@@ -65,13 +71,13 @@ impl Servers {
         let args = [
             ("--http", self.http[i].to_string()),
             ("--dir", dir.display().to_string()),
-            ("--storage", files.display().to_string()),
             ("--servers", list.join(",")),
             ("--server-name", NAMES[i].into()),
             ("--primary-after", "1s".into()),
             ("--lock-wait", "10s".into()),
         ];
-        args.into_iter().flat_map(|(flag, value)| [flag.to_string(), value]).collect()
+        let shared = self.shared.then(|| ("--storage", files.display().to_string()));
+        args.into_iter().chain(shared).flat_map(|(flag, value)| [flag.to_string(), value]).collect()
     }
 
     fn start(&mut self, i: usize) {
@@ -161,6 +167,59 @@ impl Servers {
     }
 }
 
+/// Files, and jobs that are done.
+impl Servers {
+    /// A mutation's value, once a primary has answered it.
+    async fn mutate(&self, i: usize, path: String, args: Value) -> Value {
+        let mut value = Value::Null;
+        self.until("it writes", async || {
+            let (status, v) = Http::new(self.http[i]).call("mutation", &path, args.clone(), None).await;
+            value = v["value"].clone();
+            status == 200
+        })
+        .await;
+        value
+    }
+
+    async fn upload_url(&self, i: usize) -> String {
+        let url = self.mutate(i, crate::storage::app::upload_url::path(), json!({})).await;
+        let url = url.as_str().unwrap();
+        url[url.find("/api/storage/").unwrap()..].to_string()
+    }
+
+    async fn post(&self, i: usize, url: &str, bytes: Vec<u8>) -> (u16, Value) {
+        let sent = reqwest::Client::new().post(format!("http://{}{url}", self.http[i])).body(bytes).send().await;
+        let sent = sent.unwrap_or_else(|e| panic!("{e:?}{}", self.logs()));
+        (sent.status().as_u16(), sent.json().await.unwrap())
+    }
+
+    async fn upload(&self, i: usize, bytes: Vec<u8>) -> String {
+        let (status, v) = self.post(i, &self.upload_url(i).await, bytes).await;
+        assert_eq!(status, 200, "{v}{}", self.logs());
+        v["storageId"].as_str().unwrap().to_string()
+    }
+
+    async fn download(&self, i: usize, id: &str) -> Option<Vec<u8>> {
+        let got = reqwest::get(format!("http://{}/api/storage/{id}", self.http[i])).await.unwrap();
+        match got.status().as_u16() {
+            200 => Some(got.bytes().await.unwrap().to_vec()),
+            404 => None,
+            status => panic!("{status}{}", self.logs()),
+        }
+    }
+
+    fn file(&self, i: usize, id: &str) -> PathBuf {
+        self.dir(i).join("storage").join(id)
+    }
+
+    fn history(&self, i: usize) -> Vec<String> {
+        let db = rusqlite::Connection::open(self.dir(i).join("aux.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut ids = db.prepare("SELECT id FROM _job_history ORDER BY id").unwrap();
+        ids.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+}
+
 impl Drop for Servers {
     fn drop(&mut self) {
         for i in 0..3 {
@@ -180,6 +239,16 @@ pub async fn note_of(ctx: &rxferrix::MutationCtx, owner: i64, n: i64) -> rxferri
     ctx.db.insert(Note { owner, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await.map(|_| ())
 }
 
+#[rxferrix::mutation]
+pub async fn note_later(ctx: &rxferrix::MutationCtx, n: i64) -> rxferrix::Result<String> {
+    Ok(ctx.scheduler.run_after::<note_of>(Duration::ZERO, (LATER, n)).await?.to_string())
+}
+
+#[rxferrix::mutation]
+pub async fn delete_file(ctx: &rxferrix::MutationCtx, id: StorageId) -> rxferrix::Result<()> {
+    ctx.storage.delete(id).await
+}
+
 /// Not a test: a server of the tests below.
 #[test]
 #[ignore = "a process of the tests below"]
@@ -188,7 +257,14 @@ fn a_server() {
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let started = |app: App| async move { app.mutation::<note_of>((STARTED, 0)).await };
     let args = ["server", "serve"].into_iter().map(String::from).chain(args);
-    let ended = RxFerrix::new().on_start(started).run_args(args.map(Into::into));
+    let scheduler = SchedulerOptions {
+        history_after: Some(Duration::from_millis(500)),
+        cleanup_interval: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let storage = StorageConfig::default().sweep_interval(Some(Duration::from_secs(1)));
+    let app = RxFerrix::new().scheduler(scheduler).storage(storage);
+    let ended = app.on_start(started).run_args(args.map(Into::into));
     if let Err(e) = ended {
         println!("ended: {e:#}");
         std::process::exit(1);
@@ -399,4 +475,95 @@ async fn one_server_that_is_left_begins_anew() {
     let after = terms(&s);
     assert_eq!(after[..before.len()], before);
     assert!(after.len() == before.len() + 1 && after.last().unwrap().0 > before.last().unwrap().0, "{after:?}");
+}
+
+fn content(n: usize, size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 ^ n as u8).collect()
+}
+
+/// Each has all files on its own disk before an upload is answered; also a server that comes with an empty one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_are_on_every_servers_disk() {
+    const SIZES: [usize; 5] = [0, 10, 300_000, 1 << 20, 5_000_000];
+    let mut s = Servers::new();
+    s.shared = false;
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let primary = s.primary();
+    let mut ids = Vec::new();
+    for (n, size) in SIZES.into_iter().enumerate() {
+        ids.push(s.upload(n % 3, content(n, size)).await);
+    }
+    // Two of three have it when it is answered.
+    let last = ids.last().unwrap();
+    assert!((0..3).filter(|i| s.file(*i, last).exists()).count() >= 2);
+    let used = s.upload_url(primary).await;
+    let id = s.post(primary, &used, content(5, 100_000)).await.1["storageId"].as_str().unwrap().to_string();
+    ids.push(id);
+
+    // The primary and its disk are gone at once.
+    s.kill(primary);
+    s.empty(primary);
+    let other = (primary + 1) % 3;
+    s.until("another one is the primary", async || s.primary() != primary && s.answers(s.primary()).await).await;
+    let has = async |s: &Servers, i: usize| {
+        for (n, id) in ids.iter().enumerate() {
+            let size = SIZES.get(n).copied().unwrap_or(100_000);
+            assert!(s.download(i, id).await == Some(content(n, size)), "{n} on {i}{}", s.logs());
+        }
+    };
+    has(&s, other).await;
+    // A link works once, whoever is the primary.
+    s.mutate(other, note_of::path(), json!({ "owner": 1, "n": 1 })).await;
+    let (status, body) = s.post(other, &used, content(5, 100_000)).await;
+    assert_eq!((status, &body["errorData"]["code"]), (403, &json!("upload_url_used")), "{body}");
+    s.start(primary);
+    s.all_answer().await;
+    for i in 0..3 {
+        has(&s, i).await;
+        for (n, id) in ids.iter().enumerate() {
+            let size = SIZES.get(n).copied().unwrap_or(100_000);
+            assert!(std::fs::read(s.file(i, id)).unwrap() == content(n, size), "{n} on the disk of {i}");
+        }
+    }
+    // Many at once, and other writes go on.
+    let uploads = (0..30).map(|n| s.upload(n % 3, content(n, if n % 10 == 0 { 3_000_000 } else { 20_000 })));
+    let more = futures::future::join_all(uploads).await;
+    for i in 0..3 {
+        s.until("it has all", async || more.iter().all(|id| s.file(i, id).exists())).await;
+    }
+    // Deleted ones go everywhere; the others stay.
+    for id in &more {
+        s.mutate(1, delete_file::path(), json!({ "id": id })).await;
+    }
+    for i in 0..3 {
+        s.until("they are deleted", async || more.iter().all(|id| !s.file(i, id).exists())).await;
+        has(&s, i).await;
+        let left = std::fs::read_dir(s.dir(i).join("storage")).unwrap().map(|e| e.unwrap().file_name());
+        let left: Vec<_> = left.filter(|name| !ids.iter().any(|id| name == id.as_str())).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// The history of finished jobs is on each server that was there.
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_jobs_are_in_every_servers_history() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let mut jobs = Vec::new();
+    for n in 0..5 {
+        jobs.push(s.mutate(n % 3, note_later::path(), json!({ "n": n })).await.as_str().unwrap().to_string());
+    }
+    for i in 0..3 {
+        s.until("they are in the history", async || jobs.iter().all(|id| s.history(i).contains(id))).await;
+    }
+    let first = s.primary();
+    s.kill(first);
+    let other = (first + 1) % 3;
+    s.until("another one is the primary", async || s.primary() != first && s.answers(s.primary()).await).await;
+    jobs.push(s.mutate(other, note_later::path(), json!({ "n": 5 })).await.as_str().unwrap().to_string());
+    for i in (0..3).filter(|i| *i != first) {
+        s.until("it goes on", async || jobs.iter().all(|id| s.history(i).contains(id))).await;
+    }
 }

@@ -51,6 +51,7 @@ use crate::db::storage;
 use crate::ops::cluster::Cluster;
 
 pub(crate) mod calls;
+pub(crate) mod files;
 pub(crate) mod http;
 pub(crate) mod link;
 
@@ -125,6 +126,10 @@ pub(crate) enum Wants {
     /// Every commit after this one: the ts and time of its last.
     Feed(u64, f64),
     Calls,
+    /// Stored files, by their ids ([`files`]).
+    Files,
+    /// Those that are uploaded from now on, ahead of their commits.
+    NewFiles,
     /// The database and files of this org, which is moving there (`crate::orgs::moving`).
     Org(String),
     /// That the other server keeps a copy of an org (`crate::orgs::standby`): it gets the commits.
@@ -322,6 +327,9 @@ impl Feed {
             let options = &elected.cluster.options;
             let others = options.servers.iter().filter(|(name, _)| *name != options.name);
             known = Some(others.map(|(name, _)| (name.clone(), kept)).collect());
+            if files::place(app.dir(), app.options()).is_some() {
+                app.set_file_spread(files::Spread::new(options.servers.len()));
+            }
         }
         let gone = Instant::now();
         let shared = Arc::new(Shared {
@@ -463,13 +471,23 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
     {
         return hang_up(read, tx, &Welcome::Refused(reason)).await;
     }
-    if !matches!(hello.wants, Wants::Copy | Wants::Feed(..)) {
+    if !matches!(hello.wants, Wants::Copy | Wants::Feed(..) | Wants::Files) {
         shared.ready().await;
     }
     match hello.wants {
         Wants::Calls => {
             send(&tx, &Welcome::Go).await?;
             calls::serve(&shared.app, read, tx).await
+        }
+        Wants::Files => {
+            send(&tx, &Welcome::Go).await?;
+            files::serve(&shared.app, read, tx).await
+        }
+        Wants::NewFiles => {
+            let spread = shared.app.file_spread().context("only for servers that elect their primary")?;
+            send(&tx, &Welcome::Go).await?;
+            let connection = shared.connections.fetch_add(1, Ordering::Relaxed);
+            spread.serve(connection, &shared.app, read, tx).await
         }
         Wants::Org(name) => crate::orgs::moving::send(&shared.app, &name, read, tx).await,
         Wants::StandBy(copy) => crate::orgs::standby::keep(&shared.app, hello.follower, copy, read, tx).await,
@@ -1094,9 +1112,22 @@ pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result
 }
 
 /// The same for a server that elects its primary: what it has stays there until the copy is whole.
-pub(crate) async fn copy_from_elected(dir: &Path, options: &FollowOptions, cluster: &Cluster) -> crate::Result<()> {
+/// `files`: where it has its own files, if it does.
+pub(crate) async fn copy_from_elected(
+    dir: &Path,
+    files: Option<&Path>,
+    options: &FollowOptions,
+    cluster: &Cluster,
+) -> crate::Result<()> {
     let (address, term) = options.primary().await;
-    options.while_primary(term, fetch(dir, options, &cluster.tls, (&address, term), &mut false)).await?;
+    let copying = async {
+        fetch(dir, options, &cluster.tls, (&address, term), &mut false).await?;
+        if let Some(files) = files {
+            files::fetch_missing(&dir.join(PARTIAL), files, options, &cluster.tls, (&address, term)).await?;
+        }
+        Ok(())
+    };
+    options.while_primary(term, copying).await?;
     cluster.replace(&dir.join(PARTIAL), term).await
 }
 
@@ -1183,6 +1214,7 @@ pub(crate) async fn follow_from(
     let (up_to_date, replaying) = (Arc::new(UpToDate::default()), Default::default());
     let there = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
     let (http, requests) = http::connect(&options, tls.clone(), there[0].clone());
+    let (files, with_files) = files::Files::new(&app, &options, tls.clone());
     let calls = calls::forward(&app, &options, tls.clone(), http, up_to_date.clone(), there[1].clone())?;
     let starting = async {
         if options.cluster.is_some() {
@@ -1199,7 +1231,7 @@ pub(crate) async fn follow_from(
             let (address, term) = options.primary().await;
             let from = (address.as_str(), term);
             let connection =
-                follow_once(&app, &options, &tls, from, &up_to_date, &there, &progress, &replaying, &settled);
+                follow_once(&app, &options, &tls, from, &up_to_date, &there, &progress, &replaying, &settled, &files);
             let Err(e) = options.while_primary(term, connection).await else { continue };
             // (With an elected one it goes on: this server votes, whatever version of the app it runs, and may be
             // upgraded next.)
@@ -1221,6 +1253,7 @@ pub(crate) async fn follow_from(
         }
         never = calls => match never {},
         never = requests => match never {},
+        never = with_files => match never {},
         r = starting => r,
         e = watch_settings(&app) => Err(e),
         _ = app.closed() => Ok(()),
@@ -1263,6 +1296,7 @@ async fn follow_once(
     progress: &Progress,
     replaying: &Arc<tokio::sync::Mutex<()>>,
     settled: &watch::Sender<u64>,
+    files: &Option<Arc<files::Files>>,
 ) -> crate::Result<()> {
     // A batch of the previous connection may still be replayed, whatever happened to that one: what this follower has is
     // known once it is done.
@@ -1335,6 +1369,9 @@ async fn follow_once(
                     batch.extend(more);
                     responses.extend(answers);
                 }
+                if let Some(files) = files {
+                    files.have(&batch).await?;
+                }
                 progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 progress.batches.fetch_add(1, Ordering::Relaxed);
                 let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
@@ -1400,6 +1437,9 @@ async fn follow_once(
             let mut released = 0;
             loop {
                 tokio::time::sleep(RELEASE_EVERY).await;
+                if let Some(files) = files {
+                    files.delete(app.db().write_log().latest(), app).await;
+                }
                 let floor = floor.load(Ordering::Relaxed).min(app.db().write_log().latest());
                 if floor > released + 1 {
                     let journal = app.db().journal();

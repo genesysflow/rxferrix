@@ -21,7 +21,7 @@ use crate::authkit::{Http, code_of};
 use crate::follow::fns;
 use crate::replication::pitr::Note;
 
-const NAMES: [&str; 3] = ["a", "b", "c"];
+const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 const PASSWORD: &str = "a long enough password";
 /// Of the notes a start hook leaves; `n` is whose.
 const STARTED: i64 = 77;
@@ -29,18 +29,20 @@ const STARTED: i64 = 77;
 const LATER: i64 = 78;
 
 struct Servers {
+    /// How many of [`NAMES`] there are.
+    n: usize,
     root: tempfile::TempDir,
-    children: [Option<Child>; 3],
-    http: [SocketAddr; 3],
-    peers: [SocketAddr; 3],
+    children: [Option<Child>; 5],
+    http: [SocketAddr; 5],
+    peers: [SocketAddr; 5],
     /// They have a directory for files that is all of theirs.
     shared: bool,
     more_args: Vec<String>,
 }
 
 /// Addresses that nothing listens on.
-fn free() -> [SocketAddr; 3] {
-    let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+fn free() -> [SocketAddr; 5] {
+    let listeners = [(); 5].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
     listeners.map(|l| l.local_addr().unwrap())
 }
 
@@ -49,8 +51,16 @@ impl Servers {
     fn new() -> Servers {
         let (root, http, peers) = (tempfile::tempdir().unwrap(), free(), free());
         std::fs::create_dir(root.path().join("files")).unwrap();
-        let servers = Servers { root, children: [None, None, None], http, peers, shared: true, more_args: Vec::new() };
-        for i in 0..3 {
+        let servers = Servers {
+            n: 3,
+            root,
+            children: [None, None, None, None, None],
+            http,
+            peers,
+            shared: true,
+            more_args: Vec::new(),
+        };
+        for i in 0..5 {
             servers.empty(i);
         }
         servers
@@ -68,7 +78,8 @@ impl Servers {
     }
 
     fn args(&self, i: usize) -> Vec<String> {
-        let list: Vec<String> = NAMES.iter().zip(self.peers).map(|(name, at)| format!("{name}={at}")).collect();
+        let list: Vec<String> =
+            NAMES[..self.n].iter().zip(self.peers).map(|(name, at)| format!("{name}={at}")).collect();
         let (dir, files) = (self.dir(i), self.root.path().join("files"));
         let args = [
             ("--http", self.http[i].to_string()),
@@ -126,7 +137,7 @@ impl Servers {
     }
 
     fn logs(&self) -> String {
-        (0..3).map(|i| format!("\n{}:\n{}", NAMES[i], self.log(i))).collect()
+        (0..self.n).map(|i| format!("\n{}:\n{}", NAMES[i], self.log(i))).collect()
     }
 
     /// Whether the server answers, of those that are asked.
@@ -145,7 +156,7 @@ impl Servers {
     }
 
     async fn all_answer(&self) {
-        for i in 0..3 {
+        for i in 0..self.n {
             self.until("all answer", async || self.answers(i).await).await;
         }
     }
@@ -158,7 +169,7 @@ impl Servers {
             let term = said.split("term").nth(1)?;
             term.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty())?.parse::<u64>().ok()
         };
-        (0..3).max_by_key(|i| term(*i)).unwrap()
+        (0..self.n).max_by_key(|i| term(*i)).unwrap()
     }
 
     /// `n` of every note of `owner` that server `i` has.
@@ -225,7 +236,7 @@ impl Servers {
 
 impl Drop for Servers {
     fn drop(&mut self) {
-        for i in 0..3 {
+        for i in 0..self.n {
             self.kill(i);
         }
     }
@@ -277,7 +288,7 @@ fn a_server() {
 
 /// Writes `n` = `first`, `first` + 1.. until told to stop, each until it is answered, asking another server when one
 /// doesn't. Returns how many, and the longest wait.
-async fn write(to: [SocketAddr; 3], first: i64, stop: Arc<AtomicBool>, all: Arc<AtomicUsize>) -> (i64, Duration) {
+async fn write(to: [SocketAddr; 5], first: i64, stop: Arc<AtomicBool>, all: Arc<AtomicUsize>) -> (i64, Duration) {
     let (mut done, mut longest, mut since, mut at) = (0, Duration::ZERO, Instant::now(), first as usize);
     let session = format!("00000000-0000-4000-8000-{first:012}");
     'socket: loop {
@@ -383,7 +394,7 @@ async fn another_server_is_the_primary_when_it_is_gone() {
         assert!(longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
         written.extend((0..done).map(|n| i as i64 * 1_000_000 + n));
     }
-    for (i, name) in NAMES.iter().enumerate() {
+    for (i, name) in NAMES[..3].iter().enumerate() {
         // (`follow_write`'s owner.) Each answered write is there once.
         s.until("it has all", async || s.notes(i, 9).await.len() >= written.len()).await;
         let mut there = s.notes(i, 9).await;
@@ -391,6 +402,45 @@ async fn another_server_is_the_primary_when_it_is_gone() {
         assert_eq!(there, written, "on {name}");
         assert!(s.notes(i, STARTED).await.len() >= 5, "one for each primary there was");
     }
+}
+
+/// Two more servers, and three fewer: all are stopped, and go on with what the last primary had.
+#[tokio::test(flavor = "multi_thread")]
+async fn there_can_be_more_servers_or_fewer() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let mut written = Vec::new();
+    for (step, servers) in [5, 3].into_iter().enumerate() {
+        let n = step as i64;
+        s.mutate(0, fns::follow_write::path(), json!({ "n": n })).await;
+        written.push(n);
+        // One lacks the last writes.
+        let last = s.primary();
+        let behind = (0..s.n).find(|i| *i != last).unwrap();
+        s.kill(behind);
+        s.mutate(last, fns::follow_write::path(), json!({ "n": 10 + n })).await;
+        written.push(10 + n);
+        (0..s.n).for_each(|i| s.kill(i));
+        begin(s.dir(last));
+        // (When there are fewer, the last primary has to be one of them: it is the first.)
+        if last >= servers {
+            let (from, to) = (s.dir(last), s.dir(0));
+            std::fs::remove_dir_all(&to).unwrap();
+            std::fs::rename(from, to).unwrap();
+        }
+        s.n = servers;
+        (0..s.n).for_each(|i| s.start(i));
+        s.all_answer().await;
+        for i in 0..s.n {
+            s.until("it has all", async || s.notes(i, 9).await == written).await;
+        }
+    }
+    // Any of them can be gone.
+    let primary = s.primary();
+    s.kill(primary);
+    s.until("another primary", async || s.primary() != primary).await;
+    s.mutate(s.primary(), fns::follow_write::path(), json!({ "n": 20 })).await;
 }
 
 /// The servers are told one after another where one of them is now, while they are used.

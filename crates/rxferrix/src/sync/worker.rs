@@ -206,6 +206,11 @@ pub(crate) fn spawn_in_org(
             Ok(org) => run_from(org.app().unwrap_or(main), ip, in_rx, out_tx, first, Some(org)).await,
             // The socket just ends, and the client connects again (`crate::server::handle_socket`).
             Err(e) if e.code == crate::orgs::MOVED => {}
+            // The same, but not at once: it would come back here until this server is gone.
+            Err(e) if e.code == crate::orgs::STOPPING => {
+                drop(main);
+                let _ = tokio::time::timeout(Duration::from_secs(1), out_tx.closed()).await;
+            }
             Err(e) => {
                 let _ = out_tx.send(ServerMessage::FatalError { error: e.to_string() }).await;
             }

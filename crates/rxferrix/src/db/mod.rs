@@ -301,7 +301,11 @@ impl Database {
     /// it is gone: dropping it takes a moment, on whichever thread does. SQLite deletes a WAL by its path when the last
     /// connection closes, so before that nothing else may be put there.
     pub(crate) async fn closed(&self) -> Closed {
-        Closed(self.writer.lock().await.open.subscribe())
+        let guard = self.writer.lock().await;
+        let closed = Closed(guard.open.subscribe());
+        // (A batch may have been left open for us.)
+        self.writer.release(guard);
+        closed
     }
 
     /// The HNSW vector indexes ([`search::ann`]).

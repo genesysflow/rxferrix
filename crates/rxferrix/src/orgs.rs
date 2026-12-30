@@ -1512,7 +1512,10 @@ pub(crate) fn denied() -> crate::Error {
     UserError::new("org_access_denied", "You have no access to this organization").into()
 }
 
-/// [`OrgSocket::enter`]: another server has the org by now, or will. The client finds it if it connects again.
+/// [`OrgSocket::enter`]: this server is stopping. New sockets still come from other servers, which pass them on.
+pub(crate) const STOPPING: &str = "server_stopping";
+
+/// [`OrgSocket::enter`]: another server has the org by now. The client finds it if it connects again.
 pub(crate) const MOVED: &str = "org_moved";
 
 /// A socket's org: open, for those let in, else not even opened (the socket is then served by the main app, which
@@ -1532,7 +1535,7 @@ impl OrgSocket {
         let unavailable = |message: &str| UserError::new("org_unavailable", message.to_string());
         let org = match (access.allowed, main.org_registry()) {
             (false, _) => None,
-            (true, None) => return Err(UserError::new(MOVED, "The server is stopping")),
+            (true, None) => return Err(UserError::new(STOPPING, "The server is stopping")),
             (true, Some(registry)) => match registry.get(&name).await {
                 Ok(org) => {
                     if let Err(e) = welcome(&org.app, &identity).await {
@@ -1546,7 +1549,7 @@ impl OrgSocket {
                 Err(Refusal::Elsewhere(_)) => {
                     return Err(UserError::new(MOVED, "This organization is on another server"));
                 }
-                Err(Refusal::Stopping) => return Err(UserError::new(MOVED, "The server is stopping")),
+                Err(Refusal::Stopping) => return Err(UserError::new(STOPPING, "The server is stopping")),
                 Err(Refusal::Failed(e)) => {
                     tracing::error!(org = name, "an org can't be opened: {e:#}");
                     return Err(unavailable("This organization is not available right now"));

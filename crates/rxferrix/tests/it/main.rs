@@ -63,6 +63,7 @@ mod revocation;
 mod scheduler;
 mod search;
 mod search_pages;
+mod servers;
 mod settings;
 mod shared;
 mod signed_in;

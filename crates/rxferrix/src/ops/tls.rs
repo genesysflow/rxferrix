@@ -399,11 +399,7 @@ impl RunningServer {
     }
 
     /// The same, with `drain` in place of [`DRAIN_TIMEOUT`].
-    pub(crate) async fn run_until_for(
-        self,
-        signal: impl Future<Output = ()>,
-        drain: Duration,
-    ) -> crate::Result<()> {
+    pub(crate) async fn run_until_for(self, signal: impl Future<Output = ()>, drain: Duration) -> crate::Result<()> {
         let stop = self.stop.clone();
         let tasks = self.tasks;
         let mut all = futures::future::try_join_all(tasks.into_iter().map(|t| async move { t.await? }));

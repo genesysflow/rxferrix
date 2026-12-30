@@ -658,7 +658,13 @@ impl RxFerrix {
 
     /// Parse the command line and run it. Builds its own tokio runtime.
     pub fn run(self) -> crate::Result<()> {
-        let cli = Cli::parse();
+        self.run_args(std::env::args_os())
+    }
+
+    /// The same with another command line (the program's name first).
+    #[doc(hidden)]
+    pub fn run_args(self, args: impl IntoIterator<Item = std::ffi::OsString>) -> crate::Result<()> {
+        let cli = Cli::parse_from(args);
         match cli.command {
             Some(Command::Functions) => print_functions(),
             Some(Command::Codegen(args)) => codegen(&args.out),

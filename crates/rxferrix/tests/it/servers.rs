@@ -1,0 +1,347 @@
+//! Servers that elect their primary (`serve --servers`): each a process, which can be killed and suspended. The rules by
+//! which they do have a simulation of their own (`src/ops/cluster/votes/simulation.rs`).
+#![cfg(unix)]
+
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::{SinkExt, StreamExt};
+use rxferrix::ops::follow::Role;
+use rxferrix::{App, AppOptions, FunctionRef, RxFerrix};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::authkit::Http;
+use crate::follow::fns;
+use crate::replication::pitr::Note;
+
+const NAMES: [&str; 3] = ["a", "b", "c"];
+/// Of the notes a start hook leaves; `n` is whose.
+const STARTED: i64 = 77;
+
+struct Servers {
+    root: tempfile::TempDir,
+    children: [Option<Child>; 3],
+    http: [SocketAddr; 3],
+    peers: [SocketAddr; 3],
+}
+
+/// Addresses that nothing listens on.
+fn free() -> [SocketAddr; 3] {
+    let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    listeners.map(|l| l.local_addr().unwrap())
+}
+
+impl Servers {
+    /// None of them started yet.
+    fn new() -> Servers {
+        let (root, http, peers) = (tempfile::tempdir().unwrap(), free(), free());
+        std::fs::create_dir(root.path().join("files")).unwrap();
+        let servers = Servers { root, children: [None, None, None], http, peers };
+        for i in 0..3 {
+            std::fs::create_dir(servers.dir(i)).unwrap();
+            std::fs::write(servers.dir(i).join("auth_secret.key"), "ab".repeat(32)).unwrap();
+        }
+        servers
+    }
+
+    fn dir(&self, i: usize) -> PathBuf {
+        self.root.path().join(NAMES[i])
+    }
+
+    fn args(&self, i: usize) -> Vec<String> {
+        let list: Vec<String> = NAMES.iter().zip(self.peers).map(|(name, at)| format!("{name}={at}")).collect();
+        let (dir, files) = (self.dir(i), self.root.path().join("files"));
+        let args = [
+            ("--http", self.http[i].to_string()),
+            ("--dir", dir.display().to_string()),
+            ("--storage", files.display().to_string()),
+            ("--servers", list.join(",")),
+            ("--server-name", NAMES[i].into()),
+            ("--primary-after", "1s".into()),
+            ("--lock-wait", "10s".into()),
+        ];
+        args.into_iter().flat_map(|(flag, value)| [flag.to_string(), value]).collect()
+    }
+
+    fn start(&mut self, i: usize) {
+        let log = self.root.path().join(format!("{}.log", NAMES[i]));
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["servers::a_server", "--exact", "--ignored", "--nocapture"])
+            .env("SERVER_ARGS", serde_json::to_string(&self.args(i)).unwrap())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn();
+        self.children[i] = Some(child.unwrap());
+    }
+
+    fn signal(&self, i: usize, signal: &str) {
+        let pid = self.children[i].as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill").args([format!("-{signal}"), pid]).status().unwrap().success());
+    }
+
+    fn kill(&mut self, i: usize) {
+        if let Some(mut child) = self.children[i].take() {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+    }
+
+    /// The end of a server that ends by itself, or was asked to.
+    async fn ends(&mut self, i: usize) -> bool {
+        let mut child = self.children[i].take().unwrap();
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.success();
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "it goes on: {}", self.logs());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn log(&self, i: usize) -> String {
+        std::fs::read_to_string(self.root.path().join(format!("{}.log", NAMES[i]))).unwrap_or_default()
+    }
+
+    fn logs(&self) -> String {
+        (0..3).map(|i| format!("\n{}:\n{}", NAMES[i], self.log(i))).collect()
+    }
+
+    /// Whether the server answers, of those that are asked.
+    async fn answers(&self, i: usize) -> bool {
+        let asked = reqwest::Client::new().get(format!("http://{}/api/health", self.http[i]));
+        let asked = asked.timeout(Duration::from_secs(1)).send().await;
+        asked.is_ok_and(|r| r.status().is_success())
+    }
+
+    async fn until(&self, what: &str, mut is: impl AsyncFnMut() -> bool) {
+        let started = Instant::now();
+        while !is().await {
+            assert!(started.elapsed() < Duration::from_secs(30), "not in time: {what}{}", self.logs());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn all_answer(&self) {
+        for i in 0..3 {
+            self.until("all answer", async || self.answers(i).await).await;
+        }
+    }
+
+    /// The one that serves as the primary: of those that run, the last to say so.
+    fn primary(&self) -> usize {
+        let term = |i: usize| {
+            let log = self.log(i);
+            let said = log.lines().rfind(|l| l.contains("serving as the primary"))?;
+            let term = said.split("term").nth(1)?;
+            term.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty())?.parse::<u64>().ok()
+        };
+        (0..3).max_by_key(|i| term(*i)).unwrap()
+    }
+
+    /// `n` of every note of `owner` that server `i` has.
+    async fn notes(&self, i: usize, owner: i64) -> Vec<i64> {
+        let path = notes_of::path();
+        let (status, v) = Http::new(self.http[i]).call("query", &path, json!({ "owner": owner }), None).await;
+        assert_eq!(status, 200, "{v}");
+        serde_json::from_value(v["value"].clone()).unwrap()
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for i in 0..3 {
+            self.kill(i);
+        }
+    }
+}
+
+#[rxferrix::query]
+pub async fn notes_of(ctx: &rxferrix::QueryCtx, owner: i64) -> rxferrix::Result<Vec<i64>> {
+    let of = ctx.db.query::<Note>().with_index(Note::by_owner, |q| q.eq(Note::owner, owner));
+    Ok(of.collect().await?.into_iter().map(|d| d.value.n).collect())
+}
+
+#[rxferrix::mutation]
+pub async fn note_of(ctx: &rxferrix::MutationCtx, owner: i64, n: i64) -> rxferrix::Result<()> {
+    ctx.db.insert(Note { owner, body: String::new(), embedding: vec![0.0, 0.0, 1.0], n }).await.map(|_| ())
+}
+
+/// Not a test: a server of the tests below.
+#[test]
+#[ignore = "a process of the tests below"]
+fn a_server() {
+    let Ok(args) = std::env::var("SERVER_ARGS") else { return };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let started = |app: App| async move { app.mutation::<note_of>((STARTED, 0)).await };
+    let args = ["server", "serve"].into_iter().map(String::from).chain(args);
+    let ended = RxFerrix::new().on_start(started).run_args(args.map(Into::into));
+    if let Err(e) = ended {
+        println!("ended: {e:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+/// Writes `n` = `first`, `first` + 1.. until told to stop, each until it is answered, asking another server when one
+/// doesn't. Returns how many, and the longest wait.
+async fn write(to: [SocketAddr; 3], first: i64, stop: Arc<AtomicBool>, all: Arc<AtomicUsize>) -> (i64, Duration) {
+    let (mut done, mut longest, mut since, mut at) = (0, Duration::ZERO, Instant::now(), first as usize);
+    let session = format!("00000000-0000-4000-8000-{first:012}");
+    'socket: loop {
+        at += 1;
+        let connecting = tokio_tungstenite::connect_async(format!("ws://{}/api/sync", to[at % 3]));
+        let Ok(Ok((mut ws, _))) = tokio::time::timeout(Duration::from_secs(2), connecting).await else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        let hello = json!({ "type": "Connect", "sessionId": session, "connectionCount": 0, "lastCloseReason": null });
+        if ws.send(Message::text(hello.to_string())).await.is_err() {
+            continue;
+        }
+        loop {
+            let call = json!({ "type": "Mutation", "requestId": done, "udfPath": fns::follow_write::path(),
+                "args": { "n": first + done } });
+            if ws.send(Message::text(call.to_string())).await.is_err() {
+                continue 'socket;
+            }
+            loop {
+                let Ok(Some(Ok(next))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await else {
+                    continue 'socket;
+                };
+                let Message::Text(next) = next else { continue };
+                let next: Value = serde_json::from_str(&next).unwrap();
+                if next["type"] == "MutationResponse" && next["requestId"] == done {
+                    assert_eq!(next["success"], true, "{next}");
+                    break;
+                }
+            }
+            longest = longest.max(since.elapsed());
+            done += 1;
+            all.fetch_add(1, Ordering::SeqCst);
+            if stop.load(Ordering::SeqCst) {
+                return (done, longest);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            since = Instant::now();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_server_is_the_primary_when_it_is_gone() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    assert_eq!(s.primary(), 0, "the first one's database is the one they start with");
+
+    let (stop, all) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let writers: Vec<_> =
+        (0..6).map(|i| tokio::spawn(write(s.http, i * 1_000_000, stop.clone(), all.clone()))).collect();
+    let more = async |s: &Servers| {
+        let before = all.load(Ordering::SeqCst);
+        s.until("writes go on", async || all.load(Ordering::SeqCst) > before + 20).await;
+    };
+    more(&s).await;
+
+    // Killed: another one goes on.
+    s.kill(0);
+    more(&s).await;
+    let second = s.primary();
+    assert_ne!(second, 0);
+    s.start(0);
+    s.all_answer().await;
+
+    // Suspended, and back while another one is the primary: it follows that one. (Its start hooks can't run twice in a
+    // process: it is another one from then on.)
+    s.signal(second, "STOP");
+    more(&s).await;
+    let third = s.primary();
+    assert_ne!(third, second);
+    s.signal(second, "CONT");
+    let again = async || s.log(second).contains("starting again, not as the primary");
+    s.until("it starts again", again).await;
+    s.all_answer().await;
+    more(&s).await;
+
+    // All of them at once.
+    (0..3).for_each(|i| s.kill(i));
+    let first = third;
+    s.start(first);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!s.answers(first).await, "by itself it can't know what counts");
+    (0..3).filter(|i| *i != first).for_each(|i| s.start(i));
+    s.all_answer().await;
+    more(&s).await;
+
+    // Told to stop, the primary leaves at once, having given the others its last commits.
+    let primary = s.primary();
+    s.signal(primary, "TERM");
+    assert!(s.ends(primary).await);
+    let stopped = Instant::now();
+    more(&s).await;
+    assert!(stopped.elapsed() < Duration::from_secs(5), "{:?}", stopped.elapsed());
+    s.start(primary);
+    s.all_answer().await;
+
+    stop.store(true, Ordering::SeqCst);
+    let mut written = Vec::new();
+    for (i, writer) in writers.into_iter().enumerate() {
+        let (done, longest) = tokio::time::timeout(Duration::from_secs(30), writer).await.unwrap().unwrap();
+        assert!(longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
+        written.extend((0..done).map(|n| i as i64 * 1_000_000 + n));
+    }
+    for i in 0..3 {
+        // (`follow_write`'s owner.) Each answered write is there once.
+        s.until("it has all", async || s.notes(i, 9).await.len() >= written.len()).await;
+        let mut there = s.notes(i, 9).await;
+        there.sort();
+        assert_eq!(there, written, "on {}", NAMES[i]);
+        assert!(s.notes(i, STARTED).await.len() >= 5, "one for each primary there was");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_of_its_own_is_never_replaced() {
+    let mut s = Servers::new();
+    let open = async |dir: PathBuf| {
+        let app = App::open(dir, AppOptions { role: Role::Alone, ..Default::default() }).await?;
+        app.mutation::<note_of>((1, 7)).await?;
+        app.db().seal().await.map(|_| ())
+    };
+    // The first one's is what they start with; another one with data was started with the wrong list, or directory.
+    open(s.dir(0)).await.unwrap();
+    open(s.dir(1)).await.unwrap();
+    (0..3).for_each(|i| s.start(i));
+    assert!(!s.ends(1).await);
+    assert!(s.log(1).contains("isn't a copy of the others'"), "{}", s.logs());
+    // (To begin with, all have to be there: one that isn't might know better.)
+    assert!(!s.answers(0).await && !s.answers(2).await);
+    std::fs::remove_dir_all(s.dir(1)).unwrap();
+    std::fs::create_dir(s.dir(1)).unwrap();
+    std::fs::write(s.dir(1).join("auth_secret.key"), "ab".repeat(32)).unwrap();
+    s.start(1);
+    s.all_answer().await;
+    assert_eq!(s.notes(2, 1).await, [7]);
+
+    // Two are enough from then on. The third isn't opened by anything else: what that wrote, the others wouldn't have.
+    s.kill(2);
+    let e = open(s.dir(2)).await.unwrap_err().to_string();
+    assert!(e.contains("one of several servers"), "{e}");
+
+    // The first one, with a database from before, comes to servers that have one already.
+    s.start(2);
+    s.all_answer().await;
+    s.kill(0);
+    std::fs::remove_file(s.dir(0).join("servers.json")).unwrap();
+    s.start(0);
+    assert!(!s.ends(0).await);
+    assert!(s.log(0).contains("a database of its own"), "{}", s.logs());
+}

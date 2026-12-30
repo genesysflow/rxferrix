@@ -912,9 +912,9 @@ impl App {
         }
     }
 
-    /// The key that seals environment variables (`crate::env`), for a context.
+    /// The key that seals environment variables (`crate::env`), for a context. An org's are copies of the main app's.
     pub(crate) fn env_box(&self) -> Arc<crate::auth::secretbox::SecretBox> {
-        self.auth().keys.secret_box().clone()
+        self.main_app().auth().keys.secret_box().clone()
     }
 
     /// Auth state and operations (token validation, sign-in, admins).
@@ -947,9 +947,16 @@ impl App {
         }
         // Without orgs (a test of an org's functions on a plain app) they run in the one database there is.
         let (in_org, has_orgs) = (self.org().is_some(), self.inner.orgs.is_some());
-        if (in_org || has_orgs) && def.org != in_org && !crate::private::is_system_path(path) {
+        let elsewhere = match crate::private::is_system_path(path) {
+            true => in_org && crate::private::main_only(path),
+            false => (in_org || has_orgs) && def.org != in_org,
+        };
+        if elsewhere {
             let message = match def.org {
                 true => format!("'{path}' runs in an org's database: call it on /api/orgs/<name>"),
+                false if crate::private::is_system_path(path) => {
+                    format!("'{path}' runs in the main database, not in an org's: call it on the main server URL")
+                }
                 false => format!("'{path}' runs in the main database, not in an org's (it isn't marked `org`)"),
             };
             return Err(FunctionNotFound::new("wrong_database", message).into());
@@ -1314,7 +1321,7 @@ impl App {
             scheduler: crate::scheduler::Scheduler::in_mutation(txn.clone(), path, pools.clone()),
             workflows: crate::workflow::Workflows::in_mutation(txn.clone(), path, pools),
             env: crate::env::Env::in_db(MutationDb::new(txn.clone()).share(), self.env_box()),
-            users: crate::auth::Users::new(MutationDb::new(txn.clone())),
+            users: crate::auth::Users::new(MutationDb::new(txn.clone()), self.org().is_some()),
             orgs: crate::orgs::Orgs::new(MutationDb::new(txn.clone()), self),
             org: self.org_name(),
             now: txn.now(),

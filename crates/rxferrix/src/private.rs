@@ -451,6 +451,21 @@ pub fn is_system_path(path: &str) -> bool {
     path.split(['/', ':']).next() == Some(SYSTEM_PREFIX)
 }
 
+/// Whether the system function at `path` is about what only the main database of an app with orgs has: accounts,
+/// sessions, settings and environment variables. The others (documents, jobs, files, migrations, the audit log, and the
+/// signed-in user, whose document is copied) work in an org's too.
+pub(crate) fn main_only(path: &str) -> bool {
+    match path.strip_prefix(SYSTEM_PREFIX).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once(':')) {
+        Some(("auth", function)) => function != "me",
+        Some(("settings" | "env", _)) => true,
+        Some(("dashboard", function)) => matches!(
+            function,
+            "users" | "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions"
+        ),
+        _ => false,
+    }
+}
+
 /// Deserialize args; on failure the error message starts with `"Invalid args for <name>: "`.
 pub fn decode_args<A: DeserializeOwned>(name: &str, args: serde_json::Value) -> crate::Result<A> {
     let mut args = args::Args::new(args);

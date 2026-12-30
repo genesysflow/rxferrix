@@ -19,6 +19,7 @@ use crate::authkit::{Http, Ws, code_of, token};
 pub mod app {
     use std::time::Duration;
 
+    use rxferrix::auth::User;
     use rxferrix::prelude::*;
 
     #[table(name = "org_members")]
@@ -88,6 +89,11 @@ pub mod app {
     }
 
     #[internal_query]
+    pub async fn orgs(ctx: &QueryCtx) -> Result<usize> {
+        Ok(ctx.db.query::<rxferrix::orgs::Org>().collect().await?.len())
+    }
+
+    #[internal_query]
     pub async fn usage(ctx: &QueryCtx) -> Result<Vec<String>> {
         Ok(ctx.db.query::<Usage>().collect().await?.into_iter().map(|u| u.value.org).collect())
     }
@@ -100,6 +106,28 @@ pub mod app {
     #[query(org)]
     pub async fn whoami(ctx: &QueryCtx) -> Result<(Option<String>, Option<String>)> {
         Ok((ctx.org().map(String::from), ctx.auth.user_id().map(|u| u.to_string())))
+    }
+
+    #[query(org)]
+    pub async fn setting(ctx: &QueryCtx, name: String) -> Result<Option<String>> {
+        ctx.env.get(&name).await
+    }
+
+    /// Who wrote the notes, by name.
+    #[query(org)]
+    pub async fn authors(ctx: &QueryCtx) -> Result<Vec<Option<String>>> {
+        let mut names = Vec::new();
+        for note in ctx.db.query::<Note>().collect().await? {
+            let Some(by) = &note.by else { continue };
+            names.push(ctx.db.get(by.parse::<Id<User>>()?).await?.and_then(|user| user.value.name));
+        }
+        Ok(names)
+    }
+
+    #[mutation(org)]
+    pub async fn delete_user(ctx: &MutationCtx, user: Id<User>) -> Result<()> {
+        ctx.users.delete(user).await?;
+        Ok(())
     }
 
     #[mutation(org)]
@@ -197,9 +225,17 @@ impl Server {
         Ws::connect_to(&format!("ws://{}/api/orgs/{name}", self.addr)).await
     }
 
+    /// The org's directory (one that doesn't exist, if it has none).
     fn dir(&self, name: &str) -> std::path::PathBuf {
-        self.t.dir().join("orgs").join(name)
+        org_dir(&self.t, name)
     }
+}
+
+fn org_dir(t: &TestApp, name: &str) -> std::path::PathBuf {
+    let orgs = t.dir().join("orgs");
+    let entries = std::fs::read_dir(&orgs).into_iter().flatten().flatten();
+    let named = |dir: &std::path::PathBuf| dir.file_stem().is_some_and(|stem| stem == name);
+    entries.map(|entry| entry.path()).find(named).unwrap_or(orgs.join(name))
 }
 
 async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
@@ -693,4 +729,155 @@ async fn closed_orgs_are_gone() {
 fn org_crons_need_no_orgs_to_be_declared() {
     // Only that a `CronSpec` of an org's function builds like any other.
     let _ = CronSpec::interval::<app::tick>("tick", Duration::from_secs(60), ());
+}
+
+/// An org's functions read the environment variables and the users that are set in the main database, live.
+#[tokio::test(flavor = "multi_thread")]
+async fn orgs_have_the_variables_and_users_of_the_main_database() {
+    let s = Server::start(options(config())).await;
+    let main = s.t.app();
+    let ((ann, ann_id), (bob, bob_id)) = (s.user("ann").await, s.user("bob").await);
+    let set = async |name: &str, value: Option<&str>| {
+        let (path, args) = match value {
+            Some(value) => ("_system/env:set", json!({ "name": name, "value": value })),
+            None => ("_system/env:remove", json!({ "name": name })),
+        };
+        let admin = Identity { admin_id: Some(ADMIN.into()), ..Default::default() };
+        main.execute_mutation(path, args, &admin, None).await.result.unwrap();
+    };
+    let rename = async |token: &str, name: &str| {
+        s.http.ok("mutation", "_system/auth:update_profile", json!({ "name": name }), token).await;
+    };
+    set("KEY", Some("one")).await;
+    rename(&ann, "Ann").await;
+    s.create("acme", &ann).await;
+    s.t.mutation::<app::join>(("acme".to_string(), bob_id.clone())).await.unwrap();
+
+    let mut ws = s.ws("acme").await;
+    ws.authenticate(Some(&ann)).await;
+    let (key, first) = ws.subscribe(&app::setting::path(), json!({ "name": "KEY" })).await;
+    assert_eq!(first, json!("one"));
+    let (me, first) = ws.subscribe("_system/auth:me", json!({})).await;
+    assert_eq!((&first["_id"], &first["name"]), (&json!(ann_id), &json!("Ann")));
+    set("KEY", Some("two")).await;
+    assert_eq!(ws.next_value(key).await, json!("two"));
+    set("KEY", None).await;
+    assert_eq!(ws.next_value(key).await, Value::Null);
+    set("KEY", Some("three")).await;
+    assert_eq!(ws.next_value(key).await, json!("three"));
+    rename(&ann, "Anna").await;
+    assert_eq!(ws.next_value(me).await["name"], "Anna");
+
+    // Someone who comes in with a request, and what they write.
+    let acme = org(s.addr, "acme");
+    rename(&bob, "Bob").await;
+    let bobs = acme.ok("query", "_system/auth:me", json!({}), &bob).await;
+    assert_eq!((&bobs["_id"], &bobs["name"]), (&json!(bob_id), &json!("Bob")));
+    acme.ok("mutation", &app::add::path(), json!({ "text": "hi" }), &bob).await;
+    let (authors, first) = ws.subscribe(&app::authors::path(), json!({})).await;
+    assert_eq!(first, json!(["Bob"]));
+    // Accounts aren't an org's to change.
+    let (status, body) = acme.call("mutation", &app::delete_user::path(), json!({ "user": ann_id }), Some(&ann)).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body["errorMessage"].as_str().unwrap().contains("ctx.users works in the main database"), "{body}");
+    main.auth().delete_user(main, bob_id.parse().unwrap()).await.unwrap().unwrap();
+    assert_eq!(ws.next_value(authors).await, json!([null]));
+
+    s.t.app().close_orgs().await;
+}
+
+/// The same, for an org that is closed while they change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_org_catches_up_with_the_main_database() {
+    let s = Server::start(options(config().idle(Duration::from_millis(30)))).await;
+    let (ann, _) = s.user("ann").await;
+    s.create("acme", &ann).await;
+    let acme = org(s.addr, "acme");
+    let name = async || acme.ok("query", "_system/auth:me", json!({}), &ann).await["name"].clone();
+    assert_eq!(name().await, Value::Null);
+    until("closed", async || s.t.app().org_stats().open == 0).await;
+    s.http.ok("mutation", "_system/auth:update_profile", json!({ "name": "Ann" }), &ann).await;
+    assert_eq!(name().await, "Ann");
+    s.t.app().close_orgs().await;
+}
+
+/// An id of an administrator that needs no row: the system functions only ask whether there is one.
+const ADMIN: &str = "00000000000000000000000000";
+
+/// System functions about what is only in the main database say so on an org's URL; the others work there.
+#[tokio::test(flavor = "multi_thread")]
+async fn system_functions_of_the_main_database_arent_an_orgs() {
+    let s = Server::start(options(config())).await;
+    let app = s.t.app();
+    app.auth().create_admin(app, "admin@example.com", "admin password".into()).await.unwrap();
+    let admin = token(&s.http.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let (ann, ann_id) = s.user("ann").await;
+    s.create("acme", &ann).await;
+    let acme = org(s.addr, "acme");
+    acme.ok("mutation", &app::add::path(), json!({ "text": "hi" }), &ann).await;
+    for (kind, path, args) in [
+        ("query", "_system/env:list", json!({})),
+        ("mutation", "_system/env:set", json!({ "name": "A", "value": "b" })),
+        ("action", "_system/settings:get", json!({})),
+        ("mutation", "_system/dashboard:delete_user", json!({ "user": ann_id })),
+        ("query", "_system/dashboard:my_sessions", json!({})),
+    ] {
+        let (status, body) = acme.call(kind, path, args, Some(&admin)).await;
+        assert_eq!(status, 404, "{path} {body}");
+        assert!(body["errorMessage"].as_str().unwrap().contains("runs in the main database"), "{path} {body}");
+    }
+    let edit = json!({ "id": ann_id, "patch": { "name": "Not Ann" } });
+    let (_, body) = acme.call("mutation", "_system/dashboard:patch_document", edit, Some(&admin)).await;
+    assert_eq!(code_of(&body), "read_only_table", "{body}");
+
+    let tables = acme.ok("query", "_system/dashboard:tables", json!({}), &admin).await;
+    let notes = tables.as_array().unwrap().iter().find(|t| t["name"] == "org_notes").unwrap();
+    assert_eq!(notes["documents"], 1, "{notes}");
+    let run = json!({ "path": app::whoami::path(), "args": {}, "asUser": ann_id });
+    let ran = acme.ok("action", "_system/dashboard:run_function", run, &admin).await;
+    assert_eq!(ran["value"], json!(["acme", ann_id]), "{ran}");
+    s.t.app().close_orgs().await;
+}
+
+/// A second org of a deleted one's name has nothing of the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_can_be_used_again() {
+    let t = TestApp::with_options(options(config())).await.unwrap();
+    t.start_scheduler().await.unwrap();
+    let mut dirs = Vec::new();
+    for text in ["first", "second"] {
+        t.mutation::<app::create_empty>(("acme".to_string(),)).await.unwrap();
+        let acme = t.app().org_app("acme").await.unwrap();
+        assert!(acme.query::<app::notes>(()).await.unwrap().is_empty());
+        acme.mutation::<app::add>((text.to_string(),)).await.unwrap();
+        dirs.push(org_dir(&t, "acme"));
+        drop(acme);
+        t.mutation::<app::delete>(("acme".to_string(),)).await.unwrap();
+        until("deleted", async || !org_dir(&t, "acme").exists()).await;
+        until("its name is free", async || t.mutation::<app::create_empty>(("acme".to_string(),)).await.is_ok()).await;
+        t.mutation::<app::delete>(("acme".to_string(),)).await.unwrap();
+        until("deleted again", async || t.query::<app::orgs>(()).await.unwrap() == 0).await;
+    }
+    assert_ne!(dirs[0], dirs[1]);
+}
+
+/// An org whose files are gone isn't started over with an empty database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_database_isnt_replaced_by_an_empty_one() {
+    let t = TestApp::with_options(options(config().idle(Duration::from_millis(20)))).await.unwrap();
+    t.start_scheduler().await.unwrap();
+    t.mutation::<app::create_empty>(("acme".to_string(),)).await.unwrap();
+    let acme = t.app().org_app("acme").await.unwrap();
+    acme.mutation::<app::add>(("x".to_string(),)).await.unwrap();
+    drop(acme);
+    until("closed", async || t.app().org_stats().open == 0).await;
+    let dir = org_dir(&t, "acme");
+    std::fs::rename(&dir, t.dir().join("elsewhere")).unwrap();
+    for _ in 0..2 {
+        let refused = t.app().org_app("acme").await.map(|_| ()).unwrap_err();
+        assert!(format!("{refused:#}").contains("its database is gone"), "{refused:#}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(t.dir().join("elsewhere"), &dir).unwrap();
+    assert_eq!(t.app().org_app("acme").await.unwrap().query::<app::notes>(()).await.unwrap(), ["x"]);
 }

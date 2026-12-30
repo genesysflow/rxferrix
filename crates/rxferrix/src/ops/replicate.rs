@@ -1338,7 +1338,7 @@ pub fn plan_restore(generations: &[Generation], point: &PointInTime) -> crate::R
 
 /// Make sure `staging/data.db` knows every table the replayed entries write, with the numbers the journal uses
 /// (tables created after the snapshot). Tables the binary doesn't define get the two built-in indexes.
-fn seed_tables(db: &Path, tables: &BTreeMap<u32, String>) -> crate::Result<()> {
+pub(crate) fn seed_tables(db: &Path, tables: &BTreeMap<u32, String>) -> crate::Result<()> {
     let conn = Connection::open(db)?;
     let tx = conn.unchecked_transaction()?;
     for (number, name) in tables {

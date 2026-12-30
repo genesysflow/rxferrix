@@ -786,7 +786,7 @@ impl AuthService {
 
     /// End every session of `user` (from a mutation: `ctx.users.revoke_sessions`). Returns how many there were.
     pub async fn revoke_sessions(&self, app: &App, user: Id<User>) -> crate::Result<u32> {
-        app.write(|db| async move { super::Users::new(db).revoke_sessions(user).await }).await
+        app.write(|db| async move { super::Users::new(db, false).revoke_sessions(user).await }).await
     }
 
     /// Impersonation: a real session of `user` minted by `admin`, marked `impersonated_by`, expiring after `ttl`

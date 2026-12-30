@@ -39,6 +39,8 @@
 //! the lock: an org is only closed while nobody is counted, and whoever comes during the closing finds it closed and
 //! opens it again.
 
+mod mirror;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -57,6 +59,8 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, S
 use tower::ServiceExt as _;
 
 use crate::auth::AuthFailure;
+pub(crate) use mirror::welcome;
+
 use crate::db::query::MutationDb;
 use crate::guard::Origin;
 use crate::prelude::*;
@@ -85,6 +89,11 @@ const RETRY_WAKE_MS: f64 = 60_000.0;
 #[index(by_deleted = [deleted])]
 pub struct Org {
     pub name: String,
+    // Its directory, in `<dir>/orgs`: the name and a random part, so that another org of this name later has nothing
+    // of this one's (nor do its files in a bucket, its replicas and backups, which are kept for a while).
+    pub dir: String,
+    // Its database has been made: if it isn't there, it was lost.
+    pub used: bool,
     // Its database is open, or was when the server stopped without closing it: its next wake is then unknown.
     pub open: bool,
     // While closed: when its next scheduled job or cron is due (ms since the epoch).
@@ -150,6 +159,7 @@ impl OrgsConfig {
 pub struct OrgOf {
     pub(crate) name: Arc<str>,
     pub(crate) main: WeakApp,
+    pub(crate) mirror: Arc<mirror::Mirror>,
 }
 
 impl std::fmt::Debug for OrgOf {
@@ -195,7 +205,9 @@ impl Orgs {
         if row(&self.db, name).await?.is_some() {
             return Err(UserError::new("org_exists", "This name is taken").into());
         }
-        self.db.insert(Org { name: name.to_string(), open: false, next_wake: None, deleted: false }).await?;
+        let dir = format!("{name}.{:08x}", rand::random::<u32>());
+        let org = Org { name: name.to_string(), dir, used: false, open: false, next_wake: None, deleted: false };
+        self.db.insert(org).await?;
         Ok(())
     }
 
@@ -417,12 +429,10 @@ impl Registry {
         let main = self.main()?;
         let name = slot.name.clone();
         let lookup = name.clone();
-        let exists = main.read(|db| async move { row(&db, &lookup).await }).await?.is_some_and(|org| !org.deleted);
-        if !exists {
-            return Err(Refusal::NotFound);
-        }
+        let org = main.read(|db| async move { row(&db, &lookup).await }).await?.filter(|org| !org.deleted);
+        let Some(org) = org else { return Err(Refusal::NotFound) };
         let place = self.place().await?;
-        match self.open_app(&main, name, place).await {
+        match self.open_app(&main, &org, place).await {
             Ok(opened) => {
                 *guard = Some(opened);
                 self.opened.fetch_add(1, Ordering::Relaxed);
@@ -454,18 +464,20 @@ impl Registry {
         }
     }
 
-    fn dir(main: &App, name: &str) -> PathBuf {
-        main.dir().join("orgs").join(name)
-    }
-
-    async fn open_app(&self, main: &App, name: Arc<str>, place: OwnedSemaphorePermit) -> crate::Result<Open> {
-        let dir = Self::dir(main, &name);
+    async fn open_app(&self, main: &App, org: &Org, place: OwnedSemaphorePermit) -> crate::Result<Open> {
+        let name: Arc<str> = org.name.as_str().into();
+        let dir = org_dir(main, org)?;
         let lock = crate::ops::DirLock::acquire(&dir)?;
         crate::ops::backup::finish_interrupted_restore(&dir)?;
+        if !dir.join("data.db").exists() {
+            anyhow::ensure!(!org.used, "its database is gone ({} is missing)", dir.join("data.db").display());
+            create(main, &dir).await?;
+        }
         // Before anything can be scheduled in it: after a crash, the next server looks into the orgs that were open.
         mark(main, &name, true, None).await?;
-        let app = App::open(&dir, org_options(main, &name)).await?;
+        let app = App::open(&dir, org_options(main, org)).await?;
         app.db().clock().advance(main.db().clock().offset());
+        mirror::refresh(&app, &[]).await?;
         let pending = app.complete_empty_migrations().await?;
         app.start_scheduler().await?;
         if !pending.is_empty() {
@@ -608,8 +620,7 @@ impl Registry {
         drop(lease);
         self.close_in_use(&slot).await?;
         let _closed = slot.open.write().await;
-        anyhow::ensure!(valid_name(&org.name), "`{}` is not an org's name", org.name);
-        let dir = Self::dir(main, &org.name);
+        let dir = org_dir(main, &org)?;
         tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(anyhow::Error::from(e).context(format!("deleting {}", dir.display())))
@@ -726,20 +737,43 @@ async fn mark(main: &App, name: &str, open: bool, next_wake: Option<f64>) -> cra
     let name = name.to_string();
     main.write(|db| async move {
         if let Some(org) = row(&db, &name).await?
-            && (org.open, org.next_wake) != (open, next_wake)
+            && (org.open, org.next_wake, org.used) != (open, next_wake, org.used || open)
         {
-            db.replace(org.id, Org { open, next_wake, ..org.value }).await?;
+            db.replace(org.id, Org { open, next_wake, used: org.used || open, ..org.value }).await?;
         }
         Ok(())
     })
     .await
 }
 
+/// The directory of `org`'s database.
+fn org_dir(main: &App, org: &Org) -> crate::Result<PathBuf> {
+    // Joined to a path, and deleted with it.
+    let ok = org.dir.split_once('.').is_some_and(|(name, id)| valid_name(name) && valid_name(id));
+    anyhow::ensure!(ok, "`{}` is not an org's directory", org.dir);
+    Ok(main.dir().join("orgs").join(&org.dir))
+}
+
+/// Make the database of a new org, with the main one's table numbers: they are part of every id, so a user's id is
+/// one in either.
+async fn create(main: &App, dir: &std::path::Path) -> crate::Result<()> {
+    let numbers =
+        main.db().catalog().tables().filter(|t| t.def.is_some()).map(|t| (t.number, t.name.clone())).collect();
+    let path = dir.join("data.db");
+    tokio::task::spawn_blocking(move || {
+        crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
+        drop(crate::db::storage::open_writer(&path)?);
+        crate::ops::replicate::seed_tables(&path, &numbers)
+    })
+    .await?
+}
+
 /// The options an org's app opens with: the main app's, with places of its own.
-fn org_options(main: &App, name: &Arc<str>) -> crate::AppOptions {
+fn org_options(main: &App, org: &Org) -> crate::AppOptions {
+    let (name, dir) = (org.name.as_str(), org.dir.as_str());
     let mut options = main.options().clone();
     options.orgs = None;
-    options.org = Some(OrgOf { name: name.clone(), main: main.downgrade() });
+    options.org = Some(OrgOf { name: name.into(), main: main.downgrade(), mirror: Default::default() });
     // Not for orgs yet: these would all write to the main database's targets.
     options.ops.replication = None;
     options.ops.backup_target = None;
@@ -750,10 +784,10 @@ fn org_options(main: &App, name: &Arc<str>) -> crate::AppOptions {
     if let Some(url) = &mut options.storage.public_url {
         *url = format!("{}/api/orgs/{name}", url.trim_end_matches('/'));
     }
-    let under = |prefix: &str| if prefix.is_empty() { format!("orgs/{name}") } else { format!("{prefix}/orgs/{name}") };
+    let under = |prefix: &str| if prefix.is_empty() { format!("orgs/{dir}") } else { format!("{prefix}/orgs/{dir}") };
     match &mut options.storage.backend {
         StorageBackend::Local(None) => {}
-        StorageBackend::Local(Some(dir)) => *dir = dir.join("orgs").join(&**name),
+        StorageBackend::Local(Some(path)) => *path = path.join("orgs").join(dir),
         StorageBackend::S3 { prefix, .. } | StorageBackend::Custom { prefix, .. } => *prefix = under(prefix),
     }
     options
@@ -800,6 +834,7 @@ impl App {
         if let Some(registry) = self.org_registry()
             && !registry.started.swap(true, Ordering::SeqCst)
         {
+            tokio::spawn(mirror::follow(registry.clone(), self.downgrade()));
             tokio::spawn(registry.clone().run());
         }
     }
@@ -871,7 +906,13 @@ impl OrgSocket {
             (false, _) => None,
             (true, None) => return Err(unavailable("The server is stopping")),
             (true, Some(registry)) => match registry.get(&name).await {
-                Ok(org) => Some(org),
+                Ok(org) => {
+                    if let Err(e) = welcome(&org.app, &identity).await {
+                        tracing::error!(org = name, "copying a user's document failed: {e:#}");
+                        return Err(unavailable("This organization is not available right now"));
+                    }
+                    Some(org)
+                }
                 Err(Refusal::NotFound) => return Err(unavailable("There is no such organization")),
                 Err(Refusal::TooMany) => return Err(unavailable("The server is busy; try again")),
                 Err(Refusal::Failed(e)) => {
@@ -900,6 +941,12 @@ impl OrgSocket {
         let Some(main) = self.main.upgrade() else { return false };
         let before = self.access.allowed;
         self.access = Access::enter(&main, &self.name, identity).await;
+        if let Some(org) = self.org.as_ref().filter(|_| self.access.allowed)
+            && let Err(e) = welcome(&org.app, identity).await
+        {
+            tracing::error!(org = self.name, "copying a user's document failed: {e:#}");
+            return false;
+        }
         self.identity = identity.clone();
         self.access.allowed == before
     }
@@ -1060,6 +1107,7 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
             Err(e) => Refusal::Failed(e).into_response(),
         };
     }
+    let mut caller = None;
     if matches!(call, "query" | "mutation" | "action") {
         // Before the org is opened, so that only those let in can have it opened with a call.
         let identity = match crate::auth::http::identity_from_headers(&main, request.headers()).await {
@@ -1071,11 +1119,17 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
             let user = UserError::of(&denied).expect("a user error");
             return AuthFailure::new(403, &user.code, user.message.clone()).into_response();
         }
+        caller = Some(identity);
     }
     let org = match registry.get(name).await {
         Ok(org) => org,
         Err(refusal) => return refusal.into_response(),
     };
+    if let Some(identity) = caller
+        && let Err(e) = welcome(&org.app, &identity).await
+    {
+        return Refusal::Failed(e).into_response();
+    }
     let lease = org._lease.clone();
     let response = run(org.router.clone(), request).await;
     response.map(|body| Body::new(Leased { body, _lease: lease }))

@@ -532,6 +532,15 @@ impl Sim {
         self.servers.iter().map(of).collect::<Vec<_>>().join("\n")
     }
 
+    /// Whether all have what was shown, but for the last few.
+    fn agree(&self) -> bool {
+        let most = self.seen.len().saturating_sub(100);
+        self.servers.iter().all(|s| {
+            let log = s.disk.log.as_deref().unwrap_or_default();
+            log.len() >= most && log.iter().zip(self.seen.values()).all(|(has, seen)| has == seen)
+        })
+    }
+
     fn run(mut self) -> (usize, usize, usize) {
         for _ in 0..30_000 {
             self.millisecond();
@@ -544,20 +553,14 @@ impl Sim {
         self.cut.iter_mut().flatten().for_each(|cut| *cut = [false; 2]);
         self.servers.iter_mut().for_each(|s| s.frozen_until = 0);
         let before = self.seen.len();
-        for _ in 0..15_000 {
+        // (What was never shown may be there until another primary's commits take its place.)
+        let mut waited = 0;
+        while waited < 15_000 || !self.agree() {
             self.millisecond();
+            waited += 1;
+            assert!(waited < 60_000, "{STUCK}: they don't agree: {}", self.state());
         }
         assert!(self.seen.len() > before, "{STUCK}: nothing is answered any more: {}", self.state());
-        let most = self.seen.last_key_value().unwrap().0.saturating_sub(100);
-        for (i, s) in self.servers.iter().enumerate() {
-            let log = s.disk.log.as_deref().unwrap_or_default();
-            for (ts, entry) in &self.seen {
-                match log.get(*ts as usize - 1) {
-                    Some(has) => assert_eq!(has, entry, "commit {ts} on s{i}"),
-                    None => assert!(*ts > most, "{STUCK}: s{i} has {} of {} commits", log.len(), self.seen.len()),
-                }
-            }
-        }
         (self.seen.len(), self.primaries.len(), self.wipes)
     }
 }
@@ -619,9 +622,9 @@ fn without_a_rule_it_goes_wrong() {
         (AnsweredAtOnce, 3, 0),
         (AnyLog, 3, 0),
         (AppliedAfterVoting, 3, 0),
-        (NoCommitOfItsTerm, 5, 5_000),
+        (NoCommitOfItsTerm, 5, 13_500),
         (HollowVotes, 3, 0),
-        (ForgetsVotes, 3, 20_500),
+        (ForgetsVotes, 3, 65_000),
         (ShownEarly, 3, 500),
     ] {
         let wrong = (0..100).find_map(|i| {

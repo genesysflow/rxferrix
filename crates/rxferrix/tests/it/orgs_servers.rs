@@ -294,6 +294,15 @@ pub(crate) async fn write_through(url: String, token: String, name: String, stop
 
 /// The notes of the org on whichever server has it.
 pub(crate) async fn notes(app: &App, org: &str) -> Vec<String> {
+    // (A server hears a moment later than the primary that it has an org.)
+    until(&format!("{org} is known to be there"), async || match app.org_app(org).await {
+        Ok(_) => true,
+        Err(e) => {
+            Err::<(), _>(e).assert_user_error("org_elsewhere");
+            false
+        }
+    })
+    .await;
     app.org_app(org).await.unwrap().query::<app::notes>(()).await.unwrap()
 }
 

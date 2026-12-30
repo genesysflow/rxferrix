@@ -249,4 +249,64 @@ mod tests {
         db.gate().open();
         assert_eq!(db.write_log().latest(), 0);
     }
+
+    /// The thread of the vector indexes follows what is published, and never waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn vector_indexes_follow_what_is_published() {
+        let vectors = |name| crate::schema::VectorIndexDef {
+            name,
+            vector_field: "e",
+            dimensions: 2,
+            filter_fields: vec![],
+            kind: crate::schema::VectorIndexKind::Hnsw,
+            hnsw: Default::default(),
+        };
+        let def = crate::schema::TableDef {
+            name: "t",
+            indexes: vec![],
+            search_indexes: vec![],
+            vector_indexes: vec![vectors("a"), vectors("b"), vectors("c")],
+            ts: || "{ }".into(),
+            validate: |_| Ok(()),
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with(dir.path(), &[def], &OpenOptions { journal: true, ..Default::default() }).unwrap();
+        let db = Arc::new(db);
+        let write = || {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let txn = db.begin_write().await?;
+                MutationDb::new(txn.clone()).insert_raw("t", serde_json::json!({ "e": [1.0, 0.0] })).await?;
+                txn.commit_with(|_, _| Ok(())).await
+            })
+        };
+        let table = db.catalog().tables().find(|t| t.name == "t").unwrap();
+        let index = db.ann().index(table.search_indexes[0].id).unwrap().clone();
+        assert!(index.wait_ready(Duration::from_secs(10)).await);
+        let applied = async |ts: u64| {
+            while index.status().applied < ts {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        write().await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), applied(1)).await.unwrap();
+
+        db.with_writer(|_| Ok(db.gate().shut(1))).await.unwrap();
+        let (second, third) = (write(), write());
+        committed(&db, 3).await;
+        db.gate().has(2);
+        tokio::time::timeout(Duration::from_secs(10), applied(2)).await.unwrap();
+        // It has looked again since (it polls), and leaves the third for later.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(index.status().applied, 2);
+        db.gate().fail();
+        let results = [second.await.unwrap(), third.await.unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        let started = std::time::Instant::now();
+        assert_eq!(Arc::strong_count(&db), 1);
+        drop(db);
+        assert!(started.elapsed() < Duration::from_millis(500), "closing took {:?}", started.elapsed());
+    }
 }

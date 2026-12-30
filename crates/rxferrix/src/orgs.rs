@@ -463,6 +463,8 @@ enum Refusal {
     /// Another server has it: which.
     Elsewhere(String),
     TooMany,
+    /// This server is.
+    Stopping,
     Failed(anyhow::Error),
 }
 
@@ -482,6 +484,7 @@ impl From<Refusal> for anyhow::Error {
             )
             .into(),
             Refusal::TooMany => anyhow::anyhow!("too many orgs are in use at once (OrgsConfig::max_open)"),
+            Refusal::Stopping => anyhow::anyhow!("the server is stopping"),
             Refusal::Failed(e) => e,
         }
     }
@@ -499,6 +502,11 @@ impl IntoResponse for Refusal {
                 tracing::warn!("refusing a request: every org OrgsConfig::max_open allows is in use");
                 let mut failure = AuthFailure::new(503, "org_unavailable", "The server is busy; try again");
                 failure.retry_after = Some(Duration::from_secs(5));
+                failure
+            }
+            Refusal::Stopping => {
+                let mut failure = AuthFailure::new(503, "org_unavailable", "The server is stopping");
+                failure.retry_after = Some(Duration::from_secs(1));
                 failure
             }
             Refusal::Failed(e) => {
@@ -760,7 +768,7 @@ impl Registry {
         slot: &Arc<Slot>,
     ) -> Result<(), Refusal> {
         if self.stopping.load(Ordering::SeqCst) {
-            return Err(Refusal::Failed(anyhow::anyhow!("the server is stopping")));
+            return Err(Refusal::Stopping);
         }
         let main = self.main()?;
         let name = slot.name.clone();
@@ -802,7 +810,7 @@ impl Registry {
         loop {
             let got = tokio::time::timeout(pause, &mut place).await;
             if self.stopping.load(Ordering::SeqCst) {
-                return Err(Refusal::Failed(anyhow::anyhow!("the server is stopping")));
+                return Err(Refusal::Stopping);
             }
             if let Ok(place) = got {
                 return place.map_err(|e| Refusal::Failed(e.into()));
@@ -1508,7 +1516,7 @@ pub(crate) fn denied() -> crate::Error {
     UserError::new("org_access_denied", "You have no access to this organization").into()
 }
 
-/// [`OrgSocket::enter`]: another server has the org by now. The client finds it if it connects again.
+/// [`OrgSocket::enter`]: another server has the org by now, or will. The client finds it if it connects again.
 pub(crate) const MOVED: &str = "org_moved";
 
 /// A socket's org: open, for those let in, else not even opened (the socket is then served by the main app, which
@@ -1528,7 +1536,7 @@ impl OrgSocket {
         let unavailable = |message: &str| UserError::new("org_unavailable", message.to_string());
         let org = match (access.allowed, main.org_registry()) {
             (false, _) => None,
-            (true, None) => return Err(unavailable("The server is stopping")),
+            (true, None) => return Err(UserError::new(MOVED, "The server is stopping")),
             (true, Some(registry)) => match registry.get(&name).await {
                 Ok(org) => {
                     if let Err(e) = welcome(&org.app, &identity).await {
@@ -1542,6 +1550,7 @@ impl OrgSocket {
                 Err(Refusal::Elsewhere(_)) => {
                     return Err(UserError::new(MOVED, "This organization is on another server"));
                 }
+                Err(Refusal::Stopping) => return Err(UserError::new(MOVED, "The server is stopping")),
                 Err(Refusal::Failed(e)) => {
                     tracing::error!(org = name, "an org can't be opened: {e:#}");
                     return Err(unavailable("This organization is not available right now"));

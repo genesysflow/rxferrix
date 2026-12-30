@@ -699,6 +699,9 @@ impl Drop for Connected<'_> {
             && f.connection == Ok(self.id)
         {
             f.connection = Err(Instant::now());
+            if let Some(elected) = &self.shared.elected {
+                elected.cluster.gone(elected.term, &self.name);
+            }
         }
     }
 }

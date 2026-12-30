@@ -16,6 +16,14 @@
 //! - **The beginning.** When no server knows of a term, the first of the list is the primary of term 1, with the
 //!   database it has. Until a majority has a copy nothing is answered, so nothing can be lost to the others, which vote
 //!   for that one before they have anything ([`Standing::New`]).
+//! - **When too few are left**, or not all have come for the beginning, a person says which server's database they go on
+//!   with ([`Standing::Chosen`]): servers that have none vote for it, without knowing what the missing ones do. Whoever
+//!   has a later commit doesn't. As with any disk that is lost, the next one may only go once the rest are whole again.
+//!   If it hears of a primary of a term between the last it knew of and the one it chose, the others weren't gone: they go
+//!   on with theirs.
+//! - **A database restored from a backup** is chosen as well, by the primary, whose last commit is made one of the new
+//!   term, which is later than all. Should it not come to that, this server is one that lost its disk. So there must be
+//!   a majority without it that has every commit that counts, before the old database goes.
 //!
 //! Clocks are only needed for there to be a primary at all, and for how soon the old one knows that it isn't any more:
 //! wrong ones lose nothing.
@@ -49,6 +57,9 @@ pub(crate) enum Standing {
     Whole,
     /// It has, and as far as it knows no majority ever had one of them: the first server, at the beginning.
     Founder,
+    /// A person said that its database is the one that counts, and no majority has had anything of it since. `after`: the
+    /// latest term that it knew of. `restored`: it isn't the database it had, but one from a backup.
+    Chosen { after: u64, restored: bool },
     /// It never had anything that counted: no majority of the others had, either.
     New,
     /// It lacks what it once had.
@@ -62,6 +73,7 @@ pub(crate) enum Message {
         term: u64,
         last: Last,
         founder: bool,
+        chosen: bool,
         trial: bool,
         n: u64,
     },
@@ -130,6 +142,8 @@ pub(crate) struct Node {
     state: State,
     /// Until then it votes for nobody, and doesn't ask: there may be a primary.
     bound: Duration,
+    /// Until then it doesn't ask: one that a person chose does.
+    yields: Duration,
     /// When it asks next, or says again that it is the primary.
     next: Duration,
     /// For what `Recall` asked: each other server's term, if it has one, and whether it has a database that counts.
@@ -152,6 +166,7 @@ impl Node {
         now: Duration,
         seed: u64,
     ) -> Node {
+        let chosen = ballot.as_ref().is_some_and(|b| matches!(b.standing, Standing::Chosen { .. }));
         let mut node = Node {
             me: me.to_string(),
             others: servers.iter().filter(|s| *s != me).cloned().collect(),
@@ -160,7 +175,8 @@ impl Node {
             ballot,
             state: State::Waiting,
             // (It may have heard of a primary just before it was restarted.)
-            bound: now + after,
+            bound: if chosen { now } else { now + after },
+            yields: now,
             next: now,
             recall: 0,
             recalled: BTreeMap::new(),
@@ -240,7 +256,7 @@ impl Node {
     }
 
     fn whole(&self) -> Option<&Ballot> {
-        self.ballot.as_ref().filter(|b| matches!(b.standing, Standing::Whole | Standing::Founder))
+        self.ballot.as_ref().filter(|b| !matches!(b.standing, Standing::New | Standing::Lost))
     }
 
     /// Time has passed: to be called often, and before each [`hear`](Self::hear). `last`: the last commit it has. (Read after a call after which it isn't the primary any more: what
@@ -261,7 +277,25 @@ impl Node {
         if self.ballot.is_none() {
             self.next = now + self.after / 5;
             self.all(Message::Recall { n: self.recall }, out);
-        } else if self.whole().is_some() && now >= self.bound && !self.held {
+        } else if self.whole().is_some() && now >= self.bound.max(self.yields) && !self.held {
+            self.ask(now, last, true, out);
+        }
+    }
+
+    /// Its database is another one now, from a backup ([`Standing::Chosen`]): the others are to vote again, of a
+    /// term after `term`.
+    pub(crate) fn choose(&mut self, now: Duration, last: Last, term: u64, out: &mut Out) {
+        let (was, primary) = (self.term(), matches!(self.state, State::Primary { .. }));
+        self.ballot = Some(Ballot {
+            term: term.max(was + 1),
+            vote: None,
+            standing: Standing::Chosen { after: was, restored: true },
+        });
+        (self.bound, self.yields) = (now, now);
+        // First so that they know, as long as they wait for the primary. Then they may vote.
+        self.ask(now, last, true, out);
+        if primary {
+            self.all(Message::Bye { term: was }, out);
             self.ask(now, last, true, out);
         }
     }
@@ -275,7 +309,8 @@ impl Node {
         let n = self.random();
         self.state = State::Asking { trial, n, term, yes: BTreeSet::new() };
         self.next = now + self.after / 5 + self.spread();
-        self.all(Message::Ask { term, last, founder: standing == Standing::Founder, trial, n }, out);
+        let (founder, chosen) = (standing == Standing::Founder, matches!(standing, Standing::Chosen { .. }));
+        self.all(Message::Ask { term, last, founder, chosen, trial, n }, out);
     }
 
     fn step_down(&mut self, now: Duration) {
@@ -305,6 +340,17 @@ impl Node {
             self.step_down(now);
             self.next = now + self.after;
             self.all(Message::Bye { term: self.term() }, out);
+        }
+    }
+
+    /// Another one is the primary: its database is the one that counts.
+    fn not_chosen(&mut self) {
+        if let Some(ballot) = &mut self.ballot {
+            ballot.standing = match ballot.standing {
+                Standing::Founder | Standing::Chosen { restored: false, .. } => Standing::Whole,
+                Standing::Chosen { restored: true, .. } => Standing::Lost,
+                as_it_is => as_it_is,
+            }
         }
     }
 
@@ -363,14 +409,26 @@ impl Node {
                     self.recalled(now, out);
                 }
             }
-            Message::Ask { term, last: theirs, founder, trial, n } => {
-                let Some(ballot) = &self.ballot else { return };
+            Message::Ask { term, last: theirs, founder, chosen, trial, n } => {
+                let Some(ballot) = &self.ballot else {
+                    if !chosen || now < self.bound {
+                        return;
+                    }
+                    if !trial {
+                        self.ballot = Some(Ballot { term, vote: Some(from.to_string()), standing: Standing::Lost });
+                        self.step_down(now);
+                    }
+                    return out.push((from.to_string(), Message::Answer { term, yes: true, n }));
+                };
                 let fit = match ballot.standing {
-                    Standing::Whole | Standing::Founder => theirs >= last,
-                    Standing::New => founder,
-                    Standing::Lost => false,
+                    Standing::Whole | Standing::Founder | Standing::Chosen { .. } => theirs >= last,
+                    Standing::New => founder || chosen,
+                    Standing::Lost => chosen,
                 };
                 let no = Message::Answer { term: ballot.term, yes: false, n };
+                if chosen && fit && term > ballot.term {
+                    self.yields = now + self.after;
+                }
                 if matches!(self.state, State::Primary { .. }) || now < self.bound || term < ballot.term {
                     // (It isn't told that there is a later term, unless there is.)
                     return tell(no);
@@ -413,14 +471,18 @@ impl Node {
                 let Some(ballot) = &self.ballot else { return };
                 if term < ballot.term {
                     // (By that it knows.)
-                    return tell(Message::Beaten { term: ballot.term, at });
+                    tell(Message::Beaten { term: ballot.term, at });
+                    if let Standing::Chosen { after, .. } = ballot.standing
+                        && term > after
+                        && !matches!(self.state, State::Primary { .. })
+                    {
+                        self.not_chosen();
+                        self.step_down(now);
+                    }
+                    return;
                 }
                 self.reached(now, term);
-                if let Some(ballot) = &mut self.ballot
-                    && ballot.standing == Standing::Founder
-                {
-                    ballot.standing = Standing::Whole;
-                }
+                self.not_chosen();
                 self.bound = now + self.after;
                 let spread = self.spread();
                 self.next = self.bound + spread;

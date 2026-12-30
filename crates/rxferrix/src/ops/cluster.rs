@@ -101,10 +101,14 @@ struct Kept {
     /// The database is one that this server had before it was one of several, and no other has it: not to be replaced.
     #[serde(default)]
     own: bool,
+    /// The staged restore (`super::restore`) is to take the place of the database, with which all go on: it may be half
+    /// there.
+    #[serde(default)]
+    restoring: bool,
 }
 
 fn whole(b: &Ballot) -> bool {
-    matches!(b.standing, Standing::Whole | Standing::Founder)
+    !matches!(b.standing, Standing::New | Standing::Lost)
 }
 
 fn read(dir: &Path) -> crate::Result<Option<Kept>> {
@@ -124,10 +128,85 @@ fn write(dir: &Path, kept: &Kept) -> crate::Result<()> {
     super::backup::sync_dir(dir)
 }
 
+/// What a server that is stopped has, to compare it with the others: the last commit, its time (ms since the epoch) and
+/// the term it was made in.
+pub(crate) fn what_it_has(dir: &Path) -> crate::Result<(u64, f64, u64)> {
+    let (ts, terms) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
+    let conn = storage::open_writer(&dir.join("data.db"))?;
+    Ok((ts, storage::read_meta_f64(&conn, storage::META_TIME)?, term_at(&terms, ts)))
+}
+
+/// The servers go on with the database in `dir`, whatever the others have or had. While nothing runs there.
+pub(crate) fn begin_with(dir: &Path) -> crate::Result<()> {
+    let (_, terms) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
+    let known = read(dir)?;
+    let ballot = known.as_ref().and_then(|kept| kept.ballot.as_ref()).map_or(0, |ballot| ballot.term);
+    let after = terms.iter().map(|(term, _)| *term).max().unwrap_or(0).max(ballot);
+    let id = known.as_ref().map_or_else(crate::auth::tokens::random_token, |kept| kept.id.clone());
+    let build = known.map(|kept| kept.build).unwrap_or_default();
+    let ballot = Some(chosen(after, false));
+    write(dir, &Kept { id, ballot, build, own: false, restoring: false })
+}
+
+/// A ballot of a later term than any that the others may have come to in the meantime, or another person's choice.
+fn chosen(after: u64, restored: bool) -> Ballot {
+    let term = ((crate::db::wall_clock_ms() / 1000.0) as u64).max(after + 1);
+    Ballot { term, vote: None, standing: Standing::Chosen { after, restored } }
+}
+
+/// The database in `dir` was restored from a backup: no other server has any commit of it, whatever their number, and
+/// all of `term` or before make way for it.
+fn renew(dir: &Path, term: u64) -> crate::Result<()> {
+    let conn = storage::open_writer(&dir.join("data.db"))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    crate::db::journal::scrub(&conn)?;
+    storage::write_terms(&conn, &vec![(term, 0)])?;
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(())
+}
+
+/// Have the staged restore take the place of the database in `dir`, which nothing has open. Goes on where it was
+/// interrupted. The ballot with which all make way for it; `None`: it can't be used (its marker says why), and the
+/// database is the one there was.
+fn put_restored(dir: &Path, storage_dir: Option<PathBuf>, after: u64) -> crate::Result<Option<Ballot>> {
+    super::restore::apply_pending(dir, storage_dir)?;
+    if super::restore::pending(dir)?.is_some() {
+        return Ok(None);
+    }
+    let ballot = chosen(after, true);
+    renew(dir, ballot.term)?;
+    Ok(Some(ballot))
+}
+
+/// Before the server starts: a restore that it was at when it ended.
+pub(crate) fn finish_restore(dir: &Path, storage_dir: Option<PathBuf>) -> crate::Result<()> {
+    let Some(mut kept) = read(dir)?.filter(|kept| kept.restoring) else { return Ok(()) };
+    let after = kept.ballot.as_ref().map_or(0, |ballot| ballot.term);
+    if let Some(ballot) = put_restored(dir, storage_dir, after)? {
+        kept.ballot = Some(ballot);
+    }
+    kept.restoring = false;
+    write(dir, &kept)
+}
+
+/// `restore` put a backup in the place of the database of one of several servers, which is stopped: they go on with it.
+pub(crate) fn begin_with_restored(dir: &Path) -> crate::Result<()> {
+    let mut kept = read(dir)?.context("not one of several servers")?;
+    let after = kept.ballot.as_ref().map_or(0, |ballot| ballot.term);
+    let ballot = chosen(after, true);
+    renew(dir, ballot.term)?;
+    kept.ballot = Some(ballot);
+    kept.own = false;
+    write(dir, &kept)
+}
+
 /// Whether the data directory is one of a server among several.
 pub(crate) fn is_one(dir: &Path) -> bool {
     dir.join(FILE).exists()
 }
+
+/// After that long without a primary, a server says what is missing.
+const WAITING: Duration = Duration::from_secs(10);
 
 /// Which server is the primary, as this one knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +336,7 @@ impl Cluster {
             ballot: None,
             build: String::new(),
             own: log.is_some() && !was_follower,
+            restoring: false,
         });
         if log.is_none() && kept.ballot.as_ref().is_some_and(whole) {
             tracing::error!("this server's database is gone: it needs a copy, and doesn't vote before it has one");
@@ -405,8 +485,15 @@ impl Cluster {
 
     async fn tick(self: Arc<Self>) {
         let every = (self.options.after / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let (mut since, mut again) = (None, WAITING);
         loop {
             tokio::time::sleep(every).await;
+            if self.view.borrow().role != Role::Waiting {
+                (since, again) = (None, WAITING);
+            } else if since.get_or_insert_with(Instant::now).elapsed() > again.max(self.options.after * 3) {
+                again = since.expect("just set").elapsed() + Duration::from_secs(60);
+                self.say_why_it_waits();
+            }
             let outdated = self.outdated();
             self.step(|node, now, last, out| {
                 node.hold(outdated);
@@ -415,6 +502,25 @@ impl Cluster {
                 }
                 node.tick(now, last, out);
             });
+        }
+    }
+
+    fn say_why_it_waits(&self) {
+        let state = lock(&self.state);
+        let missing: Vec<&str> =
+            self.links.keys().map(String::as_str).filter(|name| !state.builds.contains_key(*name)).collect();
+        let (missing, whole) = (missing.join(", "), state.node.ballot().is_some_and(whole));
+        match whole {
+            true => tracing::warn!(
+                missing,
+                "there is still no primary: that takes a majority of the servers with their data. (If too many have lost \
+                 theirs for good: `servers begin` on the one with the latest)"
+            ),
+            false => tracing::warn!(
+                missing,
+                "still waiting: a server without data needs all others to have come once, or a primary. (To begin \
+                 without the missing ones: `servers begin` on one that has data)"
+            ),
         }
     }
 
@@ -562,9 +668,82 @@ impl Cluster {
         Ok(())
     }
 
+    /// `name` isn't connected any more: when it is again, it says what it has. (It may have lost its disk.)
+    pub(crate) fn gone(&self, term: u64, name: &str) {
+        if let Some(leading) = lock(&self.state).leading.as_mut().filter(|l| l.term == term) {
+            leading.acked.remove(name);
+        }
+    }
+
     /// The terms of the commits here.
     pub(crate) fn terms(&self) -> Terms {
         lock(&self.state).terms.clone()
+    }
+
+    /// An error if the database here can't be replaced by one from a backup now: should that not come to its end, the
+    /// others must have everything among them.
+    /// `behind`: by how many commits they may be (while there are more).
+    pub(crate) fn may_restore(&self, behind: u64) -> crate::Result<()> {
+        let state = lock(&self.state);
+        let have = state.leading.as_ref().map_or(0, |leading| {
+            let settled = *leading.settled.borrow();
+            leading.acked.values().filter(|ts| **ts + behind >= settled).count()
+        });
+        if have < self.options.majority() {
+            let message = format!(
+                "A backup is only restored while {} of the other servers are there and up to date, and {have} are",
+                self.options.majority()
+            );
+            return Err(crate::UserError::new("servers_missing", message).into());
+        }
+        Ok(())
+    }
+
+    /// As the primary of `term`, whose app is closed: have the staged restore take the place of the database. The others
+    /// go on waiting for this server, up to the end. False: it isn't the primary any more, or the restore can't be used,
+    /// and nothing has changed. Else this server takes no part before [`choose`](Self::choose), or before it is started
+    /// again.
+    pub(crate) async fn restore(&self, term: u64, storage_dir: Option<PathBuf>) -> crate::Result<bool> {
+        let _still = self.log.clone().lock_owned().await;
+        if let Err(e) = self.may_restore(0) {
+            tracing::error!("{e:#}");
+            return Ok(false);
+        }
+        {
+            let mut state = lock(&self.state);
+            if state.broken || state.node.role() != Role::Primary || state.node.term() != term {
+                return Ok(false);
+            }
+            state.kept.restoring = true;
+            write(&self.dir, &state.kept)?;
+        }
+        let dir = self.dir.clone();
+        let put = tokio::task::spawn_blocking(move || {
+            let ballot = put_restored(&dir, storage_dir, term)?;
+            Ok::<_, crate::Error>((ballot, read_log(&dir)?))
+        });
+        let (restored, log) = put.await??;
+        let mut state = lock(&self.state);
+        state.leading = None;
+        state.kept.restoring = false;
+        (state.ts, state.terms) = log.context("the database is gone")?;
+        let done = restored.is_some();
+        if let Some(ballot) = restored {
+            state.kept.ballot = Some(ballot);
+            state.broken = true;
+        }
+        write(&self.dir, &state.kept)?;
+        Ok(done)
+    }
+
+    /// Have the others vote for this server, whose database was just restored.
+    pub(crate) fn choose(&self) {
+        let term = {
+            let mut state = lock(&self.state);
+            state.broken = false;
+            state.kept.ballot.as_ref().map_or(0, |ballot| ballot.term)
+        };
+        self.step(|node, now, last, out| node.choose(now, last, term, out));
     }
 
     /// Stop being the primary, so that another is elected at once.

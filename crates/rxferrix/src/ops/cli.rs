@@ -572,8 +572,20 @@ pub fn run_restore(mut args: RestoreArgs, storage: StorageConfig) -> crate::Resu
             println!("Restored {} file blob(s).", report.blobs_restored);
         }
         warn_about_secret(&args.dir, &report.manifest);
-        Ok(())
+        go_on_among_servers(&args)
     })
+}
+
+/// The directory is one of several servers' (`serve --servers`).
+fn go_on_among_servers(args: &RestoreArgs) -> crate::Result<()> {
+    if args.org.is_none() && super::cluster::is_one(&args.dir) {
+        super::cluster::begin_with_restored(&args.dir)?;
+        println!(
+            "This is one of several servers: all go on with the restored database once this one is started. (Stop the \
+             others before that: if they go on, this one gets a copy of theirs instead.)"
+        );
+    }
+    Ok(())
 }
 
 /// After a restore that didn't bring the server secret (an archive made without `--include-secret`, or a replica):
@@ -663,7 +675,7 @@ async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreO
         println!("The previous database files are in {} (delete them once you're happy).", previous.display());
     }
     warn_about_secret(&args.dir, &report.manifest);
-    Ok(())
+    go_on_among_servers(args)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

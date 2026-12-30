@@ -1240,6 +1240,8 @@ export interface ReplicationStatus {
 export interface RestartInfo {
   available: boolean;
   exitCode: number | null;
+  /** One of several servers (`--servers`): it applies the restore without a restart, and the others get copies. */
+  servers?: boolean;
 }
 
 /** `GET /api/admin/backups`. */

@@ -158,7 +158,12 @@ fn restore_state(app: &App) -> crate::Result<serde_json::Value> {
     let restart = &app.options().ops.restart;
     Ok(json!({
         "pendingRestore": restore::pending(app.dir())?.map(restore::PendingRestore::public),
-        "restart": { "available": restart.exit_code().is_some(), "exitCode": restart.exit_code() },
+        // With `servers`, it isn't a restart: this one of several servers puts the backup in place, and goes on.
+        "restart": {
+            "available": restart.exit_code().is_some(),
+            "exitCode": restart.exit_code(),
+            "servers": app.options().elects && app.options().org.is_none(),
+        },
     }))
 }
 
@@ -350,11 +355,11 @@ struct UploadQuery {
     name: Option<String>,
 }
 
-/// The others would go on with the database there was.
+/// Which server has an org, and which one its copy, is in the main database: with that of another time, it isn't true.
 fn one_server(app: &App) -> Result<(), Failure> {
-    if app.options().elects {
-        let message = "This server is one of several (--servers), which all have the same database: stop them, and start \
-                       with the restored one";
+    if app.options().elects && app.org_registry().is_some() {
+        let message = "The main database of several servers (--servers) with organizations can't be restored here: what \
+                       it says about which server has which organization would be out of date";
         return Err(crate::UserError::new("restore_unavailable", message).into());
     }
     Ok(())
@@ -598,6 +603,7 @@ async fn restart(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
         }
         Some(_) => {}
     }
+    handle.check()?;
     audit_ops(&app, admin, "restore_restart", json!({ "exitCode": code })).await;
     tracing::warn!("restart requested by an administrator to apply the staged restore; exiting with code {code}");
     // Answer first; the shutdown lets open requests finish.

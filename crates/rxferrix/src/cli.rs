@@ -49,6 +49,9 @@ enum Command {
     Backup(crate::ops::cli::BackupArgs),
     /// Restore a backup into the data directory (offline: refuses while a server uses it).
     Restore(crate::ops::cli::RestoreArgs),
+    /// Servers that elect their primary (`serve --servers`), when too few are left, or come, for a vote.
+    #[command(subcommand)]
+    Servers(ServersCommand),
     /// Export tables as JSONL or CSV; works while the server runs.
     Export(crate::ops::cli::ExportArgs),
     /// Import JSONL or CSV (an export directory or files) through the normal write path (offline).
@@ -141,6 +144,21 @@ enum AdminCommand {
     /// in with their password alone and set it up again.
     #[command(name = "disable-2fa")]
     Disable2fa(AdminEmailArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum ServersCommand {
+    /// Have the servers go on with the database of this one, without waiting for those that have not come, or lost their
+    /// disks. Run it where this server's data is, while it is stopped, then start it. Writes that only missing servers
+    /// have are lost: use the server with the latest commit. (While a majority works, it goes on without this.)
+    Begin {
+        /// Data directory.
+        #[arg(long, default_value = "fx_data")]
+        dir: PathBuf,
+        /// Do it. Without, it only says what this server has.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -672,6 +690,7 @@ impl RxFerrix {
             Some(Command::Env(cmd)) => env(cmd, self.auth),
             Some(Command::Backup(args)) => crate::ops::cli::run_backup(args, self.storage),
             Some(Command::Restore(args)) => crate::ops::cli::run_restore(args, self.storage),
+            Some(Command::Servers(cmd)) => servers(cmd),
             Some(Command::Export(args)) => crate::ops::cli::run_export(args, self.storage),
             Some(Command::Import(args)) => crate::ops::cli::run_import(
                 args,
@@ -757,6 +776,20 @@ fn check(args: CheckArgs) -> crate::Result<()> {
              documents fail, except through an `on_read` migration"
         );
     }
+    Ok(())
+}
+
+fn servers(ServersCommand::Begin { dir, yes }: ServersCommand) -> crate::Result<()> {
+    let _lock = crate::ops::DirLock::acquire(&dir).context("stop this server first")?;
+    let (ts, time, term) = crate::ops::cluster::what_it_has(&dir)?;
+    let at = crate::ops::file_timestamp(time);
+    println!("This server's last commit is {ts}, from {at} (term {term}). A later term is newer, then a later commit.");
+    if !yes {
+        println!("Nothing changed. With --yes, the servers go on with this database once this one is started.");
+        return Ok(());
+    }
+    crate::ops::cluster::begin_with(&dir)?;
+    println!("The servers go on with this database: start this one, and the others.");
     Ok(())
 }
 
@@ -1525,11 +1558,12 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         return Ok(());
     };
     crate::ops::backup::finish_interrupted_restore(&args.dir)?;
-    anyhow::ensure!(
-        crate::ops::restore::pending(&args.dir)?.is_none(),
-        "a restore is staged: apply it (start once without --servers, with {} removed) or cancel it first",
-        crate::ops::cluster::FILE
-    );
+    let storage_dir = crate::ops::backup::local_storage_dir(&args.dir, &options.storage.backend);
+    crate::ops::cluster::finish_restore(&args.dir, storage_dir)?;
+    if let Some(staged) = crate::ops::restore::pending(&args.dir)? {
+        // (Not at a start, like that of a server alone: another one may be the primary, with later commits.)
+        tracing::warn!(source = staged.source, "a restore is staged: apply it in the dashboard of the primary");
+    }
     let (stopping, stopped) = tokio::sync::watch::channel(false);
     signals.spawn(async move {
         stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal())).await;

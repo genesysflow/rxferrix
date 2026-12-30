@@ -17,11 +17,12 @@ use rxferrix::{App, AppOptions, FunctionRef, RxFerrix};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::authkit::Http;
+use crate::authkit::{Http, code_of};
 use crate::follow::fns;
 use crate::replication::pitr::Note;
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
+const PASSWORD: &str = "a long enough password";
 /// Of the notes a start hook leaves; `n` is whose.
 const STARTED: i64 = 77;
 /// Of those that a job leaves.
@@ -428,55 +429,167 @@ async fn a_database_of_its_own_is_never_replaced() {
     assert!(s.log(0).contains("a database of its own"), "{}", s.logs());
 }
 
-/// What is left to do by hand when a majority is gone for good.
+/// `servers begin`, as the command line does it.
+fn begin(dir: PathBuf) {
+    let args = ["server", "servers", "begin", "--yes", "--dir"].into_iter().map(Into::into);
+    RxFerrix::new().run_args(args.chain([dir.into_os_string()])).unwrap();
+}
+
+/// They wait for those that are missing, until someone says which database counts.
 #[tokio::test(flavor = "multi_thread")]
-async fn one_server_that_is_left_begins_anew() {
+async fn they_begin_without_all_and_go_on_with_what_is_left() {
     let mut s = Servers::new();
-    (0..3).for_each(|i| s.start(i));
-    s.all_answer().await;
-    let terms = |s: &Servers| -> Vec<(i64, i64)> {
-        let db = rusqlite::Connection::open(s.dir(0).join("data.db")).unwrap();
-        let mut terms = db.prepare("SELECT term, began FROM _terms ORDER BY term").unwrap();
-        terms.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    let write = async |s: &Servers, i: usize, n: i64| {
+        s.mutate(i, fns::follow_write::path(), json!({ "n": n })).await;
     };
-    // The first one isn't the primary at the end.
-    s.kill(0);
-    s.until("another one is the primary", async || s.primary() != 0 && s.answers(s.primary()).await).await;
-    s.start(0);
-    s.all_answer().await;
-    let write = async |s: &Servers, n: i64| {
-        let args = json!({ "n": n });
-        s.until("it writes", async || {
-            Http::new(s.http[0]).call("mutation", &fns::follow_write::path(), args.clone(), None).await.0 == 200
-        })
-        .await;
-    };
-    write(&s, 1).await;
-    (0..3).for_each(|i| s.kill(i));
-    let before = terms(&s);
-    assert!(before.len() >= 2, "{before:?}");
-    for i in [1, 2] {
-        s.empty(i);
-    }
-    (0..3).for_each(|i| s.start(i));
+    // The third never came.
+    (0..2).for_each(|i| s.start(i));
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!s.answers(0).await, "it can't know that nobody has more");
-    // The others know by now that there were servers before.
-    (0..3).for_each(|i| s.kill(i));
-    for i in [1, 2] {
-        s.empty(i);
+    assert!(!s.answers(0).await && !s.answers(1).await);
+    s.kill(0);
+    let there = std::panic::catch_unwind(|| begin(s.dir(0)));
+    assert!(there.is_err(), "there is no database yet, or it isn't said");
+    let app = App::open(s.dir(0).join("x"), AppOptions::default()).await.unwrap();
+    app.db().seal().await.unwrap();
+    drop(app);
+    std::fs::rename(s.dir(0).join("x/data.db"), s.dir(0).join("data.db")).unwrap();
+    begin(s.dir(0));
+    s.start(0);
+    for i in 0..2 {
+        s.until("two are enough", async || s.answers(i).await).await;
     }
-    std::fs::remove_file(s.dir(0).join("servers.json")).unwrap();
+    write(&s, 1, 1).await;
+    s.start(2);
+    s.all_answer().await;
+    s.until("it has a copy", async || s.notes(2, 9).await == [1]).await;
+
+    // Two lose their disks at once.
+    let others: Vec<usize> = (0..3).filter(|i| *i != s.primary()).collect();
+    let left = others[0];
+    write(&s, left, 2).await;
+    s.until("it is there", async || s.notes(left, 9).await == [1, 2]).await;
+    (0..3).for_each(|i| s.kill(i));
+    let lost: Vec<usize> = (0..3).filter(|i| *i != left).collect();
+    lost.iter().for_each(|i| s.empty(*i));
+    (0..3).for_each(|i| s.start(i));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!s.answers(left).await, "it can't know that nobody has more");
+    s.kill(left);
+    begin(s.dir(left));
+    s.start(left);
+    s.all_answer().await;
+    write(&s, lost[0], 3).await;
+    for i in 0..3 {
+        s.until("all have it", async || s.notes(i, 9).await == [1, 2, 3]).await;
+    }
+
+    // While the others go on, it is of no use: they have more.
+    let behind = (0..3).find(|i| *i != s.primary()).unwrap();
+    s.kill(behind);
+    write(&s, s.primary(), 4).await;
+    begin(s.dir(behind));
+    s.start(behind);
+    s.all_answer().await;
+    for i in 0..3 {
+        s.until("nothing is lost", async || s.notes(i, 9).await == [1, 2, 3, 4]).await;
+    }
+}
+
+/// A backup is restored on one of them, from the dashboard and by the command: all go on with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_backup_is_every_servers_database() {
+    let mut s = Servers::new();
+    s.shared = false;
+    let http = |s: &Servers, i: usize| Http::new(s.http[i]);
+    let made = Command::new(std::env::current_exe().unwrap())
+        .args(["servers::an_admin", "--exact", "--ignored"])
+        .env("SERVER_DIR", s.dir(0))
+        .status();
+    assert!(made.unwrap().success());
     (0..3).for_each(|i| s.start(i));
     s.all_answer().await;
-    write(&s, 2).await;
+    let write = async |s: &Servers, i: usize, n: i64| {
+        s.mutate(i, fns::follow_write::path(), json!({ "n": n })).await;
+    };
+    let file = s.upload(0, content(1, 200_000)).await;
+    write(&s, 0, 1).await;
+    let admin = async |s: &Servers, i: usize| {
+        let body = json!({ "email": "ann@example.com", "password": PASSWORD });
+        let (status, v) = http(s, i).post("/api/auth/admin/signin", None, body).await;
+        assert_eq!(status, 200, "{v}");
+        v["accessToken"].as_str().unwrap().to_string()
+    };
+    let token = admin(&s, 0).await;
+    let client = reqwest::Client::new();
+    let post = async |s: &Servers, i: usize, path: &str, token: &str| {
+        let body = if path.ends_with("backups") { json!({ "includeFiles": true }) } else { json!({}) };
+        let sent = client.post(format!("http://{}{path}", s.http[i])).bearer_auth(token).json(&body).send();
+        let sent = sent.await.unwrap();
+        (sent.status().as_u16(), sent.json::<Value>().await.unwrap())
+    };
+    let (status, backup) = post(&s, 0, "/api/admin/backups", &token).await;
+    assert_eq!(status, 201, "{backup}");
+    let name = backup["name"].as_str().unwrap().to_string();
+    write(&s, 1, 2).await;
+    s.mutate(0, delete_file::path(), json!({ "id": file })).await;
     for i in 0..3 {
-        s.until("all have it", async || s.notes(i, 9).await == [1, 2]).await;
+        s.until("it is deleted", async || !s.file(i, &file).exists()).await;
     }
-    s.kill(0);
-    let after = terms(&s);
-    assert_eq!(after[..before.len()], before);
-    assert!(after.len() == before.len() + 1 && after.last().unwrap().0 > before.last().unwrap().0, "{after:?}");
+    let (status, staged) = post(&s, 0, &format!("/api/admin/backups/{name}/restore"), &token).await;
+    assert!(status < 300, "{staged}");
+    write(&s, 1, 3).await;
+    // Not while one is missing: should it go wrong, the others must have everything.
+    let primary = s.primary();
+    let away = (primary + 1) % 3;
+    s.kill(away);
+    s.until("it is missed", async || {
+        let (status, v) = post(&s, primary, "/api/admin/restore/restart", &token).await;
+        assert!(status >= 400, "{v}");
+        code_of(&v) == "servers_missing"
+    })
+    .await;
+    s.start(away);
+    s.all_answer().await;
+    s.until("it is restored", async || post(&s, 0, "/api/admin/restore/restart", &token).await.0 == 202).await;
+    for i in 0..3 {
+        s.until("it has the backup", async || s.answers(i).await && s.notes(i, 9).await == [1]).await;
+        s.until("with the file", async || s.file(i, &file).exists()).await;
+        assert!(s.download(i, &file).await == Some(content(1, 200_000)));
+    }
+    write(&s, 2, 4).await;
+    // Another one is the primary then, with the same.
+    let primary = s.primary();
+    s.kill(primary);
+    s.until("another one is the primary", async || s.primary() != primary && s.answers(s.primary()).await).await;
+    let other = s.primary();
+    assert_eq!(s.notes(other, 9).await, [1, 4]);
+    s.start(primary);
+    s.all_answer().await;
+
+    // By the command, with all of them stopped; on another one, to which the archive was copied.
+    let archive = (0..3).map(|i| s.dir(i).join("backups").join(&name)).find(|p| p.exists()).unwrap();
+    let copied = s.root.path().join(&name);
+    std::fs::copy(archive, &copied).unwrap();
+    (0..3).for_each(|i| s.kill(i));
+    let args = ["server".into(), "restore".into(), copied.into_os_string(), "--dir".into(), s.dir(other).into()];
+    tokio::task::spawn_blocking(move || RxFerrix::new().run_args(args)).await.unwrap().unwrap();
+    (0..3).for_each(|i| s.start(i));
+    for i in 0..3 {
+        s.until("it has the backup", async || s.answers(i).await && s.notes(i, 9).await == [1]).await;
+    }
+    write(&s, 0, 5).await;
+    for i in 0..3 {
+        s.until("they go on", async || s.notes(i, 9).await == [1, 5]).await;
+    }
+}
+
+/// Not a test: makes an administrator for one.
+#[test]
+#[ignore = "a process of a test above"]
+fn an_admin() {
+    let Ok(dir) = std::env::var("SERVER_DIR") else { return };
+    let args = ["server", "admin", "create", "ann@example.com", "--password", PASSWORD, "--dir", &dir];
+    RxFerrix::new().run_args(args.map(Into::into)).unwrap();
 }
 
 fn content(n: usize, size: usize) -> Vec<u8> {

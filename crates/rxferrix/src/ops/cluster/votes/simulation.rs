@@ -112,6 +112,13 @@ struct Sim {
     primaries: BTreeMap<u64, usize>,
     calm: bool,
     wipes: usize,
+    /// How often a majority lost its disks at once.
+    disasters: usize,
+    /// Databases that a primary restored from a backup, and what was shown before one of them took the place of all.
+    restored: Vec<Vec<Entry>>,
+    /// The primary that is about to do it, of which term, and when it gives up: it makes no commits.
+    restoring: Option<(usize, u64, u64)>,
+    before: Vec<BTreeMap<u64, Entry>>,
     /// What strikes the new primary, and when.
     omen: Option<(u64, usize, u64)>,
 }
@@ -141,6 +148,10 @@ impl Sim {
             primaries: BTreeMap::new(),
             calm: false,
             wipes: 0,
+            disasters: 0,
+            restored: Vec::new(),
+            restoring: None,
+            before: Vec::new(),
             omen: None,
             names,
         };
@@ -166,7 +177,7 @@ impl Sim {
     }
 
     fn has_all(ballot: &Ballot) -> bool {
-        matches!(ballot.standing, Standing::Whole | Standing::Founder)
+        !matches!(ballot.standing, Standing::New | Standing::Lost)
     }
 
     fn below(&mut self, n: u64) -> u64 {
@@ -218,6 +229,15 @@ impl Sim {
         let ts = ts.min(log.len() as u64);
         for at in self.servers[i].shown..ts {
             let entry = log[at as usize];
+            if self.before.iter().any(|seen| seen.get(&(at + 1)) == Some(&entry)) {
+                // (It has not heard yet. Nothing new may come to that.)
+                continue;
+            }
+            if let Some(n) = self.restored.iter().position(|log| log.get(at as usize) == Some(&entry)) {
+                let restored = self.restored.remove(n);
+                let seen = (1..).zip(restored).collect();
+                self.before.push(std::mem::replace(&mut self.seen, seen));
+            }
             let seen = *self.seen.entry(at + 1).or_insert(entry);
             assert_eq!(seen, entry, "commit {} is another one on s{i} than was shown before", at + 1);
         }
@@ -395,7 +415,6 @@ impl Sim {
             return;
         }
         let term = *term;
-        let before = me.disk.log.clone();
         let may = |term| broken == Broken::AppliedAfterVoting || me.node.as_ref().unwrap().may_apply(term);
         let done = write(&may, &mut me.disk, term);
         // (A connection carries everything in order, or ends.)
@@ -403,10 +422,9 @@ impl Sim {
         if done.is_none() {
             return;
         }
-        if before.is_none() {
-            me.node.as_mut().unwrap().filled();
-        }
-        if before.is_none() {
+        let node = me.node.as_mut().unwrap();
+        if me.disk.ballot.as_ref().is_some_and(Self::has_all) && !node.ballot().is_some_and(Self::has_all) {
+            node.filled();
             me.shown = 0;
         }
         let ts = last(&me.disk.log).ts;
@@ -418,6 +436,74 @@ impl Sim {
 
     fn whole(&self, i: usize) -> bool {
         self.servers[i].disk.ballot.as_ref().is_some_and(Self::has_all)
+    }
+
+    /// Whole, and not just because someone said so.
+    fn settled_in(&self, i: usize) -> bool {
+        self.whole(i)
+            && self.servers[i].disk.ballot.as_ref().is_some_and(|b| !matches!(b.standing, Standing::Chosen { .. }))
+    }
+
+    /// A majority loses its disks. A person has the servers go on with the best of what is left.
+    fn disaster(&mut self) {
+        let n = self.names.len();
+        if !(0..n).all(|i| self.settled_in(i)) {
+            return;
+        }
+        (0..n).for_each(|i| self.crash(i));
+        let mut lost: Vec<usize> = (0..n).collect();
+        while lost.len() > n / 2 + 1 {
+            lost.remove(self.below(lost.len() as u64) as usize);
+        }
+        for i in &lost {
+            self.servers[*i].disk = Disk::default();
+        }
+        let best = (0..n).filter(|i| !lost.contains(i)).max_by_key(|i| last(&self.servers[*i].disk.log)).unwrap();
+        let disk = &mut self.servers[best].disk;
+        let after = disk.ballot.as_ref().unwrap().term;
+        let term = (after + 1).max(1000 + self.now);
+        disk.ballot = Some(Ballot { term, vote: None, standing: Standing::Chosen { after, restored: false } });
+        self.network.clear();
+        // What it lacks is lost.
+        let log = disk.log.as_ref().unwrap();
+        let same = |seen: &BTreeMap<u64, Entry>| log.iter().zip(seen.values()).take_while(|(a, b)| a == b).count();
+        // (It may not have heard yet that a backup was restored.)
+        self.before.push(std::mem::take(&mut self.seen));
+        let of = (0..self.before.len()).max_by_key(|n| same(&self.before[*n])).unwrap();
+        let keep = same(&self.before[of]) as u64;
+        self.seen = self.before.remove(of);
+        self.seen.retain(|ts, _| *ts <= keep);
+        self.disasters += 1;
+    }
+
+    /// The primary's database is replaced by one from a backup.
+    fn restore(&mut self) {
+        let Some((i, term, until)) = self.restoring else { return };
+        let same = self.servers[i].leads.as_ref().is_some_and(|(of, ..)| *of == term);
+        if !same || !self.settled_in(i) || until < self.now {
+            self.restoring = None;
+            return;
+        }
+        // Enough others have everything.
+        let settled = self.servers[i].shown;
+        let peers = &self.servers[i].leads.as_ref().unwrap().2;
+        let there = |name: &str| {
+            let peer = self.names.iter().position(|n| n == name).unwrap();
+            self.servers[peer].node.is_some() && self.whole(peer)
+        };
+        let have = peers.iter().filter(|(name, p)| p.acked >= settled && there(name)).count();
+        if settled == 0 || have < self.names.len() / 2 + 1 {
+            return;
+        }
+        self.restoring = None;
+        let log = self.servers[i].disk.log.clone().unwrap();
+        let term = (self.servers[i].disk.ballot.as_ref().unwrap().term + 1).max(1000 + self.now);
+        let keep = 1 + self.below(log.len() as u64) as usize;
+        let log: Vec<Entry> = log[..keep].iter().map(|e| Entry { term, ..*e }).collect();
+        self.servers[i].disk.log = Some(log.clone());
+        (self.servers[i].leads, self.servers[i].shown) = (None, 0);
+        self.restored.push(log);
+        self.step(i, |node, now, last, out| node.choose(now, last, term, out));
     }
 
     /// Right after an election, when it hurts most.
@@ -450,13 +536,20 @@ impl Sim {
             0..25 => self.crash(i),
             25..30 => {
                 // Only one at a time: with its disk goes what it had.
-                if (0..self.names.len()).all(|o| o == i || self.whole(o)) {
+                if (0..self.names.len()).all(|o| o == i || self.settled_in(o)) {
                     self.crash(i);
                     self.servers[i].disk = Disk::default();
                     self.wipes += 1;
                 }
             }
-            30..45 => self.servers[i].frozen_until = self.now + self.below(4000),
+            30..32 => self.disaster(),
+            32..36 => {
+                if let Some(i) = (0..self.names.len()).find(|i| self.servers[*i].leads.is_some()) {
+                    let term = self.servers[i].leads.as_ref().unwrap().0;
+                    self.restoring = Some((i, term, self.now + 3000));
+                }
+            }
+            36..45 => self.servers[i].frozen_until = self.now + self.below(4000),
             45..55 => {
                 let to = self.below(n) as usize;
                 self.cut[i][to] = [[true; 2], [true, false], [false, true]][self.below(3) as usize];
@@ -487,6 +580,7 @@ impl Sim {
         {
             self.strike(i, how);
         }
+        self.restore();
         for i in 0..self.servers.len() {
             let me = &mut self.servers[i];
             me.clock += Duration::from_micros((1000.0 * me.pace) as u64);
@@ -505,7 +599,8 @@ impl Sim {
             if self.below(30) == 0 {
                 self.replicate(i);
             }
-            if self.servers[i].leads.is_some() && self.below(40) == 0 {
+            let restoring = self.restoring.is_some_and(|(of, ..)| of == i);
+            if self.servers[i].leads.is_some() && !restoring && self.below(40) == 0 {
                 self.values += 1;
                 let (term, ..) = *self.servers[i].leads.as_ref().unwrap();
                 self.servers[i].disk.log.as_mut().unwrap().push(Entry { term, value: self.values });
@@ -541,7 +636,7 @@ impl Sim {
         })
     }
 
-    fn run(mut self) -> (usize, usize, usize) {
+    fn run(mut self) -> Ran {
         for _ in 0..30_000 {
             self.millisecond();
             if self.below(400) == 0 {
@@ -552,7 +647,6 @@ impl Sim {
         self.calm = true;
         self.cut.iter_mut().flatten().for_each(|cut| *cut = [false; 2]);
         self.servers.iter_mut().for_each(|s| s.frozen_until = 0);
-        let before = self.seen.len();
         // (What was never shown may be there until another primary's commits take its place.)
         let mut waited = 0;
         while waited < 15_000 || !self.agree() {
@@ -560,12 +654,18 @@ impl Sim {
             waited += 1;
             assert!(waited < 60_000, "{STUCK}: they don't agree: {}", self.state());
         }
+        let before = self.seen.len();
+        (0..5000).for_each(|_| self.millisecond());
         assert!(self.seen.len() > before, "{STUCK}: nothing is answered any more: {}", self.state());
-        (self.seen.len(), self.primaries.len(), self.wipes)
+        (self.seen.len(), self.primaries.len(), self.wipes, self.disasters, self.before.len())
     }
 }
 
-fn runs(servers: usize, seeds: std::ops::Range<u64>, broken: Broken) -> Vec<Result<(usize, usize, usize), String>> {
+/// The commits shown, the primaries, the disks lost, the times that a majority of them were at once, and the backups
+/// restored.
+type Ran = (usize, usize, usize, usize, usize);
+
+fn runs(servers: usize, seeds: std::ops::Range<u64>, broken: Broken) -> Vec<Result<Ran, String>> {
     std::thread::scope(|scope| {
         let threads = 8;
         let (first, count) = (seeds.start, seeds.end - seeds.start);
@@ -599,15 +699,18 @@ fn what_was_answered_stays() {
             all.len(),
             &failed[..failed.len().min(5)]
         );
-        let sum = all.iter().flatten().fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        let sum =
+            all.iter().flatten().fold((0, 0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4));
         println!(
-            "{servers} servers: {} runs, {} commits shown, {} primaries, {} disks lost",
+            "{servers} servers: {} runs, {} commits shown, {} primaries, {} disks lost, {} times a majority, {} backups restored",
             all.len(),
             sum.0,
             sum.1,
-            sum.2
+            sum.2,
+            sum.3,
+            sum.4
         );
-        assert!(sum.0 > 100 * all.len() && sum.1 > 3 * all.len() && sum.2 > 0, "{sum:?}");
+        assert!(sum.0 > 100 * all.len() && sum.1 > 3 * all.len() && sum.2 > 0 && sum.3 > 0 && sum.4 > 0, "{sum:?}");
     }
 }
 
@@ -622,10 +725,10 @@ fn without_a_rule_it_goes_wrong() {
         (AnsweredAtOnce, 3, 0),
         (AnyLog, 3, 0),
         (AppliedAfterVoting, 3, 0),
-        (NoCommitOfItsTerm, 5, 13_500),
+        (NoCommitOfItsTerm, 5, 16_000),
         (HollowVotes, 3, 0),
-        (ForgetsVotes, 3, 65_000),
-        (ShownEarly, 3, 500),
+        (ForgetsVotes, 3, 34_000),
+        (ShownEarly, 3, 0),
     ] {
         let wrong = (0..100).find_map(|i| {
             let from = begin + i * AT_ONCE;

@@ -651,7 +651,8 @@ impl App {
         anyhow::ensure!(
             options.elects || options.org.is_some() || !crate::ops::cluster::is_one(dir.as_ref()),
             "this is the data directory of one of several servers (--servers), which all have the same database: do it \
-             in the dashboard, or on the running servers. To have the database by itself from now on, delete {}",
+             in the dashboard, or on the running servers. (If too few of them are left: `servers begin`.) To have the \
+             database by itself from now on, delete {}",
             dir.as_ref().join(crate::ops::cluster::FILE).display()
         );
         let registry = registry()?;

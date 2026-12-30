@@ -229,7 +229,10 @@
     const ok = confirm(
       ORG
         ? `Restore ${pending.source} now?\n\nEveryone who uses ${ORG} is disconnected for a moment.`
-        : `Restart the server now to restore ${pending.source}?\n\nOpen requests finish, then the server exits with code ` +
+        : restartInfo.servers
+          ? `Restore ${pending.source} now?\n\nEveryone is disconnected until most of the servers have a copy of it, and ` +
+            "sessions that aren't in the backup end (you may have to sign in again)."
+          : `Restart the server now to restore ${pending.source}?\n\nOpen requests finish, then the server exits with code ` +
             `${restartInfo.exitCode} for its supervisor to start it again. Everyone is disconnected for a few seconds, and ` +
             "sessions that aren't in the backup end (you may have to sign in again).",
     );
@@ -322,7 +325,7 @@
               </p>
               {#if pending.secretIgnored}<div class="faint">The archive's <code>auth_secret.key</code> is not restored (only the app's <code>restore</code> command restores it).</div>{/if}
               {#if restarting === "waiting"}
-                <div data-testid="restarting">{ORG ? "Restoring… this page reloads when it is done." : "Restarting… this page reloads when the server is back."}</div>
+                <div data-testid="restarting">{ORG || restartInfo.servers ? "Restoring… this page reloads when it is done." : "Restarting… this page reloads when the server is back."}</div>
               {:else if restarting === "timeout"}
                 <div class="error-text">The server hasn't come back yet. Check its supervisor (systemd, Docker).</div>
               {:else if !restartInfo.available}
@@ -335,7 +338,7 @@
           </div>
           <div class="pending-actions">
             {#if !pending.error && restartInfo.available && !restarting}
-              <button class="primary" onclick={restartNow} data-testid="restart-now">{ORG ? "Restore now" : "Restart now"}</button>
+              <button class="primary" onclick={restartNow} data-testid="restart-now">{ORG || restartInfo.servers ? "Restore now" : "Restart now"}</button>
             {/if}
             <button class="danger" onclick={cancelPending} disabled={restarting === "waiting"} data-testid="cancel-restore">Cancel restore</button>
           </div>

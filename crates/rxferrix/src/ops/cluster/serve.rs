@@ -58,6 +58,18 @@ enum Round {
     Stopped,
     Next,
     NeedsCopy,
+    /// The database is another one, from a backup, with which the others are to go on.
+    Restored,
+}
+
+/// How a round as the primary ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Another server is the primary, or may be.
+    Lost,
+    Stopping,
+    /// For a staged restore.
+    Restoring,
 }
 
 /// The end of `app`, whose HTTP server takes no connections any more.
@@ -104,6 +116,7 @@ impl Server {
         }
         let had_hooks = !self.on_start.is_empty();
         let mut needs_copy = false;
+        let mut resigns = true;
         let ended = loop {
             let runtime = crate::cli::serve_runtime(self.threads)?;
             let round = runtime.block_on(self.round(&cluster, needs_copy, &mut stopped));
@@ -114,13 +127,24 @@ impl Server {
             match round {
                 Ok(Round::Stopped) => break Ok(Ended::Stopped),
                 Ok(Round::Next) if had_hooks && self.on_start.is_empty() => break Ok(Ended::StartAgain),
+                // (They don't look for another one before this one is back.)
+                Ok(Round::Restored) if had_hooks && self.on_start.is_empty() => {
+                    resigns = false;
+                    break Ok(Ended::StartAgain);
+                }
+                Ok(Round::Restored) => {
+                    needs_copy = false;
+                    outer.block_on(async { cluster.choose() });
+                }
                 Ok(Round::Next) => needs_copy = false,
                 Ok(Round::NeedsCopy) => needs_copy = true,
                 Err(e) => break Err(e),
             }
         };
         // (Also after an error: the others need not wait to find out.)
-        cluster.resign();
+        if resigns {
+            cluster.resign();
+        }
         outer.block_on(async {
             tokio::time::sleep(DRAIN).await;
             cluster.stop().await;
@@ -201,6 +225,10 @@ impl Server {
         }
         let mut options = self.options.clone();
         options.role = Role::Primary;
+        // (An administrator may ask for it, whatever starts this process.)
+        let asked = cluster.clone();
+        let restart = crate::ops::RestartHandle::new(Some(0)).if_ok(move || asked.may_restore(1000));
+        options.ops.restart = restart.clone();
         let app = App::open(&self.dir, options).await?;
         cluster.opened()?;
         // What has committed so far no one has seen; from here on nobody will before a majority has it.
@@ -210,7 +238,7 @@ impl Server {
         };
         app.db().with_writer(shut).await?;
         let Some(settled) = cluster.lead(term, app.db().shared_gate()) else {
-            return self.close(cluster, app, None, None, false).await;
+            return self.close(cluster, app, None, None, End::Lost).await;
         };
         let ready = watch::Sender::new(false);
         let elected = Elected { cluster: cluster.clone(), term, settled, ready: ready.subscribe() };
@@ -229,10 +257,10 @@ impl Server {
                 Err(e) => return Err(e),
             },
             () = &mut lost => false,
-            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), true).await,
+            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), End::Stopping).await,
         };
         if !confirmed {
-            return self.close(cluster, app, None, Some(feed), false).await;
+            return self.close(cluster, app, None, Some(feed), End::Lost).await;
         }
         let serving = async {
             crate::auth::warn_without_mailer(&app);
@@ -260,20 +288,33 @@ impl Server {
         tokio::select! {
             served = serving => match served {
                 Err(e) if e.is::<crate::error::Unconfirmed>() => {
-                    return self.close(cluster, app, None, Some(feed), false).await;
+                    return self.close(cluster, app, None, Some(feed), End::Lost).await;
                 }
                 served => served?,
             },
-            () = &mut lost => return self.close(cluster, app, None, Some(feed), false).await,
-            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), true).await,
+            () = &mut lost => return self.close(cluster, app, None, Some(feed), End::Lost).await,
+            _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), End::Stopping).await,
         }
         let server = self.listen(&app).await?;
         tracing::info!(term, took = ?started.elapsed(), "serving as the primary");
-        let stopping = tokio::select! {
-            () = &mut lost => false,
-            _ = stopped.wait_for(|s| *s) => true,
+        let end = tokio::select! {
+            () = &mut lost => End::Lost,
+            _ = stopped.wait_for(|s| *s) => End::Stopping,
+            _ = restart.requested() => End::Restoring,
         };
-        self.close(cluster, app, Some(server), Some(feed), stopping).await
+        let closed = self.close(cluster, app, Some(server), Some(feed), end).await?;
+        if end != End::Restoring {
+            return Ok(closed);
+        }
+        let storage_dir = crate::ops::backup::local_storage_dir(&self.dir, &self.options.storage.backend);
+        if cluster.restore(term, storage_dir).await? {
+            tracing::warn!("a backup was restored: the other servers get copies of it");
+            return Ok(Round::Restored);
+        }
+        tracing::error!("the staged restore wasn't applied: the servers go on with the database they have");
+        // (Else this one would go on as the primary of a term that has begun already.)
+        cluster.resign();
+        Ok(Round::Next)
     }
 
     /// The end of a round as the primary.
@@ -283,13 +324,16 @@ impl Server {
         app: App,
         server: Option<tls::RunningServer>,
         feed: Option<Feed>,
-        stopping: bool,
+        end: End,
     ) -> crate::Result<Round> {
-        if stopping {
-            tracing::info!("shutting down");
-            crate::ops::takeover::sd_notify("STOPPING=1");
-        } else {
-            tracing::warn!("this server isn't the primary any more");
+        let stopping = end != End::Lost;
+        match end {
+            End::Lost => tracing::warn!("this server isn't the primary any more"),
+            End::Stopping => {
+                tracing::info!("shutting down");
+                crate::ops::takeover::sd_notify("STOPPING=1");
+            }
+            End::Restoring => tracing::warn!("closing the database, to restore the staged backup"),
         }
         let closing = async {
             app.begin_drain();
@@ -314,14 +358,21 @@ impl Server {
             // The others get the last commits, so that whoever is elected next has them, and at once.
             let _ = tokio::time::timeout(cluster.options.after, app.db().write_log().wait_for(ts)).await;
             crate::ops::replicate::flush(&app, Duration::from_secs(15)).await;
-            cluster.resign();
+            if end == End::Stopping {
+                cluster.resign();
+            } else {
+                let until = Instant::now() + SERVICES;
+                while cluster.may_restore(0).is_err() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
         }
         if let Some(feed) = feed {
             feed.stop().await;
         }
         app.logs().flush().await?;
         tracing::info!(ts, "stopped being the primary");
-        Ok(if stopping { Round::Stopped } else { Round::Next })
+        Ok(if end == End::Stopping { Round::Stopped } else { Round::Next })
     }
 
     /// As one of the others.

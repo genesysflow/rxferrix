@@ -8,7 +8,7 @@
 //! * **Group commit.** Mutations that queue for the writer share one SQLite transaction (a *batch*): each runs in its
 //!   own savepoint (rolled back alone if it fails), and whoever releases the lock commits the batch unless another
 //!   write is already waiting to continue it (up to [`MAX_BATCH`] mutations, and for [`BATCH_AGE`] or longer where
-//!   commits are slow, see [`BATCH_AGE_COMMITS`]). A mutation's caller
+//!   commits are slow, see [`BATCH_AGE_COMMITS`]), or is likely to come in a moment ([`LINGER_COMMITS`]). A mutation's caller
 //!   gets its result only after the batch commits, and every mutation still gets its own ts; the commit, the `_meta`
 //!   update and the page writes to the WAL are paid once per batch instead of once per mutation. A mutation known to
 //!   be slow (over [`SLOW_WRITE`] lately, per path) commits the batch before it starts instead of joining it, so it
@@ -58,7 +58,7 @@ use crate::writelog::WriteLog;
 
 pub(crate) use txn::WriteState;
 pub use txn::WriteTxn;
-use writer::{Undo, Writer, WriterGuard, WriterShared, finish_members};
+use writer::{CommitThread, Undo, Writer, WriterGuard, WriterShared, finish_members};
 
 /// Default number of reader connections: one and a half per core (as `std::thread::available_parallelism`, which
 /// follows container CPU limits, counts them; `rxferrix serve`'s runtime has a worker thread per core).
@@ -114,6 +114,28 @@ pub const BATCH_AGE_COMMITS: u32 = 4;
 /// Group commit: the longest a batch stays open, however slow commits are. Like [`BATCH_AGE`], it is checked when a
 /// mutation finishes: one that runs long keeps the batch open until it ends.
 pub const MAX_BATCH_AGE: Duration = Duration::from_millis(32);
+/// Group commit: commits that take at least this long are worth sparing: batches linger ([`LINGER_COMMITS`]).
+pub const SLOW_COMMIT: Duration = Duration::from_micros(200);
+/// Group commit: a batch that nobody is waiting to continue, but smaller than the last two were, stays open for the
+/// last commit's time divided by this (at most [`MAX_LINGER`]), or until it is as large.
+///
+/// Callers that write again as soon as they are answered (an action's loop, jobs, sockets with calls queued) are all
+/// woken by one commit. The first one back would find nobody waiting and commit alone, and the others would wait for
+/// that commit and then for their own: two commits for each round. Measured with `bench_writes` and `bench_transfer`
+/// (2026-12-30, medians of five runs, in memory with 1.2 ms added to each sync, as this machine's disk takes about that
+/// but not steadily): 2 writers in a loop went from 750 mutations/s at p99 86 ms to 1,446/s at 1.5 ms (see also
+/// [`WriterShared::release`]), 16 from 7,400/s at p99 3.4 ms to 9,426/s at 2.4 ms, 64 from 25.9k/s to 29.6k/s; sockets
+/// with one call in flight 4% to 20% more (2 to 64 of them), and nothing changed for sockets with 40, or where commits
+/// are fast.
+///
+/// For mutations that arrive at random times it is time lost, as few come in that moment: each time a batch lingered and
+/// still held fewer than expected, twice as many commit at once before the next one lingers (up to 63). With that, p50
+/// went from 2.00 to 1.99 ms and p99 from 2.72 to 2.86 ms at 3,000 a second (2.07 to 2.10 and 2.96 to 3.15 ms at 10,000).
+/// Waiting with `yield_now` instead of on a thread of its own ([`CommitThread`](writer::CommitThread)) made that p99
+/// 15 ms: tokio puts a task that yields behind everything its worker thread finds to do, other commits included.
+pub const LINGER_COMMITS: u32 = 4;
+/// Group commit: the longest a batch lingers ([`LINGER_COMMITS`]).
+pub const MAX_LINGER: Duration = Duration::from_micros(500);
 /// Group commit: a write transaction whose label (the mutation's path) has recently taken longer than this commits
 /// the open batch before it starts, so the mutations already in the batch don't wait for it.
 pub const SLOW_WRITE: Duration = Duration::from_micros(500);
@@ -136,6 +158,8 @@ pub struct Database {
     ann: search::ann::AnnIndexes,
     /// Checkpoints the WAL off the commit path; stopped before the writer closes.
     _checkpointer: checkpoint::Checkpointer,
+    /// Commits the batches left open for a moment; stopped before the writer closes.
+    _commit_thread: CommitThread,
     readers: Arc<ReaderPool>,
     catalog: Arc<Catalog>,
     write_log: Arc<WriteLog>,
@@ -242,23 +266,27 @@ impl Database {
         checkpoint::install_hook(&writer, checkpointer.signal());
         let batch_guard = Arc::new(batch_guard::BatchGuard::default());
         batch_guard::install(&writer, &batch_guard);
+        let writer = Arc::new(WriterShared {
+            lock: Arc::new(tokio::sync::Mutex::new(Writer {
+                conn: writer,
+                batch: None,
+                committed_meta: None,
+                responses,
+                last_commit: Duration::ZERO,
+                linger: Default::default(),
+                checkpoint: checkpointer.signal().clone(),
+                batch_guard,
+            })),
+            waiting: AtomicUsize::new(0),
+            durations: Mutex::new(std::collections::HashMap::new()),
+            write_log: write_log.clone(),
+            journal: journal.clone(),
+            sealed: std::sync::atomic::AtomicBool::new(false),
+            committer: Default::default(),
+        });
         Ok(Database {
-            writer: Arc::new(WriterShared {
-                lock: Arc::new(tokio::sync::Mutex::new(Writer {
-                    conn: writer,
-                    batch: None,
-                    committed_meta: None,
-                    responses,
-                    last_commit: Duration::ZERO,
-                    checkpoint: checkpointer.signal().clone(),
-                    batch_guard,
-                })),
-                waiting: AtomicUsize::new(0),
-                durations: Mutex::new(std::collections::HashMap::new()),
-                write_log: write_log.clone(),
-                journal: journal.clone(),
-                sealed: std::sync::atomic::AtomicBool::new(false),
-            }),
+            _commit_thread: CommitThread::start(&writer)?,
+            writer,
             journal,
             readers: Arc::new(ReaderPool {
                 path,
@@ -1110,6 +1138,72 @@ mod tests {
         insert(&txn).await.unwrap();
         let ts = txn.commit_with(|_, _| Ok(())).await.unwrap();
         assert_eq!(ts, before.3 + 1 + !joined as u64);
+    }
+
+    async fn write_one(db: &Arc<Database>) -> u64 {
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        txn.commit_with(|_, _| Ok(())).await.unwrap()
+    }
+
+    /// As after batches of `size` that took as long to commit as they may.
+    async fn expect(db: &Database, size: usize) {
+        let mut writer = db.writer.lock.lock().await;
+        (writer.last_commit, writer.linger) = (MAX_BATCH_AGE, writer::Linger::expecting(size));
+    }
+
+    #[tokio::test]
+    async fn a_batch_left_open_commits_by_itself() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        expect(&db, 3).await;
+        let started = Instant::now();
+        assert_eq!(write_one(&db).await, before.3 + 1);
+        assert!(started.elapsed() >= MAX_LINGER, "it lingered");
+        assert_eq!(durable(dir.path()), one_more(before, false));
+        // It was in vain: the next one commits at once. (The commit before was as fast as a test's are.)
+        let mut writer = db.writer.lock.lock().await;
+        assert_eq!(writer.linger.state(), ([1, 3], 1, 1));
+        writer.last_commit = MAX_BATCH_AGE;
+        drop(writer);
+        write_one(&db).await;
+        assert_eq!(db.writer.lock.lock().await.linger.state(), ([1, 1], 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_batch_left_open_is_joined_and_commits_when_it_is_as_large_as_expected() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        // (More than once: on a busy machine, the second may come too late.)
+        for round in 1.. {
+            expect(&db, 2).await;
+            let ts = tokio::join!(write_one(&db), async {
+                // The first is waiting for its commit by now, not the second for the first.
+                tokio::task::yield_now().await;
+                write_one(&db).await
+            });
+            assert_eq!(ts, (before.3 + 2 * round - 1, before.3 + 2 * round));
+            assert_eq!(durable(dir.path()).3, before.3 + 2 * round);
+            if db.writer.lock.lock().await.linger.state() == ([2, 2], 0, 0) {
+                break;
+            }
+            assert!(round < 100, "never joined");
+        }
+    }
+
+    /// The caller of a batch left open is gone, and so is the database right after: its write is kept, and nothing
+    /// holds the file open.
+    #[tokio::test]
+    async fn a_batch_left_open_commits_when_the_database_closes() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        expect(&db, 3).await;
+        let mut write = Box::pin(write_one(&db));
+        assert!(futures::poll!(&mut write).is_pending());
+        drop(write);
+        assert!(Arc::into_inner(db).is_some());
+        assert!(!dir.path().join("data.db-wal").exists(), "the last connection closed");
+        assert_eq!(durable(dir.path()), one_more(before, false));
     }
 
     fn response(request_id: u64) -> (i64, dedup::Record) {

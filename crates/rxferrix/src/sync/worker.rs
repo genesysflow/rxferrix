@@ -10,7 +10,7 @@
 //! Read-your-writes: when a mutation commits at ts M and the client has not seen M yet, the worker asks the manager to
 //! cover M; the manager then sends an update (possibly empty) at a ts >= M.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -162,8 +162,9 @@ pub struct SyncWorker {
     /// Fires when the authenticated session ends (sign-out, revocation, ...): the socket then ends with `AuthError`
     /// right away instead of at token expiry (`crate::auth::revocation`).
     session_watch: Option<crate::auth::SessionWatch>,
-    /// On an org's socket: whether its identity may use the org, once that was asked ([`crate::orgs`]).
-    access: Option<crate::orgs::Access>,
+    /// An org's socket: whether its identity may use the org ([`crate::orgs`]). Refused, `app` is the main app, and
+    /// nothing reaches it: no query is subscribed to and no call runs.
+    org: Option<crate::orgs::OrgSocket>,
     /// Without access: the answers to query set changes, by the version they belong to (the manager gets none of the
     /// queries).
     refused: Vec<(u64, StateModification)>,
@@ -173,7 +174,7 @@ pub struct SyncWorker {
     in_flight: Arc<tokio::sync::Semaphore>,
     /// Mutations and actions that arrived while every slot was taken, in order: each starts when one frees up. At
     /// most [`MAX_HELD`]; nothing more is read from the client while it is full.
-    held: std::collections::VecDeque<Held>,
+    held: VecDeque<Held>,
     /// The client's IP, which its mutations and actions are rate limited by (`crate::settings::rate_limits`).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -187,13 +188,63 @@ pub fn spawn(app: App) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>)
 pub fn spawn_from(app: App, ip: Option<std::net::IpAddr>) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>) {
     let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
-    tokio::spawn(run_from(app, ip, in_rx, out_tx));
+    tokio::spawn(run_from(app, ip, in_rx, out_tx, Default::default(), None));
     (in_tx, out_rx)
+}
+
+/// [`spawn_from`] for a socket on the org `name` of the main app `main`.
+pub(crate) fn spawn_in_org(
+    main: App,
+    name: String,
+    ip: Option<std::net::IpAddr>,
+) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>) {
+    let (in_tx, mut in_rx) = mpsc::channel(INBOUND_QUEUE);
+    let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
+    tokio::spawn(async move {
+        let (first, identity) = first_messages(&main, &mut in_rx).await;
+        match crate::orgs::OrgSocket::enter(&main, name, identity).await {
+            Ok(org) => run_from(org.app().unwrap_or(main), ip, in_rx, out_tx, first, Some(org)).await,
+            Err(e) => {
+                let _ = out_tx.send(ServerMessage::FatalError { error: e.to_string() }).await;
+            }
+        }
+    });
+    (in_tx, out_rx)
+}
+
+/// The messages up to the one that tells who a new socket is: an `Authenticate`, or whatever it asks for without one
+/// (a guest). An org is only opened for those its app lets in, so this comes before.
+async fn first_messages(main: &App, inbound: &mut mpsc::Receiver<Inbound>) -> (VecDeque<Inbound>, Identity) {
+    let mut first = VecDeque::new();
+    let read = async {
+        while let Some(message) = inbound.recv().await {
+            first.push_back(message);
+            match first.back() {
+                Some(Inbound::Message(m) | Inbound::Counted(m, _)) => match m {
+                    ClientMessage::Connect { .. } | ClientMessage::Pong => {}
+                    ClientMessage::Authenticate { token: Some(token), .. } => {
+                        // One that isn't valid: the worker says so when it gets to the message.
+                        let known = main.auth().authenticate_watched(main, token).await;
+                        return known.map(|(a, _)| a.identity).unwrap_or_default();
+                    }
+                    _ => return Identity::default(),
+                },
+                _ => return Identity::default(),
+            }
+            if first.len() >= INBOUND_QUEUE {
+                break;
+            }
+        }
+        Identity::default()
+    };
+    // A client that only connects is a guest, and gets its pings.
+    let identity = tokio::time::timeout(PING_INTERVAL, read).await.unwrap_or_default();
+    (first, identity)
 }
 
 /// Run a worker until the input closes, the output is dropped, or a fatal error occurs.
 pub async fn run(app: App, inbound: mpsc::Receiver<Inbound>, out: mpsc::Sender<ServerMessage>) {
-    run_from(app, None, inbound, out).await
+    run_from(app, None, inbound, out, Default::default(), None).await
 }
 
 async fn run_from(
@@ -201,6 +252,8 @@ async fn run_from(
     client_ip: Option<std::net::IpAddr>,
     inbound: mpsc::Receiver<Inbound>,
     out: mpsc::Sender<ServerMessage>,
+    first: VecDeque<Inbound>,
+    org: Option<crate::orgs::OrgSocket>,
 ) {
     let (conn, mailbox, doorbell) = match app.subscriptions().connect().await {
         Ok(c) => c,
@@ -230,18 +283,23 @@ async fn run_from(
         auth_expires_at: None,
         auth_error: None,
         session_watch: None,
-        access: None,
+        org,
         refused: Vec::new(),
         last_heard: Instant::now(),
         in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
         held: Default::default(),
         client_ip,
     };
-    worker.run(inbound, doorbell).await
+    worker.run(first, inbound, doorbell).await
 }
 
 impl SyncWorker {
-    async fn run(mut self, mut inbound: mpsc::Receiver<Inbound>, mut doorbell: mpsc::Receiver<()>) {
+    async fn run(
+        mut self,
+        mut first: VecDeque<Inbound>,
+        mut inbound: mpsc::Receiver<Inbound>,
+        mut doorbell: mpsc::Receiver<()>,
+    ) {
         let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -249,8 +307,14 @@ impl SyncWorker {
             loop {
                 let auth_expiry = self.auth_expires_at;
                 let session_ended = self.session_watch.as_ref().map(|w| w.ended());
+                let next = async {
+                    match first.pop_front() {
+                        Some(message) => Some(message),
+                        None => inbound.recv().await,
+                    }
+                };
                 tokio::select! {
-                    msg = inbound.recv(), if self.held.len() < MAX_HELD => match msg {
+                    msg = next, if self.held.len() < MAX_HELD => match msg {
                         None => return Ok(()),
                         Some(Inbound::Malformed(e)) => return Err(Fatal(format!("malformed message: {e}"))),
                         Some(Inbound::Message(m)) => {
@@ -288,7 +352,11 @@ impl SyncWorker {
                         self.send(ServerMessage::Ping).await?
                     }
                     // The client connects again, and gets what it may see then.
-                    _ = crate::orgs::Access::changed(&mut self.access) => {
+                    changed = crate::orgs::OrgSocket::changed(&mut self.org) => {
+                        // Closed under it (deleted, or the server stops): the socket just ends.
+                        if !changed {
+                            return Ok(());
+                        }
                         return Err(Fatal("access to the organization has changed".into()));
                     }
                     _ = sleep_until_opt(auth_expiry) => {
@@ -380,7 +448,7 @@ impl SyncWorker {
                         self.query_set
                     )));
                 }
-                let allowed = self.allowed().await;
+                let allowed = self.allowed();
                 let mut forwarded = Vec::with_capacity(modifications.len());
                 // About what the forwarded modifications hold, for the manager's queue (`MAX_QUEUED_MODIFY_BYTES`).
                 const ENTRY_BYTES: usize = 32;
@@ -463,15 +531,12 @@ impl SyncWorker {
                 self.auth_expires_at = expires_at;
                 self.session_watch = watch;
                 self.identity_version = base_version + 1;
-                if self.app.org().is_some() {
-                    let access = crate::orgs::Access::enter(&self.app, &self.identity).await;
-                    let before = self.access.replace(access);
-                    // What it asked for until now was answered for the other access: it connects again and asks anew.
-                    if !self.live.is_empty()
-                        && before.is_some_and(|b| Some(b.allowed) != self.access.as_ref().map(|a| a.allowed))
-                    {
-                        return Err(Fatal("access to the organization has changed".into()));
-                    }
+                // What it asked for until now was answered for the other access, maybe by another database: it connects
+                // again and asks anew.
+                if let Some(org) = &mut self.org
+                    && !org.identify(&self.identity).await
+                {
+                    return Err(Fatal("access to the organization has changed".into()));
                 }
                 self.conn.authenticate(self.identity_version, identity).await?;
             }
@@ -496,14 +561,8 @@ impl SyncWorker {
     }
 
     /// Whether the socket's identity may use the app: an org's asks the app's access query (once per identity).
-    async fn allowed(&mut self) -> bool {
-        if self.app.org().is_none() {
-            return true;
-        }
-        if self.access.is_none() {
-            self.access = Some(crate::orgs::Access::enter(&self.app, &self.identity).await);
-        }
-        self.access.as_ref().is_some_and(|a| a.allowed)
+    fn allowed(&self) -> bool {
+        self.org.as_ref().is_none_or(|org| org.allowed())
     }
 
     /// Count a mutation or action against the function rate limits; over the limit, answer it with `rate_limited`
@@ -537,7 +596,7 @@ impl SyncWorker {
         identity: Identity,
         session_id: Option<String>,
     ) {
-        let (app, tx) = (self.app.clone(), self.completions_tx.clone());
+        let (app, tx, allowed) = (self.app.clone(), self.completions_tx.clone(), self.allowed());
         match msg {
             ClientMessage::Mutation { request_id, udf_path, args } => {
                 // A client resending after a reconnect reuses (sessionId, requestId): the runtime then replays the
@@ -545,7 +604,7 @@ impl SyncWorker {
                 let key = session_id.map(|session_id| IdempotencyKey { session_id, request_id });
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = match app.admits(&identity).await {
+                    let run = match allowed && app.admits(&identity).await {
                         true => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
                         false => MutationRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
                     };
@@ -557,7 +616,7 @@ impl SyncWorker {
             ClientMessage::Action { request_id, udf_path, args } => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = match app.admits(&identity).await {
+                    let run = match allowed && app.admits(&identity).await {
                         true => app.execute_action(&udf_path, args, &identity).await,
                         false => ActionRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
                     };

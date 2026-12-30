@@ -38,9 +38,7 @@ use crate::sync::worker::{self, Inbound};
 /// The axum router for `app`, with the endpoints [`crate::AppOptions::api`] leaves on.
 pub fn router(app: App) -> Router {
     let api = app.options().api;
-    let mut routes = Router::new()
-        .route("/api/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
-        .merge(crate::ops::http::metrics_routes());
+    let mut routes = Router::new().route("/api/health", get(health)).merge(crate::ops::http::metrics_routes());
     if api != Api::Off {
         routes = routes
             .route("/api/sync", get(sync_handler))
@@ -80,6 +78,15 @@ pub fn router(app: App) -> Router {
 /// The sign-in endpoints alone, for requests to an org's (`crate::orgs::forward`).
 pub(crate) fn auth_router(app: App) -> Router {
     crate::auth::http::routes().with_state(app)
+}
+
+/// What an org's URL has that doesn't open the org by itself (`crate::orgs::forward`): `app` is the main app.
+pub(crate) fn org_socket_router(app: App) -> Router {
+    Router::new().route("/api/health", get(health)).route("/api/sync", get(sync_handler)).with_state(app)
+}
+
+async fn health() -> axum::Json<Value> {
+    axum::Json(json!({ "status": "ok" }))
 }
 
 /// While the server drains before stopping (`App::begin_drain`), every response asks the client to close the
@@ -299,7 +306,7 @@ async fn sync_handler(
     extensions: axum::http::Extensions,
     headers: HeaderMap,
 ) -> Response {
-    let org = extensions.get::<crate::orgs::SocketLease>().cloned();
+    let org = extensions.get::<crate::orgs::SocketOrg>().map(|org| org.0.clone());
     // The client IP the connection's mutations and actions are rate limited by.
     let (ip, from_header) = rate_limits::request_client(&app, &extensions, &headers);
     let slot = match SocketSlot::take(&app, ip, from_header) {
@@ -317,15 +324,18 @@ async fn sync_handler(
     ws.read_buffer_size(READ_BUFFER_SIZE)
         .max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| async move {
-            handle_socket(app, socket, ip, slot).await;
-            drop(org);
-        })
+        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot, org))
 }
 
 /// Wire a socket to a sync worker: a reader loop parses frames into the worker's input; a writer task serializes the
 /// worker's output. When the worker stops (fatal error), the writer flushes, closes the socket, and we stop reading.
-async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>, _slot: SocketSlot) {
+async fn handle_socket(
+    app: App,
+    socket: WebSocket,
+    ip: Option<std::net::IpAddr>,
+    _slot: SocketSlot,
+    org: Option<String>,
+) {
     struct Open(App);
     impl Drop for Open {
         fn drop(&mut self) {
@@ -336,7 +346,10 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
     let _open = Open(app.clone());
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
-    let (in_tx, mut out_rx) = worker::spawn_from(app, ip);
+    let (in_tx, mut out_rx) = match org {
+        Some(name) => worker::spawn_in_org(app, name, ip),
+        None => worker::spawn_from(app, ip),
+    };
     // What the reader may have read that the worker hasn't used yet (`worker::INBOUND_BYTES`).
     let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 

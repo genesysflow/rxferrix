@@ -354,6 +354,66 @@ async fn signing_in_on_a_refused_socket_starts_it_over() {
     recv_until(&mut ws, |m| m["type"] == "FatalError").await;
 }
 
+/// Sockets of those who aren't let in, whatever they send, don't open the org, nor keep a member out.
+#[tokio::test(flavor = "multi_thread")]
+async fn outsiders_sockets_open_nothing() {
+    let s = Server::start(options(config().max_open(1))).await;
+    let ((ann, _), (bob, bob_id)) = (s.user("ann").await, s.user("bob").await);
+    s.create("acme", &ann).await;
+    s.create("globex", &ann).await;
+    let add = json!({ "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
+        { "type": "Add", "queryId": 0, "udfPath": app::notes::path(), "args": {} }] });
+    let mut outside = Vec::new();
+    for (org, token) in [("acme", Some(&bob)), ("globex", Some(&bob)), ("acme", None), ("globex", None)] {
+        let mut ws = s.ws(org).await;
+        if let Some(token) = token {
+            ws.authenticate(Some(token)).await;
+        }
+        ws.send(add.clone()).await;
+        let failed = recv_until(&mut ws, |m| m["type"] == "Transition" && m["endVersion"]["querySet"] == 1).await;
+        assert_eq!(failed["modifications"][0]["errorData"]["code"], "org_access_denied", "{failed}");
+        // A function of the main database isn't reached through it either.
+        for (id, path) in [(1, app::add::path()), (2, app::create::path())] {
+            let args = json!({ "text": "x", "org": "sneaky" });
+            ws.send(json!({ "type": "Mutation", "requestId": id, "udfPath": path, "args": args })).await;
+            let refused = recv_until(&mut ws, |m| m["type"] == "MutationResponse" && m["requestId"] == id).await;
+            assert_eq!(refused["errorData"]["code"], "org_access_denied", "{refused}");
+        }
+        outside.push(ws);
+    }
+    let mut bad = s.ws("acme").await;
+    bad.send(json!({ "type": "Authenticate", "baseVersion": 0, "token": "nonsense" })).await;
+    recv_until(&mut bad, |m| m["type"] == "AuthError").await;
+    assert_eq!(s.http.get("/api/orgs/acme/api/health", None).await.0, 200);
+    assert_eq!(s.t.app().org_stats().opened, 0);
+
+    // The one place is free for a member, on each org in turn.
+    for name in ["acme", "globex"] {
+        let mut ws = s.ws(name).await;
+        ws.authenticate(Some(&ann)).await;
+        assert_eq!(ws.subscribe(&app::notes::path(), json!({})).await.1, json!([]));
+    }
+    assert_eq!(s.t.app().org_stats().opened, 2);
+    // Let in, the refused socket ends too.
+    s.t.mutation::<app::join>(("acme".to_string(), bob_id)).await.unwrap();
+    recv_until(&mut outside[0], |m| m["type"] == "FatalError").await;
+    s.t.app().close_orgs().await;
+}
+
+/// Deleting an org ends its sockets.
+#[tokio::test(flavor = "multi_thread")]
+async fn sockets_end_with_their_org() {
+    let s = Server::start(options(config())).await;
+    let (ann, _) = s.user("ann").await;
+    s.create("acme", &ann).await;
+    let mut ws = s.ws("acme").await;
+    ws.authenticate(Some(&ann)).await;
+    ws.subscribe(&app::notes::path(), json!({})).await;
+    s.t.mutation::<app::delete>(("acme".to_string(),)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), ws.drain_until_closed()).await.expect("the socket ends");
+    until("deleted", async || !s.dir("acme").exists()).await;
+}
+
 async fn recv_until(ws: &mut Ws, is: impl Fn(&Value) -> bool) -> Value {
     let next = async {
         loop {

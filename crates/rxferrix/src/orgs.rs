@@ -804,19 +804,10 @@ impl App {
         }
     }
 
-    /// The access query for this org's app and who may ask it: `None` when nothing has to be asked.
-    fn access_question(&self, identity: &Identity) -> Option<(App, String, crate::Result<Value>)> {
-        let name = self.org()?;
-        if identity.admin_id.is_some() {
-            return None;
-        }
-        Some(question(self.main_app(), name))
-    }
-
     /// Whether `identity` may use this app: always, unless it is an org's and the app's access query says no.
     pub(crate) async fn admits(&self, identity: &Identity) -> bool {
-        match self.access_question(identity) {
-            Some((main, path, args)) => ask(&main, &path, args, identity).await,
+        match self.org() {
+            Some(name) => admitted(&self.main_app(), name, identity).await,
             None => true,
         }
     }
@@ -829,6 +820,15 @@ fn question(main: App, org: &str) -> (App, String, crate::Result<Value>) {
         None => (String::new(), Err(anyhow::anyhow!("the server is stopping"))),
     };
     (main, path, args)
+}
+
+/// Whether the app's access query lets `identity` use the org `name`. Administrators always may.
+async fn admitted(main: &App, name: &str, identity: &Identity) -> bool {
+    if identity.admin_id.is_some() {
+        return true;
+    }
+    let (main, path, args) = question(main.clone(), name);
+    ask(&main, &path, args, identity).await
 }
 
 async fn ask(main: &App, path: &str, args: crate::Result<Value>, identity: &Identity) -> bool {
@@ -852,19 +852,88 @@ pub(crate) fn denied() -> crate::Error {
     UserError::new("org_access_denied", "You have no access to this organization").into()
 }
 
-/// A socket's access to its org: the access query, subscribed to in the main app.
-pub(crate) struct Access {
-    pub(crate) allowed: bool,
+/// A socket's org: open, for those let in, else not even opened (the socket is then served by the main app, which
+/// refuses everything it asks for).
+pub(crate) struct OrgSocket {
+    main: WeakApp,
+    name: String,
+    identity: Identity,
+    access: Access,
+    org: Option<OrgApp>,
+}
+
+impl OrgSocket {
+    /// An error: the org can't be opened (a message for the client).
+    pub(crate) async fn enter(main: &App, name: String, identity: Identity) -> Result<OrgSocket, UserError> {
+        let access = Access::enter(main, &name, &identity).await;
+        let unavailable = |message: &str| UserError::new("org_unavailable", message.to_string());
+        let org = match (access.allowed, main.org_registry()) {
+            (false, _) => None,
+            (true, None) => return Err(unavailable("The server is stopping")),
+            (true, Some(registry)) => match registry.get(&name).await {
+                Ok(org) => Some(org),
+                Err(Refusal::NotFound) => return Err(unavailable("There is no such organization")),
+                Err(Refusal::TooMany) => return Err(unavailable("The server is busy; try again")),
+                Err(Refusal::Failed(e)) => {
+                    tracing::error!(org = name, "an org can't be opened: {e:#}");
+                    return Err(unavailable("This organization is not available right now"));
+                }
+            },
+        };
+        Ok(OrgSocket { main: main.downgrade(), name, identity, access, org })
+    }
+
+    /// The org's app, for those let in.
+    pub(crate) fn app(&self) -> Option<App> {
+        self.org.as_ref().map(|org| org.app.clone())
+    }
+
+    pub(crate) fn allowed(&self) -> bool {
+        self.org.is_some() && self.access.allowed
+    }
+
+    /// The socket's identity is now `identity`. False: its access isn't what it was, and the socket has to end.
+    pub(crate) async fn identify(&mut self, identity: &Identity) -> bool {
+        if *identity == self.identity {
+            return true;
+        }
+        let Some(main) = self.main.upgrade() else { return false };
+        let before = self.access.allowed;
+        self.access = Access::enter(&main, &self.name, identity).await;
+        self.identity = identity.clone();
+        self.access.allowed == before
+    }
+
+    /// Resolves when the access has changed (true), or the org's database is being closed (false).
+    pub(crate) async fn changed(socket: &mut Option<OrgSocket>) -> bool {
+        let Some(OrgSocket { access, org, .. }) = socket else { return std::future::pending().await };
+        let closed = async {
+            match org {
+                Some(org) => org.app.closed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = access.changed() => true,
+            _ = closed => false,
+        }
+    }
+}
+
+/// Whether an identity may use an org: the access query, subscribed to in the main app.
+struct Access {
+    allowed: bool,
     /// `None`: nothing to watch (an administrator).
     watch: Option<(Connection, Arc<Mailbox>, tokio::sync::mpsc::Receiver<()>)>,
 }
 
 impl Access {
     /// Ask for `identity`, and wait for the first answer.
-    pub(crate) async fn enter(app: &App, identity: &Identity) -> Access {
-        let Some((main, path, args)) = app.access_question(identity) else {
+    async fn enter(main: &App, name: &str, identity: &Identity) -> Access {
+        if identity.admin_id.is_some() {
             return Access { allowed: true, watch: None };
-        };
+        }
+        let (main, path, args) = question(main.clone(), name);
         let refused = Access { allowed: false, watch: None };
         let (Ok(args), Ok(mut watch)) = (args, main.subscriptions().connect().await) else { return refused };
         let bytes = 64 + path.len();
@@ -900,8 +969,8 @@ impl Access {
     }
 
     /// Resolves when the answer has changed.
-    pub(crate) async fn changed(access: &mut Option<Access>) {
-        let Some(Access { allowed, watch: Some(watch) }) = access else { return std::future::pending().await };
+    async fn changed(&mut self) {
+        let Access { allowed, watch: Some(watch) } = self else { return std::future::pending().await };
         loop {
             match Self::answer(watch).await {
                 Some(Some(now)) if now != *allowed => return,
@@ -939,11 +1008,9 @@ impl HttpBody for Leased {
     }
 }
 
-/// Keeps the org open for a socket: put in its upgrade request's extensions, taken by the handler.
+/// The org a socket is for, in its upgrade request's extensions.
 #[derive(Clone)]
-pub(crate) struct SocketLease {
-    _lease: Arc<Lease>,
-}
+pub(crate) struct SocketOrg(pub(crate) String);
 
 /// `/api/orgs/{name}/api/...` (the prefix `/api/orgs` already taken off): the org's own router, but the main app's for
 /// sign-in.
@@ -974,27 +1041,35 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
     if call.starts_with("auth/") {
         return run(crate::server::auth_router(main), request).await;
     }
-    if !(call == "sync" || matches!(call, "query" | "mutation" | "action" | "health") || call.starts_with("storage/")) {
+    if !(matches!(call, "sync" | "health" | "query" | "mutation" | "action") || call.starts_with("storage/")) {
         return not_found();
     }
     let Some(registry) = main.org_registry().cloned() else { return not_found() };
     if !valid_name(name) {
         return not_found();
     }
+    if matches!(call, "sync" | "health") {
+        // The main app's: a socket says who it is once it is open, and only then is the org opened, if it is let in.
+        let lookup = name.to_string();
+        return match main.read(|db| async move { row(&db, &lookup).await }).await {
+            Ok(Some(org)) if !org.deleted => {
+                request.extensions_mut().insert(SocketOrg(name.to_string()));
+                run(crate::server::org_socket_router(main), request).await
+            }
+            Ok(_) => not_found(),
+            Err(e) => Refusal::Failed(e).into_response(),
+        };
+    }
     if matches!(call, "query" | "mutation" | "action") {
-        // Before the org is opened, so that only those let in can have it opened with a call. (A socket says who it is
-        // once it is open: the sync worker asks.)
+        // Before the org is opened, so that only those let in can have it opened with a call.
         let identity = match crate::auth::http::identity_from_headers(&main, request.headers()).await {
             Ok(identity) => identity,
             Err(e) => return e.into_response(),
         };
-        if identity.admin_id.is_none() {
-            let (main, path, args) = question(main.clone(), name);
-            if !ask(&main, &path, args, &identity).await {
-                let denied = denied();
-                let user = UserError::of(&denied).expect("a user error");
-                return AuthFailure::new(403, &user.code, user.message.clone()).into_response();
-            }
+        if !admitted(&main, name, &identity).await {
+            let denied = denied();
+            let user = UserError::of(&denied).expect("a user error");
+            return AuthFailure::new(403, &user.code, user.message.clone()).into_response();
         }
     }
     let org = match registry.get(name).await {
@@ -1002,7 +1077,6 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
         Err(refusal) => return refusal.into_response(),
     };
     let lease = org._lease.clone();
-    request.extensions_mut().insert(SocketLease { _lease: lease.clone() });
     let response = run(org.router.clone(), request).await;
     response.map(|body| Body::new(Leased { body, _lease: lease }))
 }

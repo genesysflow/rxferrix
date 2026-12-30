@@ -109,6 +109,8 @@ pub(crate) enum Wants {
     Calls,
     /// The database and files of this org, which is moving there (`crate::orgs::moving`).
     Org(String),
+    /// That the other server keeps a copy of an org (`crate::orgs::standby`): it gets the commits.
+    StandBy(crate::orgs::standby::Copy),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -383,6 +385,7 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
             calls::serve(&shared.app, read, tx).await
         }
         Wants::Org(name) => crate::orgs::moving::send(&shared.app, &name, read, tx).await,
+        Wants::StandBy(copy) => crate::orgs::standby::keep(&shared.app, hello.follower, copy, read, tx).await,
         Wants::Copy => {
             copy(shared, &hello.follower, &tx).await?;
             read_out(read, tx).await

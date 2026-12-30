@@ -23,7 +23,7 @@ use crate::authkit::{Http, Ws, code_of, token};
 use crate::follow::{Following, feed_at, follower_dir, follower_opened, local, options as following};
 use crate::orgs::{app, config, options, until};
 
-mod fleet {
+pub(crate) mod fleet {
     use rxferrix::orgs::Org;
     use rxferrix::orgs::servers::OrgServer;
     use rxferrix::prelude::*;
@@ -39,29 +39,29 @@ mod fleet {
     }
 }
 
-fn server(name: &str, group: &str) -> ServerOptions {
+pub(crate) fn server(name: &str, group: &str) -> ServerOptions {
     let mut server = ServerOptions::new(name, format!("id of {name}"));
     (server.group, server.report_every) = (group.into(), Duration::from_millis(100));
     server
 }
 
-struct Primary {
-    t: TestApp,
+pub(crate) struct Primary {
+    pub(crate) t: TestApp,
     _feed: rxferrix::ops::follow::Feed,
     feed: SocketAddr,
-    addr: SocketAddr,
-    http: Http,
-    orgs: OrgsConfig,
+    pub(crate) addr: SocketAddr,
+    pub(crate) http: Http,
+    pub(crate) orgs: OrgsConfig,
 }
 
-struct Member {
-    f: Following,
-    dir: tempfile::TempDir,
+pub(crate) struct Member {
+    pub(crate) f: Following,
+    pub(crate) dir: tempfile::TempDir,
     _listener: Listener,
 }
 
 impl Primary {
-    async fn start(orgs: OrgsConfig) -> Primary {
+    pub(crate) async fn start(orgs: OrgsConfig) -> Primary {
         let main = server(servers::PRIMARY, servers::DEFAULT_GROUP);
         let options = AppOptions { role: Role::Primary, org_server: Some(main), ..options(orgs.clone()) };
         let t = TestApp::with_options(options).await.unwrap();
@@ -71,13 +71,13 @@ impl Primary {
         Primary { feed: feed.addr, _feed: feed, addr, http: Http::new(addr), t, orgs }
     }
 
-    async fn member(&self, name: &str, group: &str) -> Member {
+    pub(crate) async fn member(&self, name: &str, group: &str) -> Member {
         let member = self.member_in(follower_dir(&self.t), server(name, group)).await;
         self.knows(name).await;
         member
     }
 
-    async fn member_in(&self, dir: tempfile::TempDir, mut server: ServerOptions) -> Member {
+    pub(crate) async fn member_in(&self, dir: tempfile::TempDir, mut server: ServerOptions) -> Member {
         let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
         server.address = Some(listener.local_addr().unwrap().to_string());
         let options = AppOptions { role: Role::Follower, org_server: Some(server), ..options(self.orgs.clone()) };
@@ -86,38 +86,38 @@ impl Primary {
     }
 
     /// Wait until the server `name` can have orgs.
-    async fn knows(&self, name: &str) {
+    pub(crate) async fn knows(&self, name: &str) {
         until("the server is registered", async || {
             self.t.query::<fleet::servers>(()).await.unwrap().iter().any(|s| s.name == name)
         })
         .await;
     }
 
-    async fn user(&self, name: &str) -> (String, String) {
+    pub(crate) async fn user(&self, name: &str) -> (String, String) {
         let tokens = self.http.sign_up(&format!("{name}@example.com"), "a long enough password").await;
         (token(&tokens, "accessToken"), token(&tokens, "userId"))
     }
 
-    async fn row(&self, org: &str) -> Org {
+    pub(crate) async fn row(&self, org: &str) -> Org {
         let all = self.t.query::<fleet::rows>(()).await.unwrap();
         all.into_iter().find(|o| o.name == org).expect("no such org")
     }
 
-    async fn as_admin<F: MutationFunction>(&self, args: impl Into<F::Args>) -> rxferrix::Result<F::Output> {
+    pub(crate) async fn as_admin<F: MutationFunction>(&self, args: impl Into<F::Args>) -> rxferrix::Result<F::Output> {
         let admin = Identity { admin_id: Some(rxferrix::id::DocId::new_random(1).encode()), ..Default::default() };
         self.t.mutation_as::<F>(&admin, args).await
     }
 
-    async fn begin_move(&self, org: &str, to: &str) -> rxferrix::Result<()> {
+    pub(crate) async fn begin_move(&self, org: &str, to: &str) -> rxferrix::Result<()> {
         self.as_admin::<servers::move_to>((org.to_string(), to.to_string())).await
     }
 
-    async fn moved(&self, org: &str, to: &str) {
+    pub(crate) async fn moved(&self, org: &str, to: &str) {
         self.begin_move(org, to).await.unwrap();
         self.is_on(org, to).await;
     }
 
-    async fn is_on(&self, org: &str, server: &str) {
+    pub(crate) async fn is_on(&self, org: &str, server: &str) {
         until(&format!("{org} is on {server}"), async || {
             let row = self.row(org).await;
             assert_eq!(row.move_error, None, "moving {org} to {server}");
@@ -128,24 +128,24 @@ impl Primary {
 }
 
 impl Member {
-    fn has(&self, org: &str) -> bool {
+    pub(crate) fn has(&self, org: &str) -> bool {
         has_dir(self.dir.path(), org)
     }
 
-    async fn stop(self) -> tempfile::TempDir {
+    pub(crate) async fn stop(self) -> tempfile::TempDir {
         self.f.app.close_orgs().await;
         self.f.stop().await;
         self.dir
     }
 }
 
-fn has_dir(dir: &std::path::Path, org: &str) -> bool {
+pub(crate) fn has_dir(dir: &std::path::Path, org: &str) -> bool {
     let entries = std::fs::read_dir(dir.join("orgs")).into_iter().flatten().flatten();
     entries.into_iter().any(|e| e.path().file_stem().is_some_and(|stem| stem == org))
 }
 
 /// A client's view of `org` through the server at `addr`.
-fn at(addr: SocketAddr, org: &str) -> Http {
+pub(crate) fn at(addr: SocketAddr, org: &str) -> Http {
     let mut http = Http::new(addr);
     http.base = format!("{}/api/orgs/{org}", http.base);
     http
@@ -219,18 +219,18 @@ async fn every_server_serves_every_org() {
 }
 
 /// A client as ours: it connects again when its socket ends, and sends again what wasn't answered.
-struct Client {
+pub(crate) struct Client {
     /// Texts whose mutation was answered.
-    acked: Vec<String>,
+    pub(crate) acked: Vec<String>,
     /// The longest wait for an answer.
-    longest: Duration,
-    sockets: usize,
-    lagged_close: usize,
+    pub(crate) longest: Duration,
+    pub(crate) sockets: usize,
+    pub(crate) lagged_close: usize,
     /// How often no socket was given.
-    refused: usize,
+    pub(crate) refused: usize,
 }
 
-async fn write_through(url: String, token: String, name: String, stop: Arc<AtomicBool>) -> Client {
+pub(crate) async fn write_through(url: String, token: String, name: String, stop: Arc<AtomicBool>) -> Client {
     let mut done = Client { acked: Vec::new(), longest: Duration::ZERO, sockets: 0, lagged_close: 0, refused: 0 };
     let mut n = 0u64;
     let mut since = None;
@@ -293,7 +293,7 @@ async fn write_through(url: String, token: String, name: String, stop: Arc<Atomi
 }
 
 /// The notes of the org on whichever server has it.
-async fn notes(app: &App, org: &str) -> Vec<String> {
+pub(crate) async fn notes(app: &App, org: &str) -> Vec<String> {
     app.org_app(org).await.unwrap().query::<app::notes>(()).await.unwrap()
 }
 

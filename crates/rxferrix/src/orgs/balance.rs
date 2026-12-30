@@ -313,6 +313,10 @@ mod tests {
             moved_at: None,
             move_error: None,
             move_failed_at: None,
+            standby: None,
+            in_sync: false,
+            sync_turn: 0,
+            from_standby: false,
         }
     }
 

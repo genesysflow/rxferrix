@@ -42,13 +42,16 @@
 
 mod balance;
 mod check;
+mod failover;
 pub(crate) mod keep;
 mod mirror;
 pub(crate) mod moving;
 pub mod proxy;
 pub mod servers;
+pub(crate) mod standby;
 
 pub use balance::Balance;
+pub use failover::Failover;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -107,6 +110,8 @@ const RETRY_WAKE_MS: f64 = 60_000.0;
 #[index(by_next_wake = [server, next_wake])]
 #[index(by_deleted = [server, deleted])]
 #[index(by_moving_to = [moving_to])]
+#[index(by_standby = [standby])]
+#[index(by_copy = [server, used, in_sync, standby])]
 pub struct Org {
     pub name: String,
     // Its directory, in `<dir>/orgs`: the name and a random part, so that another org of this name later has nothing
@@ -135,6 +140,14 @@ pub struct Org {
     pub moved_at: Option<f64>,
     pub move_error: Option<String>,
     pub move_failed_at: Option<f64>,
+    // The server that keeps a copy of it, to have the org if this one is lost ([`failover`]).
+    pub standby: Option<String>,
+    // That copy has every write that anyone was told of.
+    pub in_sync: bool,
+    // Counts, within an epoch, what the server that has it said of the copy.
+    pub sync_turn: i64,
+    // It has just changed hands to its standby, which has yet to put its copy in place.
+    pub from_standby: bool,
 }
 
 /// Settings of [`crate::RxFerrix::orgs`].
@@ -147,6 +160,7 @@ pub struct OrgsConfig {
     pub(crate) replicate_every: Option<Duration>,
     pub(crate) migrate: bool,
     balance: Option<Balance>,
+    failover: Option<Failover>,
 }
 
 impl std::fmt::Debug for OrgsConfig {
@@ -176,7 +190,16 @@ impl OrgsConfig {
             replicate_every: None,
             migrate: false,
             balance: None,
+            failover: None,
         }
+    }
+
+    /// With several servers (`serve --server-name`), keep a second copy of each org on another one, which takes the org
+    /// over when its own server is gone. A write is answered once both have it: none that was is lost. The orgs of the
+    /// primary itself (`main`) aren't covered.
+    pub fn failover(mut self, failover: Failover) -> Self {
+        self.failover = Some(failover);
+        self
     }
 
     /// With several servers (`serve --server-name`), move orgs from busy ones to less busy ones of the same group.
@@ -285,6 +308,10 @@ impl Orgs {
             moved_at: None,
             move_error: None,
             move_failed_at: None,
+            standby: None,
+            in_sync: false,
+            sync_turn: 0,
+            from_standby: false,
         };
         self.db.insert(org).await?;
         servers::group_in(&self.db, name, Some(group)).await
@@ -333,6 +360,9 @@ pub struct OrgSummary {
     pub moving_to: Option<String>,
     /// Why the last attempt to move it failed.
     pub move_error: Option<String>,
+    /// The server that keeps a copy of it, and whether that has every write.
+    pub standby: Option<String>,
+    pub in_sync: bool,
 }
 
 /// The orgs by name, those that start with `search` if given (administrators only). Paginated and live.
@@ -358,6 +388,8 @@ pub async fn list(
         group: org.value.group,
         moving_to: org.value.moving_to,
         move_error: org.value.move_error,
+        standby: org.value.standby,
+        in_sync: org.value.in_sync,
     };
     Ok(PaginationResult {
         page: page.page.into_iter().map(summary).collect(),
@@ -389,6 +421,8 @@ struct Open {
     router: Router,
     lock: crate::ops::DirLock,
     place: OwnedSemaphorePermit,
+    /// Keeps its standby up to date ([`OrgsConfig::failover`]).
+    shipper: Option<standby::Shipper>,
 }
 
 struct Slot {
@@ -521,6 +555,12 @@ pub(crate) struct Registry {
     next_sweep: Mutex<Option<Instant>>,
     /// Closings that the main database hasn't been told of, as it couldn't be reached: each org's epoch and next wake.
     unnoted: Mutex<HashMap<String, (i64, Option<f64>)>>,
+    /// Full copies to standbys under way ([`standby`]).
+    copies: Semaphore,
+    /// The copies of other servers' orgs here, by directory.
+    kept: Mutex<HashMap<String, Arc<standby::Kept>>>,
+    /// When closed orgs were last opened to have them copied.
+    copied: Mutex<HashMap<String, Instant>>,
 }
 
 impl Registry {
@@ -547,6 +587,9 @@ impl Registry {
             fetches: Default::default(),
             next_sweep: Default::default(),
             unnoted: Default::default(),
+            copies: Semaphore::new(standby::COPIES),
+            kept: Default::default(),
+            copied: Default::default(),
         }
     }
 
@@ -711,7 +754,7 @@ impl Registry {
     async fn open_in(
         self: &Arc<Self>,
         mut guard: OwnedRwLockWriteGuard<Option<Open>>,
-        slot: &Slot,
+        slot: &Arc<Slot>,
     ) -> Result<(), Refusal> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(Refusal::Failed(anyhow::anyhow!("the server is stopping")));
@@ -737,7 +780,7 @@ impl Registry {
             Some(org) if org.server != self.me => return Err(Refusal::Elsewhere(org.server)),
             Some(org) => org,
         };
-        match self.open_app(&main, &org, slot.busy.clone(), place).await {
+        match self.open_app(&main, &org, slot, place).await {
             Ok(opened) => {
                 *guard = Some(opened);
                 self.opened.fetch_add(1, Ordering::Relaxed);
@@ -770,18 +813,21 @@ impl Registry {
     }
 
     async fn open_app(
-        &self,
+        self: &Arc<Self>,
         main: &App,
         org: &Org,
-        busy: Arc<AtomicU64>,
+        slot: &Arc<Slot>,
         place: OwnedSemaphorePermit,
     ) -> crate::Result<Open> {
         let name: Arc<str> = org.name.as_str().into();
         let dir = org_dir(main, org)?;
+        if org.from_standby {
+            standby::take_over(self, main, org).await?;
+        }
         let lock = crate::ops::DirLock::acquire(&dir)?;
         crate::ops::backup::finish_interrupted_restore(&dir)?;
         let mut options = org_options(main, org);
-        options.org.as_mut().expect("an org's").busy = busy;
+        options.org.as_mut().expect("an org's").busy = slot.busy.clone();
         let storage_dir = crate::ops::backup::local_storage_dir(&dir, &options.storage.backend);
         let staged = dir.clone();
         // One staged from the org's dashboard, which had it closed for this.
@@ -796,6 +842,10 @@ impl Registry {
         }
         let opening = self.openings.acquire().await?;
         let app = App::open(&dir, options).await?;
+        let shipper = match standby::may_have_one(app.options()) {
+            true => Some(standby::Shipper::start(self, slot, &app, org).await?),
+            false => None,
+        };
         check::note(&app).await?;
         drop(opening);
         app.db().clock().advance(main.db().clock().offset());
@@ -815,7 +865,7 @@ impl Registry {
             }
         }
         let router = crate::server::router(app.clone());
-        Ok(Open { app, epoch: org.epoch, router, lock, place })
+        Ok(Open { app, epoch: org.epoch, router, lock, place, shipper })
     }
 
     /// Close `slot` if it is open and `idle_for` long unused, and it won't have something to do within that time.
@@ -831,7 +881,7 @@ impl Registry {
         // Someone opens it, closes it, or takes it right now: in use.
         let Ok(guard) = slot.open.clone().try_write_owned() else { return Ok(false) };
         let Some(open) = &*guard else { return Ok(false) };
-        if open.app.has_running_actions() {
+        if open.app.has_running_actions() || open.shipper.as_ref().is_some_and(|shipper| shipper.is_syncing()) {
             return Ok(false);
         }
         let next = open.app.next_own_wake().await?;
@@ -851,19 +901,25 @@ impl Registry {
     }
 
     async fn close_now(&self, mut guard: OwnedRwLockWriteGuard<Option<Open>>, name: Arc<str>) -> crate::Result<()> {
-        let Some(Open { app, epoch, router, lock, place }) = guard.take() else { return Ok(()) };
+        let Some(Open { app, epoch, router, lock, place, shipper }) = guard.take() else { return Ok(()) };
         app.begin_drain();
         app.scheduler_state().notify(); // its loop ends (it holds the app)
         app.begin_close();
         let grace = self.left(CLOSE_GRACE);
         tokio::join!(app.stop_tasks(grace), app.finish_running_actions(grace));
-        let shipped = match self.handed_over.load(Ordering::SeqCst) {
+        // (An org that is another server's now has its replica written there.)
+        let gone = *app.db().gate().failures().borrow();
+        let shipped = match self.handed_over.load(Ordering::SeqCst) || gone {
             true => keep::is_shipped(&app).await,
             false => keep::ship(&app, self.left(CLOSE_GRACE + SHIP_WAIT).min(SHIP_WAIT)).await,
         };
         let next = async {
             app.logs().flush().await?;
             app.db().seal().await?;
+            standby::finish(shipper, &app).await;
+            if gone {
+                return Ok(Some(app.db().clock().now_ms() + RETRY_WAKE_MS));
+            }
             // After the seal: nothing is scheduled any more that this wouldn't see.
             app.next_own_wake().await
         }
@@ -942,6 +998,7 @@ impl Registry {
         self.stopping_since.get_or_init(Instant::now);
         let mut fetches = std::mem::take(&mut *self.fetches.lock().unwrap_or_else(|e| e.into_inner()));
         fetches.shutdown().await;
+        self.stop_keeping().await;
         let slots: Vec<Arc<Slot>> = self.slots().values().cloned().collect();
         // All at once: they finish while others are closed.
         for slot in &slots {
@@ -1037,6 +1094,7 @@ impl Registry {
         };
         let Some(server) = servers::mine(main.options()) else { return };
         let primary = main.options().role != Role::Follower;
+        let report_every = self.config.failover.map_or(Duration::MAX, |f| f.report_every()).min(server.report_every);
         drop(main);
         loop {
             let Ok(main) = self.main() else { return };
@@ -1055,7 +1113,7 @@ impl Registry {
                         self.registered.store(true, Ordering::SeqCst);
                         self.wake.notify_one();
                     }
-                    server.report_every
+                    report_every
                 }
                 Err(e) => {
                     // (Not that the primary can't be reached.)
@@ -1064,7 +1122,7 @@ impl Registry {
                         true => tracing::error!("this server can't have orgs: {e:#}"),
                         false => tracing::warn!("telling the primary that this server is there: {e:#}"),
                     }
-                    if registered || refused { server.report_every } else { Duration::from_millis(500) }
+                    if registered || refused { report_every } else { Duration::from_millis(500) }
                 }
             };
             if primary && let Err(e) = balancer.round(&self, &main).await {
@@ -1124,7 +1182,8 @@ impl Registry {
         let cleaned = tokio::task::spawn_blocking(move || moving::clean_up(&dir, first)).await;
         let done = async {
             cleaned??;
-            moving::put_strays_away(self, main).await
+            moving::put_strays_away(self, main).await?;
+            standby::clean_up(self, main).await
         };
         if let Err(e) = done.await {
             tracing::warn!("cleaning up after orgs that have moved, again in a minute: {e:#}");
@@ -1158,6 +1217,30 @@ impl Registry {
             });
         }
         Ok(())
+    }
+
+    /// Closed orgs to open so that their standbys get a copy.
+    async fn uncopied(&self, main: &App) -> crate::Result<Vec<String>> {
+        const AGAIN: Duration = Duration::from_secs(60);
+        let free = self.copies.available_permits();
+        if self.config.failover.is_none() || free == 0 {
+            return Ok(Vec::new());
+        }
+        let me = self.me.clone();
+        let orgs = main
+            .read(|db| async move {
+                let orgs = db.query::<Org>().with_index(Org::by_copy, |q| {
+                    q.eq(Org::server, me).eq(Org::used, true).eq(Org::in_sync, false).gt(Org::standby, None)
+                });
+                orgs.take(256).await
+            })
+            .await?;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.retain(|_, at| at.elapsed() < AGAIN);
+        let closed = orgs.into_iter().filter(|org| !org.open && !org.deleted && !copied.contains_key(&org.name));
+        let names: Vec<String> = closed.take(free).map(|org| org.value.name).collect();
+        copied.extend(names.iter().map(|name| (name.clone(), Instant::now())));
+        Ok(names)
     }
 
     /// Returns when the next closed org has something to do.
@@ -1197,6 +1280,7 @@ impl Registry {
                 Ok((due, deleted.await?))
             })
             .await?;
+        due.extend(self.uncopied(main).await?);
         due.dedup();
         futures::stream::iter(due)
             .for_each_concurrent(PARALLEL, |name| async move { self.wake_up(main, &name).await })
@@ -1352,6 +1436,9 @@ impl App {
             if !registry.me.is_empty() {
                 tokio::spawn(registry.clone().run());
                 tokio::spawn(registry.clone().report());
+                if self.options().role == Role::Primary {
+                    tokio::spawn(failover::watch(registry.clone()));
+                }
             }
         }
     }

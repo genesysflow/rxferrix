@@ -48,6 +48,7 @@ mod oauth_presets;
 mod olap;
 mod ops;
 mod orgs;
+mod orgs_failover;
 mod orgs_keep;
 mod orgs_servers;
 mod orgs_takeover;

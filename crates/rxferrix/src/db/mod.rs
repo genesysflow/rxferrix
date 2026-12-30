@@ -29,6 +29,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod dedup;
 pub mod floats;
+pub(crate) mod gate;
 pub mod index_keys;
 pub mod journal;
 pub mod pagination;
@@ -266,10 +267,10 @@ impl Database {
                 })),
                 waiting: AtomicUsize::new(0),
                 durations: Mutex::new(std::collections::HashMap::new()),
-                write_log: write_log.clone(),
                 journal: journal.clone(),
                 sealed: std::sync::atomic::AtomicBool::new(false),
                 following: std::sync::atomic::AtomicBool::new(false),
+                gate: Arc::new(gate::Gate::new(write_log.clone())),
             }),
             journal,
             readers: Arc::new(ReaderPool {
@@ -307,6 +308,24 @@ impl Database {
 
     pub fn write_log(&self) -> &Arc<WriteLog> {
         &self.write_log
+    }
+
+    /// Holds commits back until another server has them ([`gate`]).
+    pub(crate) fn gate(&self) -> &gate::Gate {
+        &self.writer.gate
+    }
+
+    /// What was read at `ts` may be answered: it is published, or nothing waits to be ([`gate`]).
+    pub(crate) async fn settled(&self, ts: u64) -> anyhow::Result<()> {
+        if !self.gate().is_shut() {
+            return Ok(());
+        }
+        let mut failures = self.gate().failures();
+        tokio::select! {
+            biased;
+            _ = failures.wait_for(|failed| *failed) => Err(crate::error::Unconfirmed.into()),
+            _ = self.write_log.wait_for(ts) => Ok(()),
+        }
     }
 
     /// Refuse every write from now on, once the ones in flight have committed: what a server does before it lets go
@@ -410,17 +429,32 @@ impl Database {
     ///
     /// It holds the writer, and the calling thread, until every entry is applied: the caller bounds `entries`.
     pub async fn replay_batch(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
-        self.replay_batch_with(entries, false).await
+        self.replay_batch_with(entries, Vec::new(), false).await
+    }
+
+    /// Like [`replay_batch`](Self::replay_batch), with the responses of the mutations that made these commits, which are
+    /// recorded in the same transaction ([`dedup`]).
+    pub(crate) async fn replay_batch_recording(
+        &self,
+        entries: &[journal::JournalEntry],
+        responses: Vec<dedup::Record>,
+    ) -> anyhow::Result<u64> {
+        self.replay_batch_with(entries, responses, false).await
     }
 
     /// Like [`replay_batch`](Self::replay_batch), but every document written must match its table's type (unless the
     /// table is migrating): a takeover catching up on what the old server wrote after the copy
     /// (`crate::ops::takeover`).
     pub async fn replay_batch_checked(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
-        self.replay_batch_with(entries, true).await
+        self.replay_batch_with(entries, Vec::new(), true).await
     }
 
-    async fn replay_batch_with(&self, entries: &[journal::JournalEntry], validate: bool) -> anyhow::Result<u64> {
+    async fn replay_batch_with(
+        &self,
+        entries: &[journal::JournalEntry],
+        responses: Vec<dedup::Record>,
+        validate: bool,
+    ) -> anyhow::Result<u64> {
         if entries.is_empty() {
             // Not from the writer: it may be at a ts of the open group, which hasn't committed.
             return Ok(self.snapshot().await?.ts);
@@ -436,7 +470,7 @@ impl Database {
             }
             Ok(())
         })?;
-        txn.commit_replayed(commits).await
+        txn.commit_replayed(commits, responses).await
     }
 
     /// Write the changes of `entry`, the commit after the one `s` is at.

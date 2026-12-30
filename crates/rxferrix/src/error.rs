@@ -195,6 +195,20 @@ impl std::fmt::Display for QueryTimeout {
 
 impl std::error::Error for QueryTimeout {}
 
+/// This server stopped having the org's database before another had the write too ([`crate::orgs::standby`]), or can't
+/// tell any more whether what was read is current. The write may have been kept. No answer for a client that asks again,
+/// with the same request id: the server that has the org then knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unconfirmed;
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this server stopped having the database: a write may or may not have been kept")
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
 /// How an error is classified at the client boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

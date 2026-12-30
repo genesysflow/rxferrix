@@ -680,6 +680,37 @@ pub(crate) fn read_since(conn: &Connection, since: i64) -> anyhow::Result<Vec<(i
     Ok(all)
 }
 
+/// The responses in the rows after `row` to mutations that committed after `after` and up to `up_to` (and to those that
+/// failed), and the last row of which nothing is left to read later: a caller that goes on from there, with the next
+/// `after`, gets each mutation's once.
+pub(crate) fn read_between(
+    conn: &Connection,
+    mut row: i64,
+    after: u64,
+    up_to: u64,
+) -> anyhow::Result<(Vec<Record>, i64)> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT id, records FROM {TABLE} WHERE id > ?1 ORDER BY id"))?;
+    let mut rows = stmt.query([row])?;
+    let mut all = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut later = false;
+        for (session_id, request_id, response) in decode(blob(r.get_ref(1)?))? {
+            if let Response::Success { ts, .. } = &response {
+                later |= *ts > up_to;
+                if *ts <= after || *ts > up_to {
+                    continue;
+                }
+            }
+            all.push(Record { session_id: session_id.into(), request_id, response: response.to_owned() });
+        }
+        if later {
+            break;
+        }
+        row = r.get(0)?;
+    }
+    Ok((all, row))
+}
+
 fn read_legacy(conn: &Connection) -> anyhow::Result<Vec<(i64, Record)>> {
     let sql = format!("SELECT created_ms, session_id, request_id, response FROM {LEGACY_TABLE}");
     let mut stmt = conn.prepare(&sql)?;

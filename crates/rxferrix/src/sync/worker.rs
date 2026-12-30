@@ -610,6 +610,10 @@ impl SyncWorker {
                         true => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
                         false => MutationRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
                     };
+                    if run.result.as_ref().is_err_and(|e| e.is::<crate::error::Unconfirmed>()) {
+                        // Not known here. This socket is about to end, and the client sends it again then.
+                        return;
+                    }
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);
                     let _ = tx.send(Completion::Mutation { request_id, result, log_lines });

@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsStream;
 
-use super::{CLOSE_GRACE, Open, Org, OrgApp, Registry, Slot, org_dir, org_options, servers};
+use super::{CLOSE_GRACE, Open, Org, OrgApp, Registry, Slot, org_dir, org_options, servers, standby};
 use crate::App;
 use crate::db::{Database, dedup, journal, storage};
 use crate::ops::backup;
@@ -44,11 +44,13 @@ use crate::ops::takeover;
 
 /// Files are sent in pieces of this size.
 const PIECE: usize = 256 << 10;
+/// How often the other side hears that a file is still coming.
+const SAY_EVERY: Duration = Duration::from_millis(500);
 /// Commits per frame, and per transaction on the new server.
-const BATCH: usize = 1024;
-const BATCH_BYTES: usize = 8 << 20;
+pub(super) const BATCH: usize = 1024;
+pub(super) const BATCH_BYTES: usize = 8 << 20;
 /// The old server stops taking requests once the new one lacks no more commits than this.
-const NEARLY: u64 = 200;
+pub(super) const NEARLY: u64 = 200;
 /// How long the new server may take to get there, once it has the copy. A database that is written to faster than the
 /// other server can replay can't be moved.
 const CATCH_UP: Duration = Duration::from_secs(5 * 60);
@@ -68,7 +70,7 @@ const ARRIVED: &[u8] = b"arrived";
 
 /// What is sent of an org. Between them, journal rows as followers get them.
 #[derive(Serialize, Deserialize)]
-enum Part {
+pub(super) enum Part {
     /// This many bytes of it follow.
     File { of: Place, path: String, bytes: u64 },
     /// That was the copy. Whether its files were in it (or are in a bucket). Commits follow once the other server says
@@ -81,16 +83,16 @@ enum Part {
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
-enum Place {
+pub(super) enum Place {
     /// The org's directory.
     Dir,
     /// Its local file storage.
     Storage,
 }
 
-type Out = mpsc::Sender<Vec<u8>>;
+pub(super) type Out = mpsc::Sender<Vec<u8>>;
 
-async fn send_part(tx: &Out, part: &Part) -> crate::Result<()> {
+pub(super) async fn send_part(tx: &Out, part: &Part) -> crate::Result<()> {
     send_frames(tx, link::json_frame(part)?).await
 }
 
@@ -108,6 +110,7 @@ pub(super) async fn serve(main: &App, stream: TlsStream<TcpStream>, timing: Timi
         }
         match hello.wants {
             Wants::Org(name) => send(main, &name, read, tx).await,
+            Wants::StandBy(copy) => standby::keep(main, hello.follower, copy, read, tx).await,
             _ => follow::hang_up(read, tx, &Welcome::Refused("this server isn't a primary".into())).await,
         }
     })
@@ -201,7 +204,7 @@ impl Sending {
     ) -> crate::Result<Feed> {
         let lost = || anyhow::anyhow!("the connection ended");
         let copied_at = crate::db::dedup::now_ms();
-        let sent = self.send_copy(app).await?;
+        let sent = send_copy(app, &self.tx).await?;
         // (Opening the copy can take a while: its vector indexes are built.)
         let has = hearing.wait_for(|heard| heard.has.is_some()).await.map_err(|_| lost())?.has.unwrap_or(0);
         anyhow::ensure!(has >= from, "the copy is older than the journal");
@@ -238,40 +241,40 @@ impl Sending {
         }
         Ok(Feed { task, stop, copied_at, sent })
     }
+}
 
-    /// Returns the storage files that were sent.
-    async fn send_copy(&self, app: &App) -> crate::Result<Vec<String>> {
-        let dir = app.dir().to_path_buf();
-        let scratch = tokio::task::spawn_blocking({
-            let dir = dir.clone();
-            move || -> crate::Result<_> {
-                let scratch = tempfile::Builder::new().prefix("moving-").tempdir_in(&dir)?;
-                let copy = scratch.path().join("data.db");
-                backup::snapshot_as(&dir.join("data.db"), &copy, true)?;
-                let conn = rusqlite::Connection::open(&copy)?;
-                journal::scrub(&conn)?;
-                conn.close().map_err(|(_, e)| e)?;
-                if dir.join("aux.db").exists() {
-                    backup::snapshot_as(&dir.join("aux.db"), &scratch.path().join("aux.db"), true)?;
-                }
-                Ok(scratch)
+/// Send the org's databases and files as they are now. Returns the storage files that were sent.
+pub(super) async fn send_copy(app: &App, tx: &Out) -> crate::Result<Vec<String>> {
+    let dir = app.dir().to_path_buf();
+    let scratch = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        move || -> crate::Result<_> {
+            let scratch = tempfile::Builder::new().prefix("moving-").tempdir_in(&dir)?;
+            let copy = scratch.path().join("data.db");
+            backup::snapshot_as(&dir.join("data.db"), &copy, true)?;
+            let conn = rusqlite::Connection::open(&copy)?;
+            journal::scrub(&conn)?;
+            conn.close().map_err(|(_, e)| e)?;
+            if dir.join("aux.db").exists() {
+                backup::snapshot_as(&dir.join("aux.db"), &scratch.path().join("aux.db"), true)?;
             }
-        })
-        .await??;
-        for file in ["data.db", "aux.db"] {
-            let path = scratch.path().join(file);
-            if path.exists() {
-                send_file(&self.tx, Place::Dir, file.into(), &path).await?;
-            }
+            Ok(scratch)
         }
-        let storage = backup::local_storage_dir(&dir, &app.options().storage.backend);
-        let mut sent = Vec::new();
-        if let Some(storage) = &storage {
-            send_new_files(&self.tx, storage, &mut sent).await?;
+    })
+    .await??;
+    for file in ["data.db", "aux.db"] {
+        let path = scratch.path().join(file);
+        if path.exists() {
+            send_file(tx, Place::Dir, file.into(), &path).await?;
         }
-        send_part(&self.tx, &Part::Copied { files: storage.is_some() }).await?;
-        Ok(sent)
     }
+    let storage = backup::local_storage_dir(&dir, &app.options().storage.backend);
+    let mut sent = Vec::new();
+    if let Some(storage) = &storage {
+        send_new_files(tx, storage, &mut sent).await?;
+    }
+    send_part(tx, &Part::Copied { files: storage.is_some() }).await?;
+    Ok(sent)
 }
 
 /// A running [`feed`].
@@ -320,7 +323,7 @@ async fn feed(
 }
 
 /// Send journal rows, which have to follow on `at`. Returns the last one's ts.
-async fn send_entries(tx: &Out, entries: &[journal::JournalEntry], mut at: u64) -> crate::Result<u64> {
+pub(super) async fn send_entries(tx: &Out, entries: &[journal::JournalEntry], mut at: u64) -> crate::Result<u64> {
     let mut out = Vec::new();
     link::frame(&mut out, |out| {
         for e in entries {
@@ -335,7 +338,7 @@ async fn send_entries(tx: &Out, entries: &[journal::JournalEntry], mut at: u64) 
 }
 
 /// Send `path`; one that has been deleted meanwhile is left out.
-async fn send_file(tx: &Out, of: Place, name: String, path: &Path) -> crate::Result<()> {
+pub(super) async fn send_file(tx: &Out, of: Place, name: String, path: &Path) -> crate::Result<()> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -419,7 +422,7 @@ impl Registry {
         anyhow::ensure!(guard.as_ref().is_some_and(|open| open.epoch == epoch), "it was closed");
         let pause = Instant::now();
         let dir = guard.as_ref().expect("just checked").app.dir().to_path_buf();
-        let Open { app, epoch, router, lock, place } = guard.take().expect("just checked");
+        let Open { app, epoch, router, lock, place, shipper } = guard.take().expect("just checked");
         app.begin_drain();
         app.scheduler_state().notify();
         app.begin_close();
@@ -429,7 +432,10 @@ impl Registry {
         }
         tokio::join!(app.stop_tasks(CLOSE_GRACE), app.finish_running_actions(CLOSE_GRACE));
         let sent = send_rest(&app, epoch, feed, &tx).await;
-        let let_go = self.let_go(&name, app, router, lock, place);
+        let let_go = async {
+            standby::finish(shipper, &app).await;
+            self.let_go(&name, app, router, lock, place).await
+        };
         let arrival = async {
             sent?;
             let mut hearing = hearing;
@@ -510,7 +516,7 @@ async fn send_rest(app: &App, epoch: i64, feed: Feed, tx: &Out) -> crate::Result
 }
 
 /// Move an org's directory `dir`, which another server has now, to `orgs-moved/`.
-fn put_away(main: &Path, dir: &Path) -> crate::Result<()> {
+pub(super) fn put_away(main: &Path, dir: &Path) -> crate::Result<()> {
     let (Some(name), true) = (dir.file_name().and_then(|n| n.to_str()), dir.exists()) else { return Ok(()) };
     let moved = main.join(MOVED);
     backup::create_private_dir_all(&moved)?;
@@ -631,29 +637,34 @@ struct End {
     last_creation_time: f64,
 }
 
-struct Incoming {
-    staging: PathBuf,
-    storage: Option<PathBuf>,
+pub(super) struct Incoming {
+    pub(super) staging: PathBuf,
+    pub(super) storage: Option<PathBuf>,
 }
 
 type Received = (Database, End);
 
 impl Incoming {
-    async fn receive(&self, read: &mut Frames, tx: &Out) -> crate::Result<Received> {
-        let mut dirs = BTreeMap::new();
+    /// Receive what [`send_copy`] sends.
+    pub(super) async fn copy(&self, read: &mut Frames, dirs: &mut BTreeMap<PathBuf, ()>) -> crate::Result<()> {
         loop {
             match read.next_json().await? {
-                Part::File { of, path, bytes } => self.file(read, of, &path, bytes, &mut dirs).await?,
+                Part::File { of, path, bytes } => self.file(read, of, &path, bytes, dirs, None).await?,
                 Part::Copied { files } => {
                     anyhow::ensure!(
                         files == self.storage.is_some(),
                         "one of the two servers has its files in a bucket (--storage), the other doesn't"
                     );
-                    break;
+                    return Ok(());
                 }
                 _ => anyhow::bail!("a part out of order"),
             }
         }
+    }
+
+    async fn receive(&self, read: &mut Frames, tx: &Out) -> crate::Result<Received> {
+        let mut dirs = BTreeMap::new();
+        self.copy(read, &mut dirs).await?;
         let staging = self.staging.clone();
         let open = move || takeover::open_staged(&staging, &crate::runtime::registered_tables(), false);
         let db = Arc::new(tokio::task::spawn_blocking(open).await??);
@@ -673,7 +684,7 @@ impl Incoming {
                 continue;
             }
             match serde_json::from_slice(&frame)? {
-                Part::File { of, path, bytes } => self.file(read, of, &path, bytes, &mut dirs).await?,
+                Part::File { of, path, bytes } => self.file(read, of, &path, bytes, &mut dirs, None).await?,
                 Part::Responses(more) => responses.extend(more),
                 Part::End { ts, epoch, last_creation_time } => break End { ts, epoch, last_creation_time },
                 Part::Copied { .. } => anyhow::bail!("a part out of order"),
@@ -692,14 +703,15 @@ impl Incoming {
         Ok((Arc::into_inner(db).context("the copy is still in use")?, end))
     }
 
-    /// Receive a file. `dirs`: those with new entries.
-    async fn file(
+    /// Receive a file. `dirs`: those with new entries. `progress`: what to say now and then, as it comes.
+    pub(super) async fn file(
         &self,
         read: &mut Frames,
         of: Place,
         path: &str,
         bytes: u64,
         dirs: &mut BTreeMap<PathBuf, ()>,
+        progress: Option<(&Out, u64)>,
     ) -> crate::Result<()> {
         let below = Path::new(path);
         let safe = below.components().all(|c| matches!(c, Component::Normal(_))) && !path.is_empty();
@@ -715,11 +727,15 @@ impl Incoming {
         let partial = parent.join(format!("{}#moving", path.file_name().expect("a file").to_string_lossy()));
         backup::create_private_file(&partial)?;
         let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&partial)?;
-        let mut left = bytes;
+        let (mut left, mut said) = (bytes, Instant::now());
         while left > 0 {
             let piece = read.next().await?;
             left = left.checked_sub(piece.len() as u64).context("more than the whole file came")?;
             file = tokio::task::spawn_blocking(move || file.write_all(&piece).map(|()| file)).await??;
+            if let Some((tx, has)) = progress.filter(|_| said.elapsed() > SAY_EVERY) {
+                ack(tx, has).await?;
+                said = Instant::now();
+            }
         }
         tokio::task::spawn_blocking(move || {
             file.sync_all()?;
@@ -755,7 +771,7 @@ impl Incoming {
     }
 }
 
-async fn ack(tx: &Out, ts: u64) -> crate::Result<()> {
+pub(super) async fn ack(tx: &Out, ts: u64) -> crate::Result<()> {
     let mut out = Vec::new();
     link::frame(&mut out, |out| {
         out.extend(ts.to_be_bytes());

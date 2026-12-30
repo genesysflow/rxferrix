@@ -141,14 +141,19 @@ impl WriteTxn {
         state.take_conn().finish([member], meta, response)?;
         match committed.await {
             Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }
 
     /// Commit a transaction that holds several commits, each ended with [`WriteState::end_commit`] (nothing may have
     /// been written after the last one), at least one. Returns the ts of the last, once the batch has committed.
-    pub(super) async fn commit_replayed(&self, commits: Vec<ReplayedCommit>) -> anyhow::Result<u64> {
+    /// `responses` are recorded with them.
+    pub(super) async fn commit_replayed(
+        &self,
+        commits: Vec<ReplayedCommit>,
+        responses: Vec<dedup::Record>,
+    ) -> anyhow::Result<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let state = state.context("the mutation's transaction has already finished")?;
         debug_assert!(state.writes.is_empty() && !state.force_ts_bump, "written after the last end_commit");
@@ -165,10 +170,10 @@ impl WriteTxn {
             })
             .collect();
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish(members, meta, None)?;
+        state.take_conn().finish(members, meta, responses)?;
         match committed.expect("at least one commit").await {
             Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }

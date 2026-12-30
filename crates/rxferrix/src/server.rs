@@ -558,6 +558,14 @@ async fn admit(
     Ok((call, identity))
 }
 
+fn failure_response(app: &App, e: &crate::Error, log_lines: Vec<String>) -> Response {
+    if e.is::<crate::error::Unconfirmed>() {
+        let message = "This organization went to another server just now";
+        return crate::auth::AuthFailure::new(503, "org_unavailable", message).into_response();
+    }
+    error_response(&ClientError::from_anyhow(e, app.options().dev), log_lines)
+}
+
 async fn http_query(
     State(app): State<App>,
     extensions: axum::http::Extensions,
@@ -580,7 +588,7 @@ async fn http_query(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok(value) => success_response(&value, None, &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 
@@ -598,7 +606,7 @@ async fn http_mutation(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok((value, ts)) => success_response(&value, Some(ts), &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 
@@ -616,7 +624,7 @@ async fn http_action(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok(value) => success_response(&value, None, &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 

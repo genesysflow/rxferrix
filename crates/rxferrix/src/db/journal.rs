@@ -50,6 +50,10 @@ pub const META_OLAP_ID: &str = "olap_id";
 /// `_meta` key: the ts a new process taking over this database copied it at (`crate::ops::takeover`; rows after it
 /// are kept until the takeover finishes or is abandoned).
 pub const META_TAKEOVER_TS: &str = "takeover_ts";
+/// `_meta` key: the ts the org's standby is known to have (`crate::orgs::standby`).
+pub const META_STANDBY_TS: &str = "standby_ts";
+/// `_meta` key: which copy that is: a token made for it.
+pub const META_STANDBY: &str = "standby";
 /// `_meta` key: the ts every follower has applied (`crate::ops::follow`).
 pub const META_FOLLOWERS_TS: &str = "followers_ts";
 /// `_meta` key: the followers, and what each has applied.
@@ -66,10 +70,13 @@ pub enum Consumer {
     Takeover,
     /// Servers following this one (`crate::ops::follow`).
     Followers,
+    /// The server that has a copy of this org (`crate::orgs::standby`).
+    Standby,
 }
 
 /// Every consumer.
-pub const CONSUMERS: [Consumer; 4] = [Consumer::Replication, Consumer::Olap, Consumer::Takeover, Consumer::Followers];
+pub const CONSUMERS: [Consumer; 5] =
+    [Consumer::Replication, Consumer::Olap, Consumer::Takeover, Consumer::Followers, Consumer::Standby];
 
 impl Consumer {
     /// The `_meta` key holding its position.
@@ -79,6 +86,7 @@ impl Consumer {
             Consumer::Olap => META_OLAP_TS,
             Consumer::Takeover => META_TAKEOVER_TS,
             Consumer::Followers => META_FOLLOWERS_TS,
+            Consumer::Standby => META_STANDBY_TS,
         }
     }
 }
@@ -94,6 +102,7 @@ pub struct Journal {
     olap: AtomicBool,
     takeover: AtomicBool,
     followers: AtomicBool,
+    standby: AtomicBool,
 }
 
 impl Journal {
@@ -128,6 +137,7 @@ impl Journal {
             Consumer::Olap => &self.olap,
             Consumer::Takeover => &self.takeover,
             Consumer::Followers => &self.followers,
+            Consumer::Standby => &self.standby,
         }
     }
 
@@ -376,7 +386,7 @@ pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
     )?;
     if has_meta {
         conn.execute(
-            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 META_GENERATION,
                 META_SHIPPED_TS,
@@ -385,7 +395,9 @@ pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
                 META_OLAP_ID,
                 META_FOLLOWERS_TS,
                 META_FOLLOWERS,
-                META_FOLLOWERS_FROM
+                META_FOLLOWERS_FROM,
+                META_STANDBY,
+                META_STANDBY_TS
             ],
         )?;
     }

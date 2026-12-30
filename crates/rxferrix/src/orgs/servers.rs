@@ -11,8 +11,7 @@
 //! new one that takes it over, exactly one gets it, whatever messages were lost and whoever was restarted.
 //!
 //! A server that is cut off from the primary goes on with the orgs it has open, and opens no others. Orgs of a server
-//! that is gone stay with it until it is back: nothing takes them away from it (that needs a way to make sure that it
-//! doesn't serve them any more).
+//! that is gone stay with it until it is back, unless another has a copy with every write ([`super::failover`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -193,7 +192,7 @@ async fn claim_in(db: &MutationDb, name: &str, server: &str) -> crate::Result<Op
     if org.server != server {
         return Ok(Some(org.value));
     }
-    let claimed = Org { open: true, next_wake: None, epoch: org.epoch + 1, ..org.value };
+    let claimed = Org { open: true, next_wake: None, epoch: org.epoch + 1, sync_turn: 0, ..org.value };
     db.replace(org.id, claimed.clone()).await?;
     Ok(Some(claimed))
 }
@@ -239,10 +238,65 @@ async fn arrived_in(db: &MutationDb, name: &str, to: &str, epoch: i64, now: f64)
         moved_at: Some(now),
         epoch: epoch + 1,
         open: true,
+        // (Its copy goes on from another history.)
+        standby: org.value.standby.clone().filter(|standby| standby != to),
+        in_sync: false,
+        sync_turn: 0,
+        from_standby: false,
         ..org.value
     };
     db.replace(org.id, moved).await?;
     Ok(true)
+}
+
+/// What the server that claimed the org at `epoch` says of its standby: that it has everything, or that this server goes
+/// on without it. The later `turn` counts, whatever arrives last. The row as it is then; `None`: it has the org no more.
+async fn synced_in(
+    db: &MutationDb,
+    name: &str,
+    epoch: i64,
+    turn: i64,
+    standby: Option<String>,
+) -> crate::Result<Option<Org>> {
+    let Some(org) = row(db, name).await?.filter(|org| !org.deleted && org.epoch == epoch) else { return Ok(None) };
+    if org.sync_turn >= turn {
+        return Ok(Some(org.value));
+    }
+    let in_sync = standby.is_some() && standby == org.standby;
+    let next = Org { in_sync, sync_turn: turn, ..org.value };
+    db.replace(org.id, next.clone()).await?;
+    Ok(Some(next))
+}
+
+/// The server of the org is gone, or lacks commits that its standby has: the org is the standby's. Only with a copy that
+/// has everything, and while the org is where it was. Returns whose it is now.
+pub(super) async fn fail_over_in(db: &MutationDb, name: &str, epoch: i64, now: f64) -> crate::Result<Option<String>> {
+    let Some(org) = row(db, name).await?.filter(|org| org.epoch == epoch && org.in_sync) else { return Ok(None) };
+    let Some(to) = org.standby.clone().filter(|to| *to != org.server) else { return Ok(None) };
+    let next = Org {
+        server: to.clone(),
+        epoch: epoch + 1,
+        // Opened at once: its clients are waiting, and when it has jobs isn't known.
+        open: false,
+        next_wake: Some(0.0),
+        moving_to: None,
+        moved_at: Some(now),
+        standby: None,
+        in_sync: false,
+        sync_turn: 0,
+        from_standby: true,
+        ..org.value
+    };
+    db.replace(org.id, next).await?;
+    Ok(Some(to))
+}
+
+/// The standby has put its copy in place.
+async fn took_over_in(db: &MutationDb, name: &str, epoch: i64) -> crate::Result<()> {
+    if let Some(org) = row(db, name).await?.filter(|org| org.epoch == epoch && org.from_standby) {
+        db.replace(org.id, Org { from_standby: false, ..org.value }).await?;
+    }
+    Ok(())
 }
 
 /// `to` couldn't fetch the org.
@@ -301,6 +355,30 @@ pub async fn arrived(ctx: &ActionCtx, name: String, to: String, epoch: i64) -> R
     book(&ctx.app).arrived(&name, &to, epoch).await
 }
 
+#[internal_action]
+#[doc(hidden)]
+pub async fn synced(
+    ctx: &ActionCtx,
+    name: String,
+    epoch: i64,
+    turn: i64,
+    standby: Option<String>,
+) -> Result<Option<Org>> {
+    book(&ctx.app).synced(&name, epoch, turn, standby).await
+}
+
+#[internal_action]
+#[doc(hidden)]
+pub async fn fail_over(ctx: &ActionCtx, name: String, epoch: i64) -> Result<Option<String>> {
+    book(&ctx.app).fail_over(&name, epoch).await
+}
+
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn took_over(ctx: &MutationCtx, name: String, epoch: i64) -> Result<()> {
+    took_over_in(&ctx.db, &name, epoch).await
+}
+
 #[internal_mutation]
 #[doc(hidden)]
 pub async fn gave_up(ctx: &MutationCtx, name: String, to: String, error: String) -> Result<()> {
@@ -328,6 +406,23 @@ pub async fn strays(ctx: &MutationCtx, dirs: Vec<String>, server: String) -> Res
     Ok(strays)
 }
 
+/// Of these directories, those that hold no copy `server` is to keep for another. A mutation, as [`strays`].
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn unneeded(ctx: &MutationCtx, dirs: Vec<String>, server: String) -> Result<Vec<String>> {
+    let mut unneeded = Vec::new();
+    for dir in dirs {
+        let name = dir.split_once('.').map_or("", |(name, _)| name);
+        let org = row(&ctx.db, name).await?.filter(|org| org.dir == dir);
+        let needed = org
+            .is_some_and(|org| org.standby.as_deref() == Some(&server) || (org.server == server && org.from_standby));
+        if !needed {
+            unneeded.push(dir);
+        }
+    }
+    Ok(unneeded)
+}
+
 /// The main database's part of what this server does with its orgs: here on the primary, else sent to it.
 pub(super) struct Book {
     main: App,
@@ -340,7 +435,7 @@ pub(super) fn book(main: &App) -> Book {
 
 impl Book {
     /// Whose an org is must outlive a power loss, also where other commits may not: two servers would have it.
-    async fn on_disk(&self) -> crate::Result<()> {
+    pub(super) async fn on_disk(&self) -> crate::Result<()> {
         if self.main.options().fsync_commits {
             return Ok(());
         }
@@ -405,6 +500,47 @@ impl Book {
         let arrived = self.main.write(|db| async move { arrived_in(&db, &name, &to, epoch, now).await }).await?;
         self.on_disk().await?;
         Ok(arrived)
+    }
+
+    /// [`synced_in`].
+    pub(super) async fn synced(
+        &self,
+        name: &str,
+        epoch: i64,
+        turn: i64,
+        standby: Option<String>,
+    ) -> crate::Result<Option<Org>> {
+        let name = name.to_string();
+        if self.away {
+            return self.main.action::<synced>((name, epoch, turn, standby)).await;
+        }
+        let org = self.main.write(|db| async move { synced_in(&db, &name, epoch, turn, standby).await }).await?;
+        // Forgotten, that there is no copy with everything any more would lose what was written since.
+        self.on_disk().await?;
+        Ok(org)
+    }
+
+    /// [`fail_over_in`].
+    pub(super) async fn fail_over(&self, name: &str, epoch: i64) -> crate::Result<Option<String>> {
+        let (name, now) = (name.to_string(), self.now());
+        if self.away {
+            return self.main.action::<fail_over>((name, epoch)).await;
+        }
+        let to = self.main.write(|db| async move { fail_over_in(&db, &name, epoch, now).await }).await?;
+        self.on_disk().await?;
+        Ok(to)
+    }
+
+    pub(super) async fn took_over(&self, name: &str, epoch: i64) -> crate::Result<()> {
+        let name = name.to_string();
+        if self.away {
+            return self.main.mutation::<took_over>((name, epoch)).await;
+        }
+        self.main.write(|db| async move { took_over_in(&db, &name, epoch).await }).await
+    }
+
+    pub(super) async fn unneeded(&self, dirs: Vec<String>, server: &str) -> crate::Result<Vec<String>> {
+        self.main.mutation::<unneeded>((dirs, server.to_string())).await
     }
 
     pub(super) async fn gave_up(&self, name: &str, to: &str, error: String) -> crate::Result<()> {
@@ -512,6 +648,10 @@ pub async fn remove_server(ctx: &MutationCtx, name: String) -> Result<()> {
     let left = name.clone();
     if ctx.db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, left)).first().await?.is_some() {
         return Err(UserError::new("server_has_orgs", "This server still has organizations").into());
+    }
+    let kept = Some(name.clone());
+    for org in ctx.db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, kept)).collect().await? {
+        ctx.db.replace(org.id, Org { standby: None, in_sync: false, ..org.value }).await?;
     }
     ctx.db.delete(s.id).await
 }

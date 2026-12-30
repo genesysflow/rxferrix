@@ -662,7 +662,8 @@ impl App {
             // (`crate::ops::replicate`, `crate::olap`).
             journal: options.ops.replication.is_some()
                 || options.olap.enabled
-                || options.role == crate::ops::follow::Role::Primary,
+                || options.role == crate::ops::follow::Role::Primary
+                || crate::orgs::standby::may_have_one(&options),
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
             prechecked: options.prechecked_schema.clone(),
@@ -749,6 +750,7 @@ impl App {
         }
         // Before anything commits: followers get every commit from here on.
         crate::ops::follow::begin_journal(&app).await?;
+        crate::orgs::standby::begin_journal(&app).await?;
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;
@@ -920,7 +922,11 @@ impl App {
         F: FnOnce(QueryDb) -> Fut,
         Fut: Future<Output = crate::Result<R>>,
     {
-        f(self.latest_db().await?).await
+        let snapshot = self.db().snapshot().await?;
+        let ts = snapshot.ts;
+        let read = f(self.db_at(snapshot)).await?;
+        self.db().settled(ts).await?;
+        Ok(read)
     }
 
     /// Run `f` in one write transaction (not a registered function: no execution log entry); commit when it returns
@@ -1194,6 +1200,11 @@ impl App {
         };
         let started = Instant::now();
         let run = self.query_in_snapshot(&snapshot, path, args, identity, origin).await;
+        let ts = snapshot.ts;
+        drop(snapshot);
+        if let Err(e) = self.db().settled(ts).await {
+            return QueryRun::not_run(e, ts);
+        }
         if self.lookup(path, FunctionKind::Query, origin).is_ok() {
             lanes.record(path, started.elapsed());
         }

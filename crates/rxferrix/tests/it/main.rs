@@ -11,6 +11,7 @@ mod auth;
 mod authkit;
 mod backup_settings;
 mod bench;
+mod bench_apps;
 mod bench_features;
 mod bench_indexes;
 mod bench_network;

@@ -85,6 +85,8 @@ async fn clients_sign_in_and_out_on_a_follower() {
         async move {
             loop {
                 app.mutation::<fns::follow_write>((5,)).await.unwrap();
+                // (All of them are read below, each time.)
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
     });

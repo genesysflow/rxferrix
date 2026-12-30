@@ -151,18 +151,21 @@ enum Edit {
 
 /// The shortest edit script from `a` to `b` (Myers, O((N+M)·D)), or `None` past [`MAX_EDITS`].
 fn edit_script(a: &[Value], b: &[Value]) -> Option<Vec<Edit>> {
-    let (ha, hb): (Vec<u64>, Vec<u64>) = (a.iter().map(element_hash).collect(), b.iter().map(element_hash).collect());
-    let eq = |x: usize, y: usize| ha[x] == hb[y] && a[x] == b[y];
     // Common prefix and suffix first: most changes touch a few elements at one end or in the middle.
     let mut start = 0;
-    while start < a.len() && start < b.len() && eq(start, start) {
+    while start < a.len() && start < b.len() && a[start] == b[start] {
         start += 1;
     }
     let mut end = 0;
-    while end < a.len() - start && end < b.len() - start && eq(a.len() - 1 - end, b.len() - 1 - end) {
+    while end < a.len() - start && end < b.len() - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] {
         end += 1;
     }
-    let (n, m) = (a.len() - start - end, b.len() - start - end);
+    // Only the rest is hashed: hashing every element took a tenth of the CPU time of a server that sends many clients
+    // changes of lists of 500 (`bench_ws_fanout_lists`).
+    let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);
+    let (ha, hb): (Vec<u64>, Vec<u64>) = (a.iter().map(element_hash).collect(), b.iter().map(element_hash).collect());
+    let eq = |x: usize, y: usize| ha[x] == hb[y] && a[x] == b[y];
+    let (n, m) = (a.len(), b.len());
     let max = (n + m).min(MAX_EDITS);
     let offset = max as isize;
     let mut v = vec![0usize; 2 * max + 2];
@@ -175,7 +178,7 @@ fn edit_script(a: &[Value], b: &[Value]) -> Option<Vec<Edit>> {
             let idx = (k + offset) as usize;
             let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) { v[idx + 1] } else { v[idx - 1] + 1 };
             let mut y = (x as isize - k) as usize;
-            while x < n && y < m && eq(start + x, start + y) {
+            while x < n && y < m && eq(x, y) {
                 x += 1;
                 y += 1;
             }

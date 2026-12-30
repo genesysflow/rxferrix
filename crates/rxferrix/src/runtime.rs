@@ -766,6 +766,12 @@ impl App {
             // The other server did all of this, and its copy has it.
             app.db().set_following();
             app.auth().reload_settings(&app).await?;
+            // Of its own, for when this one is the primary.
+            if app.options().elects
+                && let Some(o) = crate::olap::start(&app).await?
+            {
+                let _ = app.inner.olap.set(o);
+            }
             return Ok(app);
         }
         // Before anything commits: followers get every commit from here on.

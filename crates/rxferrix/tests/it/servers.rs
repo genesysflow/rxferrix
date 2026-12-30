@@ -34,6 +34,7 @@ struct Servers {
     peers: [SocketAddr; 3],
     /// They have a directory for files that is all of theirs.
     shared: bool,
+    more_args: Vec<String>,
 }
 
 /// Addresses that nothing listens on.
@@ -47,7 +48,7 @@ impl Servers {
     fn new() -> Servers {
         let (root, http, peers) = (tempfile::tempdir().unwrap(), free(), free());
         std::fs::create_dir(root.path().join("files")).unwrap();
-        let servers = Servers { root, children: [None, None, None], http, peers, shared: true };
+        let servers = Servers { root, children: [None, None, None], http, peers, shared: true, more_args: Vec::new() };
         for i in 0..3 {
             servers.empty(i);
         }
@@ -77,7 +78,8 @@ impl Servers {
             ("--lock-wait", "10s".into()),
         ];
         let shared = self.shared.then(|| ("--storage", files.display().to_string()));
-        args.into_iter().chain(shared).flat_map(|(flag, value)| [flag.to_string(), value]).collect()
+        let args = args.into_iter().chain(shared).flat_map(|(flag, value)| [flag.to_string(), value]);
+        args.chain(self.more_args.clone()).collect()
     }
 
     fn start(&mut self, i: usize) {
@@ -565,5 +567,61 @@ async fn finished_jobs_are_in_every_servers_history() {
     jobs.push(s.mutate(other, note_later::path(), json!({ "n": 5 })).await.as_str().unwrap().to_string());
     for i in (0..3).filter(|i| *i != first) {
         s.until("it goes on", async || jobs.iter().all(|id| s.history(i).contains(id))).await;
+    }
+}
+
+/// How many notes the analytics copy has, once it has everything.
+#[cfg(feature = "olap")]
+#[rxferrix::action]
+pub async fn copied_notes(ctx: &rxferrix::ActionCtx, owner: i64) -> rxferrix::Result<i64> {
+    let rows = ctx.olap.latest().query("SELECT count(*) AS n FROM pitr_notes WHERE owner = ?", (owner,)).await?;
+    Ok(rows.rows[0]["n"].as_i64().unwrap())
+}
+
+/// Each has an analytics copy, which is there as soon as another server is the primary.
+#[cfg(feature = "olap")]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_has_its_analytics_copy() {
+    let mut s = Servers::new();
+    s.more_args = vec!["--olap".into(), "--olap-memory".into(), "100MB".into(), "--olap-threads".into(), "1".into()];
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let mut written = 0;
+    let mut write = async |s: &Servers, i: usize| {
+        for _ in 0..10 {
+            s.mutate(i, note_of::path(), json!({ "owner": 5, "n": written })).await;
+            written += 1;
+        }
+        s.until("the copy has all", async || {
+            let counted = Http::new(s.http[i]).call("action", &copied_notes::path(), json!({ "owner": 5 }), None).await;
+            // (A write whose answer was lost may be there twice.)
+            assert!(counted.0 != 200 || counted.1["value"].as_i64().unwrap() >= written, "{counted:?}");
+            counted.0 == 200
+        })
+        .await;
+    };
+    let made = |s: &Servers, i: usize| s.log(i).matches("olap: rebuilding every table").count();
+    write(&s, 0).await;
+    for i in 0..3 {
+        s.until("each has made one", async || made(&s, i) == 1).await;
+    }
+    // Suspended, it goes on in the same process, as one of the others.
+    let first = s.primary();
+    s.signal(first, "STOP");
+    let other = (first + 1) % 3;
+    s.until("another one is the primary", async || s.primary() != first && s.answers(s.primary()).await).await;
+    write(&s, other).await;
+    s.signal(first, "CONT");
+    s.until("it isn't the primary any more", async || s.log(first).contains("stopped being the primary")).await;
+    s.all_answer().await;
+    let second = s.primary();
+    s.kill(second);
+    let other = (second + 1) % 3;
+    s.until("another one is the primary", async || s.primary() != second && s.answers(s.primary()).await).await;
+    write(&s, other).await;
+    s.start(second);
+    s.all_answer().await;
+    for i in (0..3).filter(|i| *i != first && *i != second) {
+        assert_eq!(made(&s, i), 1, "it goes on with the one it has{}", s.log(i));
     }
 }

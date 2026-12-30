@@ -87,7 +87,7 @@ pub struct OpsServeArgs {
     /// The first server's database is the one they start with. All need the same `auth_secret.key`. Without
     /// --storage, each has all stored files in its data directory.
     #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
-    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow", "olap"])]
+    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow"])]
     pub servers: Vec<(String, String)>,
     /// With --servers: how long the primary may be silent before the others elect another one. Too short a time loses
     /// nothing, but has them change for no reason.
@@ -118,7 +118,7 @@ pub struct OpsServeArgs {
     pub server_max_orgs: Option<u32>,
 
     /// Keep an analytics copy of the data in DuckDB (`<data dir>/olap.duckdb`) for read-only SQL from actions
-    /// (`ctx.olap`). Needs a binary built with the `olap` feature.
+    /// (`ctx.olap`). Needs a binary built with the `olap` feature. With --servers, each server has one of its own.
     #[arg(long, env = "RXFERRIX_OLAP")]
     pub olap: bool,
     /// With --olap: DuckDB's memory limit, e.g. `2GB` (default: a quarter of the memory; of the container's limit

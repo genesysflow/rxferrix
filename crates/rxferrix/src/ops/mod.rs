@@ -23,6 +23,7 @@ pub mod export;
 #[doc(hidden)]
 #[allow(rustdoc::invalid_html_tags)] // its doc comments are the `--help` texts: `<dir>` is a placeholder
 pub mod cli;
+pub(crate) mod cluster;
 #[doc(hidden)]
 pub mod csv;
 #[doc(hidden)]

@@ -33,7 +33,7 @@ use crate::error::ClientError;
 use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::rate_limits;
-use crate::sync::protocol::ClientMessage;
+use crate::sync::protocol::{ClientMessage, ServerMessage};
 use crate::sync::worker::{self, Inbound};
 
 /// The axum router for `app`, with the endpoints [`crate::AppOptions::api`] leaves on.
@@ -412,6 +412,7 @@ async fn handle_socket(
     let _open = Open(app.clone());
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
+    let in_org = org.is_some();
     let (in_tx, mut out_rx) = match org {
         Some(name) => worker::spawn_in_org(app, name, ip),
         None => worker::spawn_from(app, ip),
@@ -420,6 +421,7 @@ async fn handle_socket(
     let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 
     let mut writer = tokio::spawn(async move {
+        let mut failed = false;
         loop {
             let msg = tokio::select! {
                 msg = out_rx.recv() => match msg {
@@ -433,6 +435,7 @@ async fn handle_socket(
                     return;
                 }
             };
+            failed = matches!(msg, ServerMessage::FatalError { .. } | ServerMessage::AuthError { .. });
             // A client that stops reading (while its TCP stack still acknowledges) would otherwise keep this task,
             // its worker and their queues alive for good.
             match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(msg.to_text().into()))).await {
@@ -444,7 +447,10 @@ async fn handle_socket(
                 }
             }
         }
-        let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Close(None))).await;
+        // (An org's database was closed under it, or moved to another server: the client connects again at once, and
+        // finds it there. After an error it has its own reasons to wait.)
+        let restart = || axum::extract::ws::CloseFrame { code: 1012, reason: "service restart".into() };
+        let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Close((in_org && !failed).then(restart)))).await;
     });
 
     let reader = async {

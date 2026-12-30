@@ -333,6 +333,9 @@ pub struct AppOptions {
     pub api: Api,
     /// A database per organization ([`crate::orgs`]). Default: none.
     pub orgs: Option<crate::orgs::OrgsConfig>,
+    /// This server among several that share the orgs ([`crate::orgs::servers`]). Default: the only one.
+    #[doc(hidden)]
+    pub org_server: Option<crate::orgs::servers::ServerOptions>,
     /// Set on the app of an org. Not for app code.
     #[doc(hidden)]
     pub org: Option<crate::orgs::OrgOf>,
@@ -414,6 +417,7 @@ impl Default for AppOptions {
             api: Api::Full,
             orgs: None,
             org: None,
+            org_server: None,
             role: Default::default(),
         }
     }
@@ -696,7 +700,10 @@ impl App {
             Some(main) => main.inner.socket_count.clone(),
             None => Default::default(),
         };
-        let orgs = options.orgs.clone().map(|config| Arc::new(crate::orgs::Registry::new(config)));
+        let orgs = options
+            .orgs
+            .clone()
+            .map(|config| Arc::new(crate::orgs::Registry::new(config, crate::orgs::servers::me(&options))));
         let app = App {
             inner: Arc::new(AppInner {
                 db,

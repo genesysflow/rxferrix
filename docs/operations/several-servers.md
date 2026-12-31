@@ -141,7 +141,7 @@ kubectl delete pvc data-rxferrix-4
 
 If you only scale down, the pod counts as a server that is away, and comes back with its data when you scale up again. Delete the volume of a server that has left: it can't join again with that.
 
-**A new version:** `kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2` replaces one server after another. If the new version has other tables, indexes, or another version of RxFerrix, this stops after the first one, because it [can't follow the others](#update-the-app). Then replace all of them at once, which pauses the app for some seconds:
+**A new version:** `kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2` replaces one server after another. If the new version has other tables, indexes, or another version of RxFerrix, this stops after the first one, because it [can't follow the others](#update-the-app). Then replace all of them at once, which pauses the app (for about 20 seconds in a small test):
 
 ```sh
 kubectl delete pod -l app=rxferrix

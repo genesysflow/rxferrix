@@ -387,9 +387,7 @@ pub(super) fn forward(
             let connection = connected(&options, &tls, (&address, term), &unanswered, &mut next_id, &mut rx);
             let Err(e) = options.while_primary(term, connection).await;
             tracing::warn!("no connection to the primary for calls, connecting again: {e:#}");
-            for (_, call) in lock(&unanswered).extract_if(.., |_, call| !call.may_wait()) {
-                call.fail();
-            }
+            fail_expired(&unanswered);
             if started.elapsed() > Backoff::MOST * 2 {
                 backoff.reset();
             }
@@ -402,7 +400,14 @@ pub(super) fn forward(
     })
 }
 
-/// While there is no connection: calls wait to be sent, and those that nobody waits for any more go. Never ends.
+/// Those that may not wait any longer are answered, and not sent.
+fn fail_expired(unanswered: &Unanswered) {
+    for (_, call) in lock(unanswered).extract_if(.., |_, call| !call.may_wait()) {
+        call.fail();
+    }
+}
+
+/// While there is no connection: calls wait to be sent, but not for longer than they may. Never ends.
 async fn waiting(unanswered: &Unanswered, next_id: &mut u64, rx: &mut mpsc::UnboundedReceiver<Pending>) {
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     let mut open = true;
@@ -415,7 +420,7 @@ async fn waiting(unanswered: &Unanswered, next_id: &mut u64, rx: &mut mpsc::Unbo
                 }
                 None => open = false,
             },
-            _ = sweep.tick() => lock(unanswered).retain(|_, call| !call.way.is(Way::GIVEN_UP)),
+            _ = sweep.tick() => fail_expired(unanswered),
         }
     }
 }
@@ -433,6 +438,8 @@ async fn connected(
     session(stream, options.timing, async |mut read, tx| {
         greet(&mut read, &tx, &options.hello(Wants::Calls, term)).await?;
         let mut out = Vec::new();
+        // (Connecting took a while, too.)
+        fail_expired(unanswered);
         lock(unanswered).retain(|_, call| call.way.goes(Way::SENT));
         for (id, call) in lock(unanswered).iter() {
             frame(*id, &call.request, &mut out)?;
@@ -472,4 +479,38 @@ async fn connected(
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There may be no primary for longer than one remembers what it answered: sent after that, a mutation would run a
+    /// second time.
+    #[tokio::test]
+    async fn calls_dont_wait_for_a_primary_for_good() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let call = |call: Kind, age: Duration, sent: bool| {
+            let request = Request { path: "f".into(), args: Value::Null, user: None, admin: None, session: None, call };
+            let (reply, answer) = oneshot::channel();
+            let way = Arc::new(Way::default());
+            assert!(!sent || way.goes(Way::SENT));
+            assert!(tx.send(Pending { request, since: Instant::now() - age, way, reply }).is_ok());
+            answer
+        };
+        let keyed = || Kind::Mutation(Some(("s".into(), 1)));
+        let (old, old_unsent) = (call(keyed(), RESEND_FOR, true), call(keyed(), RESEND_FOR, false));
+        let (mut young, mut action) = (call(keyed(), RESEND_FOR / 2, true), call(Kind::Action, Duration::ZERO, false));
+        let (unanswered, mut next_id) = (Unanswered::default(), 0);
+        let code =
+            async |answer: oneshot::Receiver<Result<Reply, UserError>>| answer.await.unwrap().err().unwrap().code;
+        tokio::select! {
+            () = waiting(&unanswered, &mut next_id, &mut rx) => unreachable!(),
+            codes = async { (code(old).await, code(old_unsent).await) } => {
+                assert_eq!(codes, ("primary_lost".into(), "primary_unavailable".into()));
+            }
+        }
+        assert_eq!(lock(&unanswered).len(), 2);
+        assert!(young.try_recv().is_err() && action.try_recv().is_err());
+    }
 }

@@ -683,6 +683,10 @@ pub(crate) fn read_since(conn: &Connection, since: i64) -> anyhow::Result<Vec<(i
 /// The responses in the rows after `row` to mutations that committed after `after` and up to `up_to` (and to those that
 /// failed), and the last row of which nothing is left to read later: a caller that goes on from there, with the next
 /// `after`, gets each mutation's once.
+///
+/// Not of one that succeeded without writing anything, if the other server has the commits it read already: it is at
+/// `after`, like what was read before. Asked again there, it runs again. That is as good as for the first time: it changed
+/// nothing, and whoever has the answer doesn't ask again.
 pub(crate) fn read_between(
     conn: &Connection,
     mut row: i64,

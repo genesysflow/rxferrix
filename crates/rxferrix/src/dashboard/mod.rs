@@ -576,6 +576,25 @@ pub struct RunResult {
     pub identity: Option<String>,
 }
 
+/// The session [`run_function`] runs as a user with. On the primary, wherever the org is.
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn begin_run_as(
+    ctx: &MutationCtx,
+    admin: Id<Admin>,
+    user: Id<User>,
+    path: String,
+) -> Result<Option<Id<Session>>> {
+    let purpose = json!({ "purpose": "run_function", "path": path });
+    store::session_for_run_in(&ctx.db, admin, user, crate::auth::service::now_ms(), purpose).await
+}
+
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn end_run_as(ctx: &MutationCtx, session: Id<Session>) -> Result<()> {
+    store::delete_session_in(&ctx.db, session).await
+}
+
 /// Run any registered function (public, internal or system) by path with JSON `args`. Runs as the calling admin, or
 /// with `as_user` as that user through a real, short-lived session (marked `impersonatedBy`, audited as
 /// `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and shared queries are keyed exactly
@@ -605,11 +624,8 @@ pub async fn run_function(
                 return Err(user_error("impersonation_disabled", "Impersonation is disabled on this server"));
             }
             let id: Id<User> = parse_id(user, "user")?;
-            let purpose = json!({ "purpose": "run_function", "path": path });
-            let ttl = std::time::Duration::from_secs(300);
-            let Some((_, session, _)) =
-                accounts.auth().impersonate(&accounts, admin, id, ttl, purpose, Default::default()).await?
-            else {
+            // (An org's server needn't be the one that may write to the main database.)
+            let Some(session) = accounts.mutation::<begin_run_as>((admin, id, path.clone())).await? else {
                 return Err(user_error("not_found", format!("User {user} does not exist")));
             };
             let identity = Identity::user(id, Some(session));
@@ -658,7 +674,7 @@ pub async fn run_function(
         }
     };
     if let Some(session) = impersonation
-        && let Err(e) = store::delete_session(&accounts, session).await
+        && let Err(e) = accounts.mutation::<end_run_as>((session,)).await
     {
         tracing::warn!("dashboard: could not end impersonation session {session}: {e:#}");
     }

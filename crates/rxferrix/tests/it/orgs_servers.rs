@@ -208,6 +208,21 @@ async fn every_server_serves_every_org() {
     b.f.app.org_app("acme-b").await.unwrap();
     assert_eq!(at(b.f.addr, "nope").call("query", &app::notes::path(), json!({}), Some(&ann)).await.0, 403);
 
+    // An administrator runs a function as someone there, with a session that ends with it.
+    let main = p.t.app();
+    main.auth().create_admin(main, "admin@example.com", "admin password".into()).await.unwrap();
+    let admin = token(&p.http.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let user = json!({ "user": ann_id });
+    let sessions = p.http.ok("query", "_system/dashboard:user_sessions", user.clone(), &admin).await;
+    for org in ["acme-main", "acme-b"] {
+        for addr in [p.addr, b.f.addr] {
+            let run = json!({ "path": app::whoami::path(), "args": {}, "asUser": ann_id });
+            let ran = at(addr, org).ok("action", "_system/dashboard:run_function", run, &admin).await;
+            assert_eq!(ran["value"], json!([org, ann_id]), "{ran}");
+        }
+    }
+    assert_eq!(p.http.ok("query", "_system/dashboard:user_sessions", user, &admin).await, sessions);
+
     // Deleted where it is.
     for org in ["acme-main", "acme-b", "acme-c"] {
         p.t.mutation::<app::delete>((org.to_string(),)).await.unwrap();
@@ -614,6 +629,17 @@ async fn orgs_are_backed_up_and_replicated_where_they_are() {
         status == 200 && body["value"] == json!(["kept"])
     })
     .await;
+    // Deleted, its replica stays for as long as restores may need it.
+    p.t.mutation::<app::delete>(("acme".to_string(),)).await.unwrap();
+    until("the org is deleted", async || p.t.query::<app::orgs>(()).await.unwrap() == 0).await;
+    let main = p.t.app();
+    main.auth().create_admin(main, "admin@example.com", "admin password".into()).await.unwrap();
+    let admin = token(&p.http.admin_sign_in("admin@example.com", "admin password").await, "accessToken");
+    let ask = json!({ "table": "_org_remains", "paginationOpts": { "numItems": 10, "cursor": null } });
+    let left = p.http.ok("query", "_system/dashboard:documents", ask, &admin).await;
+    let (at, deleted) = (&left["page"][0]["at"], &left["page"][0]["deletedAt"]);
+    let kept = replication().unwrap().keep.as_secs_f64() * 1000.0;
+    assert!(kept > 0.0 && (at.as_f64().unwrap() - deleted.as_f64().unwrap() - kept).abs() < 1.0, "{left}");
     f.app.close_orgs().await;
     f.stop().await;
 }

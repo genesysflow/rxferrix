@@ -476,34 +476,64 @@ pub(crate) async fn create_impersonation_session(
     let refresh = format!("{}{}", crate::auth::tokens::IMPERSONATION_REFRESH_PREFIX, random_token());
     let refresh_token_hash = keys.hash_token(&refresh);
     let expires_at = now + ttl_ms;
-    let found = app
-        .write(|db| async move {
-            // An id of another table is "no such user", not an error.
-            if db.get(user).await.ok().flatten().is_none() {
-                return Ok(None);
-            }
-            let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
-            let session = Session {
-                user: Some(user),
-                admin: None,
-                refresh_token_hash,
-                expires_at,
-                user_agent: Some(format!("impersonation by {admin_email}").chars().take(512).collect()),
-                ip: client.ip,
-                last_used_at: now,
-                impersonated_by: Some(admin),
-            };
-            let id = db.insert(session).await?;
-            let mut details = purpose;
-            details["sessionId"] = id.to_string().into();
-            details["expiresAt"] = expires_at.into();
-            let rec =
-                crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
-            crate::audit::record(&db, Some(admin), rec).await?;
-            Ok(Some(id))
-        })
-        .await?;
+    let session = Session {
+        user: Some(user),
+        admin: None,
+        refresh_token_hash,
+        expires_at,
+        user_agent: None,
+        ip: client.ip,
+        last_used_at: now,
+        impersonated_by: Some(admin),
+    };
+    let found =
+        app.write(|db| async move { impersonation_session_in(&db, admin, user, session, purpose).await }).await?;
     Ok(found.map(|id| (id, refresh, expires_at)))
+}
+
+async fn impersonation_session_in(
+    db: &MutationDb,
+    admin: Id<Admin>,
+    user: Id<User>,
+    mut session: Session,
+    purpose: serde_json::Value,
+) -> crate::Result<Option<Id<Session>>> {
+    // An id of another table is "no such user", not an error.
+    if db.get(user).await.ok().flatten().is_none() {
+        return Ok(None);
+    }
+    let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
+    session.user_agent = Some(format!("impersonation by {admin_email}").chars().take(512).collect());
+    let expires_at = session.expires_at;
+    let id = db.insert(session).await?;
+    let mut details = purpose;
+    details["sessionId"] = id.to_string().into();
+    details["expiresAt"] = expires_at.into();
+    let rec = crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
+    crate::audit::record(db, Some(admin), rec).await?;
+    Ok(Some(id))
+}
+
+/// The same for as long as one function runs, without tokens: nobody can sign in with it.
+pub(crate) async fn session_for_run_in(
+    db: &MutationDb,
+    admin: Id<Admin>,
+    user: Id<User>,
+    now: f64,
+    purpose: serde_json::Value,
+) -> crate::Result<Option<Id<Session>>> {
+    let session = Session {
+        user: Some(user),
+        admin: None,
+        // (The hash of nothing.)
+        refresh_token_hash: random_token(),
+        expires_at: now + 300_000.0,
+        user_agent: None,
+        ip: None,
+        last_used_at: now,
+        impersonated_by: Some(admin),
+    };
+    impersonation_session_in(db, admin, user, session, purpose).await
 }
 
 pub(crate) async fn delete_session_in(db: &MutationDb, session: Id<Session>) -> crate::Result<()> {

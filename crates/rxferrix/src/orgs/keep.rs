@@ -214,7 +214,8 @@ async fn forget_deleted(main: &App, target: &BackupTarget) -> crate::Result<()> 
 
 /// What is left of the org in `dir`, deleted now.
 pub(super) fn remains(main: &App, dir: &str) -> OrgRemains {
-    let keep = main.replication().map_or(Duration::ZERO, |r| r.options().keep);
+    // (Asked where the org was, which needn't be on the primary.)
+    let keep = replication(main, dir).map_or(Duration::ZERO, |r| r.keep);
     let deleted_at = main.db().clock().now_ms();
     OrgRemains { dir: dir.to_string(), deleted_at, at: Some(deleted_at + keep.as_secs_f64() * 1000.0) }
 }

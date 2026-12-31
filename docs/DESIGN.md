@@ -39,7 +39,7 @@ A query holds a read-only connection for its run and reads one snapshot timestam
 
 Mutations run serially on the writer. Queued mutations may share a group commit, with one savepoint per mutation. A failed mutation rolls back its savepoint (the first one of a group has the group's transaction to itself until another joins); a failed batch commit fails the batch, and so does an error on which SQLite ends the transaction by itself (a full disk, an I/O error): nothing else commits on the writer connection while a group is open. Successful writes still get individual commit timestamps, and callers receive success only after commit.
 
-A group stays open while writes are queued, for up to four milliseconds, or four times as long as the last commit took where commits are slow (at most 32 ms and 4096 mutations). Its age is checked each time a mutation finishes, so a mutation that runs long keeps the group open until it ends. A recently slow mutation causes the current group to commit before it begins. This protects earlier fast mutations from waiting for it, but while it runs it still holds the single writer.
+A group stays open while writes are queued, for up to four milliseconds, or four times as long as the last commit took where commits are slow (at most 32 ms and 4096 mutations). Its age is checked each time a mutation finishes, so a mutation that runs long keeps the group open until it ends. Where commits take 0.2 ms or more, a group with nothing queued also stays open for a moment, a quarter of the last commit's time and at most 0.5 ms, if it is smaller than the last two were: the callers of the last commit are likely to write again. After moments in which too few did, up to 63 groups commit without one. A recently slow mutation causes the current group to commit before it begins. This protects earlier fast mutations from waiting for it, but while it runs it still holds the single writer.
 
 External I/O belongs in actions. The context API separates transactional reads/writes from external work, but Rust is not sandboxed: the framework cannot prevent an app from making an inappropriate network call or blocking a thread. Timeouts are enforced at await points.
 
@@ -100,6 +100,13 @@ Release builds on one machine, from development (dates are when they were taken)
   with 256 writers (65k/s without waiting for the disk, same caps); the same throughput at 16 and 64 writers (9.7k
   and 22-24k/s), with p99 at 64 writers 4-5 ms instead of 3.5 ms. Mutations arriving at a fixed rate: 46k/s before
   latency climbs, from 23k/s.
+- **Waiting for the callers of the last commit (2026-12-30, in memory with 1.2 ms added to each sync, medians of five
+  runs):** writers in a loop, mutations/s before and after: 2 of them 750 and 1,446 (p99 86 and 1.5 ms), 4 2,440 and
+  2,774, 16 7,400 and 9,426, 64 25.9k and 29.6k; sockets with one call in flight 4% to 20% more. Mutations arriving
+  at random times, 3,000 a second: p50 2.00 and 1.99 ms, p99 2.72 and 2.86 ms; 300 and
+  1,000 a second the same before and after (seven runs). On a real disk (encrypted btrfs, 1.1 ms per
+  sync), 2 writers 632 and 1,224 (p99 90 and 2.9 ms), 16 5,665 and 6,694, 64 no clear
+  difference (19.8k and 21.9k/s, but the runs overlap).
 - **Transfers over WebSockets (2026-11-24, `bench_transfer`, encrypted btrfs with fsync, about 3 ms per fsync that
   day):** a mutation that reads two of 100,000 accounts and writes both, 64 sockets with 40 calls in flight each,
   medians of three 8-second runs. Accounts picked uniformly: 13.3k transfers/s, about 17.5k/s once the recorded

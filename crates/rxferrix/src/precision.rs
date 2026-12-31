@@ -146,7 +146,8 @@ string_integer!(
 /// `.items[3].id` (empty for the value itself). Floats (JSON numbers with a fraction or an exponent, as serde_json
 /// reads them) don't count: they are already what a client gets.
 pub(crate) fn find_unsafe_integer(value: &Value) -> Option<(String, String)> {
-    fn walk(value: &Value, path: &mut String) -> Option<String> {
+    // The path is put together on the way back, back to front: most values hold no such integer.
+    fn walk(value: &Value, path: &mut Vec<String>) -> Option<String> {
         match value {
             Value::Number(n) => {
                 let unsafe_int = match (n.as_u64(), n.as_i64()) {
@@ -157,29 +158,22 @@ pub(crate) fn find_unsafe_integer(value: &Value) -> Option<(String, String)> {
                 unsafe_int.then(|| n.to_string())
             }
             Value::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
-                let len = path.len();
-                path.push_str(&format!("[{i}]"));
-                let found = walk(item, path);
-                if found.is_none() {
-                    path.truncate(len);
-                }
-                found
+                let found = walk(item, path)?;
+                path.push(format!("[{i}]"));
+                Some(found)
             }),
             Value::Object(map) => map.iter().find_map(|(key, item)| {
-                let len = path.len();
-                path.push('.');
-                path.push_str(key);
-                let found = walk(item, path);
-                if found.is_none() {
-                    path.truncate(len);
-                }
-                found
+                let found = walk(item, path)?;
+                path.push(format!(".{key}"));
+                Some(found)
             }),
             _ => None,
         }
     }
-    let mut path = String::new();
-    walk(value, &mut path).map(|n| (path, n))
+    let mut path = Vec::new();
+    let found = walk(value, &mut path)?;
+    path.reverse();
+    Some((path.concat(), found))
 }
 
 /// At most one warning per function per [`WARN_EVERY`].

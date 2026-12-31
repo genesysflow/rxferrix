@@ -384,6 +384,26 @@ async fn paginate_rows(
                     filtered_batch = filtered_batch.saturating_mul(2).min(SCAN_BATCH);
                 }
             }
+            if !filtered {
+                // As in `query::scan_rows`.
+                let (count, full) = db.with_conn(|c| {
+                    storage::scan_index_documents(c, index.id, &scan, order, last.as_deref(), batch, &mut |json| {
+                        sink(table, json).map(drop)
+                    })
+                })?;
+                kept += count;
+                scanned += count;
+                if full.is_none() {
+                    return Ok(());
+                }
+                last = full;
+                if limit.is_some_and(|n| kept == n || scanned == MAX_PAGE_SCAN) {
+                    stopped_early = true;
+                    return Ok(());
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
             let rows =
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &scan, order, last.as_deref(), batch))?;
             let exhausted = rows.len() < batch;

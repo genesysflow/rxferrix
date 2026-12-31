@@ -185,7 +185,7 @@ fn last(log: &Option<Vec<Entry>>) -> Last {
 impl Sim {
     fn new(begin: usize, seed: u64, broken: Broken, even: bool) -> Sim {
         // (With some that may join later. What takes many runs to go wrong takes even more with them.)
-        let changes = !matches!(broken, Broken::NoCommitOfItsTerm | Broken::ForgetsVotes);
+        let changes = !matches!(broken, Broken::NoCommitOfItsTerm | Broken::ForgetsVotes | Broken::LeaseFromTheStart);
         let servers = begin + if changes { 3 } else { 0 };
         let names: Vec<String> = (0..servers).map(|i| format!("s{i}")).collect();
         let list = ServerList::begin(names[..begin].iter().map(|name| (name.as_str(), "")));
@@ -1121,7 +1121,6 @@ fn without_a_rule_it_goes_wrong() {
         (NoLease, 3, 0),
     ]);
 }
-
 #[test]
 fn without_a_commit_of_its_term_it_goes_wrong() {
     it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_000)]);

@@ -106,7 +106,7 @@ Take it out of the load balancer first. Its organizations [move to other servers
 
 ### A database per organization
 
-In an app where each organization has a database of its own, a new server gets some once it has joined. One that is to go gives its own away first, a few at a time, and each goes on being used while it moves. If it isn't there, its organizations can't move, unless the app keeps copies of them on other servers (`OrgsConfig::failover`): start it again, and it leaves once they have moved. An organization moves only to a server of its group, so there has to be another one in it.
+In an app where each organization has a database of its own, a new server gets some once it has joined. One that is to go gives its own away first, a few at a time, and each goes on being used while it moves. If it isn't there, its organizations can't move, unless the app keeps copies of them on other servers (`OrgsConfig::failover`): start it again, and it leaves once they have moved. The copies that a leaving server keeps for others are made again on another one; until that is done, usually within seconds, those organizations have no second copy. An organization moves only to a server of its group, so there has to be another one in it.
 
 ## Update the app
 

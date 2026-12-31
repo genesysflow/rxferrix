@@ -36,7 +36,7 @@ pub trait FromCtx<C>: Sized {
     fn from_ctx(ctx: &C) -> crate::Result<Self>;
 
     /// [`FromCtx::from_ctx`] for a parameter whose pattern the macro has made sure binds nothing: the function can't
-    /// see the value, so a query doesn't depend on it, only on there being one.
+    /// see the value, so a query doesn't depend on it, only on there being one. What is returned stands in for it.
     fn unread(ctx: &C) -> crate::Result<Self> {
         Self::from_ctx(ctx)
     }
@@ -48,14 +48,15 @@ impl FromCtx<QueryCtx> for crate::auth::SignedIn {
     }
 
     fn unread(ctx: &QueryCtx) -> crate::Result<Self> {
-        ctx.auth.check_user().map(crate::auth::SignedIn)
+        // Not the user's id: the query's result is shared with other users, whoever may have called this.
+        ctx.auth.check_user().map(|()| crate::auth::SignedIn(crate::Id::from_doc_id(crate::id::DocId([0; 16]))))
     }
 }
 
 /// What `#[query]` makes of a `ctx.auth.require_user()?;` at the start of the function, whose result is dropped: the
 /// same check, without the query depending on who the user is.
 pub fn check_signed_in(auth: &crate::auth::Auth) -> crate::Result<()> {
-    auth.check_user().map(|_| ())
+    auth.check_user()
 }
 
 impl FromCtx<MutationCtx> for crate::auth::SignedIn {

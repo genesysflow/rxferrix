@@ -64,6 +64,13 @@ pub mod fns {
         Ok(format!("{_user}:{n}"))
     }
 
+    /// What the macros pass for a parameter that the function can't read.
+    #[query]
+    pub async fn stand_in(ctx: &QueryCtx) -> Result<String> {
+        let user = <SignedIn as rxferrix::__private::FromCtx<QueryCtx>>::unread(ctx)?;
+        Ok(user.to_string())
+    }
+
     /// Starts to depend on who the user is once there is a todo.
     #[query]
     pub async fn who_later(ctx: &QueryCtx) -> Result<String> {
@@ -111,6 +118,18 @@ async fn users(app: &App) -> Users {
 
 fn runs(by: &[(Option<&str>, usize)]) -> BTreeMap<Option<String>, usize> {
     by.iter().map(|(user, n)| (user.map(|id| format!("user:{id}")), *n)).collect()
+}
+
+/// Signed-in users share the result of a query that only asks for one, so it can't get at who it is.
+#[tokio::test]
+async fn a_user_that_is_not_read_is_nobody() {
+    let t = TestApp::with_auth(AuthConfig::password().rate_limits(None)).await.unwrap();
+    let users = users(t.app()).await;
+    for id in [&users.ann, &users.bob] {
+        let seen = t.as_user(id.parse::<Id<User>>().unwrap()).query::<fns::stand_in>(()).await.unwrap();
+        assert!(![&users.ann, &users.bob].contains(&&seen), "{seen}");
+    }
+    t.query::<fns::stand_in>(()).await.expect_err("nobody is signed in");
 }
 
 /// An anonymous client, two sessions of one user and another user subscribe one after the other, and then a commit

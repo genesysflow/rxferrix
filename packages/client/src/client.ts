@@ -195,6 +195,8 @@ interface AuthState {
   onToken: (() => void) | undefined;
   /** True after one forced refresh in response to an AuthError; reset once a token is confirmed. */
   retriedAfterAuthError: boolean;
+  /** The token the server answered with that AuthError. */
+  refusedToken: string | null;
 }
 
 /**
@@ -555,7 +557,7 @@ export class RxFerrixClient {
    */
   _setAuth(fetchToken: AuthTokenFetcher, onChange?: (isAuthenticated: boolean) => void, onToken?: () => void): void {
     if (this.closed) return;
-    this.auth = { fetchToken, onChange, onToken, retriedAfterAuthError: false };
+    this.auth = { fetchToken, onChange, onToken, retriedAfterAuthError: false, refusedToken: null };
     void this.fetchAndApplyToken(false, true);
   }
 
@@ -587,10 +589,9 @@ export class RxFerrixClient {
         // have returned may well be valid, so the token in hand (if any) is kept and the fetch is retried with
         // backoff instead of treating the user as signed out.
         this.tokenFetchFailures++;
-        // An expired token in hand would only be rejected (and that AuthError would count as the server refusing the
-        // session, signing the user out): sends wait for a fresh one instead. (With no token yet, they go out
-        // anonymously meanwhile, so an app offline at page load isn't frozen.)
-        if (this.authToken !== null && isExpired(this.authToken)) {
+        // Sends wait for a fresh token then. (With no token yet, they go out anonymously meanwhile, so an app offline
+        // at page load isn't frozen.)
+        if (this.isTokenUseless(auth)) {
           this.awaitingToken = true;
           if (!this.ws.isPaused) this.ws.pause();
         }
@@ -637,11 +638,17 @@ export class RxFerrixClient {
     }
     const retry = this.tokenRetry;
     if (!retry || !this.auth) return;
-    // A token in hand that the server has refused, or would refuse, isn't sent meanwhile: the refusal would sign the
-    // user out while the fresh one is on its way.
-    const useless = this.authToken !== null && (this.auth.retriedAfterAuthError || isExpired(this.authToken));
     this.clearAuthRefreshTimer();
-    void this.fetchAndApplyToken(retry.forceRefresh, useless);
+    void this.fetchAndApplyToken(retry.forceRefresh, this.isTokenUseless(this.auth));
+  }
+
+  /**
+   * Whether the server has refused the token in hand, or would as it has expired. Sending it would only bring an
+   * AuthError, which counts as the server refusing the session and signs the user out, though a fresh token may be on
+   * its way.
+   */
+  private isTokenUseless(auth: AuthState): boolean {
+    return this.authToken !== null && (this.authToken === auth.refusedToken || isExpired(this.authToken));
   }
 
   /**
@@ -712,6 +719,7 @@ export class RxFerrixClient {
     this.ws.reconnect("AuthError");
     if (auth && !auth.retriedAfterAuthError) {
       auth.retriedAfterAuthError = true;
+      auth.refusedToken = this.serverToken;
       void this.fetchAndApplyToken(true, true);
       return;
     }

@@ -199,6 +199,10 @@ pub const UNAUTHENTICATED: &str = "unauthenticated";
 /// `UserError` code for calls that need an admin but come from a regular user.
 pub const FORBIDDEN: &str = "forbidden";
 
+fn unauthenticated() -> crate::Error {
+    UserError::new(UNAUTHENTICATED, "You must be signed in").into()
+}
+
 impl Auth {
     pub(crate) fn new(identity: Identity) -> Self {
         Auth { identity, access: Arc::default() }
@@ -226,14 +230,14 @@ impl Auth {
     /// The signed-in user's id, or a `UserError` with code `"unauthenticated"`.
     pub fn require_user(&self) -> crate::Result<Id<User>> {
         self.access.mark(AuthDeps::Principal);
-        self.check_user()
+        self.identity.parsed_user().ok_or_else(unauthenticated)
     }
 
     /// [`Auth::require_user`] for a caller that only wants the check: all signed-in users can share the result of a
-    /// query that does no more. The id must not reach the query's code.
-    pub(crate) fn check_user(&self) -> crate::Result<Id<User>> {
+    /// query that does no more, so it doesn't say who it is.
+    pub(crate) fn check_user(&self) -> crate::Result<()> {
         self.access.mark(AuthDeps::Role);
-        self.identity.parsed_user().ok_or_else(|| UserError::new(UNAUTHENTICATED, "You must be signed in").into())
+        self.identity.parsed_user().map(|_| ()).ok_or_else(unauthenticated)
     }
 
     /// Load the signed-in user's document through `db` (`ctx.db` of a query or mutation). The read is tracked like

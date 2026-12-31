@@ -1313,6 +1313,29 @@ describe("auth", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("doesn't send a refused token again when the retry fails too", async () => {
+    let online = true;
+    const fetchToken = vi.fn(async ({ forceRefresh }: { forceRefresh: boolean }) => {
+      if (!online) throw new Error("offline");
+      return forceRefresh ? "good" : "bad";
+    });
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    await flushMicrotasks();
+    await openAndDrain();
+    online = false;
+    server.push({ type: "AuthError", error: "expired" });
+    await flushMicrotasks();
+    vi.advanceTimersByTime(500);
+    expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect"]);
+    expect(fetchToken).toHaveBeenCalledTimes(3); // on the AuthError and with the new socket
+    expect(onChange).not.toHaveBeenCalled();
+    online = true;
+    vi.advanceTimersByTime(4_000);
+    await flushMicrotasks();
+    expect(server.drain()).toMatchObject([{ type: "Authenticate", token: "good" }]);
+  });
+
   it("does not leave sends paused when a superseded token fetch settles last", async () => {
     let releaseFirst!: (t: string) => void;
     let releaseSecond!: (t: string) => void;

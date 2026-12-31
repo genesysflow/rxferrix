@@ -2398,7 +2398,9 @@ pub fn function_path(module_path: &str, name: &str) -> String;
 pub fn is_system_path(path: &str) -> bool;
 
 /// A parameter filled from the context (`SignedIn`), implemented for QueryCtx, MutationCtx and ActionCtx.
-pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; }
+/// `unread` is for a query's parameter that binds nothing: a stand-in, not the user, and the query depends on the
+/// role only.
+pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; fn unread(ctx: &C) -> Result<Self>; }
 
 /// `#[validate(..)]` (§1, function declaration rules). Each check takes the value through a trait implemented for
 /// the types the rule applies to and `Option` of them; a failure is a `UserError` built from the `Rule`.
@@ -2756,6 +2758,7 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
   the args struct and its `From` impls; the handler resolves it first and passes it in signature order:
   `let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<QueryCtx>>::from_ctx(&ctx)?;` then
   `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
+  In a query whose parameter binds nothing that the body uses, it is `unread` instead of `from_ctx`.
   An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
   of `assert_wire_arg`, whose hint names the two spellings.
 - `#[validate(..)]` attributes are removed from the fn (and not moved to the args struct). Right after `decode_args`

@@ -8,9 +8,19 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
 
+### Changed
+
+- A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
+
 ### Performance
 
 - **Point-in-time restores and zero-downtime takeovers replay commits in batches** instead of one transaction each. Restoring 100,000 small commits from a local directory took 4 to 17 seconds on a laptop's disk and now takes 1.4 (without the final check of the restored database). A takeover keeps up with a server under heavy writes (1,024 clients inserting without a pause), where it used to run into its 30-second limit for catching up and then pause writes for longer.
+
+- **Writes that wait for the disk share commits better.** Callers that write again as soon as they are answered (loops in actions, jobs, sockets) used to be split over two commits, each waiting for both. A batch now stays open for a moment, at most a quarter of the time a commit takes, if it is smaller than the last two were. With 1.2 ms per sync, 16 writers in a loop went from 7,400 to 9,400 mutations a second, and 2 from 750 to 1,450: one of them could wait 86 ms for the other. Mutations that arrive one by one at random times take as long as before (p99 about 5% longer from 3,000 a second).
+- **Cheaper document writes.** Mutations that insert 10 documents run 47% faster where the disk isn't the limit, and those that write one 10% to 13%.
+- **Queries that return lists run 7% to 10% faster**, as documents are decoded without being copied out of the database first.
+- **Changes of long lists reach live queries sooner:** 6.1 instead of 6.9 ms with 1,000 sockets watching 10 lists of 500 documents.
+- HTTP calls do a little less work, and in `--dev`, functions that return many numbers or strings are checked for integers past 2^53 much faster.
 
 ## 0.28.3 - 2026-12-28
 

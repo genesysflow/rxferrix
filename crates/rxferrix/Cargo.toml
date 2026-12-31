@@ -147,3 +147,7 @@ async-trait = "0.1.92"
 proptest = "1.11.0"
 tokio-tungstenite = "0.30.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+
+# System calls, for `tests/power_loss.rs`.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+libc = "0.2"

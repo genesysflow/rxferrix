@@ -46,6 +46,8 @@ pub(crate) struct WriteState {
     pub(super) journal: Option<journal::Changes>,
     /// Commit a new ts even without writes (a replayed journal entry whose writes cancel out here).
     pub(super) force_ts_bump: bool,
+    /// A write failed part way ([`WriteState::check_whole`]).
+    pub(super) half_written: bool,
 }
 
 /// One commit of several in a transaction ([`WriteState::end_commit`]).
@@ -121,6 +123,7 @@ impl WriteTxn {
     ) -> anyhow::Result<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut state = state.context("the mutation's transaction has already finished")?;
+        state.check_whole()?;
         let (done, committed) = tokio::sync::oneshot::channel();
         let on_commit = std::mem::take(&mut *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()));
         let writes = !state.writes.is_empty() || state.force_ts_bump;
@@ -151,6 +154,7 @@ impl WriteTxn {
     pub(super) async fn commit_replayed(&self, commits: Vec<ReplayedCommit>) -> anyhow::Result<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let state = state.context("the mutation's transaction has already finished")?;
+        state.check_whole()?;
         debug_assert!(state.writes.is_empty() && !state.force_ts_bump, "written after the last end_commit");
         let ts = state.prev_ts;
         // One member per commit, as if each had been a mutation of this batch. They commit or fail together, so
@@ -195,6 +199,12 @@ impl WriteTxn {
     }
 }
 
+/// A document as stored, and its rid.
+struct Stored {
+    rid: i64,
+    doc: Map<String, Value>,
+}
+
 impl WriteState {
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
@@ -220,77 +230,59 @@ impl WriteState {
         t
     }
 
-    fn load(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Map<String, Value>> {
+    fn load(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Stored> {
         self.load_opt(table, id)?.with_context(|| format!("document {id} not found"))
     }
 
     /// The stored document, if there is one.
-    fn load_opt(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Option<Map<String, Value>>> {
+    fn load_opt(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Option<Stored>> {
         check_table(table, id)?;
-        let Some(json) = storage::get_document(&self.conn, &id.0)? else { return Ok(None) };
+        let Some((rid, json)) = storage::get_row(&self.conn, &id.0)? else { return Ok(None) };
         match serde_json::from_str(&json)? {
-            Value::Object(m) => Ok(Some(m)),
+            Value::Object(doc) => Ok(Some(Stored { rid, doc })),
             _ => bail!("stored document {id} is not an object"),
         }
     }
 
     /// Write a new version of a document (`new = None` deletes it), maintaining every index and recording the old
-    /// and new keys for the write log. All or nothing: a failure part way (a SQLite error after some index entries
-    /// changed) is rolled back to before this write, so a mutation that catches the error and goes on can't commit
-    /// a half-written document.
+    /// and new keys for the write log. All or nothing: after a failure part way (a SQLite error after some index
+    /// entries changed), nothing of the transaction can commit ([`WriteState::check_whole`]), so a mutation that catches
+    /// the error and goes on can't commit a half-written document.
+    ///
+    /// No savepoint of its own to undo only this write: SQLite copies each page changed for the first time since the
+    /// last savepoint, so mutations of 10 inserts copied the same pages 10 times, and ran at 12.0k/s instead of 17.7k/s
+    /// (`bench_writes`, 2026-12-30, with the statements' `RETURNING` gone as well: see `storage::INSERT_DOCUMENT`).
     fn write(
         &mut self,
         table: &TableInfo,
         id: DocId,
-        old: Option<&Map<String, Value>>,
+        old: Option<&Stored>,
         new: Option<&Map<String, Value>>,
     ) -> anyhow::Result<()> {
-        let writes_before = self.writes.len();
-        self.conn.prepare_cached("SAVEPOINT rxferrix_write")?.execute([])?;
-        match self.write_unguarded(table, id, old, new) {
-            Ok(()) => {
-                self.conn.prepare_cached("RELEASE rxferrix_write")?.execute([])?;
-                Ok(())
-            }
-            Err(e) => {
-                let undone = self
-                    .conn
-                    .execute_batch("ROLLBACK TO rxferrix_write; RELEASE rxferrix_write")
-                    .context("rolling back a failed write");
-                self.writes.truncate(writes_before);
-                undone?;
-                Err(e)
-            }
-        }
-    }
-
-    /// [`WriteState::write`] without its savepoint.
-    fn write_unguarded(
-        &mut self,
-        table: &TableInfo,
-        id: DocId,
-        old: Option<&Map<String, Value>>,
-        new: Option<&Map<String, Value>>,
-    ) -> anyhow::Result<()> {
+        self.check_whole()?;
         let ts = self.prev_ts + 1;
         // Validated before anything is written (e.g. a vector of the wrong dimension).
+        let rid = old.map(|o| o.rid);
+        let old = old.map(|o| &o.doc);
         let special = search::SpecialWrites::prepare(table, old, new)?;
         let aggregates = aggregate::Writes::prepare(table, old, new);
         // The document first: its new index entries hold its rid, which an insert assigns.
         let json = new.map(serde_json::to_string).transpose()?;
-        let rid = match &json {
-            Some(json) => {
+        let rid = match (&json, rid) {
+            (Some(json), rid) => {
                 self.catalog.check_doc_len(table, json.len());
-                Some(match old {
-                    Some(_) => storage::update_document(&self.conn, &id.0, json, ts)?,
+                Some(match rid {
+                    Some(rid) => storage::update_document(&self.conn, rid, json, ts).map(|()| rid)?,
                     None => storage::insert_document(&self.conn, &id.0, table.number, json, ts)?,
                 })
             }
-            None => {
+            (None, _) => {
                 storage::delete_document(&self.conn, &id.0)?;
                 None
             }
         };
+        // (A statement that fails has changed nothing: up to here, the transaction can go on, e.g. with another id.)
+        self.half_written = true;
         for index in table.stored_indexes() {
             let old_key = old.map(|d| index.key(d, &id.0));
             let new_key = new.map(|d| index.key(d, &id.0));
@@ -326,6 +318,16 @@ impl WriteState {
         if let Some(changes) = &mut self.journal {
             changes.record(&table.name, &id.0, old.is_some(), json);
         }
+        self.half_written = false;
+        Ok(())
+    }
+
+    /// Fails if a document was left half written: the transaction must not commit.
+    fn check_whole(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.half_written,
+            "an earlier write of this mutation failed part way: nothing of the mutation can be kept"
+        );
         Ok(())
     }
 
@@ -437,12 +439,12 @@ impl WriteState {
         reject_system_fields(&fields)?;
         let old = self.load(table, id)?;
         for sys in [ID_FIELD, CREATION_TIME_FIELD] {
-            if let Some(v) = old.get(sys) {
+            if let Some(v) = old.doc.get(sys) {
                 fields.insert(sys.into(), v.clone());
             }
         }
         table.floats_as_floats(&mut fields);
-        self.validate_update(table, &old, &fields, validate)?;
+        self.validate_update(table, &old.doc, &fields, validate)?;
         self.write(table, id, Some(&old), Some(&fields))
     }
 
@@ -456,10 +458,10 @@ impl WriteState {
     ) -> anyhow::Result<()> {
         reject_system_fields(&patch)?;
         let old = self.load(table, id)?;
-        let mut new = old.clone();
+        let mut new = old.doc.clone();
         new.extend(patch);
         table.floats_as_floats(&mut new);
-        self.validate_update(table, &old, &new, validate)?;
+        self.validate_update(table, &old.doc, &new, validate)?;
         self.write(table, id, Some(&old), Some(&new))
     }
 
@@ -511,7 +513,7 @@ impl WriteState {
                 self.last_creation_time = self.last_creation_time.max(t);
                 t
             }
-            (None, Some(o)) => o.get(CREATION_TIME_FIELD).and_then(Value::as_f64).unwrap_or(self.now),
+            (None, Some(o)) => o.doc.get(CREATION_TIME_FIELD).and_then(Value::as_f64).unwrap_or(self.now),
             (None, None) => self.next_creation_time(),
         };
         fields.insert(ID_FIELD.into(), Value::String(id.encode()));

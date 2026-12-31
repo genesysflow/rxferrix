@@ -789,15 +789,36 @@ async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sin
     let guard = RecordOnUnwind::new(db, index.id, &range);
     let result: anyhow::Result<()> = async {
         loop {
-            let batch_size = match (limit, filtered) {
-                (Some(n), false) => (n - kept).min(SCAN_BATCH),
-                (_, true) => {
-                    let size = filtered_batch;
-                    filtered_batch = filtered_batch.saturating_mul(2).min(SCAN_BATCH);
-                    size
+            if !filtered {
+                // Every row is a result: decoded where SQLite has it, which made queries of 100 documents 8% faster than
+                // copying each out first (`bench_parallel_reads`, 2026-12-30). (Not with a filter, which is the app's
+                // code and may use the connection, as `ctx.now()` in a mutation does.)
+                let batch_size = limit.map_or(SCAN_BATCH, |n| (n - kept).min(SCAN_BATCH));
+                let (count, last) = db.with_conn(|c| {
+                    storage::scan_index_documents(
+                        c,
+                        index.id,
+                        &range,
+                        order,
+                        cursor.as_deref(),
+                        batch_size,
+                        &mut |json| sink(table, json).map(drop),
+                    )
+                })?;
+                kept += count;
+                if last.is_none() {
+                    return Ok(());
                 }
-                (None, false) => SCAN_BATCH,
-            };
+                cursor = last;
+                if limit == Some(kept) {
+                    limit_hit = true;
+                    return Ok(());
+                }
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let batch_size = filtered_batch;
+            filtered_batch = filtered_batch.saturating_mul(2).min(SCAN_BATCH);
             let rows =
                 db.with_conn(|c| storage::scan_index_batch(c, index.id, &range, order, cursor.as_deref(), batch_size))?;
             let exhausted = rows.len() < batch_size;

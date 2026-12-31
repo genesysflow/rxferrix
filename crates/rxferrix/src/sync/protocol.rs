@@ -312,10 +312,12 @@ impl ServerMessage {
     pub fn to_text(&self) -> String {
         match self {
             ServerMessage::Transition { start_version, end_version, modifications } => {
+                // (A large result is mostly sent as a small diff: not its whole size for every client. The text grows
+                // where it isn't.)
                 let values: usize = modifications
                     .iter()
                     .map(|m| match m {
-                        StateModification::QueryUpdated { value, .. } => value.json().len() + 64,
+                        StateModification::QueryUpdated { value, .. } => value.json().len().min(1024) + 64,
                         _ => 64,
                     })
                     .sum();

@@ -552,3 +552,22 @@ async fn a_follower_has_the_dashboard() {
     ws.send(json!({ "type": "Ping" })).await;
     two.stop().await;
 }
+
+/// Its followers need the key too, and nobody knows whether they have it: not from the dashboard, wherever it is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_a_server_with_followers_is_replaced_by_hand() {
+    let two = two(|| app_options(AuthConfig::password().rate_limits(None))).await;
+    two.t.app().auth().create_admin(two.t.app(), "root@example.com", PASSWORD.into()).await.unwrap();
+    let file = || std::fs::read(two.t.dir().join("auth_secret.key")).unwrap();
+    let before = file();
+    for server in [&two.http, &two.primary] {
+        let admin = token(&server.admin_sign_in("root@example.com", PASSWORD).await, "accessToken");
+        let (status, now) = server.get("/api/admin/key", Some(&admin)).await;
+        assert_eq!((status, &now["next"]["do"]), (200, &json!("hand")), "{now}");
+        assert!(now["next"]["why"].as_str().unwrap().contains("followers"), "{now}");
+        let (status, e) = server.post("/api/admin/key", Some(&admin), json!({ "password": PASSWORD })).await;
+        assert_eq!((status, code_of(&e)), (409, "key_not_ready"), "{e}");
+    }
+    assert_eq!(file(), before);
+    two.f.stop().await;
+}

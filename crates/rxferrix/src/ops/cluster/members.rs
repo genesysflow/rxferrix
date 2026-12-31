@@ -392,6 +392,9 @@ impl Cluster {
                 Ok(taken.map_or_else(|e| Reply::Refused(format!("{e:#}")), |()| Reply::Done))
             }
             Request::KeyRestart if !restarts => Ok(Reply::Refused("it can't start again by itself".into())),
+            Request::KeyRestart if online::own(&self.dir, &self.key, restarts)?.is_in_use() => {
+                Ok(Reply::Refused("it goes by the keys in its file already".into()))
+            }
             Request::KeyRestart => {
                 tracing::warn!("asked to start again, with the keys in the file");
                 let Some(cluster) = self.myself.upgrade() else { return Ok(Reply::Done) };

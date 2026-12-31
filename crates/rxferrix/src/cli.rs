@@ -1686,11 +1686,10 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         // (Not at a start, like that of a server alone: another one may be the primary, with later commits.)
         tracing::warn!(source = staged.source, "a restore is staged: apply it in the dashboard of the primary");
     }
-    let stopping = std::sync::Arc::new(tokio::sync::watch::Sender::new(false));
-    let told = stopping.clone();
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
     signals.spawn(async move {
         stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal())).await;
-        told.send_replace(true);
+        stopping.send_replace(true);
     });
     let server = Server {
         dir: args.dir.clone(),
@@ -1706,9 +1705,8 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         migrate: args.migrate,
         on_start: on_start.into_iter().map(|hook| hook.0).collect(),
         threads: max_worker_threads,
-        stop: stopping,
     };
-    let ended = server.run()?;
+    let ended = server.run(stopped)?;
     drop(lock);
     if let Ended::StartAgain | Ended::Restarts = ended {
         #[cfg(unix)]

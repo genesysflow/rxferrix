@@ -193,9 +193,9 @@ pub struct OpsServeArgs {
     /// stop trying plain HTTP). For a certificate browsers don't trust, such as a self-signed one in a test setup.
     #[arg(long, env = "RXFERRIX_NO_HSTS")]
     pub no_hsts: bool,
-    /// Let administrators restart the server to apply a restore staged from the dashboard: it shuts down gracefully
-    /// and exits with CODE, for a supervisor to start it again (systemd: `Restart=on-failure` or
-    /// `RestartForceExitStatus=CODE`; Docker: a restart policy). Without it, staged restores wait for a manual restart.
+    /// Let administrators restart the server from the dashboard, to apply a staged restore or a new server key: it shuts
+    /// down gracefully and exits with CODE, for a supervisor to start it again (systemd: `Restart=on-failure` or
+    /// `RestartForceExitStatus=CODE`; Docker: a restart policy). Without it, both wait for a manual restart.
     #[arg(long, env = "RXFERRIX_RESTART_EXIT_CODE", value_name = "CODE", value_parser = clap::value_parser!(i32).range(1..=255))]
     pub restart_exit_code: Option<i32>,
 }

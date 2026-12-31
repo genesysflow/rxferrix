@@ -48,6 +48,13 @@ pub(crate) struct Own {
     restarts: bool,
 }
 
+impl Own {
+    /// Nothing changes with a restart.
+    pub(crate) fn is_in_use(&self) -> bool {
+        self.runs == self.file
+    }
+}
+
 /// The key of the server whose data directory is `dir`.
 pub(crate) fn own(dir: &Path, runs: &KeyIds, restarts: bool) -> crate::Result<Own> {
     let path = path_in(dir);
@@ -317,16 +324,20 @@ pub(crate) async fn begin(app: &App) -> Result<serde_json::Value, AuthFailure> {
         let why = "The key can't be replaced now, or is being replaced already: look at how it stands";
         return Err(AuthFailure::new(409, "key_not_ready", why));
     }
-    let (dir, several) = (app.dir().to_path_buf(), now.several);
+    let (dir, several, runs) = (app.dir().to_path_buf(), now.several, app.auth().key_ids().clone());
     let make = move || {
         let path = path_in(&dir);
         let file = KeyFile::read(&path)?.ok_or_else(|| anyhow::anyhow!("there is no {}", path.display()))?;
+        // (Two may ask at the same time.)
+        anyhow::ensure!(file.ids() == runs, "the key is being replaced already");
         let added = file.add()?;
         let to = added.other_id();
         let next = if several { added } else { added.switch()?.finish()? };
         next.replace(&path)?;
         Ok(json!({ "from": file.id(), "to": to }))
     };
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let made = tokio::task::spawn_blocking(make).await.map_err(|e| failed(e.into()))?;
     made.map_err(failed)
 }

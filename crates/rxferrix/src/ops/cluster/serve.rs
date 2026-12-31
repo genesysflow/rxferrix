@@ -46,8 +46,6 @@ pub(crate) struct Server {
     pub(crate) migrate: bool,
     pub(crate) on_start: Vec<StartHook>,
     pub(crate) threads: Option<usize>,
-    /// Tells it to stop.
-    pub(crate) stop: Arc<watch::Sender<bool>>,
 }
 
 /// Whether the process can take its own place ([`Ended::StartAgain`], [`Ended::Restarts`]). Not with a new version in place of the program it
@@ -106,15 +104,26 @@ async fn close_orgs(app: &App, stopping: bool) {
 }
 
 impl Server {
-    /// Until it is told to stop. Blocks: not to be called on a runtime.
-    pub(crate) fn run(mut self) -> crate::Result<Ended> {
-        let mut stopped = self.stop.subscribe();
+    /// Until `told` to stop. Blocks: not to be called on a runtime.
+    pub(crate) fn run(mut self, told: watch::Receiver<bool>) -> crate::Result<Ended> {
         anyhow::ensure!(
             self.options.fsync_commits,
             "--servers: a server that says it has a commit must have it after a power loss too (no --fsync-commits=false)"
         );
         // For the votes: it lives as long as the server does, whatever the app does.
         let outer = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        // By a person, or to start again.
+        let (stop, mut stopped) = watch::channel(false);
+        let stop = Arc::new(stop);
+        let stops = |mut when: watch::Receiver<bool>| {
+            let stop = stop.clone();
+            outer.spawn(async move {
+                if when.wait_for(|when| *when).await.is_ok() {
+                    stop.send_replace(true);
+                }
+            });
+        };
+        stops(told.clone());
         let listener = outer.block_on(tokio::net::TcpListener::bind(self.peers));
         let listener = listener.with_context(|| format!("listening for other servers on {}", self.peers))?;
         let joined = outer.block_on(async {
@@ -127,12 +136,7 @@ impl Server {
             return Ok(Ended::Stopped);
         }
         let cluster = outer.block_on(Cluster::start(&self.dir, self.cluster.clone(), listener))?;
-        let (mut again, stop) = (cluster.again.subscribe(), self.stop.clone());
-        outer.spawn(async move {
-            if again.wait_for(|again| *again).await.is_ok() {
-                stop.send_replace(true);
-            }
-        });
+        stops(cluster.again.subscribe());
         self.options.elects = true;
         if let Some(mut server) = self.org_server.take().filter(|_| self.options.orgs.is_some()) {
             server.name = self.cluster.name.clone();
@@ -155,7 +159,11 @@ impl Server {
             tracing::debug!("nothing is left of it");
             match round {
                 Ok(Round::Stopped) => {
-                    break Ok(if *cluster.again.borrow() { Ended::Restarts } else { Ended::Stopped });
+                    break Ok(if *cluster.again.borrow() && !*told.borrow() {
+                        Ended::Restarts
+                    } else {
+                        Ended::Stopped
+                    });
                 }
                 Ok(Round::Removed) => {
                     tracing::warn!("{}", super::members::removed(&self.cluster.name));

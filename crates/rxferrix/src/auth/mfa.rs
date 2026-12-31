@@ -245,6 +245,10 @@ impl AuthService {
         admin: Id<super::tables::Admin>,
         password: String,
     ) -> AuthResult<()> {
+        // (Without this, one without a password would have nothing to confirm.)
+        if app.read(|db| async move { db.get(admin).await }).await?.is_none_or(|a| a.value.password_hash.is_empty()) {
+            return Err(AuthFailure::new(403, FORBIDDEN, "Only an administrator with a password can do this"));
+        }
         self.confirm_password(app, Principal::Admin(admin), Some(password)).await
     }
 

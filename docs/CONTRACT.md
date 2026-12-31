@@ -3428,7 +3428,8 @@ don't match their checksums are not applied: the server starts on its current da
 until the restore is canceled. *Restart*: `serve --restart-exit-code N` (`RXFERRIX_RESTART_EXIT_CODE`, 1–255) lets an
 admin request `POST /api/admin/restore/restart`: `serve` shuts down gracefully (as on SIGTERM) and exits with `N`
 for the supervisor to start it again (`deploy/rxferrix.service` sets 75 with `RestartForceExitStatus=75`; with Docker,
-`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start.
+`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start. `POST /api/admin/key/next` restarts
+a server alone the same way, to have its new key.
 
 **Continuous replication** (`crate::ops::replicate`, `crate::db::journal`; `serve --replicate-to <dir | file:///dir |
 s3://bucket/prefix> [--replicate-every 1s] [--replicate-jobs-every 60s] [--snapshot-every 24h] [--replicate-keep 7d] [--replicate-max-pending 1GB]`,

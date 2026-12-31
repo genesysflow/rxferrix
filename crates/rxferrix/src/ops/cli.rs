@@ -94,7 +94,8 @@ pub struct OpsServeArgs {
     /// each with its name and the address where the others reach it, the same names on every server. All answer
     /// everything, like a primary (--followers) and those that follow it; when the primary is gone, another one takes
     /// its place, with every write that was answered: a write is answered once a majority of the servers has it on disk.
-    /// The first server's database is the one they start with. All need the same `auth_secret.key`. Without
+    /// The first server's database is the one they start with. A server that isn't in the list and says where it is
+    /// (--server-address) joins them, as with --join. All need the same `auth_secret.key`. Without
     /// --storage, each has all stored files in its data directory.
     #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
     #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow"])]
@@ -279,11 +280,16 @@ impl OpsServeArgs {
     pub(crate) fn cluster(&self) -> crate::Result<super::cluster::Options> {
         let name = self.server_name.clone().unwrap_or_default();
         let listed = self.servers.iter().find(|(of, _)| *of == name).map(|(_, address)| address);
+        let (mut servers, mut join) = (self.servers.clone(), self.join.clone());
+        // One more than those that begin, with the same command line: it says where it is.
+        if listed.is_none() && self.server_address.is_some() {
+            join.extend(servers.drain(..).map(|(_, address)| address));
+        }
         let options = super::cluster::Options {
             address: self.server_address.as_ref().or(listed).cloned().unwrap_or_default(),
             name,
-            servers: self.servers.clone(),
-            join: self.join.clone(),
+            servers,
+            join,
             after: self.primary_after,
         };
         options.check()?;
@@ -1025,6 +1031,11 @@ mod tests {
         let cluster = ops.cluster().unwrap();
         assert_eq!(cluster.address, "c.internal:9000");
         assert_eq!(ops.peers_address(&cluster).unwrap().port(), 9000);
+        // One that isn't in the list and says where it is joins them.
+        let ops = parse(&["--servers", three, "--server-name", "d", "--server-address", "d.internal:8091"]).unwrap();
+        ops.check(false).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.servers.len(), cluster.join.len(), cluster.address.as_str()), (0, 3, "d.internal:8091"));
         // One that joins says who it is, and where.
         let join = ["--join", "a.internal:8091,b.internal:8091", "--server-name", "d"];
         assert!(parse(&join).is_err());

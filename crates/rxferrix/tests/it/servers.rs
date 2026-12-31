@@ -43,6 +43,8 @@ struct Servers {
     more_args: Vec<String>,
     /// The app has a database per org.
     orgs: bool,
+    /// And a second copy of each.
+    copies: bool,
 }
 
 /// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
@@ -87,6 +89,7 @@ impl Servers {
             join: false,
             more_args: Vec::new(),
             orgs: false,
+            copies: false,
         };
         for i in 0..5 {
             servers.empty(i);
@@ -151,6 +154,7 @@ impl Servers {
             .args(["servers::a_server", "--exact", "--ignored", "--nocapture"])
             .env("SERVER_ARGS", serde_json::to_string(&args).unwrap())
             .env("SERVER_ORGS", if self.orgs { "1" } else { "" })
+            .env("SERVER_COPIES", if self.copies { "1" } else { "" })
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -159,6 +163,23 @@ impl Servers {
     }
 
     /// `servers` with these arguments, in the data directory of `i`: whether it did it, and what it said.
+    /// An administrator in the first one's data directory, before it starts.
+    fn make_admin(&self) {
+        let made = Command::new(std::env::current_exe().unwrap())
+            .args(["servers::an_admin", "--exact", "--ignored"])
+            .env("SERVER_DIR", self.dir(0))
+            .status();
+        assert!(made.unwrap().success());
+    }
+
+    /// Their token, from server `i`.
+    async fn admin(&self, i: usize) -> String {
+        let body = json!({ "email": "ann@example.com", "password": PASSWORD });
+        let (status, v) = Http::new(self.http[i]).post("/api/auth/admin/signin", None, body).await;
+        assert_eq!(status, 200, "{v}");
+        v["accessToken"].as_str().unwrap().to_string()
+    }
+
     async fn command(&self, i: usize, args: &[&str]) -> (bool, String) {
         command(self.dir(i), args).await.unwrap_or_else(|| panic!("the command goes on{}", self.logs()))
     }
@@ -379,7 +400,11 @@ fn a_server() {
     let storage = StorageConfig::default().sweep_interval(Some(Duration::from_secs(1)));
     let mut app = RxFerrix::new().scheduler(scheduler).storage(storage);
     if std::env::var("SERVER_ORGS").is_ok_and(|orgs| !orgs.is_empty()) {
-        app = app.auth(AuthConfig::password().rate_limits(None)).orgs(crate::orgs::config());
+        let mut orgs = crate::orgs::config();
+        if std::env::var("SERVER_COPIES").is_ok_and(|copies| !copies.is_empty()) {
+            orgs = orgs.failover(rxferrix::orgs::Failover { after: Duration::from_secs(1) });
+        }
+        app = app.auth(AuthConfig::password().rate_limits(None)).orgs(orgs);
     }
     let ended = app.on_start(started).run_args(args.map(Into::into));
     if let Err(e) = ended {
@@ -735,6 +760,133 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
     }
 }
 
+impl Servers {
+    /// The rows of the orgs, as server `i` knows them.
+    fn org_rows(&self, i: usize) -> Vec<Value> {
+        let db = rusqlite::Connection::open(self.dir(i).join("data.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let of =
+            "SELECT json FROM documents WHERE table_number = (SELECT table_number FROM _tables WHERE name = '_orgs')";
+        let mut orgs = db.prepare(of).unwrap();
+        let orgs = orgs.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        orgs.map(|org| serde_json::from_str(&org.unwrap()).unwrap()).collect()
+    }
+}
+
+/// A server leaves only once what it had copies of has another: right after it, any other can lose its disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_leaves_every_org_with_two_copies() {
+    const ORGS: usize = 9;
+    let mut s = Servers::new();
+    (s.orgs, s.copies, s.n) = (true, true, 5);
+    (0..5).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let user = Http::new(s.http[0]).sign_up("ann@example.com", "a long enough password").await;
+    let user = token(&user, "accessToken");
+    let org = |s: &Servers, i: usize, name: &str| {
+        let mut http = Http::new(s.http[i]);
+        http.base = format!("{}/api/orgs/{name}", http.base);
+        http
+    };
+    s.until("the servers are known", async || {
+        let primary = s.primary();
+        NAMES.iter().all(|name| s.drained(primary, name) == Some((false, false)))
+    })
+    .await;
+    for n in 0..ORGS {
+        let (name, create) = (format!("org{n}"), crate::orgs::app::create::path());
+        s.until("an org", async || {
+            Http::new(s.http[1]).call("mutation", &create, json!({ "org": name }), Some(&user)).await.0 == 200
+        })
+        .await;
+        s.until("a note in it", async || {
+            let add = crate::orgs::app::add::path();
+            org(&s, 1, &name).call("mutation", &add, json!({ "text": "first" }), Some(&user)).await.0 == 200
+        })
+        .await;
+    }
+    let covered = |s: &Servers, i: usize| s.org_rows(i).iter().filter(|org| org["inSync"] == true).count();
+    s.until("all have a second copy", async || covered(&s, s.primary()) == ORGS).await;
+    // The one that keeps most copies.
+    let rows = s.org_rows(s.primary());
+    let keeps = |i: usize| rows.iter().filter(|org| org["standby"] == NAMES[i]).count();
+    let goes = (0..5).max_by_key(|i| keeps(*i)).unwrap();
+    assert!(keeps(goes) > 0);
+    let asked = (0..5).find(|i| *i != goes).unwrap();
+    let leaves = tokio::spawn(leave(s.dir(asked), NAMES[goes]));
+    assert!(s.ends(goes).await);
+    // At this very moment:
+    let rows = s.org_rows(s.primary());
+    for org in &rows {
+        assert!(org["inSync"] == true && org["standby"] != NAMES[goes] && org["server"] != NAMES[goes], "{org}");
+    }
+    let having = |i: usize| rows.iter().filter(|org| org["server"] == NAMES[i]).count();
+    let lost = (0..5).filter(|i| *i != goes).max_by_key(|i| having(*i)).unwrap();
+    s.kill(lost);
+    s.empty(lost);
+    let (removed, said) = leaves.await.unwrap();
+    // (Asked of the one that is lost, it may not get to hear that.)
+    assert!(removed || lost == asked, "{said}{}", s.logs());
+    let left = (0..5).find(|i| *i != goes && *i != lost).unwrap();
+    for n in 0..ORGS {
+        let path = crate::orgs::app::notes::path();
+        s.until("the org has all", async || {
+            let asked = org(&s, left, &format!("org{n}")).call("query", &path, json!({}), Some(&user)).await;
+            asked.1["value"] == json!(["first"])
+        })
+        .await;
+    }
+}
+
+/// As the dashboard does it: through any server, and also for the primary itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrator_has_servers_leave() {
+    let mut s = Servers::new();
+    (s.n, s.shared) = (5, false);
+    s.make_admin();
+    (0..5).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let admin = s.admin(0).await;
+    let ask = async |s: &Servers, i: usize, method: &str, path: &str| {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let url = format!("http://{}/api/admin/servers{path}", s.http[i]);
+        let asked = reqwest::Client::new().request(method, url).bearer_auth(&admin).send().await.unwrap();
+        (asked.status().as_u16(), asked.json::<Value>().await.unwrap())
+    };
+    let part = async |s: &Servers, i: usize, name: &str| {
+        let (_, all) = ask(s, i, "GET", "").await;
+        let servers = all["servers"].as_array()?.clone();
+        Some(servers.iter().find(|server| server["name"] == name).map(|server| server["part"].clone()))
+    };
+    let primary = s.primary();
+    let others: Vec<usize> = (0..5).filter(|i| *i != primary).collect();
+    let (status, all) = ask(&s, others[0], "GET", "").await;
+    assert_eq!((status, &all["enabled"], &all["fewest"]), (200, &json!(true), &json!(3)), "{all}");
+    let of = all["servers"].as_array().unwrap().iter().find(|server| server["name"] == NAMES[primary]).unwrap();
+    assert_eq!((&of["primary"], &of["part"], &of["behind"]), (&json!(true), &json!("member"), &json!(0)));
+    let without = reqwest::get(format!("http://{}/api/admin/servers", s.http[others[0]])).await.unwrap();
+    assert_eq!(without.status(), 401);
+    let (status, refused) = ask(&s, others[0], "DELETE", "/nobody").await;
+    assert_eq!((status, code_of(&refused)), (400, "server_change_refused"), "{refused}");
+    let (status, kept) = ask(&s, others[0], "POST", &format!("/{}/keep", NAMES[others[1]])).await;
+    assert_eq!((status, &kept["done"]), (200, &json!(true)), "it stays anyway: {kept}");
+
+    // One of the others, asked through one that isn't the primary; then the primary.
+    for goes in [others[1], primary] {
+        let (status, done) = ask(&s, others[0], "DELETE", &format!("/{}", NAMES[goes])).await;
+        assert_eq!((status, &done["done"]), (200, &json!(true)), "{done}{}", s.logs());
+        assert!(s.ends(goes).await, "{}", s.logs());
+        s.until("it is off the list", async || part(&s, others[0], NAMES[goes]).await == Some(None)).await;
+    }
+    let (status, refused) = ask(&s, others[0], "DELETE", &format!("/{}", NAMES[others[2]])).await;
+    assert_eq!((status, code_of(&refused)), (400, "server_change_refused"), "three have to stay: {refused}");
+    let primary = s.primary();
+    let db = rusqlite::Connection::open(s.dir(primary).join("data.db")).unwrap();
+    let removed = "SELECT count(*) FROM documents WHERE json LIKE '%server_remove%' AND table_number = \
+                   (SELECT table_number FROM _tables WHERE name = '_audit_log')";
+    assert_eq!(db.query_row(removed, [], |r| r.get::<_, u32>(0)).unwrap(), 2, "in the audit log");
+}
+
 /// `servers remove`, asked in the data directory `dir`.
 async fn leave(dir: PathBuf, name: &'static str) -> (bool, String) {
     command(dir, &["remove", name]).await.unwrap_or((false, "the command goes on".into()))
@@ -932,12 +1084,7 @@ async fn they_begin_without_all_and_go_on_with_what_is_left() {
 async fn a_restored_backup_is_every_servers_database() {
     let mut s = Servers::new();
     s.shared = false;
-    let http = |s: &Servers, i: usize| Http::new(s.http[i]);
-    let made = Command::new(std::env::current_exe().unwrap())
-        .args(["servers::an_admin", "--exact", "--ignored"])
-        .env("SERVER_DIR", s.dir(0))
-        .status();
-    assert!(made.unwrap().success());
+    s.make_admin();
     (0..3).for_each(|i| s.start(i));
     s.all_answer().await;
     let write = async |s: &Servers, i: usize, n: i64| {
@@ -945,13 +1092,7 @@ async fn a_restored_backup_is_every_servers_database() {
     };
     let file = s.upload(0, content(1, 200_000)).await;
     write(&s, 0, 1).await;
-    let admin = async |s: &Servers, i: usize| {
-        let body = json!({ "email": "ann@example.com", "password": PASSWORD });
-        let (status, v) = http(s, i).post("/api/auth/admin/signin", None, body).await;
-        assert_eq!(status, 200, "{v}");
-        v["accessToken"].as_str().unwrap().to_string()
-    };
-    let token = admin(&s, 0).await;
+    let token = s.admin(0).await;
     let client = reqwest::Client::new();
     let post = async |s: &Servers, i: usize, path: &str, token: &str| {
         let body = if path.ends_with("backups") { json!({ "includeFiles": true }) } else { json!({}) };

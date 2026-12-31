@@ -253,6 +253,8 @@ impl Server {
         options.ops.restart = restart.clone();
         let app = App::open(&self.dir, options).await?;
         cluster.opened()?;
+        let leads = super::members::Leads { cluster: Arc::downgrade(cluster), term };
+        let _ = app.leads().set(leads);
         // What has committed so far no one has seen; from here on nobody will before a majority has it.
         let shut = |_: &rusqlite::Connection| {
             app.db().gate().shut(0);

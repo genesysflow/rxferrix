@@ -114,6 +114,11 @@ impl Gate {
         self.publish_up_to(&mut state, has);
     }
 
+    /// Everything that is published while the gate is shut is at most this one.
+    pub(crate) fn published(&self) -> u64 {
+        self.state().has
+    }
+
     /// Since when the oldest commit held back has been waiting.
     pub(crate) fn waiting_since(&self) -> Option<Instant> {
         self.state().held.front().map(|held| held.since)
@@ -140,6 +145,17 @@ impl Gate {
             let new = *lease != until;
             *lease = until;
             new
+        });
+    }
+
+    /// What is read may be answered up to `until` at most, if there is a lease.
+    pub(crate) fn shorten(&self, until: Instant) {
+        self.lease.send_if_modified(|lease| {
+            let earlier = lease.is_some_and(|at| at > until);
+            if earlier {
+                *lease = Some(until);
+            }
+            earlier
         });
     }
 

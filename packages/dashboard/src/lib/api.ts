@@ -209,6 +209,31 @@ export interface OrgSummary {
   /** The server that keeps a copy of it, and whether that has every write. */
   standby: string | null;
   inSync: boolean;
+  /** The server that is to keep it instead, and is getting it. */
+  nextStandby: string | null;
+}
+
+/** One of several servers that elect their primary (`Status` in crates/rxferrix/src/ops/cluster/members.rs). */
+export interface ClusterServer {
+  name: string;
+  /** Where the others reach it. */
+  address: string;
+  /** `joining`: it gets its copy and doesn't count yet. `leaving`: it goes once nothing needs it. */
+  part: "joining" | "member" | "leaving";
+  primary: boolean;
+  /** The primary has a connection to it. */
+  connected: boolean;
+  /** By how many commits; null while it doesn't follow. */
+  behind: number | null;
+  /** What there is to wait for before it joins or leaves. */
+  waits: string | null;
+}
+
+/** `GET /api/admin/servers`. */
+export interface ClusterStatus {
+  /** This many have to stay. */
+  fewest: number;
+  servers: ClusterServer[];
 }
 
 /** A server that shares the orgs with others (`ServerSummary` in crates/rxferrix/src/orgs/servers.rs). */
@@ -757,6 +782,8 @@ export const AUDIT_ACTIONS = [
   "impersonate",
   "run_function",
   "logs_clear",
+  "server_remove",
+  "server_keep",
 ] as const;
 
 export interface AuditEntry {

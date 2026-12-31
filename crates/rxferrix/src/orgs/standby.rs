@@ -24,11 +24,17 @@
 //!
 //! **Copies.** The first one is a snapshot, as for a move. Both note its name (a random token), and the owner journals
 //! the commits from there on. After a break, or a restart of either, the standby goes on where it was if it has the
-//! copy of that name and the journal still reaches back; else it gets a new one.
+//! copy of that name and the journal still reaches back; else it gets a new one. The names go along when the org moves
+//! ([`super::moving`]): the new owner has the same history, and the standby goes on with it.
+//!
+//! **Another standby.** While the standby has every write, another server gets a copy beside it
+//! ([`super::Org::next_standby`]). Once that has nearly everything, nothing is published that one of the two lacks, and
+//! nothing answered from what is read without the lease of both ([`Covers`]). Then the row changes from the one to the
+//! other. Until it is known that it has, either may have the org.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -44,6 +50,7 @@ use super::moving::{
 };
 use super::{Org, Registry, Slot, org_dir, org_options, row, servers};
 use crate::App;
+use crate::db::gate::Gate;
 use crate::db::journal::{Consumer, META_STANDBY, META_STANDBY_TS};
 use crate::db::{Database, dedup, journal, storage};
 use crate::ops::backup;
@@ -134,9 +141,10 @@ struct Marker {
     build: String,
 }
 
-/// [`META_STANDBY`]: the copy's name, and the commit it was made at.
+/// [`META_STANDBY`] is a list of these: a server that has a copy, the copy's name, and the commit it was made at.
 #[derive(Clone, Serialize, Deserialize)]
 struct Lineage {
+    server: String,
     name: String,
     from: At,
 }
@@ -153,10 +161,14 @@ pub(crate) fn may_have_one(options: &crate::AppOptions) -> bool {
     })
 }
 
-fn lineage(c: &rusqlite::Connection) -> crate::Result<Option<Lineage>> {
+fn lineages(c: &rusqlite::Connection) -> crate::Result<Vec<Lineage>> {
     let stored: Option<String> =
         c.query_row("SELECT v FROM _meta WHERE k = ?1", [META_STANDBY], |r| r.get(0)).optional()?;
-    Ok(stored.map(|s| serde_json::from_str(&s)).transpose()?)
+    Ok(stored.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
+}
+
+fn note_lineages(c: &rusqlite::Connection, all: &[Lineage]) -> crate::Result<()> {
+    storage::write_meta(c, META_STANDBY, rusqlite::types::Value::Text(serde_json::to_string(all)?))
 }
 
 /// Let go of the journal for the standby: it will need a new copy.
@@ -180,16 +192,16 @@ pub(crate) async fn begin_journal(app: &App) -> crate::Result<()> {
     let (journal, may) = (app.db().journal(), may_have_one(app.options()));
     app.db()
         .with_writer(|c| {
-            let known = lineage(c)?;
+            let known = lineages(c)?;
             let latest = storage::read_meta_u64(c, storage::META_TS)?;
             let newest: Option<i64> = c.query_row("SELECT MAX(ts) FROM _journal", [], |r| r.get(0))?;
             // (Else this server had the org open for a while without journaling for it.)
-            let goes_on = known.as_ref().is_some_and(|l| l.from.ts == latest || newest == Some(latest as i64));
+            let goes_on = known.iter().any(|l| l.from.ts == latest || newest == Some(latest as i64));
             if may && goes_on {
                 journal.set_consumer(Consumer::Standby, true);
                 return Ok(());
             }
-            if known.is_some() || may {
+            if !known.is_empty() || may {
                 forget_lineage(c, journal)?;
             }
             Ok(())
@@ -197,16 +209,95 @@ pub(crate) async fn begin_journal(app: &App) -> crate::Result<()> {
         .await
 }
 
+/// What a server that has a copy last said.
+#[derive(Clone, Copy)]
+struct Heard {
+    /// The last commit it has.
+    has: u64,
+    /// When it said so.
+    at: Instant,
+    /// When it is known to have been there: it was asked at that time.
+    there: Instant,
+}
+
+/// The servers that may have the org when this one is gone: one, or two while another takes the place of the first.
+struct Covers {
+    gate: Arc<Gate>,
+    lease: Duration,
+    all: Mutex<Vec<Cover>>,
+}
+
+struct Cover {
+    /// Of its [`Link`].
+    link: u64,
+    heard: Heard,
+}
+
+impl Covers {
+    fn all(&self) -> MutexGuard<'_, Vec<Cover>> {
+        self.all.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Until when what is read may be answered, for all that is known of one of them.
+    fn until(&self, heard: &Heard) -> Instant {
+        heard.there + self.lease.mul_f64(0.9)
+    }
+
+    /// From here on only that one.
+    fn only(&self, cover: Option<Cover>) {
+        let mut all = self.all();
+        *all = cover.into_iter().collect();
+        self.tell(&all);
+    }
+
+    /// That one as well. What it has to have before it can be the only one: all that has been published.
+    fn also(&self, cover: Cover) -> u64 {
+        let mut all = self.all();
+        self.gate.shorten(self.until(&cover.heard));
+        all.push(cover);
+        self.gate.published()
+    }
+
+    fn heard(&self, link: u64, heard: Heard) {
+        let mut all = self.all();
+        if let Some(cover) = all.iter_mut().find(|cover| cover.link == link) {
+            cover.heard = heard;
+            self.tell(&all);
+        }
+    }
+
+    fn tell(&self, all: &[Cover]) {
+        let has = all.iter().map(|cover| cover.heard.has).min();
+        let until = all.iter().map(|cover| self.until(&cover.heard)).min();
+        if let (Some(has), Some(until)) = (has, until) {
+            self.gate.has(has);
+            self.gate.renew(until);
+        }
+    }
+}
+
+/// An open org, for those who send it to other servers.
+struct Sent {
+    registry: Arc<Registry>,
+    app: App,
+    name: String,
+    dir: String,
+    epoch: i64,
+    covers: Covers,
+    /// A server gets a new copy, or is about to.
+    syncing: AtomicBool,
+}
+
 /// The task that keeps an open org's standby up to date.
 pub(super) struct Shipper {
     task: JoinSet<()>,
-    syncing: Arc<AtomicBool>,
+    sent: Arc<Sent>,
 }
 
 impl Shipper {
     /// It sends a new copy: the org isn't to be closed for being idle.
     pub(super) fn is_syncing(&self) -> bool {
-        self.syncing.load(Ordering::SeqCst)
+        self.sent.syncing.load(Ordering::SeqCst)
     }
 
     /// For the org that was just opened as `org` says, before anyone uses it. Resolves once it may be used: the standby has
@@ -226,60 +317,73 @@ impl Shipper {
             app.db().with_writer(shut).await?;
         }
         let (ready, mut usable) = watch::channel(!org.in_sync);
-        let syncing = Arc::new(AtomicBool::new(false));
-        let owner = Owner {
+        let sent = Arc::new(Sent {
             registry: registry.clone(),
-            slot: slot.clone(),
             app: app.clone(),
             name: org.name.clone(),
             dir: org.dir.clone(),
             epoch: org.epoch,
+            covers: Covers { gate: app.db().shared_gate(), lease: lease(registry), all: Mutex::default() },
+            syncing: AtomicBool::new(org.next_standby.is_some()),
+        });
+        let owner = Owner {
+            sent: sent.clone(),
+            slot: slot.clone(),
+            standby: org.standby.clone(),
             turn: org.sync_turn,
             in_sync: org.in_sync,
             reached: false,
             ready,
-            syncing: syncing.clone(),
         };
         let mut task = JoinSet::new();
-        task.spawn(owner.run(org.standby.clone()));
-        let shipper = Shipper { task, syncing };
+        task.spawn(owner.run());
+        let shipper = Shipper { task, sent };
         usable.wait_for(|usable| *usable).await.ok().context("another server has the org, or may have it")?;
         Ok(shipper)
     }
 }
 
-/// The org is sealed: wait (not long) until the standby has its last commits, then end the task.
-pub(super) async fn finish(shipper: Option<Shipper>, app: &App) {
-    let Some(mut shipper) = shipper else { return };
-    let gate = app.db().gate();
+/// Wait (not long) until the standby has the last commits of the org, which is sealed. False: it hasn't.
+async fn has_all(gate: &Gate) -> bool {
     let started = Instant::now();
     while gate.waiting_since().is_some() && started.elapsed() < DRAIN {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    if gate.waiting_since().is_some() {
-        gate.fail();
+    gate.waiting_since().is_none()
+}
+
+/// The org is sealed: once the standby has its last commits, end the task.
+pub(super) async fn finish(shipper: Option<Shipper>, app: &App) {
+    let Some(mut shipper) = shipper else { return };
+    if !has_all(app.db().gate()).await {
+        app.db().gate().fail();
     }
     shipper.task.shutdown().await;
 }
 
-struct Owner {
-    registry: Arc<Registry>,
-    slot: Arc<Slot>,
-    app: App,
-    name: String,
-    dir: String,
-    epoch: i64,
-    /// Of the last thing said to the main database ([`servers::Book::synced`]).
-    turn: i64,
-    /// The row says, or may say, that the standby is in sync. Then the gate is shut.
-    in_sync: bool,
-    /// The last connection got to where the standby had everything.
-    reached: bool,
-    ready: watch::Sender<bool>,
-    syncing: Arc<AtomicBool>,
+/// The org is sealed, and another server is to have it: which servers have copies of it, and the names of those, once they
+/// have its last commits. (Whether one has is seen when it says what it has: [`Dial::goes_on`].)
+pub(super) async fn last_commits(app: &App) -> crate::Result<Vec<(String, String)>> {
+    has_all(app.db().gate()).await;
+    let path = app.dir().join("data.db");
+    let known = tokio::task::spawn_blocking(move || lineages(&follow::read_only(&path)?)).await??;
+    Ok(known.into_iter().map(|l| (l.server, l.name)).collect())
 }
 
-/// Why a connection to the standby was given up.
+/// The org in `c` came from another server, with all its commits: these are its copies, and the journal for them begins
+/// here.
+pub(super) fn note_copies(c: &rusqlite::Connection, copies: Vec<(String, String)>) -> crate::Result<()> {
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let from =
+        At { ts: storage::read_meta_u64(c, storage::META_TS)?, time: storage::read_meta_f64(c, storage::META_TIME)? };
+    let all: Vec<Lineage> = copies.into_iter().map(|(server, name)| Lineage { server, name, from }).collect();
+    note_lineages(c, &all)?;
+    storage::write_meta(c, META_STANDBY_TS, rusqlite::types::Value::Integer(from.ts as i64))
+}
+
+/// Why a connection to a server with a copy was given up.
 enum Ended {
     /// Another one may do better.
     Lost(crate::Error),
@@ -297,37 +401,129 @@ impl<E: Into<crate::Error>> From<E> for Ended {
     }
 }
 
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ended::Lost(e) => write!(f, "{e:#}"),
+            Ended::Useless(why) => f.write_str(why),
+            Ended::Behind => f.write_str("it has commits that this server lost"),
+            Ended::NotOurs => f.write_str("the org is another server's"),
+        }
+    }
+}
+
+/// A connection to a server that keeps a copy, or is getting one. It ends when this is dropped.
+struct Link {
+    id: u64,
+    to: String,
+    /// `None` until it has a copy with which it can go on, and has said that it is there.
+    heard: watch::Receiver<Option<Heard>>,
+    task: JoinSet<Ended>,
+    ended: Option<Ended>,
+}
+
+impl Link {
+    /// `in_sync`: the server has to go on with the copy that it has. `beside`: another one has a copy that is needed.
+    fn open(sent: &Arc<Sent>, to: &str, in_sync: bool, beside: Option<&str>) -> Link {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (says, heard) = watch::channel(None);
+        let (sent, beside) = (sent.clone(), beside.map(String::from));
+        let dial = Dial { sent, link: id, to: to.to_string(), in_sync, beside, says };
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            match dial.connected().await {
+                Ok(never) => match never {},
+                Err(ended) => ended,
+            }
+        });
+        Link { id, to: to.to_string(), heard, task, ended: None }
+    }
+
+    /// Resolves when there is something new to [`check`](Self::check).
+    async fn news(&mut self) {
+        if self.heard.changed().await.is_err() && self.ended.is_none() {
+            self.ended = Some(match self.task.join_next().await {
+                Some(Ok(ended)) => ended,
+                Some(Err(e)) => Ended::Lost(e.into()),
+                None => Ended::Lost(anyhow::anyhow!("the connection ended")),
+            });
+        }
+    }
+
+    /// What it last said, if it has said anything. An error: the connection is of no use any more.
+    fn check(&mut self) -> Result<Option<Heard>, Ended> {
+        if let Some(ended) = self.ended.take() {
+            return Err(ended);
+        }
+        let heard = *self.heard.borrow();
+        match heard.map(|heard| heard.at.elapsed()).filter(|silent| *silent > PATIENCE) {
+            Some(silent) => Err(anyhow::anyhow!("nothing heard for {silent:?}").into()),
+            None => Ok(heard),
+        }
+    }
+
+    fn cover(&self) -> Option<Cover> {
+        self.heard.borrow().map(|heard| Cover { link: self.id, heard })
+    }
+}
+
+/// The server that is to be the standby instead.
+struct Next {
+    link: Link,
+    /// Once nothing is published without it: what it has to have to be the standby.
+    target: Option<u64>,
+}
+
+struct Owner {
+    sent: Arc<Sent>,
+    slot: Arc<Slot>,
+    standby: Option<String>,
+    /// Of the last thing said to the main database ([`servers::Book::synced`]).
+    turn: i64,
+    /// The row says, or may say, that the standby is in sync. Then the gate is shut.
+    in_sync: bool,
+    /// The last connection got to where the standby had everything.
+    reached: bool,
+    ready: watch::Sender<bool>,
+}
+
 impl Owner {
-    async fn run(mut self, mut standby: Option<String>) {
+    fn gate(&self) -> &Gate {
+        self.sent.app.db().gate()
+    }
+
+    async fn run(mut self) {
         let mut backoff = Backoff::default();
         loop {
-            if let Some(to) = &standby {
+            if let Some(to) = self.standby.clone() {
                 self.reached = false;
-                let ended = self.connect(to).await;
-                self.syncing.store(false, Ordering::SeqCst);
+                let ended = match self.keep_up(&to).await {
+                    Ok(never) => match never {},
+                    Err(ended) => ended,
+                };
+                self.sent.covers.only(None);
+                self.sent.syncing.store(false, Ordering::SeqCst);
                 if self.reached {
                     backoff.reset();
                 }
                 if !self.in_sync {
-                    self.app.db().gate().open();
+                    self.gate().open();
                 }
+                let (org, standby) = (&self.sent.name, self.standby.as_deref());
                 match ended {
                     Ended::Lost(e) => {
-                        tracing::debug!(
-                            org = self.name,
-                            standby = to,
-                            "the connection to an org's standby ended: {e:#}"
-                        );
+                        tracing::debug!(org, standby, "the connection to an org's standby ended: {e:#}");
                         // One that was fine a moment ago may be again: better than to be without.
                         if self.in_sync && self.reached {
                             continue;
                         }
                     }
                     Ended::Useless(why) => {
-                        tracing::debug!(org = self.name, standby = to, "an org's standby can't go on: {why}");
+                        tracing::debug!(org, standby, "an org's standby can't go on: {why}");
                     }
                     Ended::Behind => {
-                        tracing::warn!(org = self.name, standby = to, "this server lost commits that the standby has");
+                        tracing::warn!(org, standby, "this server lost commits that the standby has");
                         if self.hand_over().await {
                             return self.lost();
                         }
@@ -340,34 +536,33 @@ impl Owner {
                     Some(org) => {
                         self.ready.send_replace(true);
                         // (At once: often it only needs a new copy.)
-                        standby = org.standby;
+                        self.standby = org.standby;
                         continue;
                     }
                     None => return self.lost(),
                 }
             }
-            match self.wait(&standby, backoff.next()).await {
-                Ok(next) => standby = next,
-                Err(e) => tracing::debug!(org = self.name, "{e:#}"),
+            match self.wait(backoff.next()).await {
+                Ok(next) => self.standby = next,
+                Err(e) => tracing::debug!(org = self.sent.name, "{e:#}"),
             }
         }
     }
 
     /// Not connected, and not needing to be: until it is time to try, or another server is the standby.
-    async fn wait(&self, standby: &Option<String>, retry: Duration) -> crate::Result<Option<String>> {
-        if self.app.db().journal().pending_bytes() > MAX_JOURNAL
-            && self.app.db().journal().is_consumer(Consumer::Standby)
-        {
-            self.app.db().with_writer(|c| forget_lineage(c, self.app.db().journal())).await?;
+    async fn wait(&self, retry: Duration) -> crate::Result<Option<String>> {
+        let db = self.sent.app.db();
+        if db.journal().pending_bytes() > MAX_JOURNAL && db.journal().is_consumer(Consumer::Standby) {
+            db.with_writer(|c| forget_lineage(c, db.journal())).await?;
         }
         let started = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(100).min(retry)).await;
-            let main = self.registry.main()?;
+            let main = self.sent.registry.main()?;
             let mut commits = main.db().write_log().subscribe();
             commits.borrow_and_update();
             let now = self.org(&main).await?.and_then(|org| org.standby);
-            if now != *standby || (now.is_some() && started.elapsed() >= retry) {
+            if now != self.standby || (now.is_some() && started.elapsed() >= retry) {
                 return Ok(now);
             }
             drop(main);
@@ -377,31 +572,32 @@ impl Owner {
 
     /// The org's row, as this server's copy of the main database has it.
     async fn org(&self, main: &App) -> crate::Result<Option<Org>> {
-        let name = self.name.clone();
+        let name = self.sent.name.clone();
         Ok(main.read(|db| async move { row(&db, &name).await }).await?.map(|org| org.value))
     }
 
     /// Have the main database say that the standby isn't in sync, and stop waiting for it. The row; `None`: this server
     /// doesn't have the org any more, or can't know.
     async fn go_on_alone(&mut self) -> Option<Org> {
-        let started = Instant::now();
+        let (started, sent) = (Instant::now(), self.sent.clone());
+        let org_name = &sent.name;
         while started.elapsed() < GIVE_UP {
-            let Ok(main) = self.registry.main() else { return None };
+            let Ok(main) = sent.registry.main() else { return None };
             self.turn += 1;
             let book = servers::book(&main);
-            let said = book.synced(&self.name, self.epoch, self.turn, None);
+            let said = book.synced(org_name, sent.epoch, self.turn, None);
             match tokio::time::timeout(PATIENCE, said).await {
                 Ok(Ok(Some(org))) if !org.in_sync => {
-                    tracing::warn!(org = self.name, "an org goes on without a standby for now");
+                    tracing::warn!(org = org_name, "an org goes on without a standby for now");
                     self.in_sync = false;
-                    self.app.db().gate().open();
+                    self.gate().open();
                     return Some(org);
                 }
                 Ok(Ok(_)) => return None,
-                Ok(Err(e)) => tracing::warn!(org = self.name, "an org's standby is away, and so is the primary: {e:#}"),
-                Err(_) => tracing::warn!(org = self.name, "an org's standby is away, and the primary doesn't answer"),
+                Ok(Err(e)) => tracing::warn!(org = org_name, "an org's standby is away, and so is the primary: {e:#}"),
+                Err(_) => tracing::warn!(org = org_name, "an org's standby is away, and the primary doesn't answer"),
             }
-            if self.registry.stopping.load(Ordering::SeqCst) {
+            if sent.registry.stopping.load(Ordering::SeqCst) {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -411,11 +607,11 @@ impl Owner {
 
     /// Give the org to its standby.
     async fn hand_over(&self) -> bool {
-        let Ok(main) = self.registry.main() else { return false };
-        match servers::book(&main).fail_over(&self.name, self.epoch).await {
+        let Ok(main) = self.sent.registry.main() else { return false };
+        match servers::book(&main).fail_over(&self.sent.name, self.sent.epoch).await {
             Ok(to) => to.is_some(),
             Err(e) => {
-                tracing::error!(org = self.name, "{e:#}");
+                tracing::error!(org = self.sent.name, "{e:#}");
                 false
             }
         }
@@ -423,9 +619,9 @@ impl Owner {
 
     /// This server mustn't use the org any more.
     fn lost(self) {
-        tracing::warn!(org = self.name, "closing an org that another server has, or may have");
-        self.app.db().gate().fail();
-        let (registry, slot) = (self.registry.clone(), self.slot.clone());
+        tracing::warn!(org = self.sent.name, "closing an org that another server has, or may have");
+        self.gate().fail();
+        let (registry, slot) = (self.sent.registry.clone(), self.slot.clone());
         // (Closing waits for this task.)
         tokio::spawn(async move {
             if let Err(e) = registry.close_in_use(&slot).await {
@@ -434,34 +630,218 @@ impl Owner {
         });
     }
 
-    async fn connect(&mut self, standby: &str) -> Ended {
-        match self.connected(standby).await {
-            Ok(never) => match never {},
-            Err(ended) => ended,
+    /// Keep the standby up to date, for as long as that can be done; [`Self::standby`] may be another one then.
+    async fn keep_up(&mut self, to: &str) -> Result<std::convert::Infallible, Ended> {
+        let sent = self.sent.clone();
+        let (db, gate) = (sent.app.db(), sent.app.db().gate());
+        let mut link = Link::open(&sent, to, self.in_sync, None);
+        let mut next: Option<Next> = None;
+        // When to try again to have another standby.
+        let (mut again, mut backoff) = (Instant::now(), Backoff::default());
+        let mut commits = gate.commits();
+        // What the standby has to have before it counts as in sync.
+        let mut target = self.in_sync.then(|| *commits.borrow_and_update());
+        let mut covered = false;
+        let mut looked: Option<Instant> = None;
+        let mut otherwise = 0;
+        let mut releasing = JoinSet::new();
+        let mut released = 0;
+        loop {
+            if let Some(heard) = link.check()? {
+                if self.in_sync && !covered {
+                    sent.covers.only(link.cover());
+                    covered = true;
+                }
+                match target {
+                    None if commits.borrow_and_update().saturating_sub(heard.has) <= NEARLY => {
+                        // Between two batches: what has committed is published, what follows waits.
+                        let shut = |c: &rusqlite::Connection| {
+                            gate.shut(link.cover().map_or(0, |cover| cover.heard.has));
+                            storage::read_meta_u64(c, storage::META_TS)
+                        };
+                        target = Some(db.with_writer(shut).await?);
+                        sent.covers.only(link.cover());
+                        covered = true;
+                        continue;
+                    }
+                    Some(all) if heard.has >= all && !self.reached => {
+                        if !self.in_sync {
+                            gate.lease(Some(sent.covers.until(&heard)));
+                            self.note_in_sync(to).await?;
+                        }
+                        self.reached = true;
+                        self.ready.send_replace(true);
+                        tracing::debug!(org = sent.name, standby = to, "an org's standby has everything");
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(n) = next.as_mut().filter(|_| self.reached) {
+                match self.have_another(&link, n).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let Next { link: new, .. } = next.take().expect("just seen");
+                        tracing::info!(org = sent.name, from = link.to, to = new.to, "an org has another standby");
+                        link = new;
+                        self.standby = Some(link.to.clone());
+                        let only = |c: &rusqlite::Connection| {
+                            let mut known = lineages(c)?;
+                            known.retain(|l| l.server == link.to);
+                            note_lineages(c, &known)
+                        };
+                        db.with_writer(only).await?;
+                        (looked, released) = (None, 0);
+                    }
+                    Err(Ended::Lost(e)) => {
+                        tracing::debug!(org = sent.name, standby = n.link.to, "not another standby yet: {e:#}");
+                        sent.covers.only(link.cover());
+                        next = None;
+                        again = Instant::now() + backoff.next();
+                    }
+                    Err(ended) => return Err(ended),
+                }
+            }
+            if self.reached && looked.is_none_or(|at| at.elapsed() >= LOOK) {
+                looked = Some(Instant::now());
+                // Not the last one that it has: by that it is known again. Nor what the next one may need.
+                let has = |link: &Link| link.cover().map_or(0, |cover| cover.heard.has.saturating_sub(1));
+                let done = has(&link).min(next.as_ref().map_or(u64::MAX, |next| has(&next.link)));
+                // (Waiting for the writer, on its own.)
+                if done > released && releasing.try_join_next().is_some() | releasing.is_empty() {
+                    released = done;
+                    let app = sent.app.clone();
+                    releasing.spawn(async move {
+                        let journal = app.db().journal();
+                        app.db().with_writer(|c| journal::release(c, journal, Consumer::Standby, done)).await
+                    });
+                }
+                let main = sent.registry.main()?;
+                if let Some(org) = self.org(&main).await? {
+                    // (This server's copy of the main database may lag: twice.)
+                    let ours = org.epoch < sent.epoch || (org.epoch == sent.epoch && !org.deleted);
+                    let is_known = org.standby.as_ref() == Some(&link.to) && org.in_sync;
+                    let as_known = org.epoch < sent.epoch || is_known;
+                    otherwise = if ours && as_known { 0 } else { otherwise + 1 };
+                    if otherwise >= 2 {
+                        return Err(match ours {
+                            false => Ended::NotOurs,
+                            true => Ended::Useless("the row says otherwise".into()),
+                        });
+                    }
+                    let wanted = org.next_standby.filter(|_| is_known && org.epoch == sent.epoch);
+                    if next.as_ref().is_some_and(|next| Some(&next.link.to) != wanted.as_ref()) {
+                        sent.covers.only(link.cover());
+                        next = None;
+                    }
+                    if let Some(to) = wanted.filter(|_| next.is_none() && Instant::now() >= again) {
+                        next = Some(Next { link: Link::open(&sent, &to, false, Some(&link.to)), target: None });
+                    }
+                }
+                sent.syncing.store(next.is_some(), Ordering::SeqCst);
+            }
+            tokio::select! {
+                _ = link.news() => {}
+                r = commits.changed(), if target.is_none() => r?,
+                _ = async { next.as_mut().expect("there is one").link.news().await }, if next.is_some() => {}
+                _ = tokio::time::sleep(PING) => {}
+            }
         }
     }
 
-    async fn connected(&mut self, standby: &str) -> Result<std::convert::Infallible, Ended> {
+    /// The gate is shut and the standby has all that was published: from here on it may have the org.
+    async fn note_in_sync(&mut self, standby: &str) -> Result<(), Ended> {
+        let main = self.sent.registry.main()?;
+        self.turn += 1;
+        // Before asking: without an answer, it may have been noted.
+        self.in_sync = true;
+        let book = servers::book(&main);
+        let said = book.synced(&self.sent.name, self.sent.epoch, self.turn, Some(standby.to_string()));
+        match tokio::time::timeout(PATIENCE, said).await.context("the primary doesn't answer")?? {
+            None => Err(Ended::NotOurs),
+            Some(org) if org.in_sync && org.standby.as_deref() == Some(standby) => Ok(()),
+            Some(_) => {
+                self.in_sync = false;
+                self.sent.covers.only(None);
+                self.gate().open();
+                Err(Ended::Useless("another server is the standby".into()))
+            }
+        }
+    }
+
+    /// Whether `next` is the standby now, instead of the server of `link`. [`Ended::Lost`]: it can't be for now, and all is
+    /// as it was. Any other error: it isn't known, or the org isn't this server's.
+    async fn have_another(&mut self, link: &Link, next: &mut Next) -> Result<bool, Ended> {
+        let heard = match next.link.check() {
+            Ok(Some(heard)) => heard,
+            Ok(None) => return Ok(false),
+            Err(ended) => return Err(Ended::Lost(anyhow::anyhow!("{ended}"))),
+        };
+        if next.target.is_none() && self.gate().latest().saturating_sub(heard.has) <= NEARLY {
+            next.target = next.link.cover().map(|cover| self.sent.covers.also(cover));
+        }
+        if next.target.is_none_or(|all| heard.has < all) {
+            return Ok(false);
+        }
+        // From here on either may have the org. Nothing is published that one of them lacks, until it is known which.
+        let sent = self.sent.clone();
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            let main = sent.registry.main()?;
+            self.turn += 1;
+            let book = servers::book(&main);
+            let said = book.synced(&sent.name, sent.epoch, self.turn, Some(next.link.to.clone()));
+            match tokio::time::timeout(PATIENCE, said).await {
+                Ok(Ok(None)) => return Err(Ended::NotOurs),
+                Ok(Ok(Some(org))) if org.in_sync && org.standby.as_ref() == Some(&next.link.to) => {
+                    sent.covers.only(next.link.cover());
+                    return Ok(true);
+                }
+                Ok(Ok(Some(org))) if org.in_sync && org.standby.as_ref() == Some(&link.to) => {
+                    return Err(Ended::Lost(anyhow::anyhow!("it isn't to be the standby any more")));
+                }
+                Ok(Ok(Some(_))) => return Err(Ended::Useless("the row says otherwise".into())),
+                Ok(Err(e)) => tracing::debug!(org = sent.name, "having another standby: {e:#}"),
+                Err(_) => tracing::debug!(org = sent.name, "having another standby: the primary doesn't answer"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Err(Ended::Useless("which server is the standby isn't known".into()))
+    }
+}
+
+/// The task of a [`Link`].
+struct Dial {
+    sent: Arc<Sent>,
+    link: u64,
+    to: String,
+    in_sync: bool,
+    beside: Option<String>,
+    says: watch::Sender<Option<Heard>>,
+}
+
+impl Dial {
+    async fn connected(&self) -> Result<std::convert::Infallible, Ended> {
         let late = || anyhow::anyhow!("no answer for {PATIENCE:?}");
-        let main = self.registry.main()?;
-        let peers = self.registry.peers(&main)?;
+        let sent = &self.sent;
+        let main = sent.registry.main()?;
+        let peers = sent.registry.peers(&main)?;
         let known = {
-            let conn = follow::read_only(&self.app.dir().join("data.db"))?;
-            lineage(&conn)?
+            let conn = follow::read_only(&sent.app.dir().join("data.db"))?;
+            lineages(&conn)?.into_iter().find(|l| l.server == self.to)
         };
         let hello = Hello {
-            follower: self.registry.me.clone(),
+            follower: sent.registry.me.clone(),
             build: follow::build().into(),
             wants: Wants::StandBy(Copy {
-                name: self.name.clone(),
-                dir: self.dir.clone(),
-                epoch: self.epoch,
+                name: sent.name.clone(),
+                dir: sent.dir.clone(),
+                epoch: sent.epoch,
                 lineage: known.as_ref().map(|l| l.name.clone()),
                 seen: main.db().write_log().latest(),
             }),
             member: None,
         };
-        let address = peers.address(&main, standby).await?;
+        let address = peers.address(&main, &self.to).await?;
         drop(main);
         let stream = tokio::time::timeout(PATIENCE, peers.tls.connect(&address, Protocol::Frames, peers.timing));
         let stream = stream.await.map_err(|_| late())??;
@@ -477,7 +857,7 @@ impl Owner {
                 Err(_) => return Err(late()),
             };
             // (Dropping the channel's last sender ends the connection.)
-            Ok(match self.talk(standby, known, has, read, &tx).await {
+            Ok(match self.talk(known, has, read, &tx).await {
                 Ok(never) => match never {},
                 Err(Ended::Lost(e)) => return Err(e),
                 Err(ended) => ended,
@@ -486,10 +866,11 @@ impl Owner {
         Err(ended.await?)
     }
 
-    /// Whether the journal has what follows on `at`, the standby's last commit.
+    /// Whether the journal has what follows on `at`, the last commit of the other server.
     async fn goes_on(&self, known: Option<Lineage>, at: At) -> Result<bool, Ended> {
         let Some(known) = known else { return Ok(false) };
         let (latest, same) = self
+            .sent
             .app
             .db()
             .with_writer(|c| {
@@ -512,8 +893,7 @@ impl Owner {
     }
 
     async fn talk(
-        &mut self,
-        standby: &str,
+        &self,
         known: Option<Lineage>,
         has: Option<At>,
         mut read: Frames,
@@ -522,147 +902,56 @@ impl Owner {
         let at = match has {
             Some(at) if self.goes_on(known, at).await? => at.ts,
             _ if self.in_sync => return Err(Ended::Useless("it needs a new copy".into())),
-            _ => self.copy(standby, &mut read, tx).await?,
+            _ => self.copy(&mut read, tx).await?,
         };
-        let (heard, mut hearing) = watch::channel((at, Instant::now()));
-        let (began, lease) = (Instant::now(), lease(&self.registry));
-        // When the standby is known to have been there last.
-        let was_there = Arc::new(Mutex::new(began));
-        let mut tasks: JoinSet<crate::Result<()>> = JoinSet::new();
-        let (gate, last) = (self.app.db().shared_gate(), was_there.clone());
-        tasks.spawn(async move {
+        let (began, sent) = (Instant::now(), &self.sent);
+        let (heard, hearing) = watch::channel(at);
+        let mut feeding = JoinSet::new();
+        let feed = Feed {
+            path: sent.app.dir().join("data.db"),
+            storage: backup::local_storage_dir(sent.app.dir(), &sent.app.options().storage.backend),
+            at,
+            tx: tx.clone(),
+            began,
+            ping: PING.min(sent.covers.lease / 6),
+        };
+        feeding.spawn(feed.run(sent.app.db().gate().commits(), hearing));
+        let hear = async {
+            let mut there = None;
             loop {
                 let frame = read.next().await?;
                 let (ts, stamp) = frame.split_first_chunk().context("not a ts")?;
                 let stamp = Stamp::from_be_bytes(stamp.try_into().context("not a stamp")?);
                 if stamp > 0 {
-                    let at = began + Duration::from_millis(stamp);
-                    *last.lock().unwrap_or_else(|e| e.into_inner()) = at;
-                    gate.renew(at + lease.mul_f64(0.9));
+                    there = Some(began + Duration::from_millis(stamp));
                 }
-                heard.send_replace((u64::from_be_bytes(*ts), Instant::now()));
+                let has = u64::from_be_bytes(*ts);
+                heard.send_replace(has);
+                if let Some(there) = there {
+                    let heard = Heard { has, at: Instant::now(), there };
+                    sent.covers.heard(self.link, heard);
+                    self.says.send_replace(Some(heard));
+                }
             }
-        });
-        let mut commits = self.app.db().gate().commits();
-        let feed = Feed {
-            path: self.app.dir().join("data.db"),
-            storage: backup::local_storage_dir(self.app.dir(), &self.app.options().storage.backend),
-            at,
-            tx: tx.clone(),
-            began,
-            ping: PING.min(lease / 6),
         };
-        tasks.spawn(feed.run(commits.clone(), hearing.clone()));
-
-        // What the standby has to have before it counts as in sync.
-        let mut target = self.in_sync.then(|| *commits.borrow_and_update());
-        let mut noted = self.in_sync;
-        let mut looked = Instant::now();
-        let mut otherwise = 0;
-        let mut releasing = JoinSet::new();
-        let mut released = at;
-        loop {
-            let (has, at) = *hearing.borrow_and_update();
-            if at.elapsed() > PATIENCE {
-                return Err(anyhow::anyhow!("nothing heard for {:?}", at.elapsed()).into());
-            }
-            let db = self.app.db();
-            if self.in_sync || target.is_some() {
-                db.gate().has(has);
-            }
-            match target {
-                None if commits.borrow_and_update().saturating_sub(has) <= NEARLY => {
-                    let hearing = &hearing;
-                    // Between two batches: what has committed is published, what follows waits.
-                    target = Some(
-                        db.with_writer(|c| {
-                            db.gate().shut(hearing.borrow().0);
-                            storage::read_meta_u64(c, storage::META_TS)
-                        })
-                        .await?,
-                    );
-                    continue;
-                }
-                Some(all) if has >= all && !self.reached => {
-                    if !noted {
-                        let at = *was_there.lock().unwrap_or_else(|e| e.into_inner());
-                        self.app.db().gate().lease(Some(at + lease.mul_f64(0.9)));
-                        self.note_in_sync(standby).await?;
-                        noted = true;
-                    }
-                    self.reached = true;
-                    self.syncing.store(false, Ordering::SeqCst);
-                    self.ready.send_replace(true);
-                    tracing::debug!(org = self.name, standby, "an org's standby has everything");
-                    continue;
-                }
-                _ => {}
-            }
-            if looked.elapsed() >= LOOK {
-                looked = Instant::now();
-                // (Not the last one it has: by that it is known again. Waiting for the writer, on its own.)
-                if has.saturating_sub(1) > released && releasing.try_join_next().is_some() | releasing.is_empty() {
-                    released = has - 1;
-                    let app = self.app.clone();
-                    releasing.spawn(async move {
-                        let journal = app.db().journal();
-                        app.db().with_writer(|c| journal::release(c, journal, Consumer::Standby, released)).await
-                    });
-                }
-                let main = self.registry.main()?;
-                if let Some(org) = self.org(&main).await? {
-                    // (This server's copy of the main database may lag: twice.)
-                    let ours = org.epoch < self.epoch || (org.epoch == self.epoch && !org.deleted);
-                    let as_known = org.epoch < self.epoch
-                        || (org.standby.as_deref() == Some(standby) && (org.in_sync || !self.reached));
-                    otherwise = if ours && as_known { 0 } else { otherwise + 1 };
-                    if otherwise >= 2 {
-                        return Err(match ours {
-                            false => Ended::NotOurs,
-                            true => Ended::Useless("the row says otherwise".into()),
-                        });
-                    }
-                }
-            }
-            tokio::select! {
-                Ok(()) = hearing.changed() => {}
-                r = commits.changed(), if target.is_none() => r?,
-                Some(ended) = tasks.join_next() => {
-                    ended??;
-                    return Err(anyhow::anyhow!("the connection ended").into());
-                }
-                _ = tokio::time::sleep(PING) => {}
-            }
-        }
-    }
-
-    /// The gate is shut and the standby has all that was published: from here on it may have the org.
-    async fn note_in_sync(&mut self, standby: &str) -> Result<(), Ended> {
-        let main = self.registry.main()?;
-        self.turn += 1;
-        // Before asking: without an answer, it may have been noted.
-        self.in_sync = true;
-        let book = servers::book(&main);
-        let said = book.synced(&self.name, self.epoch, self.turn, Some(standby.to_string()));
-        match tokio::time::timeout(PATIENCE, said).await.context("the primary doesn't answer")?? {
-            None => Err(Ended::NotOurs),
-            Some(org) if org.in_sync => Ok(()),
-            Some(_) => {
-                self.in_sync = false;
-                self.app.db().gate().open();
-                Err(Ended::Useless("another server is the standby".into()))
-            }
-        }
+        let ended: crate::Result<std::convert::Infallible> = tokio::select! {
+            r = hear => r,
+            r = feeding.join_next() => match r {
+                Some(r) => Err(r?.err().unwrap_or_else(|| anyhow::anyhow!("the connection ended"))),
+                None => Err(anyhow::anyhow!("the connection ended")),
+            },
+        };
+        Ok(ended?)
     }
 
     /// Send a whole copy. Returns the ts it is at.
-    async fn copy(&mut self, standby: &str, read: &mut Frames, tx: &Out) -> Result<u64, Ended> {
-        let registry = self.registry.clone();
-        let _one = registry.copies.acquire().await?;
-        self.syncing.store(true, Ordering::SeqCst);
+    async fn copy(&self, read: &mut Frames, tx: &Out) -> Result<u64, Ended> {
+        let sent = &self.sent;
+        let _one = sent.registry.copies.acquire().await?;
+        sent.syncing.store(true, Ordering::SeqCst);
         let started = Instant::now();
         let name = format!("{:032x}", rand::random::<u128>());
-        let db = self.app.db();
+        let db = sent.app.db();
         let from = db
             .with_writer(|c| {
                 let journal = db.journal();
@@ -672,20 +961,26 @@ impl Owner {
                     ts: storage::read_meta_u64(c, storage::META_TS)?,
                     time: storage::read_meta_f64(c, storage::META_TIME)?,
                 };
-                let lineage = serde_json::to_string(&Lineage { name: name.clone(), from })?;
-                storage::write_meta(c, META_STANDBY, rusqlite::types::Value::Text(lineage))?;
-                journal::release(c, journal, Consumer::Standby, from.ts)?;
+                let mut known = lineages(c)?;
+                known.retain(|l| Some(&l.server) == self.beside.as_ref());
+                let alone = known.is_empty();
+                known.push(Lineage { server: self.to.clone(), name: name.clone(), from });
+                note_lineages(c, &known)?;
+                // (The other one has yet to say that it has what was committed before.)
+                if alone {
+                    journal::release(c, journal, Consumer::Standby, from.ts)?;
+                }
                 Ok(from)
             })
             .await?;
         follow::send(tx, &Control::Begin(name)).await?;
-        send_copy(&self.app, tx).await?;
+        send_copy(&sent.app, tx).await?;
         // (Opening it can take a while: its vector indexes are built.)
         let at: At = read.next_json().await?;
         if at.ts < from.ts {
             return Err(anyhow::anyhow!("the copy is older than the journal").into());
         }
-        tracing::info!(org = self.name, standby, took = ?started.elapsed(), "copied an org to its standby");
+        tracing::info!(org = sent.name, standby = self.to, took = ?started.elapsed(), "copied an org to its standby");
         Ok(at.ts)
     }
 }
@@ -703,11 +998,7 @@ struct Feed {
 }
 
 impl Feed {
-    async fn run(
-        mut self,
-        mut commits: watch::Receiver<u64>,
-        mut heard: watch::Receiver<(u64, Instant)>,
-    ) -> crate::Result<()> {
+    async fn run(mut self, mut commits: watch::Receiver<u64>, mut heard: watch::Receiver<u64>) -> crate::Result<()> {
         let mut conn = Some(follow::read_only(&self.path)?);
         // The recorded responses that were sent, up to this row.
         let mut answers = 0;
@@ -721,7 +1012,7 @@ impl Feed {
                 follow::send(&self.tx, &Control::Ping(stamp())).await?;
             }
             while in_flight.len() >= IN_FLIGHT {
-                let has = heard.borrow_and_update().0;
+                let has = *heard.borrow_and_update();
                 in_flight.retain(|ts| *ts > has);
                 if in_flight.len() >= IN_FLIGHT {
                     heard.changed().await?;
@@ -812,7 +1103,7 @@ impl Registry {
         let org = main.read(|db| async move { row(&db, &name).await }).await?.context("it knows no such org")?;
         let agreed = org.dir == copy.dir && org.server == owner && org.epoch <= copy.epoch;
         anyhow::ensure!(agreed && !org.deleted, "it knows that the org is somewhere else");
-        anyhow::ensure!(org.standby.as_deref() == Some(&self.me), "it isn't the org's standby");
+        anyhow::ensure!(org.keeps_copy(&self.me), "it isn't the org's standby");
         Ok(org.value)
     }
 }
@@ -831,6 +1122,7 @@ pub(crate) async fn keep(main: &App, owner: String, copy: Copy, read: Frames, tx
     let (dir_is_ours, later) = kept.take().await;
     // (After `stop_keeping` nobody makes this one end.)
     anyhow::ensure!(!registry.stopping.load(Ordering::SeqCst), "the server is stopping");
+    *kept.said() = Instant::now();
     let place = main.dir().join(DIR).join(&copy.dir);
     let options = org_options(main, &org);
     let keeper = Keeper {

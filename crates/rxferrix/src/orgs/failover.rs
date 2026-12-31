@@ -3,8 +3,8 @@
 //!
 //! - **Who keeps a copy.** Every org that has a database gets a standby, a server of the same version of the app that is
 //!   there and isn't drained: not the primary if there is another, of its own group if it can be, and of those the one
-//!   with the fewest copies. Another,
-//!   once nothing has been heard of it for [`GONE`].
+//!   with the fewest copies. Another once nothing has been heard of it for [`GONE`], and if it is drained: then it
+//!   goes on until the other has everything.
 //! - **Who is gone.** A server that hasn't reported for [`Failover::after`]. Counted in looks of this server, not by
 //!   clocks: one that was suspended, or has just started, takes nobody for gone before it has listened for that long.
 //! - **What moves.** The orgs of such a server whose standby has every write, if that is there. The others stay
@@ -119,8 +119,12 @@ impl Watch {
             self.tell(main, &lost.name).await?;
         }
         self.copies.clear();
+        for s in servers.iter().filter(|s| s.draining || !self.is_there(&s.name)) {
+            servers::no_next_standby(main, &s.name).await?;
+        }
         for s in there.into_iter().filter(|s| s.name != PRIMARY) {
             self.assign(main, s, None, false, &servers).await?;
+            // One that has every write stays until another has, unless it is gone.
             for standby in servers.iter().filter(|other| other.name != s.name) {
                 let gone = self.silent(&standby.name) >= GONE.max(self.failover.after);
                 if gone || standby.draining {
@@ -190,7 +194,8 @@ impl Watch {
         Ok(())
     }
 
-    /// Give the orgs of `of` that have the standby `standby` (or none) another, if there is one.
+    /// Give the orgs of `of` that have the standby `standby` (or none) another, if there is one. If they are in sync with
+    /// it, it is the next one.
     async fn assign(
         &mut self,
         main: &App,
@@ -205,15 +210,13 @@ impl Watch {
         }
         if self.copies.is_empty() {
             for s in servers {
-                let name = Some(s.name.clone());
-                let of = main.read(|db| async move {
-                    db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, name)).count().await
-                });
+                let name = s.name.clone();
+                let of = main.read(|db| async move { servers::copies_kept(&db, &name).await });
                 self.copies.insert(s.name.clone(), of.await? as usize);
             }
         }
         let mut to = Vec::new();
-        for org in orgs {
+        for org in orgs.into_iter().filter(|org| !in_sync || org.next_standby.is_none()) {
             let fits = |s: &&OrgServer| {
                 s.name != of.name
                     && Some(s.name.as_str()) != standby
@@ -228,17 +231,25 @@ impl Watch {
             *self.copies.entry(best.name.clone()).or_default() += 1;
             to.push((org, best.name.clone()));
         }
+        if to.is_empty() {
+            return Ok(());
+        }
         main.write(|db| async move {
             for (was, to) in to {
                 let Some(org) = row(&db, &was.name).await? else { continue };
                 if org.epoch != was.epoch
                     || org.standby != was.standby
                     || org.in_sync != was.in_sync
+                    || org.next_standby != was.next_standby
                     || org.server == to
                 {
                     continue;
                 }
-                db.replace(org.id, Org { standby: Some(to), in_sync: false, ..org.value }).await?;
+                let next = match in_sync {
+                    true => Org { next_standby: Some(to), ..org.value },
+                    false => Org { standby: Some(to), in_sync: false, next_standby: None, ..org.value },
+                };
+                db.replace(org.id, next).await?;
             }
             Ok(())
         })

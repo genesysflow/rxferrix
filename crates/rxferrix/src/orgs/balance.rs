@@ -104,8 +104,9 @@ impl<'a> Plan<'a> {
         of.get(s.is.name.as_str()).copied().unwrap_or(0)
     }
 
-    /// The least busy server of `group` that can take an org of `from`.
-    fn target(&self, from: &Server, group: &str) -> Option<&'a Server> {
+    /// The least busy server of `group` that can take an org of `from`. Rather not the one that has its copy: it would need
+    /// another first.
+    fn target(&self, from: &Server, group: &str, copy: Option<&str>) -> Option<&'a Server> {
         let fits = |s: &&Server| {
             s.is.name != from.is.name
                 && s.is.group == group
@@ -117,7 +118,7 @@ impl<'a> Plan<'a> {
         };
         // (With several at once, they go to different ones.)
         let busy = |s: &Server| s.is.cpu + 0.05 * Self::count(&self.into, s) as f64;
-        let last = |s: &Server| self.state.copies && s.is.name == PRIMARY;
+        let last = |s: &Server| (self.state.copies && s.is.name == PRIMARY, copy == Some(s.is.name.as_str()));
         self.state.servers.iter().filter(fits).min_by(|a, b| last(a).cmp(&last(b)).then(busy(a).total_cmp(&busy(b))))
     }
 
@@ -159,7 +160,7 @@ impl<'a> Plan<'a> {
                     continue;
                 };
                 if self.may_move(org, from)
-                    && let Some(to) = self.target(from, &org.group)
+                    && let Some(to) = self.target(from, &org.group, org.standby.as_deref())
                 {
                     over = over.saturating_sub(1);
                     self.add(org, from, to, why);
@@ -174,7 +175,7 @@ impl<'a> Plan<'a> {
             self.state.servers.iter().filter(|s| self.there(s) && !s.is.draining && s.is.cpu >= balance.busy).collect();
         busy.sort_by(|a, b| b.is.cpu.total_cmp(&a.is.cpu));
         for from in busy {
-            let Some(to) = self.target(from, &from.is.group).filter(|_| Self::count(&self.out, from) == 0) else {
+            let Some(to) = self.target(from, &from.is.group, None).filter(|_| Self::count(&self.out, from) == 0) else {
                 continue;
             };
             if self.state.copies && to.is.name == PRIMARY {
@@ -328,6 +329,7 @@ mod tests {
             move_failed_at: None,
             standby: None,
             in_sync: false,
+            next_standby: None,
             sync_turn: 0,
             from_standby: false,
         }

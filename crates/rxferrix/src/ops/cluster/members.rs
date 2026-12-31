@@ -27,7 +27,7 @@ use crate::runtime::App;
 /// This many commits behind, a server has nearly everything: the rest comes while it is waited for.
 const NEAR: u64 = 1000;
 /// Fewer than this can't do without one of them.
-const FEWEST: usize = 3;
+pub(crate) const FEWEST: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Request {
@@ -226,19 +226,38 @@ pub(crate) async fn serve(
 ) -> crate::Result<()> {
     follow::session(stream, Timing::default(), async |mut read, tx| {
         let request: Request = read.next_json().await?;
-        let reply = match request {
-            Request::List => Ok(Reply::Servers(cluster.status())),
-            Request::Join { name, address, id, build } => add(app, cluster, term, name, address, id, build).await,
-            Request::Remove { name } => remove(app, cluster, term, name).await,
-            Request::Keep { name } => stay(app, cluster, term, name).await,
-        };
-        let reply = reply.or_else(|e| match e.downcast::<Refused>() {
-            Ok(Refused(why)) => Ok(Reply::Refused(why)),
-            Err(e) => Err(e),
-        })?;
+        let reply = reply_to(app, cluster, term, request).await?;
         answer(read, tx, &reply).await
     })
     .await
+}
+
+async fn reply_to(app: &App, cluster: &Arc<Cluster>, term: u64, request: Request) -> crate::Result<Reply> {
+    let reply = match request {
+        Request::List => Ok(Reply::Servers(cluster.status())),
+        Request::Join { name, address, id, build } => add(app, cluster, term, name, address, id, build).await,
+        Request::Remove { name } => remove(app, cluster, term, name).await,
+        Request::Keep { name } => stay(app, cluster, term, name).await,
+    };
+    reply.or_else(|e| match e.downcast::<Refused>() {
+        Ok(Refused(why)) => Ok(Reply::Refused(why)),
+        Err(e) => Err(e),
+    })
+}
+
+/// What the app of a primary knows of the servers that elected it, for as long as it is the primary.
+#[derive(Clone)]
+pub(crate) struct Leads {
+    pub(super) cluster: std::sync::Weak<Cluster>,
+    pub(super) term: u64,
+}
+
+impl Leads {
+    /// For an administrator, on the primary. An error may pass: another server is becoming the primary.
+    pub(crate) async fn ask(&self, app: &App, request: Request) -> crate::Result<Reply> {
+        let cluster = self.cluster.upgrade().context("the server stops")?;
+        reply_to(app, &cluster, self.term, request).await
+    }
 }
 
 /// Whoever asked is told why not.
@@ -461,6 +480,15 @@ async fn next(app: &App, cluster: &Arc<Cluster>, term: u64, since: Instant) -> c
                         true => format!("organizations that have yet to move to another server: {left}"),
                         false => format!("it isn't there, and has organizations ({left}): start it, for them to move"),
                     },
+                );
+                continue;
+            }
+            let copies = crate::orgs::servers::copies_on(app, &name).await?;
+            // (Those of one that is gone are made again without it.)
+            if copies > 0 && (name == cluster.options.name || cluster.caller(&name).is_some()) {
+                cluster.waits(
+                    &name,
+                    format!("copies of organizations that have yet to be made on another server: {copies}"),
                 );
                 continue;
             }

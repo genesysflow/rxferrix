@@ -19,6 +19,9 @@
 //!   (`super::replicate`); `POST /api/admin/replication/snapshot` → `SnapshotInfo` (201).
 //! - `POST /api/admin/restore/point-in-time` with `{ toTs?, toTime?, generation? }` → `{ pendingRestore, restart }`:
 //!   a point-in-time restore from the replication target, checked and staged like an archive.
+//! - `GET /api/admin/servers` → `{ enabled: false }`, or with `--servers` `{ enabled: true, fewest, servers }`: which there
+//!   are (`super::cluster`); `DELETE /api/admin/servers/{name}` has one leave, `POST /api/admin/servers/{name}/keep` has it
+//!   stay after all.
 //! - `GET /metrics` → Prometheus text (404 unless enabled; bearer token if configured). See [`super::metrics`].
 
 use std::io::Write;
@@ -35,6 +38,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use super::backup::{self, BackupSpec, BackupTarget};
+use super::cluster::members::{Reply as Asked, Request};
 use super::export::{self, ExportFormat, ImportMode, ImportOptions};
 use super::restore;
 use crate::audit;
@@ -54,6 +58,9 @@ pub fn metrics_routes() -> Router<App> {
 /// The administrators' routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
     database_routes()
+        .route("/api/admin/servers", get(list_servers))
+        .route("/api/admin/servers/{name}", axum::routing::delete(remove_server))
+        .route("/api/admin/servers/{name}/keep", post(keep_server))
         .route("/api/admin/olap", get(olap_status))
         .route("/api/admin/olap/rebuild", post(olap_rebuild))
         .route("/api/admin/olap/query", post(olap_query))
@@ -275,6 +282,57 @@ async fn delete_backup(State(app): State<App>, _: AsAdmin, Path(name): Path<Stri
         return Err(not_found(format!("Backup {name} does not exist")).into());
     }
     Ok((no_store(), axum::Json(json!({ "deleted": true }))).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Several servers (`super::cluster`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+async fn list_servers(State(app): State<App>, _: AsAdmin) -> Reply {
+    let Some(leads) = app.leads().get() else {
+        return Ok((no_store(), axum::Json(json!({ "enabled": false }))).into_response());
+    };
+    let Asked::Servers(servers) = leads.ask(&app, Request::List).await? else {
+        return Err(anyhow::anyhow!("an answer to something else").into());
+    };
+    let fewest = super::cluster::members::FEWEST;
+    Ok((no_store(), axum::Json(json!({ "enabled": true, "fewest": fewest, "servers": servers }))).into_response())
+}
+
+async fn change_servers(
+    app: App,
+    admin: Option<Id<Admin>>,
+    action: &'static str,
+    name: &str,
+    request: Request,
+) -> Reply {
+    let Some(leads) = app.leads().get() else {
+        let why = "This is the only server: there are several with `serve --servers`";
+        return Err(AuthFailure::new(404, "servers_off", why).into());
+    };
+    match leads.ask(&app, request).await {
+        Ok(Asked::Done) => {}
+        Ok(Asked::Refused(why)) => return Err(AuthFailure::new(400, "server_change_refused", why).into()),
+        Ok(other) => return Err(anyhow::anyhow!("an answer to something else: {other:?}").into()),
+        // Asking for the same once more changes nothing.
+        Err(e) => {
+            tracing::warn!("a change of the servers: {e:#}");
+            let why = "Another server is becoming the primary, or too few of them are there. Look at the list of \
+                       servers, and try again if it doesn't show the change.";
+            return Err(AuthFailure::new(503, "primary_unavailable", why).into());
+        }
+    }
+    audit_ops(&app, admin, action, json!({ "server": name })).await;
+    Ok((no_store(), axum::Json(json!({ "done": true }))).into_response())
+}
+
+/// `DELETE /api/admin/servers/{name}`: it leaves once its orgs are elsewhere, which the list shows.
+async fn remove_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
+    change_servers(app, admin, "server_remove", &name, Request::Remove { name: name.clone() }).await
+}
+
+async fn keep_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
+    change_servers(app, admin, "server_keep", &name, Request::Keep { name: name.clone() }).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

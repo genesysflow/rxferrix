@@ -60,6 +60,11 @@ pub(crate) async fn is_joining(db: &QueryDb, name: &str) -> crate::Result<bool> 
     Ok(list.is_some_and(|list| list.get(name).is_some_and(|s| s.part == Part::Joining)))
 }
 
+/// Whether the server `name` is to go, by the list in `db`.
+pub(crate) async fn is_leaving(db: &QueryDb, name: &str) -> crate::Result<bool> {
+    Ok(db.query::<ServerList>().first().await?.is_some_and(|list| list.is_leaving(name)))
+}
+
 impl ServerList {
     pub(crate) fn begin<'a>(servers: impl IntoIterator<Item = (&'a str, &'a str)>) -> ServerList {
         let listed = |(name, address): (&str, &str)| ListedServer {

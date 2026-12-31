@@ -252,6 +252,12 @@ async fn arrived_in(db: &MutationDb, name: &str, to: &str, epoch: i64, now: f64)
     if org.moving_to.as_deref() != Some(to) || org.epoch != epoch {
         return Ok(false);
     }
+    // The copy goes on with the org: it is of the same history ([`super::moving::Part::End`]).
+    let next = org.next_standby.clone().filter(|next| next != to);
+    let (standby, next_standby, in_sync) = match org.standby.clone() {
+        Some(standby) if standby != to => (Some(standby), next, org.in_sync),
+        _ => (next, None, false),
+    };
     let moved = Org {
         server: to.to_string(),
         moving_to: None,
@@ -259,9 +265,9 @@ async fn arrived_in(db: &MutationDb, name: &str, to: &str, epoch: i64, now: f64)
         moved_at: Some(now),
         epoch: epoch + 1,
         open: true,
-        // (Its copy goes on from another history.)
-        standby: org.value.standby.clone().filter(|standby| standby != to),
-        in_sync: false,
+        standby,
+        in_sync,
+        next_standby,
         sync_turn: 0,
         from_standby: false,
         ..org.value
@@ -270,8 +276,9 @@ async fn arrived_in(db: &MutationDb, name: &str, to: &str, epoch: i64, now: f64)
     Ok(true)
 }
 
-/// What the server that claimed the org at `epoch` says of its standby: that it has everything, or that this server goes
-/// on without it. The later `turn` counts, whatever arrives last. The row as it is then; `None`: it has the org no more.
+/// What the server that claimed the org at `epoch` says of its copies: that `standby` has everything, which is the
+/// standby from then on if it was to be the next one, or that this server goes on without any. The later `turn` counts,
+/// whatever arrives last. The row as it is then; `None`: it has the org no more.
 async fn synced_in(
     db: &MutationDb,
     name: &str,
@@ -283,9 +290,18 @@ async fn synced_in(
     if org.sync_turn >= turn {
         return Ok(Some(org.value));
     }
-    let in_sync = standby.is_some() && standby == org.standby;
-    let next = Org { in_sync, sync_turn: turn, ..org.value };
-    db.replace(org.id, next.clone()).await?;
+    let org_id = org.id;
+    let mut next = Org { sync_turn: turn, ..org.value };
+    if standby.is_none() {
+        next.in_sync = false;
+        // (That one was to go.)
+        next.standby = next.next_standby.take().or(next.standby);
+    } else if standby == next.standby {
+        next.in_sync = true;
+    } else if standby == next.next_standby {
+        (next.standby, next.next_standby, next.in_sync) = (standby, None, true);
+    }
+    db.replace(org_id, next.clone()).await?;
     Ok(Some(next))
 }
 
@@ -304,8 +320,9 @@ pub(super) async fn fail_over_in(db: &MutationDb, name: &str, epoch: i64, now: f
         moved_at: Some(now),
         // (Not where it was put.)
         pinned: false,
-        standby: None,
+        standby: org.next_standby.clone().filter(|next| *next != to),
         in_sync: false,
+        next_standby: None,
         sync_turn: 0,
         from_standby: true,
         ..org.value
@@ -437,8 +454,7 @@ pub async fn unneeded(ctx: &MutationCtx, dirs: Vec<String>, server: String) -> R
     for dir in dirs {
         let name = dir.split_once('.').map_or("", |(name, _)| name);
         let org = row(&ctx.db, name).await?.filter(|org| org.dir == dir);
-        let needed = org
-            .is_some_and(|org| org.standby.as_deref() == Some(&server) || (org.server == server && org.from_standby));
+        let needed = org.is_some_and(|org| org.keeps_copy(&server) || (org.server == server && org.from_standby));
         if !needed {
             unneeded.push(dir);
         }
@@ -659,6 +675,10 @@ pub async fn set_group(ctx: &MutationCtx, name: String, group: Option<String>) -
 pub async fn drain(ctx: &MutationCtx, name: String, on: bool) -> Result<()> {
     ctx.auth.require_admin()?;
     let Some(s) = server(&ctx.db, &name).await? else { return Err(no_server(&name)) };
+    if !on && crate::ops::cluster::list::is_leaving(&ctx.db, &name).await? {
+        let message = format!("`{name}` is leaving the servers: have it stay there first");
+        return Err(UserError::new("server_leaving", message).into());
+    }
     ctx.db.replace(s.id, OrgServer { draining: on, ..s.value }).await?;
     Ok(())
 }
@@ -730,9 +750,69 @@ pub(crate) async fn forget_others(main: &App, there: std::collections::BTreeSet<
 async fn no_standby(db: &MutationDb, name: &str) -> crate::Result<()> {
     let kept = Some(name.to_string());
     for org in db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, kept)).collect().await? {
-        db.replace(org.id, Org { standby: None, in_sync: false, ..org.value }).await?;
+        let standby = org.next_standby.clone();
+        db.replace(org.id, Org { standby, in_sync: false, next_standby: None, ..org.value }).await?;
+    }
+    forget_next(db, name).await
+}
+
+/// The server `name` isn't to keep copies instead of others.
+async fn forget_next(db: &MutationDb, name: &str) -> crate::Result<()> {
+    let next = Some(name.to_string());
+    let of = db.query::<Org>().with_index(Org::by_next_standby, |q| q.eq(Org::next_standby, next));
+    for org in of.collect().await? {
+        db.replace(org.id, Org { next_standby: None, ..org.value }).await?;
     }
     Ok(())
+}
+
+/// [`forget_next`], if there is anything to forget.
+pub(super) async fn no_next_standby(main: &App, name: &str) -> crate::Result<()> {
+    let next = Some(name.to_string());
+    let of = main.read(|db| async move {
+        db.query::<Org>().with_index(Org::by_next_standby, |q| q.eq(Org::next_standby, next)).first().await
+    });
+    if of.await?.is_none() {
+        return Ok(());
+    }
+    let name = name.to_string();
+    main.write(|db| async move { forget_next(&db, &name).await }).await
+}
+
+/// How many orgs the server `name` keeps the only other copy of that has every write.
+pub(crate) async fn copies_on(main: &App, name: &str) -> crate::Result<u64> {
+    let name = Some(name.to_string());
+    main.read(|db| async move {
+        let of = db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, name));
+        of.filter(|org| org.in_sync && !org.deleted).count().await
+    })
+    .await
+}
+
+/// How many copies the server `name` keeps, or is to.
+pub(super) async fn copies_kept(db: &crate::QueryDb, name: &str) -> crate::Result<u64> {
+    let name = Some(name.to_string());
+    let of = db.query::<Org>().with_index(Org::by_standby, |q| q.eq(Org::standby, name.clone())).count().await?;
+    let next = db.query::<Org>().with_index(Org::by_next_standby, |q| q.eq(Org::next_standby, name));
+    Ok(of + next.count().await?)
+}
+
+/// Where another copy of `org` can go, which is about to move to the one it has.
+async fn another_standby(db: &MutationDb, org: &Org, now: f64) -> crate::Result<Option<String>> {
+    let all: Vec<OrgServer> = db.query::<OrgServer>().collect().await?.into_iter().map(|s| s.value).collect();
+    let build = all.iter().find(|s| s.name == org.server).map(|s| s.build.clone());
+    let mut best = None;
+    for s in all {
+        let taken = s.name == org.server || Some(&s.name) == org.standby.as_ref();
+        if taken || !s.is_open() || now - s.seen > SILENT_MS || Some(&s.build) != build.as_ref() {
+            continue;
+        }
+        let rank = (s.name == PRIMARY, s.group != org.group, copies_kept(db, &s.name).await?);
+        if best.as_ref().is_none_or(|(least, _)| rank < *least) {
+            best = Some((rank, s.name));
+        }
+    }
+    Ok(best.map(|(_, name)| name))
 }
 
 fn no_server(name: &str) -> crate::Error {
@@ -758,6 +838,9 @@ pub(super) async fn start_move(db: &MutationDb, name: &str, to: &str, pin: bool,
     let mut row = org.value;
     if pin {
         (row.pinned, row.group) = (true, target.value.group);
+    }
+    if row.in_sync && row.standby.as_deref() == Some(to) && row.next_standby.is_none() {
+        row.next_standby = another_standby(db, &row, now).await?;
     }
     let next = if row.used || row.open {
         Org { moving_to: Some(to.to_string()), move_started: Some(now), move_error: None, ..row }

@@ -495,6 +495,8 @@ struct AppInner {
     olap: OnceLock<Arc<crate::olap::OlapService>>,
     /// The server that clients' mutations and actions run on, while this one follows it (`crate::ops::follow`).
     primary: OnceLock<crate::ops::follow::calls::Primary>,
+    /// As the primary of servers that elect one: to see to which there are.
+    leads: OnceLock<crate::ops::cluster::members::Leads>,
     /// Where uploaded files are sent ahead of their commits, on an elected primary (`crate::ops::follow::files`).
     file_spread: OnceLock<crate::ops::follow::files::Spread>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
@@ -747,6 +749,7 @@ impl App {
                 determinism,
                 olap: OnceLock::new(),
                 primary: OnceLock::new(),
+                leads: OnceLock::new(),
                 file_spread: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
                 socket_count,
@@ -1010,6 +1013,11 @@ impl App {
     /// Set once, when this server starts to follow another one (`crate::ops::follow`).
     pub(crate) fn primary(&self) -> &OnceLock<crate::ops::follow::calls::Primary> {
         &self.inner.primary
+    }
+
+    /// Set on the primary of several servers that elect it.
+    pub(crate) fn leads(&self) -> &OnceLock<crate::ops::cluster::members::Leads> {
+        &self.inner.leads
     }
 
     /// Look up a function of `kind`. Internal functions are only found when `origin` allows them; dev-only functions

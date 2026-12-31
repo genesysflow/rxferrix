@@ -3,7 +3,7 @@
  *
  * Routes: `/_/` overview, `/_/data[/<table>][?doc=<id>]`, `/_/functions[?fn=<path>]`, `/_/logs[?fn=<path>&minUs=<µs>]`, `/_/users`,
  * `/_/files[?file=<id>]`, `/_/scheduler[?state=<state>]`, `/_/workflows[?state=<state>&id=<id>]`, `/_/migrations`, `/_/backups`, `/_/analytics`, `/_/environment`, `/_/settings`,
- * `/_/orgs[?q=<name>]`, `/_/audit[?action=…&table=…&target=…&admin=…]`, `/_/account`, `/_/setup#token=…`.
+ * `/_/orgs[?q=<name>]`, `/_/servers`, `/_/audit[?action=…&table=…&target=…&admin=…]`, `/_/account`, `/_/setup#token=…`.
  *
  * `/_/orgs/<name>/<route>` is the same dashboard for the database of one org ({@link ORG}).
  */
@@ -33,6 +33,7 @@ export type Page =
   | "logs"
   | "users"
   | "orgs"
+  | "servers"
   | "files"
   | "scheduler"
   | "workflows"
@@ -71,6 +72,7 @@ export function parseRoute(pathname: string, search: string): Route {
     "logs",
     "users",
     "orgs",
+    "servers",
     "files",
     "scheduler",
     "workflows",

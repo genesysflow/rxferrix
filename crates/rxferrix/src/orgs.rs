@@ -102,6 +102,8 @@ const ROOM_WAIT: Duration = Duration::from_secs(5);
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// How long a new socket waits for its org to have moved to another server.
 const MOVE_WAIT: Duration = Duration::from_secs(15);
+/// How long an org that is to move to where its copy is waits for another copy.
+const ANOTHER_COPY_MS: f64 = 120_000.0;
 /// An org that can't be opened for its jobs is tried again after this.
 const RETRY_WAKE_MS: f64 = 60_000.0;
 
@@ -115,6 +117,8 @@ const RETRY_WAKE_MS: f64 = 60_000.0;
 #[index(by_moving_to = [moving_to])]
 #[index(by_standby = [standby])]
 #[index(by_copy = [server, used, in_sync, standby])]
+#[index(by_next_standby = [next_standby])]
+#[index(by_next_copy = [server, next_standby])]
 pub struct Org {
     pub name: String,
     // Its directory, in `<dir>/orgs`: the name and a random part, so that another org of this name later has nothing
@@ -147,10 +151,19 @@ pub struct Org {
     pub standby: Option<String>,
     // That copy has every write that anyone was told of.
     pub in_sync: bool,
+    // The server that is to keep it instead: once its copy has everything too, it is the standby ([`standby`]).
+    pub next_standby: Option<String>,
     // Counts, within an epoch, what the server that has it said of the copy.
     pub sync_turn: i64,
     // It has just changed hands to its standby, which has yet to put its copy in place.
     pub from_standby: bool,
+}
+
+impl Org {
+    /// Whether the server `name` keeps a copy of it, or is to.
+    fn keeps_copy(&self, name: &str) -> bool {
+        self.standby.as_deref() == Some(name) || self.next_standby.as_deref() == Some(name)
+    }
 }
 
 /// Settings of [`crate::RxFerrix::orgs`].
@@ -319,6 +332,7 @@ impl Orgs {
             move_failed_at: None,
             standby: None,
             in_sync: false,
+            next_standby: None,
             sync_turn: 0,
             from_standby: false,
         };
@@ -372,6 +386,8 @@ pub struct OrgSummary {
     /// The server that keeps a copy of it, and whether that has every write.
     pub standby: Option<String>,
     pub in_sync: bool,
+    /// The server that is to keep it instead, and is getting it.
+    pub next_standby: Option<String>,
 }
 
 /// The orgs by name, those that start with `search` if given (administrators only). Paginated and live.
@@ -399,6 +415,7 @@ pub async fn list(
         move_error: org.value.move_error,
         standby: org.value.standby,
         in_sync: org.value.in_sync,
+        next_standby: org.value.next_standby,
     };
     Ok(PaginationResult {
         page: page.page.into_iter().map(summary).collect(),
@@ -576,8 +593,8 @@ pub(crate) struct Registry {
     copies: Semaphore,
     /// The copies of other servers' orgs here, by directory.
     kept: Mutex<HashMap<String, Arc<standby::Kept>>>,
-    /// When closed orgs were last opened to have them copied.
-    copied: Mutex<HashMap<String, Instant>>,
+    /// When closed orgs were last opened to have them copied, and to which server.
+    copied: Mutex<HashMap<String, (Option<String>, Instant)>>,
 }
 
 impl Registry {
@@ -1231,7 +1248,13 @@ impl Registry {
                 orgs.take(moving::FETCHES * 4).await
             })
             .await?;
-        for org in incoming.into_iter().filter(|org| !org.deleted) {
+        // One that is to go to where its copy is: once there is another copy, unless that takes too long.
+        let now = main.db().clock().now_ms();
+        let waits = |org: &Org| {
+            let copy_here = org.in_sync && org.next_standby.is_some() && org.standby.as_deref() == Some(&self.me);
+            copy_here && org.move_started.is_some_and(|at| now - at < ANOTHER_COPY_MS)
+        };
+        for org in incoming.into_iter().filter(|org| !org.deleted && !waits(org)) {
             if self.fetching().len() >= moving::FETCHES || self.stopping.load(Ordering::SeqCst) {
                 break;
             }
@@ -1260,18 +1283,25 @@ impl Registry {
         let me = self.me.clone();
         let orgs = main
             .read(|db| async move {
-                let orgs = db.query::<Org>().with_index(Org::by_copy, |q| {
-                    q.eq(Org::server, me).eq(Org::used, true).eq(Org::in_sync, false).gt(Org::standby, None)
+                let without = db.query::<Org>().with_index(Org::by_copy, |q| {
+                    q.eq(Org::server, me.clone()).eq(Org::used, true).eq(Org::in_sync, false).gt(Org::standby, None)
                 });
-                orgs.take(256).await
+                let another = db.query::<Org>();
+                let another = another
+                    .with_index(Org::by_next_copy, |q| q.eq(Org::server, me.clone()).gt(Org::next_standby, None));
+                let mut orgs = without.take(256).await?;
+                orgs.extend(another.take(256).await?);
+                Ok(orgs)
             })
             .await?;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        copied.retain(|_, at| at.elapsed() < AGAIN);
-        let closed = orgs.into_iter().filter(|org| !org.open && !org.deleted && !copied.contains_key(&org.name));
-        let names: Vec<String> = closed.take(free).map(|org| org.value.name).collect();
-        copied.extend(names.iter().map(|name| (name.clone(), Instant::now())));
-        Ok(names)
+        copied.retain(|_, (_, at)| at.elapsed() < AGAIN);
+        let to = |org: &Org| org.next_standby.clone().or(org.standby.clone());
+        let tried = |org: &Org| copied.get(&org.name).is_some_and(|(server, _)| *server == to(org));
+        let closed = orgs.into_iter().filter(|org| !org.open && !org.deleted && !tried(org));
+        let some: Vec<_> = closed.take(free).map(|org| (org.name.clone(), to(&org))).collect();
+        copied.extend(some.iter().map(|(name, to)| (name.clone(), (to.clone(), Instant::now()))));
+        Ok(some.into_iter().map(|(name, _)| name).collect())
     }
 
     /// Returns when the next closed org has something to do.

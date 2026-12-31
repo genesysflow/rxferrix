@@ -80,8 +80,9 @@ pub(super) enum Part {
     Copied { files: bool },
     /// Responses of mutations, for clients that didn't get them.
     Responses(Vec<(i64, dedup::Record)>),
-    /// Everything has been sent, up to `ts`. `epoch`: the org's.
-    End { ts: u64, epoch: i64, last_creation_time: f64 },
+    /// Everything has been sent, up to `ts`. `epoch`: the org's. `copies`: which servers have a copy of it, and the names
+    /// of those ([`standby`]).
+    End { ts: u64, epoch: i64, last_creation_time: f64, copies: Vec<(String, String)> },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -441,7 +442,7 @@ impl Registry {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::join!(app.stop_tasks(CLOSE_GRACE), app.finish_running_actions(CLOSE_GRACE));
-        let sent = send_rest(&app, epoch, feed, &tx).await;
+        let sent = send_rest(&app, epoch, feed, &tx, shipper.is_some()).await;
         let let_go = async {
             standby::finish(shipper, &app).await;
             self.let_go(&name, app, router, lock, place).await
@@ -502,9 +503,11 @@ impl Registry {
 }
 
 /// Seal the org and send what the other server doesn't have yet.
-async fn send_rest(app: &App, epoch: i64, feed: Feed, tx: &Out) -> crate::Result<()> {
+async fn send_rest(app: &App, epoch: i64, feed: Feed, tx: &Out, copied: bool) -> crate::Result<()> {
     app.logs().flush().await?;
     let ts = app.db().seal().await?;
+    // The other server can only go on with a copy that has all of it.
+    let copies = if copied { standby::last_commits(app).await? } else { Vec::new() };
     let Feed { mut task, stop, copied_at, mut sent } = feed;
     stop.send_replace(Some(ts));
     task.join_next().await.context("feeding")???;
@@ -522,7 +525,7 @@ async fn send_rest(app: &App, epoch: i64, feed: Feed, tx: &Out) -> crate::Result
     for responses in responses.chunks(BATCH) {
         send_part(tx, &Part::Responses(responses.to_vec())).await?;
     }
-    send_part(tx, &Part::End { ts, epoch, last_creation_time }).await
+    send_part(tx, &Part::End { ts, epoch, last_creation_time, copies }).await
 }
 
 /// Move an org's directory `dir`, which another server has now, to `orgs-moved/`.
@@ -685,7 +688,7 @@ impl Incoming {
         let mut responses = Vec::new();
         let mut has = db.snapshot().await?.ts;
         ack(tx, has).await?;
-        let end = loop {
+        let (end, copies) = loop {
             let frame = read.next().await?;
             if frame[0] != b'{' {
                 let (db, runtime) = (db.clone(), tokio::runtime::Handle::current());
@@ -700,13 +703,16 @@ impl Incoming {
             match serde_json::from_slice(&frame)? {
                 Part::File { of, path, bytes } => self.file(read, of, &path, bytes, &mut dirs, None).await?,
                 Part::Responses(more) => responses.extend(more),
-                Part::End { ts, epoch, last_creation_time } => break End { ts, epoch, last_creation_time },
+                Part::End { ts, epoch, last_creation_time, copies } => {
+                    break (End { ts, epoch, last_creation_time }, copies);
+                }
                 Part::Copied { .. } => anyhow::bail!("a part out of order"),
             }
         };
         anyhow::ensure!(has == end.ts, "the copy is at ts {has}, the org at ts {}", end.ts);
         db.with_writer(move |c| {
             dedup::import(c, responses)?;
+            standby::note_copies(c, copies)?;
             let last = storage::read_meta_f64(c, storage::META_LAST_CREATION_TIME)?.max(end.last_creation_time);
             storage::write_meta(c, storage::META_LAST_CREATION_TIME, rusqlite::types::Value::Real(last))
         })

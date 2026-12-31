@@ -78,7 +78,8 @@ impl Options {
             anyhow::ensure!(names.len() == self.servers.len(), "--servers names a server twice");
             anyhow::ensure!(
                 names.contains(self.name.as_str()),
-                "--servers doesn't have this server, `{}` (--server-name)",
+                "--servers doesn't have this server, `{}` (--server-name): to have it join them, say where it is with \
+                 --server-address",
                 self.name
             );
             anyhow::ensure!(

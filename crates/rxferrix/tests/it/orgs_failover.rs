@@ -296,3 +296,238 @@ async fn a_listed_server_comes_back_with_an_empty_disk() {
     b.stop().await;
     c.stop().await;
 }
+
+/// Notes every state of an org's row in which no other server had every write.
+struct Watched {
+    task: tokio::task::JoinHandle<Vec<String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Primary {
+    fn watch(&self, org: &'static str) -> Watched {
+        let (app, stop) = (self.t.app().clone(), Arc::new(AtomicBool::new(false)));
+        let stopping = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut alone = Vec::new();
+            while !stopping.load(Ordering::SeqCst) {
+                let rows = app.query::<fleet::rows>(()).await.unwrap();
+                let row = rows.into_iter().find(|row| row.name == org).unwrap();
+                if !row.in_sync {
+                    alone.push(format!("on {}, copy on {:?}", row.server, row.standby));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            alone.dedup();
+            alone
+        });
+        Watched { task, stop }
+    }
+
+    fn writers(&self, org: &str, token: &str, n: usize, to: &[std::net::SocketAddr]) -> Writers {
+        let stop = Arc::new(AtomicBool::new(false));
+        let write = |i: usize| {
+            let url = format!("ws://{}/api/orgs/{org}", to[i % to.len()]);
+            tokio::spawn(write_through(url, token.to_string(), format!("client-{i}"), stop.clone()))
+        };
+        Writers { clients: (0..n).map(write).collect(), stop }
+    }
+}
+
+impl Watched {
+    async fn never_alone(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        assert_eq!(self.task.await.unwrap(), Vec::<String>::new());
+    }
+}
+
+struct Writers {
+    clients: Vec<tokio::task::JoinHandle<Client>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Writers {
+    async fn done(self) -> Vec<Client> {
+        self.stop.store(true, Ordering::SeqCst);
+        futures::future::join_all(self.clients).await.into_iter().map(|client| client.unwrap()).collect()
+    }
+}
+
+fn copy_made(dir: &std::path::Path, org: &str) -> Vec<u8> {
+    std::fs::read(copy_of(dir, org).unwrap().join("standby.json")).unwrap()
+}
+
+/// A server that is to go keeps its copies until others have them: there is one with every write all the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_stays_until_there_is_another() {
+    let p = Primary::start(covered(NEVER)).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.create_on("acme", "b", &ann).await;
+    assert_eq!(p.in_sync("acme").await, "c");
+    let d = p.member("d", "default").await;
+    let watched = p.watch("acme");
+    let writers = p.writers("acme", &ann, 6, &[p.addr, b.f.addr]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    p.as_admin::<servers::drain>(("c".to_string(), true)).await.unwrap();
+    until("there is another copy", async || p.row("acme").await.standby.as_deref() == Some("d")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let clients = writers.done().await;
+    let longest = clients.iter().map(|c| c.longest).max().unwrap();
+    println!("{} writes, the longest took {longest:?}", clients.iter().map(|c| c.acked.len()).sum::<usize>());
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+    watched.never_alone().await;
+    c.stop().await;
+
+    // The server that has it now, and the owner, go on with that copy when they start again.
+    let made = copy_made(d.dir.path(), "acme");
+    let d = p.member_in(d.stop().await, server("d", "default")).await;
+    p.in_sync("acme").await;
+    let write = async |text: &str| {
+        at(p.addr, "acme").ok("mutation", &app::add::path(), json!({ "text": text }), &ann).await;
+    };
+    write("both again").await;
+    let watched = p.watch("acme");
+    let b = p.member_in(b.stop().await, server("b", "default")).await;
+    until("the org is there again", async || {
+        at(p.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await.0 == 200
+    })
+    .await;
+    write("and again").await;
+    watched.never_alone().await;
+    assert_eq!(copy_made(d.dir.path(), "acme"), made, "it got only what it lacked");
+
+    // Its server loses its disk.
+    drop(b.stop().await);
+    let epoch = p.row("acme").await.epoch;
+    p.t.action::<servers::fail_over>(("acme".to_string(), epoch)).await.unwrap().unwrap();
+    all_there_once(notes(&d.f.app, "acme").await, &clients, &["first", "both again", "and again"]);
+    d.stop().await;
+}
+
+/// An org's copy stays where it is when the org moves, and goes on from there; if it moves to its copy, there is another
+/// first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_that_moves_keeps_its_copy() {
+    let p = Primary::start(covered(NEVER)).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.create_on("acme", "b", &ann).await;
+    assert_eq!(p.in_sync("acme").await, "c");
+    let d = p.member("d", "default").await;
+    let made = copy_made(c.dir.path(), "acme");
+    let watched = p.watch("acme");
+    let writers = p.writers("acme", &ann, 6, &[p.addr, b.f.addr, c.f.addr, d.f.addr]);
+    for to in ["d", "b", "d"] {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        p.moved("acme", to).await;
+        assert_eq!(p.row("acme").await.standby.as_deref(), Some("c"));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(copy_made(c.dir.path(), "acme"), made, "no other copy was made");
+    // To its copy, and on.
+    for to in ["c", "b", "c", "d"] {
+        p.moved("acme", to).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let clients = writers.done().await;
+    println!("the longest took {:?}", clients.iter().map(|c| c.longest).max().unwrap());
+    watched.never_alone().await;
+    drop(d.stop().await);
+    let row = p.row("acme").await;
+    p.t.action::<servers::fail_over>(("acme".to_string(), row.epoch)).await.unwrap().unwrap();
+    let has = [(PRIMARY, p.t.app()), ("b", &b.f.app), ("c", &c.f.app)];
+    let has = has.into_iter().find(|(name, _)| Some(*name) == row.standby.as_deref()).unwrap().1;
+    all_there_once(notes(has, "acme").await, &clients, &["first"]);
+    b.stop().await;
+    c.stop().await;
+}
+
+/// Orgs that nobody uses are opened for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_of_closed_orgs_go_elsewhere_too() {
+    const ORGS: usize = 12;
+    let p = Primary::start(covered(NEVER).idle(Duration::from_millis(200))).await;
+    let (ann, _) = p.user("ann").await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    for n in 0..ORGS {
+        p.create_on(&format!("org-{n}"), "b", &ann).await;
+        assert_eq!(p.in_sync(&format!("org-{n}")).await, "c");
+    }
+    until("all are closed", async || b.f.app.org_stats().open == 0).await;
+    let d = p.member("d", "default").await;
+    let watched = p.watch("org-7");
+    p.as_admin::<servers::drain>(("c".to_string(), true)).await.unwrap();
+    until("all have another copy", async || {
+        let rows = p.t.query::<fleet::rows>(()).await.unwrap();
+        rows.iter().all(|org| org.in_sync && org.standby.as_deref() == Some("d"))
+    })
+    .await;
+    watched.never_alone().await;
+    until("all are closed again", async || b.f.app.org_stats().open == 0).await;
+    for member in [b, c, d] {
+        member.stop().await;
+    }
+}
+
+/// The server that is getting another copy goes, and then the one that has the copy goes while the next one gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_copy_can_fail() {
+    let p = Primary::start(covered(Duration::from_secs(1))).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.create_on("acme", "b", &ann).await;
+    assert_eq!(p.in_sync("acme").await, "c");
+    // Enough for a copy to take a moment.
+    for n in 0..60 {
+        let text = format!("{n}-{}", "x".repeat(500_000));
+        at(p.addr, "acme").ok("mutation", &app::add::path(), json!({ "text": text }), &ann).await;
+    }
+    let d = p.member("d", "default").await;
+    let watched = p.watch("acme");
+    let writers = p.writers("acme", &ann, 4, &[p.addr, c.f.addr]);
+    let seen = async |what: &str, is: &dyn Fn(&rxferrix::orgs::Org) -> bool| {
+        let mut commits = p.t.app().db().write_log().subscribe();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !is(&p.row("acme").await) {
+                commits.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    p.as_admin::<servers::drain>(("c".to_string(), true)).await.unwrap();
+    seen("d is the next", &|row| row.next_standby.as_deref() == Some("d")).await;
+    let d = d.stop().await;
+    // Meanwhile the old one goes on; then it is the primary's turn.
+    seen("another is the next", &|row| {
+        row.next_standby.as_deref() == Some(PRIMARY) || row.standby.as_deref() == Some(PRIMARY)
+    })
+    .await;
+    seen("the primary has the copy", &|row| row.in_sync && row.standby.as_deref() == Some(PRIMARY)).await;
+    watched.never_alone().await;
+
+    let d = p.member_in(d, server("d", "default")).await;
+    p.as_admin::<servers::drain>(("c".to_string(), false)).await.unwrap();
+    p.as_admin::<servers::drain>((PRIMARY.to_string(), true)).await.unwrap();
+    seen("there is a next one", &|row| row.next_standby.is_some()).await;
+    // Its own server goes at any moment of that.
+    b.stop().await;
+    seen("the org has settled elsewhere", &|row| {
+        row.in_sync && row.moving_to.is_none() && row.server != "b" && row.server != PRIMARY
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let clients = writers.done().await;
+    let on = p.row("acme").await.server;
+    let has = [(PRIMARY, p.t.app()), ("c", &c.f.app), ("d", &d.f.app)];
+    let has = has.into_iter().find(|(name, _)| *name == on).unwrap().1;
+    let mut there = notes(has, "acme").await;
+    there.retain(|note| note.len() < 1000);
+    all_there_once(there, &clients, &["first"]);
+    c.stop().await;
+    d.stop().await;
+}

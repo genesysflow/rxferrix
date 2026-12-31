@@ -5,6 +5,7 @@
  */
 import { RxFerrixError, type RxFerrixAuth } from "@rxferrix/client";
 import type {
+  ClusterStatus,
   BackupInfo,
   BackupListing,
   ClientIp,
@@ -421,6 +422,21 @@ export async function deleteBackup(auth: RxFerrixAuth, name: string): Promise<vo
 /** `GET /api/admin/orgs`: how many org databases are open, or null for an app without orgs. */
 export function fetchOrgsStatus(auth: RxFerrixAuth): Promise<OrgsStatus | null> {
   return statusOf<OrgsStatus>(auth, "/api/admin/orgs");
+}
+
+/** `GET /api/admin/servers`: the servers that elect their primary, or null on a server of its own. */
+export function fetchServers(auth: RxFerrixAuth): Promise<ClusterStatus | null> {
+  return statusOf<ClusterStatus>(auth, "/api/admin/servers");
+}
+
+/** `DELETE /api/admin/servers/{name}`: have it leave. It goes on until what it has is elsewhere. */
+export async function removeServer(auth: RxFerrixAuth, name: string): Promise<void> {
+  await adminFetch(auth, `/api/admin/servers/${encodeURIComponent(name)}`, { method: "DELETE" });
+}
+
+/** `POST /api/admin/servers/{name}/keep`: one that is leaving stays after all. */
+export async function keepServer(auth: RxFerrixAuth, name: string): Promise<void> {
+  await post(auth, `/api/admin/servers/${encodeURIComponent(name)}/keep`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

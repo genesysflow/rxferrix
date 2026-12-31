@@ -19,6 +19,7 @@ import Login from "../src/pages/Login.svelte";
 import Logs from "../src/pages/Logs.svelte";
 import Migrations from "../src/pages/Migrations.svelte";
 import Orgs from "../src/pages/Orgs.svelte";
+import Servers from "../src/pages/Servers.svelte";
 import Overview from "../src/pages/Overview.svelte";
 import Settings from "../src/pages/Settings.svelte";
 import UserSessions from "../src/pages/UserSessions.svelte";
@@ -648,6 +649,70 @@ describe("Orgs page", () => {
     expect(confirm).toHaveBeenCalledOnce();
     expect(await mutation()).toMatchObject({ udfPath: "_system/orgs/servers:drain", args: { name: "main", on: true } });
     client.close();
+  });
+});
+
+describe("Servers page", () => {
+  it("shows the servers, says how to add one, removes one and keeps it after all", async () => {
+    const toast = vi.fn();
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], toast } as unknown as DashboardContext;
+    const confirm = vi.fn((_: string) => true);
+    vi.stubGlobal("confirm", confirm);
+    const one = { part: "member", primary: false, connected: true, behind: 0, waits: null };
+    let servers = [
+      { ...one, name: "a", address: "a:8091", primary: true },
+      { ...one, name: "b", address: "b:8091" },
+      { ...one, name: "c", address: "c:8091", connected: false },
+    ];
+    const asked: string[] = [];
+    let refuses = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") return new Response(JSON.stringify({ enabled: true, fewest: 3, servers }));
+        asked.push(`${method} ${url}`);
+        if (refuses) return new Response(JSON.stringify({ errorMessage: "Try again", errorData: { code: "primary_unavailable" } }), { status: 503 });
+        const part = method === "DELETE" ? "leaving" : "member";
+        servers = servers.map((s) => (url.includes("/b") ? (s.name === "b" ? { ...s, part, waits: part === "leaving" ? "orgs: 2" : null } : s) : s)) as typeof servers;
+        return new Response(JSON.stringify({ done: true }));
+      }),
+    );
+    mounted = mount(Servers, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    const rows = () => [...target.querySelectorAll("[data-testid=servers] tbody tr")].map((r) => r.textContent!.replace(/\s+/g, " ").trim());
+    const removing = () => [...target.querySelectorAll<HTMLButtonElement>("[data-testid=servers] button")];
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0]).toContain("primary");
+    expect(rows()[2]).toContain("not there");
+    // Three have to stay.
+    expect(removing().every((b) => b.disabled)).toBe(true);
+
+    button("Add a server").click();
+    await settle();
+    const [name, address] = target.querySelectorAll<HTMLInputElement>("[data-testid=add-server] input");
+    for (const [input, value] of [[name!, "b"], [address!, "d:8091"]] as const) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await settle();
+    expect(target.textContent).toContain("There is a server with this name already");
+    expect(target.querySelector("[data-testid=join-command]")!.textContent).toContain("--join a:8091,b:8091");
+
+    servers = [...servers, { ...one, name: "d", address: "d:8091" }];
+    await vi.waitFor(() => expect(rows()).toHaveLength(4), { timeout: 4000 });
+    removing()[1]!.click();
+    await vi.waitFor(() => expect(rows()[1]).toContain("Waiting: orgs: 2"));
+    expect(confirm.mock.calls[0]![0]).not.toContain("primary");
+    expect(toast).toHaveBeenLastCalledWith("b is leaving");
+    button("Keep it").click();
+    await vi.waitFor(() => expect(rows()[1]).not.toContain("leaving"));
+    refuses = true;
+    await vi.waitFor(() => expect(removing()[0]!.disabled).toBe(false));
+    removing()[0]!.click();
+    await vi.waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("Try again"), "error"));
+    expect(confirm.mock.calls[1]![0]).toContain("It is the primary");
+    expect(asked).toEqual(["DELETE /api/admin/servers/b", "POST /api/admin/servers/b/keep", "DELETE /api/admin/servers/a"]);
   });
 });
 

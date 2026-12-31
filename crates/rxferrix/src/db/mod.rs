@@ -382,6 +382,16 @@ impl Database {
         self.gate().current().await
     }
 
+    /// The same for what a transaction has read that was then rolled back: also what a batch wrote that hadn't committed
+    /// yet.
+    pub(crate) async fn all_settled(&self) -> anyhow::Result<()> {
+        if !self.gate().is_shut() {
+            return Ok(());
+        }
+        // One that does nothing is answered after everything before it.
+        self.begin_write().await?.commit_with(|_, _| Ok(())).await.map(|_| ())
+    }
+
     pub(crate) fn is_sealed(&self) -> bool {
         self.writer.sealed.load(Ordering::SeqCst)
     }

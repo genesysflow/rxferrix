@@ -990,7 +990,7 @@ impl App {
             }
             Err(e) => {
                 txn.rollback();
-                Err(e)
+                self.db().all_settled().await.and(Err(e))
             }
         }
     }
@@ -1419,7 +1419,7 @@ impl App {
             && let Err(e) = hook.before(&MutationDb::new(txn.clone())).await
         {
             txn.rollback();
-            return not_run(e);
+            return not_run(self.db().all_settled().await.err().unwrap_or(e));
         }
         let storage = crate::storage::MutationStorage::new(
             MutationDb::new(txn.clone()),
@@ -1470,7 +1470,7 @@ impl App {
                 // A dry run (`crate::migrations`): the handler succeeded, but nothing is kept.
                 Ok(value) if hook.is_some_and(|h| !h.commit()) => {
                     txn.rollback();
-                    Ok((value, self.db().write_log().latest()))
+                    self.db().all_settled().await.map(|()| (value, self.db().write_log().latest()))
                 }
                 Ok(value) => {
                     let committing = Instant::now();
@@ -1491,7 +1491,7 @@ impl App {
                         None => txn.rollback(),
                     }
                     // (It may have failed for what it read.)
-                    self.db().gate().current().await.and(Err(e))
+                    self.db().all_settled().await.and(Err(e))
                 }
             };
             (result, None)
@@ -1754,6 +1754,47 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    /// What a failed write says may rest on a commit that is held back (`crate::db::gate`), and be wrong once that is
+    /// lost with this server.
+    #[tokio::test]
+    async fn errors_wait_for_what_they_rest_on() {
+        #[crate::table(name = "runtime_test_notes")]
+        struct Note {
+            text: String,
+        }
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let add = |app: App| async move {
+            app.write(|db| async move {
+                anyhow::ensure!(db.query::<Note>().first().await?.is_none(), "there is one");
+                db.insert(Note { text: "a".into() }).await
+            })
+            .await
+        };
+        let gate = t.app().db().shared_gate();
+        gate.shut(t.app().db().write_log().latest());
+        let first = tokio::spawn(add(t.app().clone()));
+        let published = t.app().db().write_log().latest();
+        gate.commits().wait_for(|ts| *ts > published).await.unwrap();
+        let second = tokio::spawn(add(t.app().clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!first.is_finished() && !second.is_finished());
+        gate.has(published + 1);
+        first.await.unwrap().unwrap();
+        assert_eq!(second.await.unwrap().unwrap_err().to_string(), "there is one");
+        // It isn't known whether there will be another one.
+        let third = tokio::spawn(async move {
+            t.app()
+                .write(|db| async move {
+                    db.insert(Note { text: "b".into() }).await?;
+                    anyhow::Ok(())
+                })
+                .await
+        });
+        gate.commits().wait_for(|ts| *ts > published + 1).await.unwrap();
+        gate.fail();
+        assert!(third.await.unwrap().unwrap_err().is::<crate::error::Unconfirmed>());
+    }
 
     /// `serve`'s shutdown: tasks that end on `closed()` are waited for (and may still run functions); one that doesn't
     /// is dropped after the grace period, releasing what it holds.

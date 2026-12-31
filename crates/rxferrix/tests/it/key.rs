@@ -517,3 +517,168 @@ async fn several_servers_go_on_meanwhile() {
     s.start(3);
     s.are(&NAMES[..4]).await;
 }
+
+/// What the dashboard asks for, and that no answer has a key in it.
+struct Dashboard<'a> {
+    http: Http,
+    admin: String,
+    /// Of the keys that there have been.
+    secrets: &'a mut Vec<String>,
+}
+
+impl Dashboard<'_> {
+    fn secret(&mut self, dir: &Path) {
+        let lines = file(dir);
+        self.secrets.extend(lines.lines().map(|line| line.split(' ').next_back().unwrap()[..32].to_string()));
+    }
+
+    fn told(&self, (status, answer): (u16, Value)) -> (u16, Value) {
+        let text = answer.to_string();
+        assert!(self.secrets.iter().all(|key| !text.contains(key)), "a key was told: {text}");
+        (status, answer)
+    }
+
+    async fn stands(&self) -> (u16, Value) {
+        self.told(self.http.get("/api/admin/key", Some(&self.admin)).await)
+    }
+
+    async fn begin(&self, password: &str) -> (u16, Value) {
+        self.told(self.http.post("/api/admin/key", Some(&self.admin), json!({ "password": password })).await)
+    }
+
+    async fn next(&self) -> (u16, Value) {
+        self.told(self.http.post("/api/admin/key/next", Some(&self.admin), json!({})).await)
+    }
+}
+
+/// The only server, from the dashboard.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_server_from_the_dashboard() {
+    let s = App::start().await;
+    let app = s.t.app().clone();
+    app.auth().create_admin(&app, "admin@example.com", PASSWORD.into()).await.unwrap();
+    drop(app);
+    let user = token(&s.http.sign_up("user@example.com", PASSWORD).await, "accessToken");
+    for path in ["/api/admin/key", "/api/admin/key/next"] {
+        assert_eq!(s.http.post(path, Some(&user), json!({ "password": PASSWORD })).await.0, 403);
+        assert_eq!(s.http.post(path, None, json!({ "password": PASSWORD })).await.0, 401);
+    }
+    let mut secrets = Vec::new();
+    let admin = s.admin().await;
+    let mut d = Dashboard { http: Http::new(s.addr), admin, secrets: &mut secrets };
+    d.secret(s.t.dir());
+    let (old, before) = (keys_in(s.t.dir()), file(s.t.dir()));
+
+    let (_, now) = d.stands().await;
+    assert_eq!((&now["several"], &now["next"]["do"]), (&json!(false), &json!("begin")), "{now}");
+    // Whoever has the old key makes themselves a token, but doesn't know the password.
+    let (status, e) = d.begin("not the password").await;
+    assert_eq!((status, code_of(&e)), (400, "invalid_current_password"));
+    assert_eq!(code_of(&d.begin("").await.1), "password_required");
+    assert_eq!((file(s.t.dir()), d.next().await.1), (before, json!({ "done": false })));
+
+    let (status, now) = d.begin(PASSWORD).await;
+    d.secret(s.t.dir());
+    assert_eq!((status, &now["next"]), (200, &json!({ "do": "restart", "server": "this server", "itself": false })));
+    assert_eq!(code_of(&d.begin(PASSWORD).await.1), "key_not_ready", "once is enough");
+    assert_eq!(d.next().await.1, json!({ "done": false }), "a person restarts it");
+    let s = s.restart().await;
+    let admin = s.admin().await;
+    let d = Dashboard { http: Http::new(s.addr), admin, secrets: &mut secrets };
+    let (_, after) = d.stands().await;
+    assert_eq!(after["next"]["do"], "begin");
+    assert_eq!(after["servers"][0]["key"]["runs"], now["servers"][0]["key"]["file"]);
+    assert_eq!(s.http.get("/api/admin/key", Some(&forged(&old, &d.admin))).await.0, 401);
+    let log = s
+        .http
+        .ok("query", "_system/audit:list", json!({ "paginationOpts": { "numItems": 10, "cursor": null } }), &d.admin)
+        .await;
+    assert!(log.to_string().contains("key_replace"), "{log}");
+    d.told((200, log));
+}
+
+/// Several, which are used meanwhile: a person copies the file, and they do the rest.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn several_servers_from_the_dashboard() {
+    let mut s = Servers::new();
+    s.make_admin();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    s.are(&["a", "b", "c"]).await;
+    let old = keys_in(&s.dir(0));
+    let (stop, all) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let writer = tokio::spawn(write(s.http, 0, stop.clone(), all));
+
+    // (Of any of them: it asks the primary.)
+    let mut secrets = Vec::new();
+    let mut d = Dashboard { http: Http::new(s.http[1]), admin: s.admin(1).await, secrets: &mut secrets };
+    d.secret(&s.dir(0));
+    let mut now = Value::Null;
+    s.until("it can begin", async || {
+        now = d.stands().await.1;
+        now["next"]["do"] == "begin"
+    })
+    .await;
+    let (status, now) = d.begin(PASSWORD).await;
+    assert_eq!(status, 200, "{now}");
+    (0..3).for_each(|i| d.secret(&s.dir(i)));
+    assert_eq!((&now["next"]["do"], now["next"]["to"].as_array().unwrap().len()), (&json!("copy"), 2), "{now}");
+    let from = now["next"]["from"].as_str().unwrap();
+    let from = NAMES.iter().position(|name| *name == from).unwrap();
+    assert!(file(&s.dir(from)).contains("next "));
+    assert_eq!(d.next().await.1["done"], false, "nobody gets the file from here");
+    for i in (0..3).filter(|i| *i != from) {
+        assert!(!file(&s.dir(i)).contains("next "));
+        std::fs::copy(s.dir(from).join("auth_secret.key"), s.dir(i).join("auth_secret.key")).unwrap();
+    }
+
+    // As the page does: until there is nothing to do. Any server may be the one that starts again right now.
+    let ask = async |method: reqwest::Method, path: &str, token: &str| {
+        for http in s.http {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap();
+            let asked = client.request(method.clone(), format!("http://{http}{path}")).bearer_auth(token);
+            if let Ok(answer) = asked.json(&json!({ "email": "ann@example.com", "password": PASSWORD })).send().await
+                && answer.status().as_u16() < 500
+                && let status = answer.status().as_u16()
+                && let Ok(answer) = answer.json::<Value>().await
+            {
+                return d.told((status, answer));
+            }
+        }
+        (503, Value::Null)
+    };
+    let (mut admin, mut refused, mut did) = (d.admin.clone(), 0, Vec::new());
+    let started = std::time::Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(90), "{did:?}{}", s.logs());
+        let (status, now) = ask(reqwest::Method::GET, "/api/admin/key", &admin).await;
+        if status == 401 {
+            refused += 1;
+            let (status, v) = ask(reqwest::Method::POST, "/api/auth/admin/signin", "").await;
+            if status == 200 {
+                admin = token(&v, "accessToken");
+            }
+        } else if status == 200 && now["next"]["do"] == "begin" {
+            break;
+        } else if status == 200 && now["next"]["do"] != "wait" {
+            did.push(now["next"].to_string());
+            ask(reqwest::Method::POST, "/api/admin/key/next", &admin).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(refused, 1, "the token from before is of the old key: the dashboard gets itself another one");
+    stop.store(true, Ordering::SeqCst);
+    let (done, longest) = writer.await.unwrap();
+    assert!(done > 0 && longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
+    s.are(&["a", "b", "c"]).await;
+    assert_eq!(file(&s.dir(0)), file(&s.dir(1)));
+    assert_eq!(file(&s.dir(0)), file(&s.dir(2)));
+    for i in 0..3 {
+        let admin = s.admin(i).await;
+        let http = Http::new(s.http[i]);
+        assert_eq!(http.get("/api/admin/key", Some(&admin)).await.0, 200);
+        assert_eq!(http.get("/api/admin/key", Some(&forged(&old, &admin))).await.0, 401, "the old key");
+        s.until("it has all", async || s.notes(i, 9).await.len() as i64 >= done).await;
+    }
+}

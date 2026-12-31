@@ -236,6 +236,40 @@ export interface ClusterStatus {
   servers: ClusterServer[];
 }
 
+/** Which keys a server goes by: ids, never the keys. */
+export interface KeyIds {
+  uses: string;
+  /** As well, while the key is being replaced. */
+  accepts: string | null;
+  stage: "one" | "added" | "used";
+}
+
+/** A server's own key (`Server` in crates/rxferrix/src/ops/key/online.rs). */
+export interface ServerKeyState {
+  name: string;
+  address: string | null;
+  primary: boolean;
+  /** Null: it doesn't answer. `runs`: since it started; `file`: from its next start on. */
+  key: { runs: KeyIds; file: KeyIds; path: string; fixed: string | null; restarts: boolean } | null;
+  waits: string | null;
+}
+
+/** What there is to do next to replace the key. */
+export type NextKeyStep =
+  | { do: "begin" }
+  | { do: "copy"; from: string; to: string[] }
+  | { do: "write"; step: "use" | "finish"; servers: string[] }
+  | { do: "restart"; server: string; itself: boolean }
+  | { do: "wait"; why: string }
+  | { do: "hand"; why: string };
+
+/** `GET /api/admin/key`. */
+export interface KeyStanding {
+  several: boolean;
+  servers: ServerKeyState[];
+  next: NextKeyStep;
+}
+
 /** A server that shares the orgs with others (`ServerSummary` in crates/rxferrix/src/orgs/servers.rs). */
 export interface ServerSummary {
   name: string;

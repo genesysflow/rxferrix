@@ -31,7 +31,8 @@ use data_encoding::HEXLOWER;
 use super::tokens::SECRET_FILE;
 
 /// Which part of a replacement the file is at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Stage {
     /// None: there is one key.
     One,
@@ -78,6 +79,7 @@ pub(crate) struct KeyIds {
     pub(crate) uses: String,
     /// As well, while the key is being replaced.
     pub(crate) accepts: Option<String>,
+    pub(crate) stage: Stage,
 }
 
 impl std::fmt::Display for KeyIds {
@@ -191,7 +193,7 @@ impl KeyFile {
     }
 
     pub(crate) fn ids(&self) -> KeyIds {
-        KeyIds { uses: self.id(), accepts: self.other_id() }
+        KeyIds { uses: self.id(), accepts: self.other_id(), stage: self.stage() }
     }
 
     /// Have a new key, which is accepted from then on.

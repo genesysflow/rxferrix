@@ -2,7 +2,7 @@ import { RxFerrixClient, RxFerrixError } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MASK, type SettingsView } from "../src/lib/api.js";
+import { MASK, type KeyIds, type KeyStanding, type SettingsView } from "../src/lib/api.js";
 import { background } from "../src/lib/background.svelte.js";
 import type { ChartPoint } from "../src/lib/chart.js";
 import type { Command } from "../src/lib/commands.js";
@@ -22,6 +22,7 @@ import Orgs from "../src/pages/Orgs.svelte";
 import Servers from "../src/pages/Servers.svelte";
 import Overview from "../src/pages/Overview.svelte";
 import Settings from "../src/pages/Settings.svelte";
+import ServerKey from "../src/components/settings/ServerKey.svelte";
 import UserSessions from "../src/pages/UserSessions.svelte";
 import Workflows from "../src/pages/Workflows.svelte";
 
@@ -713,6 +714,88 @@ describe("Servers page", () => {
     await vi.waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("Try again"), "error"));
     expect(confirm.mock.calls[1]![0]).toContain("It is the primary");
     expect(asked).toEqual(["DELETE /api/admin/servers/b", "POST /api/admin/servers/b/keep", "DELETE /api/admin/servers/a"]);
+  });
+});
+
+describe("Server key", () => {
+  const ids = (uses: string, accepts: string | null = null, stage: KeyIds["stage"] = "one"): KeyIds => ({ uses, accepts, stage });
+  const own = (runs: KeyIds, file = runs) => ({ runs, file, path: "/data/auth_secret.key", fixed: null, restarts: true });
+  const three = (runs: KeyIds, file = runs) =>
+    ["a", "b", "c"].map((name) => ({ name, address: `${name}.internal:8091`, primary: name === "a", key: own(runs, file), waits: null }));
+  const [old, added, done] = [ids("0ld"), ids("0ld", "4ew", "added"), ids("4ew")];
+
+  async function open(first: KeyStanding, answers: (path: string, body: unknown) => Response | undefined) {
+    const now = { standing: first };
+    const asked: string[] = [];
+    const toast = vi.fn();
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], toast } as unknown as DashboardContext;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "GET") return new Response(JSON.stringify(now.standing));
+        asked.push(url);
+        return answers(url, init?.body ? JSON.parse(String(init.body)) : null) ?? new Response(JSON.stringify(now.standing));
+      }),
+    );
+    mounted = mount(ServerKey, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    return { now, asked, toast };
+  }
+  const text = () => target.querySelector("[data-testid=server-key]")!.textContent!.replace(/\s+/g, " ");
+  async function ask(password: string) {
+    const input = document.querySelector<HTMLInputElement>("input[type=password]")!;
+    input.value = password;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    document.querySelector<HTMLFormElement>("#replace-key")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
+  }
+
+  it("asks for the password, has a person copy the file, and goes on until it is done", async () => {
+    const begin: KeyStanding = { several: true, servers: three(old), next: { do: "begin" } };
+    const page = await open(begin, (path, body) => {
+      if (path !== "/api/admin/key") return undefined;
+      if ((body as { password: string }).password !== "right")
+        return new Response(JSON.stringify({ errorMessage: "The password is not correct", errorData: { code: "invalid_current_password" } }), { status: 400 });
+      page.now.standing = { several: true, servers: three(old, added), next: { do: "copy", from: "a", to: ["b", "c"] } };
+      return undefined;
+    });
+    expect(text()).toContain("The key in use is 0ld");
+    button("Replace the key…").click();
+    await settle();
+    await ask("wrong");
+    expect(document.body.textContent).toContain("The password is not correct");
+    await ask("right");
+    expect(document.querySelector("input[type=password]")).toBeNull();
+    expect(target.querySelector("[data-testid=copy-key]")!.textContent).toBe(
+      "scp -3 -p a.internal:/data/auth_secret.key b.internal:/data/auth_secret.key\nscp -3 -p a.internal:/data/auth_secret.key c.internal:/data/auth_secret.key",
+    );
+    page.now.standing = { several: true, servers: three(old, added), next: { do: "restart", server: "b", itself: true } };
+    await vi.waitFor(() => expect(page.asked.at(-1)).toBe("/api/admin/key/next"), { timeout: 4000 });
+    expect(text()).toContain("b starts again");
+    page.now.standing = { several: true, servers: three(done), next: { do: "begin" } };
+    await vi.waitFor(() => expect(page.toast).toHaveBeenCalledWith(expect.stringContaining("The key was replaced")), { timeout: 4000 });
+    expect(text()).toContain("The key in use is 4ew");
+  });
+
+  it("does nothing by itself that was begun elsewhere, and stops when a server refuses", async () => {
+    const page = await open({ several: true, servers: three(added), next: { do: "write", step: "use", servers: ["a", "b", "c"] } }, () =>
+      new Response(JSON.stringify({ errorMessage: "b: its key has changed meanwhile", errorData: { code: "key_step_refused" } }), { status: 400 }),
+    );
+    expect(text()).toContain("0ld, accepts the new one, 4ew");
+    expect(page.asked).toEqual([]);
+    button("Go on").click();
+    await vi.waitFor(() => expect(text()).toContain("its key has changed meanwhile"), { timeout: 4000 });
+    expect(button("Go on").disabled).toBe(false);
+  });
+
+  it("says what a person has to do", async () => {
+    const one = [{ name: "this server", address: null, primary: true, key: { ...own(old, done), restarts: false }, waits: null }];
+    const page = await open({ several: false, servers: one, next: { do: "restart", server: "this server", itself: false } }, () => undefined);
+    expect(text()).toContain("Restart this server now. Until then the old key still works.");
+    page.now.standing = { several: false, servers: one, next: { do: "hand", why: "a can't change its auth_secret.key" } };
+    await vi.waitFor(() => expect(text()).toContain("This can't be done from here: a can't change"), { timeout: 4000 });
+    expect(target.querySelectorAll("[data-testid=server-key] button")).toHaveLength(0);
   });
 });
 

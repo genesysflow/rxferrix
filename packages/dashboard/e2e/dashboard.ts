@@ -31,11 +31,19 @@ const PASSWORD = "correct horse battery";
 const failures: string[] = [];
 const cleanups: (() => void | Promise<void>)[] = [];
 
+const given = new Set<number>();
+/** A port nothing listens on: never the same twice, and none that connections are made from (the browser's could take it
+ *  before the server does). */
 function freePort(): number {
-  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
-  const port = server.port!;
-  server.stop(true);
-  return port;
+  for (;;) {
+    const port = 10_240 + Math.floor(Math.random() * 22_000);
+    if (given.has(port)) continue;
+    given.add(port);
+    try {
+      Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response() }).stop(true);
+      return port;
+    } catch {}
+  }
 }
 
 interface Server {
@@ -64,6 +72,7 @@ async function startServer(dir: string, extraArgs: (base: string) => string[] = 
     try {
       if ((await fetch(`${base}/api/health`)).ok) return { base, port, output: () => out, exited: proc.exited };
     } catch {}
+    if (proc.exitCode !== null) break;
     await Bun.sleep(50);
   }
   throw new Error(`server did not start:\n${out}`);
@@ -1244,6 +1253,89 @@ try {
     if (left !== ["a", "b", "c", "d"].filter((name) => name !== goes).join()) throw new Error(`left: ${left}`);
     await nav(p, "Audit log").click();
     await p.locator("tbody").getByText("server: remove").first().waitFor({ timeout: 10_000 });
+    tolerated = null;
+    await p.close();
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The server key: of a server of its own (it restarts, here by the test, as a supervisor would), then of three, where a
+  // person copies the file and the servers do the rest. Whoever is signed in stays so.
+  const keyOf = (dir: string) => readFileSync(join(dir, "auth_secret.key"), "utf8");
+  const settledKey = async (p: Page) => (await p.getByTestId("key-next").getByText("The key in use is").locator("code").innerText()).trim();
+  async function beginKey(p: Page) {
+    await nav(p, "Settings").click();
+    const before = await settledKey(p);
+    await p.getByRole("button", { name: "Replace the key…" }).click();
+    expectedHttpErrors++;
+    await p.getByLabel("Your password").fill("not the password");
+    await p.getByRole("button", { name: "Replace the key", exact: true }).click();
+    await p.getByText("The password is not correct").waitFor();
+    await p.getByLabel("Your password").fill(PASSWORD);
+    await shot(p, "server-key-begin");
+    return before;
+  }
+  async function keyReplaced(p: Page, before: string, timeout: number) {
+    await p.getByTestId("key-next").getByText("The key in use is").waitFor({ timeout });
+    if ((await settledKey(p)) === before) throw new Error("the same key");
+    await p.getByTestId("server-key").scrollIntoViewIfNeeded();
+    await shot(p, "server-key-replaced");
+    // Still signed in, by a socket and by requests.
+    await nav(p, "Audit log").click();
+    await p.locator("tbody").getByText("key: replace").first().waitFor({ timeout: 15_000 });
+    await p.reload();
+    await p.locator("tbody").getByText("key: replace").first().waitFor({ timeout: 15_000 });
+  }
+
+  await step("replace the key of a server in Settings", async () => {
+    const dir = tempDir();
+    const made = Bun.spawnSync([bin, "admin", "create", EMAIL, "--password", PASSWORD, "--dir", dir]);
+    if (made.exitCode !== 0) throw new Error(`admin create failed: ${made.stderr.toString()}`);
+    const one = await startServer(dir, () => ["--restart-exit-code", "75"]);
+    const p = await newPage(browser!);
+    await signIn(p, one.base);
+    const old = keyOf(dir);
+    const before = await beginKey(p);
+    tolerated = /Failed to load resource|WebSocket/;
+    await p.getByRole("button", { name: "Replace the key", exact: true }).click();
+    const code = await Promise.race([one.exited, Bun.sleep(30_000).then(() => -1)]);
+    if (code !== 75) throw new Error(`exit code ${code}, expected 75:\n${one.output()}`);
+    if (keyOf(dir).includes(old)) throw new Error("the old key is still in the file");
+    await startServer(dir, () => ["--restart-exit-code", "75"], one.port);
+    await keyReplaced(p, before, 30_000);
+    tolerated = null;
+    await p.close();
+  });
+
+  await step("replace the key of three servers in Settings", async () => {
+    const names = ["a", "b", "c"];
+    const dirs = names.map(() => tempDir());
+    const made = Bun.spawnSync([bin, "admin", "create", EMAIL, "--password", PASSWORD, "--dir", dirs[0]!]);
+    if (made.exitCode !== 0) throw new Error(`admin create failed: ${made.stderr.toString()}`);
+    for (const dir of dirs.slice(1)) copyFileSync(join(dirs[0]!, "auth_secret.key"), join(dir, "auth_secret.key"));
+    const three = names.map((name) => `${name}=127.0.0.1:${freePort()}`).join(",");
+    const all = await Promise.all(names.map((name, i) => startServer(dirs[i]!, () => ["--servers", three, "--server-name", name])));
+    const p = await newPage(browser!);
+    await signIn(p, all[1]!.base);
+    const old = keyOf(dirs[0]!);
+    await nav(p, "Servers").click();
+    await p.getByTestId("servers").getByText("up to date").nth(1).waitFor({ timeout: 10_000 });
+    const before = await beginKey(p);
+    tolerated = /Failed to load resource|WebSocket/;
+    await p.getByRole("button", { name: "Replace the key", exact: true }).click();
+    const command = await p.getByTestId("copy-key").innerText();
+    await p.getByTestId("copy-key").scrollIntoViewIfNeeded();
+    await shot(p, "server-key-copy");
+    const from = dirs.findIndex((dir) => keyOf(dir).includes("next "));
+    if (!command.includes(join(dirs[from]!, "auth_secret.key"))) throw new Error(`the command: ${command}`);
+    // Closed and opened again meanwhile: it goes on where it was.
+    await p.reload();
+    await p.getByTestId("copy-key").waitFor({ timeout: 15_000 });
+    await p.getByRole("button", { name: "Go on" }).click();
+    dirs.forEach((dir, i) => i !== from && copyFileSync(join(dirs[from]!, "auth_secret.key"), join(dir, "auth_secret.key")));
+    await p.getByText("starts again with its new file").first().waitFor({ timeout: 15_000 });
+    await shot(p, "server-key-going");
+    await keyReplaced(p, before, 90_000);
+    if (dirs.some((dir) => keyOf(dir).split("\n")[0] === old.trim() || /^(next|previous) /m.test(keyOf(dir)))) throw new Error("the old key is accepted");
     tolerated = null;
     await p.close();
   });

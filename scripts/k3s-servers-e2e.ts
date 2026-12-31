@@ -302,6 +302,16 @@ try {
   check("an administrator, with the link in a log", admin !== "");
   const asAdmin = (path: string, init: RequestInit = {}) =>
     fetch(`${BASE}/api/admin${path}`, { ...init, headers: { authorization: `Bearer ${admin}`, connection: "close" } });
+  // The key comes from a secret here: the dashboard says so, and leaves the servers alone.
+  let stands = "";
+  await until("how the key stands", 60_000, async () => {
+    stands = await (await asAdmin("/key")).text();
+    return stands.includes('"do":"hand"');
+  }).catch(() => {});
+  check("the dashboard can't replace the key here", /"why":"\S+ can't change its auth_secret.key/.test(stands), stands);
+  const body = JSON.stringify({ password: "a long enough password" });
+  const asked = await asAdmin("/key", { method: "POST", body });
+  check("it doesn't begin to", asked.status === 409, await asked.text());
   ready = false;
   await until("the last writes", 30_000, async () => calls === 0);
   const kept = `kept ${Date.now()}`;

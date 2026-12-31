@@ -61,6 +61,8 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/servers", get(list_servers))
         .route("/api/admin/servers/{name}", axum::routing::delete(remove_server))
         .route("/api/admin/servers/{name}/keep", post(keep_server))
+        .route("/api/admin/key", get(key_standing).post(replace_key))
+        .route("/api/admin/key/next", post(key_next))
         .route("/api/admin/olap", get(olap_status))
         .route("/api/admin/olap/rebuild", post(olap_rebuild))
         .route("/api/admin/olap/query", post(olap_query))
@@ -333,6 +335,42 @@ async fn remove_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(nam
 
 async fn keep_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
     change_servers(app, admin, "server_keep", &name, Request::Keep { name: name.clone() }).await
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The server's key (`super::key::online`)
+
+/// `GET /api/admin/key`: which keys the servers go by, and what there is to do next. Only the keys' ids.
+async fn key_standing(State(app): State<App>, _: AsAdmin) -> Reply {
+    Ok((no_store(), axum::Json(super::key::online::standing(&app).await?)).into_response())
+}
+
+#[derive(Deserialize)]
+struct ReplaceKey {
+    #[serde(default)]
+    password: String,
+}
+
+/// `POST /api/admin/key` with `{ password }`: make a new key. (The password: whoever has the old key can make themselves
+/// a token.)
+async fn replace_key(State(app): State<App>, AsAdmin(admin): AsAdmin, body: Bytes) -> Reply {
+    let body: ReplaceKey = serde_json::from_slice(&body)
+        .map_err(|e| AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")))?;
+    let Some(id) = admin else { return Err(not_found("no such administrator").into()) };
+    app.auth().confirm_admin(&app, id, body.password).await?;
+    let keys = super::key::online::begin(&app).await?;
+    tracing::warn!("an administrator replaces the server's key: {keys}");
+    audit_ops(&app, admin, "key_replace", keys).await;
+    key_standing(State(app), AsAdmin(admin)).await
+}
+
+/// `POST /api/admin/key/next`: do the next thing, if the servers can.
+async fn key_next(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
+    let done = super::key::online::go_on(&app).await?;
+    if let Some((action, details)) = &done {
+        audit_ops(&app, admin, action, details.clone()).await;
+    }
+    Ok((no_store(), axum::Json(json!({ "done": done.is_some() }))).into_response())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

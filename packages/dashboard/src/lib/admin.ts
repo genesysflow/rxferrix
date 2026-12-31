@@ -13,6 +13,7 @@ import type {
   LargeDocuments,
   ExportFormat,
   Impersonation,
+  KeyStanding,
   ImportMode,
   ImportReport,
   JobHistoryFilter,
@@ -437,6 +438,21 @@ export async function removeServer(auth: RxFerrixAuth, name: string): Promise<vo
 /** `POST /api/admin/servers/{name}/keep`: one that is leaving stays after all. */
 export async function keepServer(auth: RxFerrixAuth, name: string): Promise<void> {
   await post(auth, `/api/admin/servers/${encodeURIComponent(name)}/keep`);
+}
+
+/** `GET /api/admin/key`: which keys the servers go by, and what there is to do next. */
+export function fetchKey(auth: RxFerrixAuth): Promise<KeyStanding> {
+  return getJson<KeyStanding>(auth, "/api/admin/key");
+}
+
+/** `POST /api/admin/key`: make a new key, which is to replace the one in use. */
+export function replaceKey(auth: RxFerrixAuth, password: string): Promise<KeyStanding> {
+  return postJson<KeyStanding>(auth, "/api/admin/key", { password });
+}
+
+/** `POST /api/admin/key/next`: have the servers do the next thing, if it is theirs to do. */
+export async function nextKeyStep(auth: RxFerrixAuth): Promise<void> {
+  await post(auth, "/api/admin/key/next");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

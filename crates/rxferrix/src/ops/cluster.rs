@@ -360,6 +360,8 @@ pub(crate) struct Cluster {
     log: Arc<tokio::sync::Mutex<()>>,
     view: watch::Sender<View>,
     removed: watch::Sender<bool>,
+    /// It is to stop, and start again.
+    again: watch::Sender<bool>,
     links: Mutex<Links>,
     app: Mutex<Door>,
     /// Where its tasks run, whoever starts one.
@@ -495,6 +497,7 @@ impl Cluster {
             log: Default::default(),
             view: watch::Sender::new(view),
             removed: watch::Sender::new(false),
+            again: watch::Sender::new(false),
             links: Mutex::default(),
             app: Mutex::default(),
             runtime: tokio::runtime::Handle::current(),

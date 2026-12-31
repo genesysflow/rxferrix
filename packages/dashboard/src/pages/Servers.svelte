@@ -4,6 +4,7 @@
   import { poll } from "../lib/clock.svelte.js";
   import { dashboardContext } from "../lib/context.js";
   import { errorText } from "../lib/format.js";
+  import { href, link } from "../lib/router.svelte.js";
   import { joinCommand, serverState } from "../lib/servers.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
@@ -137,6 +138,9 @@
       <p class="muted" data-testid="servers-summary">
         {members.length} servers count for writes, and {Math.floor(members.length / 2) + 1} of them have to be there.
         <a href={DOCS} target="_blank" rel="noreferrer">How this works</a>
+      </p>
+      <p class="muted">
+        They know each other by the server key. If someone else may have it, <a href={href("settings")} onclick={link}>replace it in Settings</a>.
       </p>
     {/if}
   </div>

@@ -225,11 +225,7 @@ impl AuthService {
         };
         let Some(stored) = stored else { return Ok(()) };
         let Some(password) = password.filter(|p| !p.is_empty()) else {
-            return Err(AuthFailure::new(
-                400,
-                "password_required",
-                "Enter your password to set up two-factor authentication",
-            ));
+            return Err(AuthFailure::new(400, "password_required", "Enter your password"));
         };
         let key = match principal {
             Principal::User(u) => u.to_string(),
@@ -240,6 +236,16 @@ impl AuthService {
             return Err(AuthFailure::new(400, "invalid_current_password", "The password is not correct"));
         }
         Ok(())
+    }
+
+    /// Whether it is the administrator who asks for what someone with only a token mustn't do.
+    pub(crate) async fn confirm_admin(
+        &self,
+        app: &App,
+        admin: Id<super::tables::Admin>,
+        password: String,
+    ) -> AuthResult<()> {
+        self.confirm_password(app, Principal::Admin(admin), Some(password)).await
     }
 
     /// The `issuer` of the `otpauth://` URI: [`super::AuthConfig::totp_issuer`], else the public URL's host, else

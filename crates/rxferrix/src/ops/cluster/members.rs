@@ -23,10 +23,11 @@ use super::{Cluster, Kept, Options, lock, read, write};
 use crate::auth::keyfile::KeyIds;
 use crate::ops::follow::link::{Backoff, Frames, Protocol, Timing, Tls};
 use crate::ops::follow::{self, WrongKey};
+use crate::ops::key::online::{self, Own, Step};
 use crate::runtime::App;
 
 /// This many commits behind, a server has nearly everything: the rest comes while it is waited for.
-const NEAR: u64 = 1000;
+pub(crate) const NEAR: u64 = 1000;
 /// Fewer than this can't do without one of them.
 pub(crate) const FEWEST: usize = 3;
 
@@ -47,6 +48,16 @@ pub(crate) enum Request {
     Keep {
         name: String,
     },
+    /// Of the server that is asked, whether it is the primary or not, and so are the next two: which keys it has.
+    Key,
+    /// Change its key file (`crate::ops::key::online`). There is no request for a key, or to make one: whoever has the
+    /// old one could ask.
+    KeyStep {
+        step: Step,
+        from: KeyIds,
+    },
+    /// Start again, with the keys that are in the file.
+    KeyRestart,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +73,7 @@ pub(crate) enum Reply {
     },
     /// To one that wants to join: with that id it was one of them, and was removed. Another id is another server.
     Removed,
+    Key(Own),
     Done,
     Refused(String),
 }
@@ -94,7 +106,7 @@ pub(super) fn removed(name: &str) -> String {
 // Asking
 // ---------------------------------------------------------------------------------------------------------------------
 
-async fn ask_one(tls: &Tls, address: &str, request: &Request) -> crate::Result<Reply> {
+pub(crate) async fn ask_one(tls: &Tls, address: &str, request: &Request) -> crate::Result<Reply> {
     // (The primary answers once a majority has what is asked for.)
     let timing = Timing { silence: Duration::from_secs(20), ..Timing::default() };
     let stream = tls.connect(address, Protocol::Servers, timing).await?;
@@ -212,7 +224,10 @@ async fn answer(read: Frames, tx: mpsc::Sender<Vec<u8>>, reply: &Reply) -> crate
 /// Of a server that isn't the primary.
 pub(super) async fn elsewhere(cluster: &Cluster, stream: TlsStream<TcpStream>) -> crate::Result<()> {
     follow::session(stream, Timing::default(), async |mut read, tx| {
-        let _: Request = read.next_json().await?;
+        let request: Request = read.next_json().await?;
+        if let Request::Key | Request::KeyStep { .. } | Request::KeyRestart = request {
+            return answer(read, tx, &cluster.about_key(&request)?).await;
+        }
         let known = matches!(cluster.view.borrow().role, Role::Following(_));
         let primary = if known { Some(cluster.primary().await.0) } else { None };
         answer(read, tx, &Reply::Elsewhere(primary)).await
@@ -241,6 +256,7 @@ async fn reply_to(app: &App, cluster: &Arc<Cluster>, term: u64, request: Request
         Request::Join { name, address, id, build } => add(app, cluster, term, name, address, id, build).await,
         Request::Remove { name } => remove(app, cluster, term, name).await,
         Request::Keep { name } => stay(app, cluster, term, name).await,
+        Request::Key | Request::KeyStep { .. } | Request::KeyRestart => cluster.about_key(&request),
     };
     reply.or_else(|e| match e.downcast::<Refused>() {
         Ok(Refused(why)) => Ok(Reply::Refused(why)),
@@ -256,6 +272,10 @@ pub(crate) struct Leads {
 }
 
 impl Leads {
+    pub(crate) fn cluster(&self) -> Option<Arc<Cluster>> {
+        self.cluster.upgrade()
+    }
+
     /// For an administrator, on the primary. An error may pass: another server is becoming the primary.
     pub(crate) async fn ask(&self, app: &App, request: Request) -> crate::Result<Reply> {
         let cluster = self.cluster.upgrade().context("the server stops")?;
@@ -362,6 +382,30 @@ async fn stay(app: &App, cluster: &Arc<Cluster>, term: u64, name: String) -> cra
 }
 
 impl Cluster {
+    /// The answer about this server's own key.
+    pub(crate) fn about_key(&self, request: &Request) -> crate::Result<Reply> {
+        let restarts = super::serve::can_start_again();
+        match request {
+            Request::Key => Ok(Reply::Key(online::own(&self.dir, &self.key, restarts)?)),
+            Request::KeyStep { step, from } => {
+                let taken = online::take(&self.dir, &self.key, *step, from);
+                Ok(taken.map_or_else(|e| Reply::Refused(format!("{e:#}")), |()| Reply::Done))
+            }
+            Request::KeyRestart if !restarts => Ok(Reply::Refused("it can't start again by itself".into())),
+            Request::KeyRestart => {
+                tracing::warn!("asked to start again, with the keys in the file");
+                let Some(cluster) = self.myself.upgrade() else { return Ok(Reply::Done) };
+                // (Whoever asked gets an answer first.)
+                self.runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    cluster.again.send_replace(true);
+                });
+                Ok(Reply::Done)
+            }
+            _ => anyhow::bail!("not about a key"),
+        }
+    }
+
     /// Which data directory is connected as the server `name`.
     fn caller(&self, name: &str) -> Option<String> {
         lock(&self.state).callers.get(name).map(|caller| caller.id.clone())

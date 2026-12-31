@@ -1,4 +1,4 @@
-import type { ClusterServer } from "./api.js";
+import type { ClusterServer, KeyIds, ServerKeyState } from "./api.js";
 
 /** What a server's row says of it. */
 export function serverState(server: ClusterServer): { label: string; tone: string; help: string } {
@@ -27,4 +27,20 @@ export function joinCommand(options: { name: string; address: string; publicUrl:
     `--server-address ${quoted(options.address || "HOST:PORT")}`,
   ];
   return `./my-app serve ${args.join(" \\\n  ")}`;
+}
+
+/** One of the ways to copy the key file of the server `from` to `to`: through the machine it is run on. */
+export function copyKeyCommand(servers: ServerKeyState[], from: string, to: string[]): string {
+  const place = (name: string) => {
+    const server = servers.find((s) => s.name === name);
+    const host = server?.address?.replace(/:\d+$/, "") || name;
+    return quoted(`${host}:${server?.key?.path ?? "/var/lib/my-app/auth_secret.key"}`);
+  };
+  return to.map((name) => `scp -3 -p ${place(from)} ${place(name)}`).join("\n");
+}
+
+/** Which keys, as `key status` and the servers' logs call them. */
+export function keyLabel(ids: KeyIds): string {
+  if (ids.stage === "one") return ids.uses;
+  return `${ids.uses}, accepts the ${ids.stage === "added" ? "new" : "old"} one, ${ids.accepts}`;
 }

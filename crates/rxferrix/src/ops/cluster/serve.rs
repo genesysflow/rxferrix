@@ -46,6 +46,14 @@ pub(crate) struct Server {
     pub(crate) migrate: bool,
     pub(crate) on_start: Vec<StartHook>,
     pub(crate) threads: Option<usize>,
+    /// Tells it to stop.
+    pub(crate) stop: Arc<watch::Sender<bool>>,
+}
+
+/// Whether the process can take its own place ([`Ended::StartAgain`], [`Ended::Restarts`]). Not with a new version in place of the program it
+/// runs, say.
+pub(crate) fn can_start_again() -> bool {
+    cfg!(unix) && std::env::current_exe().is_ok_and(|program| program.exists())
 }
 
 /// Why it came to an end.
@@ -54,6 +62,8 @@ pub(crate) enum Ended {
     Stopped,
     /// It isn't the primary any more, and its start hooks have run: they can't once more in this process.
     StartAgain,
+    /// It was asked to, to have another key.
+    Restarts,
     /// It isn't one of the servers any more.
     Removed,
 }
@@ -96,8 +106,9 @@ async fn close_orgs(app: &App, stopping: bool) {
 }
 
 impl Server {
-    /// Until `stopped`. Blocks: not to be called on a runtime.
-    pub(crate) fn run(mut self, mut stopped: watch::Receiver<bool>) -> crate::Result<Ended> {
+    /// Until it is told to stop. Blocks: not to be called on a runtime.
+    pub(crate) fn run(mut self) -> crate::Result<Ended> {
+        let mut stopped = self.stop.subscribe();
         anyhow::ensure!(
             self.options.fsync_commits,
             "--servers: a server that says it has a commit must have it after a power loss too (no --fsync-commits=false)"
@@ -116,6 +127,12 @@ impl Server {
             return Ok(Ended::Stopped);
         }
         let cluster = outer.block_on(Cluster::start(&self.dir, self.cluster.clone(), listener))?;
+        let (mut again, stop) = (cluster.again.subscribe(), self.stop.clone());
+        outer.spawn(async move {
+            if again.wait_for(|again| *again).await.is_ok() {
+                stop.send_replace(true);
+            }
+        });
         self.options.elects = true;
         if let Some(mut server) = self.org_server.take().filter(|_| self.options.orgs.is_some()) {
             server.name = self.cluster.name.clone();
@@ -137,7 +154,9 @@ impl Server {
             drop(runtime);
             tracing::debug!("nothing is left of it");
             match round {
-                Ok(Round::Stopped) => break Ok(Ended::Stopped),
+                Ok(Round::Stopped) => {
+                    break Ok(if *cluster.again.borrow() { Ended::Restarts } else { Ended::Stopped });
+                }
                 Ok(Round::Removed) => {
                     tracing::warn!("{}", super::members::removed(&self.cluster.name));
                     break Ok(Ended::Removed);

@@ -308,6 +308,11 @@ pub(crate) fn now_s() -> u64 {
 }
 
 impl AuthService {
+    /// Which keys this server goes by.
+    pub(crate) fn key_ids(&self) -> &super::keyfile::KeyIds {
+        self.keys.ids()
+    }
+
     /// Load the server secret from `dir` and set up mail, OAuth and limits from `config`.
     pub fn new(dir: &Path, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
         Self::with_keys(Keys::load_or_create(dir)?, config, dev)

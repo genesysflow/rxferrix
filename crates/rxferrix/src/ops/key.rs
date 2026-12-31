@@ -8,6 +8,8 @@ use clap::{Args, Subcommand};
 use super::cluster::members::{Reply, Request, Status, ask_from};
 use crate::auth::keyfile::{KeyFile, Stage, path_in};
 
+pub(crate) mod online;
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum KeyCommand {
     /// Which key is in use, whether it is being replaced, and what comes next.

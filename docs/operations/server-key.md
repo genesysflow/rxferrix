@@ -6,6 +6,17 @@ Replace it when someone may have it who shouldn't: a server or disk was stolen, 
 
 Don't replace the file by hand. That signs everyone out, makes the stored secrets unreadable, and cuts servers off from each other.
 
+## From the dashboard
+
+Open **Settings → Server key** and select **Replace the key**. You need your password: someone who has the old key can make a token, but doesn't know that.
+
+- **One server** has a new key at once, and uses it after a restart. Started with `--restart-exit-code` under systemd or Docker, it restarts by itself. Otherwise you do that.
+- **Several servers** (`--servers`): copy one file where the page says so, and keep the page open. The servers then change their files and restart one after another, three times, while the app goes on. The primary is always the last. If you close the page, or something is in the way, go on there later.
+
+You copy the file yourself because the servers never send a key to each other. They recognize each other by the old key, so whoever has that could ask for the new one.
+
+On Kubernetes the file comes from a secret, which a server can't change, and a server with followers can't check theirs. The page says so. Use the commands below.
+
 ## One server
 
 With no followers, one command does it:

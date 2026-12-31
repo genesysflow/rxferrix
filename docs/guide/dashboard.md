@@ -47,7 +47,7 @@ You can run as a user through a short-lived, audited impersonation session, unle
 | Backups | Create/download backups, configure schedules and destinations, and stage restores. |
 | Analytics | Query the optional DuckDB copy and export results as CSV or Parquet. |
 | Environment | Add or update reactive app variables read through `ctx.env`. |
-| Settings | Configure auth providers, SMTP, redirects, sign-ups, email templates, CORS, trusted proxy headers, and request rate limits. |
+| Settings | Configure auth providers, SMTP, redirects, sign-ups, email templates, CORS, trusted proxy headers, and request rate limits. [Replace the server key](/operations/server-key). |
 | Audit log | Review administrator edits, settings changes, impersonation, function runs, and recovery operations. |
 | Account | Manage the administrator's own second factor and recovery codes, and see and revoke the administrator's own sessions. |
 

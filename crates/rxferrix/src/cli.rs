@@ -1597,7 +1597,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
                 let handover = std::future::pending::<()>();
                 tokio::select! {
                     _ = stop => tracing::info!("shutting down"),
-                    _ = restart.requested() => tracing::warn!("restarting: shutting down to apply the staged restore"),
+                    _ = restart.requested() => tracing::warn!("restarting: an administrator asked for it"),
                     _ = handover => {
                         handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!("handing over to the new process");
@@ -1686,10 +1686,11 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         // (Not at a start, like that of a server alone: another one may be the primary, with later commits.)
         tracing::warn!(source = staged.source, "a restore is staged: apply it in the dashboard of the primary");
     }
-    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    let stopping = std::sync::Arc::new(tokio::sync::watch::Sender::new(false));
+    let told = stopping.clone();
     signals.spawn(async move {
         stop.unwrap_or_else(|| Box::pin(crate::ops::tls::shutdown_signal())).await;
-        stopping.send_replace(true);
+        told.send_replace(true);
     });
     let server = Server {
         dir: args.dir.clone(),
@@ -1705,21 +1706,25 @@ fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
         migrate: args.migrate,
         on_start: on_start.into_iter().map(|hook| hook.0).collect(),
         threads: max_worker_threads,
+        stop: stopping,
     };
-    let ended = server.run(stopped)?;
+    let ended = server.run()?;
     drop(lock);
-    if ended == Ended::StartAgain {
+    if let Ended::StartAgain | Ended::Restarts = ended {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            tracing::info!("starting again, not as the primary");
+            match ended {
+                Ended::Restarts => tracing::info!("starting again, with the keys in the file"),
+                _ => tracing::info!("starting again, not as the primary"),
+            }
             let mut args = std::env::args_os();
             let name = args.next().unwrap_or_default();
             // (Only comes back if it fails.)
             return Err(std::process::Command::new(std::env::current_exe()?).arg0(name).args(args).exec().into());
         }
         #[cfg(not(unix))]
-        anyhow::bail!("this server isn't the primary any more: start it again");
+        anyhow::bail!("this server has to be started again");
     }
     Ok(())
 }

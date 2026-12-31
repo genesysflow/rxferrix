@@ -31,7 +31,7 @@
 //! replayed as the documents it wrote. A follower of another build is told so ([`Incompatible`]) and stops; once it is
 //! upgraded too, it gets a new copy.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,8 +77,11 @@ const ASK_EVERY: Duration = Duration::from_secs(1);
 const RELEASE_EVERY: Duration = Duration::from_secs(1);
 /// A copy is sent in pieces of this size.
 const COPY_PIECE: usize = 256 << 10;
-/// The most connections that may be in their handshake at once: until it is done, anyone can make them.
-const HANDSHAKES: usize = 64;
+/// The most connections that may be in their handshake at once: until it is done, anyone can make them. One more, and the
+/// oldest of them has to go. (If the new one waited instead, a stranger who holds some open would keep the servers away.)
+const HANDSHAKES: usize = 256;
+/// How often that is worth a warning.
+const WARN_HANDSHAKES: Duration = Duration::from_secs(60);
 /// The most connections with requests ([`http`]): one per follower, and its earlier ones that haven't ended.
 const REQUEST_CONNECTIONS: u32 = 1024;
 /// How long [`Feed::stop`] waits for the requests that are under way when the app closes.
@@ -441,9 +444,10 @@ pub(crate) async fn accept<F>(
             return std::future::pending().await;
         }
     };
-    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
+    // Those that haven't proven themselves, the oldest first: each is told to end by what is sent here.
+    let mut handshakes: VecDeque<tokio::sync::oneshot::Sender<()>> = VecDeque::new();
+    let mut warned: Option<Instant> = None;
     loop {
-        let handshake = handshakes.clone().acquire_owned().await.expect("never closed");
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
@@ -453,16 +457,36 @@ pub(crate) async fn accept<F>(
                 continue;
             }
         };
+        handshakes.retain(|handshake| !handshake.is_closed());
+        if handshakes.len() >= HANDSHAKES
+            && let Some(oldest) = handshakes.pop_front()
+        {
+            let _ = oldest.send(());
+            if warned.is_none_or(|at| at.elapsed() > WARN_HANDSHAKES) {
+                warned = Some(Instant::now());
+                tracing::warn!(
+                    %peer,
+                    "many connections to the address for other servers that don't prove to be one: only the servers \
+                     should be able to reach it"
+                );
+            }
+        }
+        let (handshake, mut must_go) = tokio::sync::oneshot::channel();
+        handshakes.push_back(handshake);
         let (tls, serve) = (tls.clone(), serve.clone());
         connections.spawn(async move {
-            let (protocol, stream) = match tls.accept(stream, timing).await {
+            let accepted = tokio::select! {
+                accepted = tls.accept(stream, timing) => accepted,
+                _ = &mut must_go => return,
+            };
+            drop(must_go);
+            let (protocol, stream) = match accepted {
                 Ok(accepted) => accepted,
                 Err(e) => {
                     tracing::warn!(%peer, "refused a connection to the address for other servers: {e:#}");
                     return;
                 }
             };
-            drop(handshake);
             if let Err(e) = serve(protocol, stream).await {
                 ended(Some(peer), &e);
             }

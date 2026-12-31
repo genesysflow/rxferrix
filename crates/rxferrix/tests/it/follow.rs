@@ -541,6 +541,23 @@ async fn a_follower_of_another_history_is_refused() {
     }
 }
 
+/// Whoever can reach the port may open connections and say nothing: that doesn't keep a follower out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_who_hold_connections_keep_nobody_out() {
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
+    let mut strangers = Vec::new();
+    for _ in 0..600 {
+        strangers.push(tokio::net::TcpStream::connect(feed.addr).await.unwrap());
+    }
+    let dir = follower_dir(&t);
+    let f = tokio::time::timeout(Duration::from_secs(4), follower(dir.path(), feed.addr)).await.expect("it gets in");
+    t.mutation::<pitr_op>(("insert".to_string(), None, 1, String::new(), 0)).await.unwrap();
+    f.reaches(t.app().db().write_log().latest()).await;
+    drop(strangers);
+    f.stop().await;
+}
+
 /// The primary restarts, with commits before its followers are back: they carry on where they were, without a new copy.
 /// Also one that only had its copy, and had never got a commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

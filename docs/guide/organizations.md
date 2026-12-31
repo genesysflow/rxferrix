@@ -64,12 +64,20 @@ An org's name has 1 to 63 lowercase letters, digits, and dashes. `ctx.orgs.delet
 
 Each org has an address of its own, `/api/orgs/<name>`, which is used like that of a server:
 
+Users sign in once, to the app, and the session is good for every org that `can_open` lets them into. So only the main client signs in. Once it has, make a client for the org, and give it the main one's token:
+
 ```ts
+import { RxFerrixClient, getAuth } from "@rxferrix/client";
+
 const main = new RxFerrixClient("https://app.example.com");
+const auth = getAuth(main);
+
+// When someone is signed in and has chosen an org:
 const acme = new RxFerrixClient("https://app.example.com/api/orgs/acme");
+acme.setAuth(({ forceRefresh }) => auth.getAccessToken({ forceRefresh }));
 ```
 
-Users sign in once, to the app: the session is good for every org that `can_open` lets them into. Functions marked `org` are called through the org's client, the others through the main one. When someone is no longer let in, their connection to the org ends.
+Don't use `getAuth(acme)`: it would look for a session of its own. Functions marked `org` are called through the org's client, the others through the main one. When someone signs out or is no longer let in, the org refuses their calls. Close its client (`acme.close()`) when they sign out or go to another org.
 
 In an org's functions, `ctx.auth` and `ctx.env` work as usual. `ctx.auth.user(&ctx.db)` reads a copy of the user, which is kept up to date while the org is open. Anything else in the main database has to be passed as an argument or copied. An action reaches an org with `ctx.org_app(&name)`, and a [custom route](/operations/deploying#add-http-routes-or-startup-services) with `app.org_app(&name)`: that is server code, so check access yourself.
 
@@ -91,10 +99,16 @@ An org **moves while it is used.** The new server gets a copy, then the commits 
 
 By itself, an org stays where it is. To have the servers even out how busy they are:
 
+<!-- snippet: before
+use super::*;
+-->
+
 ```rust
 use rxferrix::orgs::{Balance, OrgsConfig};
 
-OrgsConfig::new::<can_open>().balance(Balance::default())
+fn config() -> OrgsConfig {
+    OrgsConfig::new::<can_open>().balance(Balance::default())
+}
 ```
 
 When more than 70% of a server's processors are in use and another server is much less busy, one org moves there. Then the servers wait a minute to see what it did. The fields of `Balance` change these numbers.
@@ -110,7 +124,10 @@ Start some servers in a group of their own, for example with few orgs on each:
 Then put an org there from a mutation, such as when a customer changes their plan:
 
 ```rust
-ctx.orgs.set_group("acme", Some("quiet")).await?;
+#[internal_mutation]
+pub async fn upgrade(ctx: &MutationCtx, org: String) -> Result<()> {
+    ctx.orgs.set_group(&org, Some("quiet")).await
+}
 ```
 
 It moves there while it is used, within seconds if there is room. `None` moves it back to the others. With `--server-max-orgs 1`, an org has a server to itself. For [failover](#go-on-when-a-server-fails), give a group two servers: a copy goes to one of another group only if its own has no other.
@@ -122,7 +139,9 @@ By default, an org is down while its server is. To keep a second copy of each on
 ```rust
 use rxferrix::orgs::{Failover, OrgsConfig};
 
-OrgsConfig::new::<can_open>().failover(Failover::default())
+fn config() -> OrgsConfig {
+    OrgsConfig::new::<can_open>().failover(Failover::default())
+}
 ```
 
 A write is answered once both servers have it on disk. When nothing is heard of a server for 10 seconds (`Failover::after`), the servers with the copies take over its orgs, with every write that was answered. Each of them then gets a new copy elsewhere.

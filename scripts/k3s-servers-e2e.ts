@@ -7,8 +7,9 @@
 // pods' logs go to /tmp/k3s-servers-e2e.log. With NEXT_IMAGE, a build of the app that has other tables, it also
 // replaces all servers at once with that.
 //
-// 1. Three pods elect a primary and answer. 2. `kubectl scale` to 5: the new ones join. 3. A pod is killed.
-// 4. A rollout of a version with the same tables. 5. `servers remove` and `kubectl scale` down to 3.
+// 1. Three pods elect a primary and answer. 2. `kubectl scale` to 5: the new ones join. 3. The primary crashes, and its
+// pod is deleted. 4. A rollout of a version with the same tables. 5. `servers remove` and `kubectl scale` down to 3, and up to 4.
+// 6. A pod and its volume are gone for good. 7. A backup is restored from the dashboard's API.
 // Every acknowledged write is on every server afterwards, once, and writes are only refused as the client library
 // expects it (`primary_unavailable`, `primary_lost`, or a connection that broke).
 
@@ -20,12 +21,20 @@ const NAME = "rxferrix-k3s-servers-e2e";
 const PORT = 18082;
 const BASE = `http://127.0.0.1:${PORT}`;
 const MANIFEST = join(import.meta.dir, "../deploy/k8s-servers/rxferrix.yaml");
+const LIMIT = 300_000;
 const failures: string[] = [];
 
 async function run(cmd: string[], stdin?: string | ReadableStream): Promise<{ code: number; out: string }> {
   const p = Bun.spawn(cmd, { stdin: typeof stdin === "string" ? new Blob([stdin]) : (stdin ?? "ignore"), stdout: "pipe", stderr: "pipe" });
-  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  return { code: await p.exited, out: out + err };
+  const ends = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  // (None takes this long.)
+  const ended = await Promise.race([ends, Bun.sleep(LIMIT).then(() => null)]);
+  if (!ended) {
+    p.kill("SIGKILL");
+    throw new Error(`no end after ${LIMIT / 1000} s: ${cmd.join(" ")}`);
+  }
+  const [out, err, code] = ended;
+  return { code, out: out + err };
 }
 const kubectl = (args: string[], stdin?: string) => run(["docker", "exec", "-i", NAME, "kubectl", ...args], stdin);
 async function must(args: string[], stdin?: string): Promise<string> {
@@ -55,7 +64,7 @@ async function call(kind: string, path: string, args: unknown): Promise<unknown>
     // A connection of its own for each, so that they go to all pods.
     headers: { "content-type": "application/json", connection: "close" },
     body: JSON.stringify({ path, args }),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(patience),
   });
   const body = await r.text();
   if (!r.ok) throw new Error(`${r.status} ${body.slice(0, 200)}`);
@@ -66,6 +75,9 @@ async function call(kind: string, path: string, args: unknown): Promise<unknown>
 const written = new Set<string>();
 let ready = false;
 let calls = 0;
+/** How long a request may take. (One waits 5 s for a primary.) */
+let patience = 10_000;
+let timedOut = 0;
 let [stopped, refused, longest, last] = [false, 0, 0, Date.now()];
 const odd = new Set<string>();
 const EXPECTED = /primary_unavailable|primary_lost|^50[234]|closed|reset|refused|timed out|Unable to connect|ConnectionRefused|ECONN/i;
@@ -85,6 +97,7 @@ const writers = Array.from({ length: 3 }, async (_, w) => {
       last = Date.now();
     } catch (e) {
       refused++;
+      if (/timed out/i.test(String(e))) timedOut++;
       if (!EXPECTED.test(String(e))) odd.add(String(e));
     } finally {
       calls--;
@@ -92,39 +105,65 @@ const writers = Array.from({ length: 3 }, async (_, w) => {
     await Bun.sleep(400);
   }
 });
-/** How the last step went for the writers. */
-async function step(name: string) {
+/** How the last step went for the writers. `pause`: the longest, in ms; `hangs`: requests may have got no answer. */
+async function step(name: string, pause: number, hangs = false) {
   const from = Date.now();
-  // (A request to a pod that is gone hangs until the client gives up.)
-  await until("a write", 30_000, async () => last > from).catch(() => {});
-  check(`${name}: writes go on`, last > from, `${written.size} written, ${refused} refused, the longest pause ${longest} ms`);
-  [refused, longest, last] = [0, 0, Date.now()];
+  await until("a write", 60_000, async () => last > from).catch(() => {});
+  const how = `${written.size} written, ${refused} refused, ${timedOut} without an answer, the longest pause ${longest} ms`;
+  check(`${name}: writes go on`, last > from && longest <= pause && refused <= 6 && (hangs || timedOut === 0), how);
+  [refused, timedOut, longest, last] = [0, 0, 0, Date.now()];
 }
 
-/** Every server has every write, once: each is asked by itself. */
+/** A pod with another UID runs as `pod`, and is Ready. */
+async function replaced(pod: string, uid: string) {
+  await until(`another ${pod}`, 90_000, async () => (await uidOf(pod)) !== uid);
+  await must(["wait", `pod/${pod}`, "--for=condition=Ready", "--timeout=120s"]);
+}
+const uidOf = (pod: string) => must(["get", "pod", pod, "-o", "jsonpath={.metadata.uid}"]);
+
+/** What the server itself answers, by its address. */
+async function todosOf(pod: number): Promise<string[]> {
+  const ip = (await must(["get", "pod", `rxferrix-${pod}`, "-o", "jsonpath={.status.podIP}"])).trim();
+  const body = JSON.stringify({ path: "todos:list", args: {} });
+  const got = await run(["docker", "exec", NAME, "wget", "-qO-", "--header", "content-type: application/json", "--post-data", body, `http://${ip}:8090/api/query`]);
+  return (JSON.parse(got.out) as { value: { text: string }[] }).value.map((t) => t.text);
+}
+
+/**
+ * Every server has every write that was answered, once, and all have the same, also from earlier steps. (Not at once:
+ * a write whose client gave up can still come.)
+ */
 async function everyoneHasAll(name: string, pods: number) {
   ready = false;
   await until("the last writes", 30_000, async () => calls === 0);
   check(`${name}: few enough writes to look at`, written.size < 450, String(written.size));
-  for (let i = 0; i < pods; i++) {
-    let missing = -1;
-    await until(`rxferrix-${i} to have all`, 30_000, async () => {
-      const ip = (await must(["get", "pod", `rxferrix-${i}`, "-o", "jsonpath={.status.podIP}"])).trim();
-      const body = JSON.stringify({ path: "todos:list", args: {} });
-      const got = await run(["docker", "exec", NAME, "wget", "-qO-", "--header", "content-type: application/json", "--post-data", body, `http://${ip}:8090/api/query`]);
-      const texts = (JSON.parse(got.out) as { value: { text: string }[] }).value.map((t) => t.text);
-      const has = new Set(texts);
-      if (has.size !== texts.length) throw new Error("a write is there twice");
-      missing = [...written].filter((t) => !has.has(t)).length;
-      return missing === 0;
-    }).catch(() => {});
-    check(`${name}: rxferrix-${i} has every write`, missing === 0, missing ? `${missing} missing` : "");
-  }
+  let wrong: string[] = [];
+  const from = Date.now();
+  await until("all to have the same", 30_000, async () => {
+    const all = await Promise.all(Array.from({ length: pods }, (_, i) => todosOf(i)));
+    wrong = all.flatMap((texts, i) => {
+      const [has, first] = [new Set(texts), new Set(all[0])];
+      const missing = [...written].filter((t) => !has.has(t));
+      const others = [...texts.filter((t) => !first.has(t)), ...all[0]!.filter((t) => !has.has(t))];
+      const said = [
+        has.size !== texts.length && "has a write twice",
+        missing.length && `misses ${missing.length}: ${missing.slice(0, 5)}`,
+        others.length && `differs from the first one in ${others.length}: ${others.slice(0, 5)}`,
+      ].filter(Boolean);
+      return said.length ? [`rxferrix-${i} ${said.join(", ")}`] : [];
+    });
+    if (wrong.length) console.log(`  ${name}, after ${Date.now() - from} ms: ${wrong.join("; ")}`);
+    return wrong.length === 0;
+  }).catch(() => {});
+  check(`${name}: every server has every write`, wrong.length === 0, wrong.join("; "));
   written.clear();
   [ready, last] = [true, Date.now()];
 }
 
-const list = async () => (await app(0, "servers", "list")).out;
+const list = async () => {
+  const { code, out } = await app(0, "servers", "list");
+  return code === 0 ? out : "";
+};
 const allUpToDate = async (n: number) => {
   const lines = (await list()).trim().split("\n");
   return lines.length === n && lines.every((l) => /(primary|up to date)$/.test(l.trim()));
@@ -156,28 +195,40 @@ try {
   check("three servers have elected a primary", true);
   [ready, last] = [true, Date.now()];
   await Bun.sleep(3000);
-  await step("three servers");
+  await step("three servers", 5000);
 
   // 2. More.
   await must(["scale", "statefulset", "rxferrix", "--replicas=5"]);
   await until("five servers", 120_000, () => allUpToDate(5));
   await rolledOut(60_000);
-  await step("scaled to five");
+  await step("scaled to five", 5000);
   await everyoneHasAll("scaled to five", 5);
 
-  // 3. The primary's pod is killed.
-  const primary = (await list()).split("\n").find((l) => l.trim().endsWith("primary"))!.split(/\s+/)[0]!;
-  await must(["delete", "pod", primary, "--grace-period=0", "--force"]);
+  // 3. The primary crashes, and then its pod is deleted with no time to end. (Requests on the way get no answer.)
+  const primary = async () => (await list()).split("\n").find((l) => l.trim().endsWith("primary"))!.split(/\s+/)[0]!;
+  const crashes = await primary();
+  const container = await must(["get", "pod", crashes, "-o", "jsonpath={.status.containerStatuses[0].containerID}"]);
+  const killed = await run(["docker", "exec", NAME, "ctr", "-n", "k8s.io", "tasks", "kill", "-s", "SIGKILL", container.replace("containerd://", "")]);
+  check(`${crashes}, the primary, crashes`, killed.code === 0, killed.out);
+  await until("it to start again", 60_000, async () => (await must(["get", "pod", crashes, "-o", "jsonpath={.status.containerStatuses[0].restartCount}"])) === "1");
+  await must(["wait", `pod/${crashes}`, "--for=condition=Ready", "--timeout=60s"]);
   await until("five servers again", 120_000, () => allUpToDate(5));
-  await step(`${primary}, the primary, is killed`);
-  await everyoneHasAll("killed", 5);
+  await step("the primary crashed", 15_000, true);
+  await everyoneHasAll("crashed", 5);
+  const goes = await primary();
+  const uid = await uidOf(goes);
+  await must(["delete", "pod", goes, "--grace-period=0", "--force", "--wait=false"]);
+  await replaced(goes, uid);
+  await until("five servers again", 120_000, () => allUpToDate(5));
+  await step(`${goes}, the primary, is deleted`, 15_000, true);
+  await everyoneHasAll("deleted", 5);
 
   // 4. Another version.
   await must(["set", "image", "statefulset/rxferrix", "app=todo-server:v2"]);
   const rollout = await rolledOut(240_000);
   check("rollout: finished", rollout.code === 0, rollout.out.trim().split("\n").at(-1));
   await until("five servers after the rollout", 60_000, () => allUpToDate(5));
-  await step("rollout");
+  await step("rollout", 5000);
   await everyoneHasAll("rollout", 5);
 
   // 5. Fewer, the last first.
@@ -190,26 +241,83 @@ try {
   await until("three servers are left", 60_000, () => allUpToDate(3));
   const less = await app(0, "servers", "remove", "rxferrix-2");
   check("three have to stay", less.code !== 0, less.out.trim());
-  await step("scaled to three");
+  await step("scaled to three", 5000);
 
   // One that comes back has another disk, and joins again.
   await until("the disk is gone", 60_000, async () => !(await must(["get", "pvc"])).includes("data-rxferrix-3"));
   await must(["scale", "statefulset", "rxferrix", "--replicas=4"]);
   await until("four servers", 120_000, () => allUpToDate(4));
-  await step("scaled to four");
+  await step("scaled to four", 5000);
   await everyoneHasAll("scaled to four", 4);
+
+  // 6. A disk that is lost: the pod gets another volume, and copies everything.
+  await must(["delete", "pvc", "data-rxferrix-1", "--wait=false"]);
+  const volume = await must(["get", "pvc", "data-rxferrix-1", "-o", "jsonpath={.metadata.uid}"]);
+  const lost = await uidOf("rxferrix-1");
+  await must(["delete", "pod", "rxferrix-1", "--grace-period=0", "--force", "--wait=false"]);
+  await until("a new volume", 60_000, async () => {
+    const now = await kubectl(["get", "pvc", "data-rxferrix-1", "-o", "jsonpath={.metadata.uid}"]);
+    return now.code === 0 && now.out !== volume;
+  });
+  await replaced("rxferrix-1", lost);
+  await until("four servers again", 120_000, () => allUpToDate(4));
+  await step("a lost disk", 15_000, true);
+  await everyoneHasAll("a lost disk", 4);
+
+  // 7. A backup, and a write after it, which is gone once it is restored.
+  const logs = (await Promise.all([0, 1, 2].map((i) => kubectl(["logs", `rxferrix-${i}`, "--tail=-1"])))).map((l) => l.out).join("\n");
+  const setup = /\/_\/setup#token=([\w-]+)/g;
+  let admin = "";
+  for (const [, token] of logs.matchAll(setup)) {
+    const made = await fetch(`${BASE}/api/auth/admin/setup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token, email: "admin@example.com", password: "a long enough password" }),
+    });
+    const body = (await made.json()) as { accessToken?: string; tokens?: { accessToken: string } };
+    admin ||= body.accessToken ?? body.tokens?.accessToken ?? "";
+  }
+  check("an administrator, with the link in a log", admin !== "");
+  const asAdmin = (path: string, init: RequestInit = {}) =>
+    fetch(`${BASE}/api/admin${path}`, { ...init, headers: { authorization: `Bearer ${admin}`, connection: "close" } });
+  ready = false;
+  await until("the last writes", 30_000, async () => calls === 0);
+  const kept = `kept ${Date.now()}`;
+  await call("mutation", "todos:add", { text: kept });
+  const { name } = (await (await asAdmin("/backups", { method: "POST" })).json()) as { name: string };
+  const archive = await (await asAdmin(`/backups/${name}`)).arrayBuffer();
+  await call("mutation", "todos:add", { text: "after the backup" });
+  const staged = await asAdmin("/restore?name=uploaded", { method: "POST", body: archive });
+  check("a backup is uploaded", staged.ok, staged.ok ? "" : await staged.text());
+  const begun = await asAdmin("/restore/restart", { method: "POST" });
+  check("its restore begins", begun.status === 202, begun.ok ? "" : await begun.text());
+  await until("the backup's data", 90_000, async () => {
+    const texts = ((await call("query", "todos:list", {})) as { text: string }[]).map((t) => t.text);
+    return texts.includes(kept) && !texts.includes("after the backup");
+  });
+  await until("four servers with it", 90_000, () => allUpToDate(4));
+  written.clear();
+  written.add(kept);
+  await everyoneHasAll("the restored backup", 4);
+  await step("after the restore", 5000);
 
   if (NEXT) {
     // Other tables: the rollout stops after the first server, and the others go on. Then all at once.
     await must(["set", "image", "statefulset/rxferrix", `app=${NEXT}`]);
     const stuck = await rolledOut(20_000);
     check("other tables: the rollout waits", stuck.code !== 0);
-    await step("other tables: one server has them");
-    await must(["delete", "pod", "-l", "app=rxferrix"]);
+    await step("other tables: one server has them", 5000);
+    // (So that a request that hangs doesn't count as a long pause.)
+    patience = 1000;
+    // (Without `--wait=false`, kubectl 1.33 sometimes waits for ever, long after the pods are others.)
+    await must(["delete", "pod", "-l", "app=rxferrix", "--wait=false"]);
     const done = await rolledOut(120_000);
     check("other tables: all have them", done.code === 0, done.out.trim().split("\n").at(-1));
     await until("four servers", 60_000, () => allUpToDate(4));
-    await step("other tables: all at once");
+    const paused = Math.max(longest, Date.now() - last);
+    await until("a write", 60_000, async () => Date.now() - last < 500);
+    check("other tables: all at once: writes go on", true, `after ${Math.max(paused, longest)} ms`);
+    patience = 10_000;
     await everyoneHasAll("other tables", 4);
   }
   check("only expected errors", odd.size === 0, [...odd].slice(0, 5).join("; "));
@@ -236,3 +344,4 @@ if (failures.length) {
   process.exit(1);
 }
 console.log("PASS: k3s servers e2e");
+process.exit(0);

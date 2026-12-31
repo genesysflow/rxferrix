@@ -21,10 +21,10 @@
 #
 # A new version replaces one server after another, each once the one before is Ready. If the version has other tables or
 # indexes, servers of both can't work together, and the rollout stops after the first one. Replace all at once then
-# (the app pauses until they are back, about 20 seconds in a small test):
+# (the app pauses until they are back, about 10 seconds in a small test):
 #
 #   kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2
-#   kubectl delete pod -l app=rxferrix
+#   kubectl delete pod -l app=rxferrix --wait=false
 #
 # Each server has its own volume with everything in it, on a disk of its node: no shared storage. Don't use network
 # storage (NFS, CephFS), SQLite needs a local disk.

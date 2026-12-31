@@ -838,6 +838,56 @@ async fn a_server_leaves_every_org_with_two_copies() {
     }
 }
 
+/// As in a StatefulSet: all have the same list of three, and each says where it is itself. The fourth joins them.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_can_have_the_same_list() {
+    let mut s = Servers::new();
+    let list: Vec<_> = (0..3).map(|i| format!("{}={}", NAMES[i], s.peers[i])).collect();
+    let start = |s: &mut Servers, i: usize| {
+        let at = s.peers[i].to_string();
+        s.start_with(i, &["--servers", &list.join(","), "--server-address", &at]);
+    };
+    s.n = 4;
+    (0..4).for_each(|i| start(&mut s, i));
+    s.all_answer().await;
+    s.mutate(3, fns::follow_write::path(), json!({ "n": 1 })).await;
+    s.are(&NAMES[..4]).await;
+    // With the same command line again, it is one of them already.
+    s.kill(3);
+    start(&mut s, 3);
+    s.all_answer().await;
+    assert!(s.has_notes(3, 0, &[]).await);
+    s.are(&NAMES[..4]).await;
+}
+
+/// With the link that the primary prints, through any server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_administrator() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let link = |s: &Servers, i: usize| {
+        let log = s.log(i);
+        log.rsplit_once("/_/setup#token=").map(|(_, link)| link.lines().next().unwrap().to_string())
+    };
+    let primary = s.primary();
+    s.until("a link", async || link(&s, primary).is_some()).await;
+    let old = link(&s, primary).unwrap();
+    // Another primary has another one.
+    s.kill(primary);
+    s.until("another one is the primary", async || s.primary() != primary && s.answers(s.primary()).await).await;
+    let next = s.primary();
+    s.until("another link", async || link(&s, next).is_some()).await;
+    let follower = (0..3).find(|i| *i != primary && *i != next).unwrap();
+    let setup = |token: String| json!({ "token": token, "email": "ann@example.com", "password": PASSWORD });
+    let http = Http::new(s.http[follower]);
+    let (status, said) = http.post("/api/auth/admin/setup", None, setup(old)).await;
+    assert_eq!(status, 401, "{said}");
+    let (status, said) = http.post("/api/auth/admin/setup", None, setup(link(&s, next).unwrap())).await;
+    assert_eq!(status, 200, "{said}");
+    s.admin(next).await;
+}
+
 /// As the dashboard does it: through any server, and also for the primary itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_administrator_has_servers_leave() {

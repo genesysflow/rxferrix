@@ -730,6 +730,15 @@ impl RxFerrix {
     }
 }
 
+/// Printed to the console rather than logged: a one-time secret, valid until used or until `until`.
+pub(crate) fn print_setup_link(public_url: &str, token: &str, until: &str) {
+    println!(
+        "\nNo administrator exists yet. Create one at:\n\n    {}/_/setup#token={token}\n\n\
+         The link works once and only {until}.\n",
+        public_url.trim_end_matches('/')
+    );
+}
+
 fn print_functions() -> crate::Result<()> {
     for f in registry()?.list() {
         println!(
@@ -1555,13 +1564,8 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
         if api == Api::Full
             && let Some(token) = app.auth().create_setup_token(&app).await?
         {
-            // Printed to the console rather than logged: a one-time secret, valid until used or until restart.
-            println!(
-                "\nNo administrator exists yet. Create one at:\n\n    {}/_/setup#token={token}\n\n\
-                 The link works once and only until the server restarts (`admin create <email>` does the same \
-                 while the server is stopped).\n",
-                public_url.trim_end_matches('/')
-            );
+            let until = "until the server restarts (`admin create <email>` does the same while the server is stopped)";
+            print_setup_link(&public_url, &token, until);
         }
         crate::ops::takeover::sd_notify(&format!("READY=1\nMAINPID={}", std::process::id()));
         let pauser = server.pauser();

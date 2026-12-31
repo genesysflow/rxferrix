@@ -23,6 +23,16 @@ On the others, only `--server-name` differs. Before the first start, copy the fi
 
 A load balancer can send any request to any server. Queries and subscriptions are answered where they arrive; everything else goes to the primary and back, as with [followers](/operations/followers#what-the-primary-does).
 
+### The first administrator
+
+For the dashboard, open the link that the primary prints when it starts (`…/_/setup#token=…`), while there is no administrator. It works through any server, once, and until another server becomes the primary, which prints its own. On Kubernetes:
+
+```sh
+kubectl logs -l app=rxferrix --tail=-1 | grep /_/setup
+```
+
+If this shows several, only the one of the server that `servers list` calls `primary` works.
+
 ## What is guaranteed
 
 - **A write that was answered is kept** as long as fewer than half of the servers lose their disk: one of three, two of five. The primary answers a write, and shows it to anyone, only when more than half of the servers have it on disk. That costs a trip to the nearest of them.
@@ -79,7 +89,7 @@ The dashboard's **Servers** page shows them all and does both. The commands belo
   --server-name d --server-address d.internal:8091
 ```
 
-It copies the database while the others go on, and they wait for nothing it does. (In a test on one laptop, 1.4 GB took 14 to 34 seconds, and writes 7 to 9 ms instead of 6.) Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. If the app writes more than `--follower-max-pending` (1 GB) while a large database is copied, the copy starts again: raise that on all servers first. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
+It copies the database while the others go on, and they don't wait for it. It does use their disks and network: in a test with all servers on one laptop, copying 1.4 GB took 14 to 34 seconds, in which a write took 7 to 9 ms instead of 6, and once for each copy about half a second. Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. If the app writes more than `--follower-max-pending` (1 GB) while a large database is copied, it starts copying again and again: raise that on all servers first. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
 
 Where all servers have to share one command line, as in a container setup, give the new one the same `--servers` as the others, and its `--server-name` and `--server-address`. A server that isn't in that list joins those that are.
 
@@ -123,7 +133,7 @@ kubectl apply -k deploy/k8s-servers
 kubectl exec rxferrix-0 -- /app servers list --dir /data
 ```
 
-Keep a copy of `auth_secret.key` in a safe place. For an app that has data already, use its own key, and [restore a backup](#restore-a-backup) of it.
+Keep a copy of `auth_secret.key` in a safe place. For an app that has data already, make the secret from its own key, create an administrator with the [setup link](#the-first-administrator), and upload a backup of the app on the dashboard's **Backups** page.
 
 **More servers:** scale it. The new pods copy the data and join.
 
@@ -141,10 +151,17 @@ kubectl delete pvc data-rxferrix-4
 
 If you only scale down, the pod counts as a server that is away, and comes back with its data when you scale up again. Delete the volume of a server that has left: it can't join again with that.
 
-**A new version:** `kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2` replaces one server after another. If the new version has other tables, indexes, or another version of RxFerrix, this stops after the first one, because it [can't follow the others](#update-the-app). Then replace all of them at once, which pauses the app (for about 20 seconds in a small test):
+**A node or its disk is gone for good:** its pod waits for its volume, which was on that node. Delete both, and it starts on another node with an empty volume, copies the data, and counts again:
 
 ```sh
-kubectl delete pod -l app=rxferrix
+kubectl delete pvc data-rxferrix-1 --wait=false
+kubectl delete pod rxferrix-1 --force
+```
+
+**A new version:** `kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2` replaces one server after another. If the new version has other tables, indexes, or another version of RxFerrix, this stops after the first one, because it [can't follow the others](#update-the-app). Then replace all of them at once, which pauses the app (for about 10 seconds in a small test):
+
+```sh
+kubectl delete pod -l app=rxferrix --wait=false
 ```
 
 ## Update the app

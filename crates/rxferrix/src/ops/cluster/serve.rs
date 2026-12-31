@@ -314,10 +314,11 @@ impl Server {
                     "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
                 );
             }
+            let setup = app.auth().create_setup_token(&app).await?;
             ready.send_replace(true);
-            Ok::<_, crate::Error>(())
+            Ok::<_, crate::Error>(setup)
         };
-        tokio::select! {
+        let setup = tokio::select! {
             served = serving => match served {
                 Err(e) if e.is::<crate::error::Unconfirmed>() => {
                     return self.close(cluster, app, None, Some(feed), End::Lost).await;
@@ -326,8 +327,13 @@ impl Server {
             },
             () = &mut lost => return self.close(cluster, app, None, Some(feed), End::Lost).await,
             _ = stopped.wait_for(|s| *s) => return self.close(cluster, app, None, Some(feed), End::Stopping).await,
-        }
+        };
         let server = self.listen(&app).await?;
+        if let Some(token) = setup {
+            let public_url = self.options.auth.public_url.as_deref().unwrap_or_default();
+            let until = "until another server is the primary, which then prints its own";
+            crate::cli::print_setup_link(public_url, &token, until);
+        }
         tracing::info!(term, took = ?started.elapsed(), "serving as the primary");
         let end = tokio::select! {
             () = &mut lost => End::Lost,

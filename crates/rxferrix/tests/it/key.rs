@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD, HEXLOWER};
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::authkit::{Http, code_of, token};
 use crate::orgs::app as org;
+#[cfg(unix)] // like `crate::servers`
 use crate::servers::{NAMES, Servers, write};
 use crate::storage::app as files;
 
@@ -346,6 +349,7 @@ fn the_steps_have_an_order() {
 }
 
 /// A client of several servers: any of them, and another one when one doesn't answer.
+#[cfg(unix)]
 struct Client {
     to: [SocketAddr; 5],
     at: usize,
@@ -354,6 +358,7 @@ struct Client {
     refused: Vec<String>,
 }
 
+#[cfg(unix)]
 impl Client {
     async fn ask(&mut self, path: &str, token: Option<&str>, body: &Value) -> (u16, Value) {
         let started = std::time::Instant::now();

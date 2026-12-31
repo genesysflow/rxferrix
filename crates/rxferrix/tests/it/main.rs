@@ -52,6 +52,7 @@ mod orgs;
 mod orgs_failover;
 mod orgs_keep;
 mod orgs_servers;
+#[cfg(unix)] // like `takeover`
 mod orgs_takeover;
 mod pagination;
 mod patches;

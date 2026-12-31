@@ -12,9 +12,12 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Servers on the dashboard:** add one, with the command to run, and have one leave. With several servers, any of them can be asked (`/api/admin/servers`).
 - **Several servers on Kubernetes:** [`deploy/k8s-servers`](deploy/k8s-servers/rxferrix.yaml), scaled with `kubectl scale`. A server that isn't in `--servers` and has a `--server-address` joins those that are, so all can have the same command line. `--takeover=auto`, which images set, does nothing for them and for followers.
 - [A guide to scaling an app](docs/operations/scaling.md).
-- The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
 - How long, and how much, changes are kept for a follower that is away: `--follower-grace` and `--follower-max-pending`.
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
+
+### Changed
+
+- The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
 
 ### Performance
 

@@ -18,7 +18,7 @@ use super::votes::Role as Voted;
 use super::{Cluster, Options};
 use crate::ops::follow::{self, Elected, Feed, FeedOptions, FollowOptions, Incoming, NeedsCopy, Role};
 use crate::ops::{WebOptions, tls};
-use crate::runtime::{App, AppOptions};
+use crate::runtime::{Api, App, AppOptions};
 
 /// At the end of a round, clients whose request is under way get their answer.
 const DRAIN: Duration = Duration::from_millis(100);
@@ -314,7 +314,10 @@ impl Server {
                     "migrations are waiting; run them with `serve --migrate`, `migrate` or the dashboard"
                 );
             }
-            let setup = app.auth().create_setup_token(&app).await?;
+            let setup = match self.options.api {
+                Api::Full => app.auth().create_setup_token(&app).await?,
+                _ => None,
+            };
             ready.send_replace(true);
             Ok::<_, crate::Error>(setup)
         };

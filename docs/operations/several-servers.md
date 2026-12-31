@@ -28,10 +28,10 @@ A load balancer can send any request to any server. Queries and subscriptions ar
 For the dashboard, open the link that the primary prints when it starts (`…/_/setup#token=…`), while there is no administrator. It works through any server, once, and until another server becomes the primary, which prints its own. On Kubernetes:
 
 ```sh
-kubectl logs -l app=rxferrix --tail=-1 | grep /_/setup
+kubectl logs -l app=rxferrix --tail=-1 --prefix | grep /_/setup
 ```
 
-If this shows several, only the one of the server that `servers list` calls `primary` works.
+If this shows several, take the last one of the server that `servers list` calls `primary`. Only that one works.
 
 ## What is guaranteed
 

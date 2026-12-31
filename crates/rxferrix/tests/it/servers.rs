@@ -45,6 +45,8 @@ struct Servers {
     orgs: bool,
     /// And a second copy of each.
     copies: bool,
+    /// The app is built `without_admin`.
+    no_admin: bool,
 }
 
 /// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
@@ -90,6 +92,7 @@ impl Servers {
             more_args: Vec::new(),
             orgs: false,
             copies: false,
+            no_admin: false,
         };
         for i in 0..5 {
             servers.empty(i);
@@ -155,6 +158,7 @@ impl Servers {
             .env("SERVER_ARGS", serde_json::to_string(&args).unwrap())
             .env("SERVER_ORGS", if self.orgs { "1" } else { "" })
             .env("SERVER_COPIES", if self.copies { "1" } else { "" })
+            .env("SERVER_NO_ADMIN", if self.no_admin { "1" } else { "" })
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -405,6 +409,9 @@ fn a_server() {
             orgs = orgs.failover(rxferrix::orgs::Failover { after: Duration::from_secs(1) });
         }
         app = app.auth(AuthConfig::password().rate_limits(None)).orgs(orgs);
+    }
+    if std::env::var("SERVER_NO_ADMIN").is_ok_and(|no| !no.is_empty()) {
+        app = app.without_admin();
     }
     let ended = app.on_start(started).run_args(args.map(Into::into));
     if let Err(e) = ended {
@@ -886,6 +893,13 @@ async fn the_first_administrator() {
     let (status, said) = http.post("/api/auth/admin/setup", None, setup(link(&s, next).unwrap())).await;
     assert_eq!(status, 200, "{said}");
     s.admin(next).await;
+
+    // An app without administrators has none.
+    let mut s = Servers::new();
+    s.no_admin = true;
+    (0..3).for_each(|i| s.start(i));
+    s.until("a primary", async || s.logs().contains("serving as the primary")).await;
+    assert!(!s.logs().contains("setup#token="), "{}", s.logs());
 }
 
 /// As the dashboard does it: through any server, and also for the primary itself.

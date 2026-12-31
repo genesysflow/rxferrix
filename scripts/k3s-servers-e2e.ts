@@ -265,7 +265,7 @@ try {
   await everyoneHasAll("a lost disk", 4);
 
   // 7. A backup, and a write after it, which is gone once it is restored.
-  const logs = (await Promise.all([0, 1, 2].map((i) => kubectl(["logs", `rxferrix-${i}`, "--tail=-1"])))).map((l) => l.out).join("\n");
+  const logs = (await Promise.all([0, 1, 2, 3].map((i) => kubectl(["logs", `rxferrix-${i}`, "--tail=-1"])))).map((l) => l.out).join("\n");
   const setup = /\/_\/setup#token=([\w-]+)/g;
   let admin = "";
   for (const [, token] of logs.matchAll(setup)) {

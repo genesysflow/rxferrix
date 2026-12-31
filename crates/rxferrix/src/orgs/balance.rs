@@ -25,6 +25,8 @@ use crate::runtime::App;
 const AT_ONCE: usize = super::moving::FETCHES;
 /// How long an org that couldn't be moved is left alone.
 const AFTER_FAILURE_MS: f64 = 60_000.0;
+/// The same if its server is drained: someone waits for that.
+const DRAINED_AFTER_FAILURE_MS: f64 = 10_000.0;
 /// How many orgs that have to go are read per server.
 const READ: usize = 64;
 
@@ -119,10 +121,11 @@ impl<'a> Plan<'a> {
         self.state.servers.iter().filter(fits).min_by(|a, b| last(a).cmp(&last(b)).then(busy(a).total_cmp(&busy(b))))
     }
 
-    fn may_move(&self, org: &Org) -> bool {
+    fn may_move(&self, org: &Org, from: &Server) -> bool {
+        let rests = if from.is.draining { DRAINED_AFTER_FAILURE_MS } else { AFTER_FAILURE_MS };
         !org.deleted
             && org.moving_to.is_none()
-            && org.move_failed_at.is_none_or(|at| self.now - at >= AFTER_FAILURE_MS)
+            && org.move_failed_at.is_none_or(|at| self.now - at >= rests)
             && !self.moves.iter().any(|m| m.org == org.name)
     }
 
@@ -155,7 +158,7 @@ impl<'a> Plan<'a> {
                 } else {
                     continue;
                 };
-                if self.may_move(org)
+                if self.may_move(org, from)
                     && let Some(to) = self.target(from, &org.group)
                 {
                     over = over.saturating_sub(1);
@@ -191,7 +194,7 @@ impl<'a> Plan<'a> {
                         && *load >= 0.05 * gap
                         && !org.pinned
                         && org.group == from.is.group
-                        && self.may_move(org)
+                        && self.may_move(org, from)
                         && org.moved_at.is_none_or(|at| self.now - at >= balance.rest.as_secs_f64() * 1000.0)
                 })
                 .min_by(|a, b| (a.1 - gap / 2.0).abs().total_cmp(&(b.1 - gap / 2.0).abs()));
@@ -378,6 +381,9 @@ mod tests {
         assert_eq!(plan(&state).len(), 2, "as many as there is room for");
         state.servers[2].is.draining = true;
         assert_eq!(plan(&state), []);
+        state.servers[2].is.draining = false;
+        state.servers[2].is.joining = true;
+        assert_eq!(plan(&state), []);
 
         // A group of its own, also for one that was put on its server by hand.
         let mut quiet = server("quiet", 0.0, vec![]);
@@ -389,6 +395,10 @@ mod tests {
         // Not again right after it failed.
         state.servers[0].may_go[0].move_failed_at = Some(-1000.0);
         assert_eq!(plan(&state), []);
+        state.servers[0].may_go[0].move_failed_at = Some(-20_000.0);
+        assert_eq!(plan(&state), []);
+        state.servers[0].is.draining = true;
+        assert_eq!(plan(&state).len(), 1);
 
         // Too many: the rest goes, but for those that were put there.
         let mut state =

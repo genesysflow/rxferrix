@@ -187,7 +187,8 @@ async fn report_in(db: &MutationDb, r: Report, now: f64) -> crate::Result<()> {
     }
     let next = OrgServer {
         joining: r.listed && crate::ops::cluster::list::is_joining(db, &r.name).await?,
-        draining: known.as_ref().is_some_and(|known| known.draining),
+        // (Not one that was drained to be removed, and is back with another disk.)
+        draining: !another && known.as_ref().is_some_and(|known| known.draining),
         name: r.name,
         server_id: r.server_id,
         address: r.address,

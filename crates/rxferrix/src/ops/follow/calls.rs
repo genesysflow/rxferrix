@@ -285,13 +285,15 @@ impl Primary {
         let (tx, rx) = oneshot::channel();
         let pending = Pending { request, since: Instant::now(), sent: false, reply: tx };
         if self.calls.send(pending).is_err() {
-            return (Err(unavailable().into()), Vec::new());
+            // (This server closes. What is said below of a client that asks again goes for this call too.)
+            let e = if repeats { crate::error::Unconfirmed.into() } else { unavailable().into() };
+            return (Err(e), Vec::new());
         }
         let reply = match rx.await {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => return (Err(e.into()), Vec::new()),
             // Dropped with the connection, as this server closes.
-            // (The client's socket ends too, and it asks another server, which has the primary find out.)
+            // (The client's socket ends too, and it asks again, maybe another server: the primary finds out whether it ran.)
             Err(_) if repeats => return (Err(crate::error::Unconfirmed.into()), Vec::new()),
             Err(_) => {
                 let e = UserError::new("primary_lost", "This server is closing: the call may or may not have run");

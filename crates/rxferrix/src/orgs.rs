@@ -85,6 +85,9 @@ use crate::sync::protocol::{QuerySetModification, StateModification};
 use crate::sync::subscriptions::{Connection, Mailbox};
 use crate::{FunctionRef, QueryFunction, UserError};
 
+/// How long an org that is asked for waits for this server to be registered.
+const REGISTERING: Duration = Duration::from_secs(2);
+
 /// How many orgs are opened (for their jobs) or closed at once by the background task.
 const PARALLEL: usize = 8;
 /// An org opened only for its jobs is closed again once it had nothing to do for this long.
@@ -782,8 +785,16 @@ impl Registry {
         if self.me.is_empty() {
             return Err(Refusal::Elsewhere(org.value.server));
         }
-        if !self.registered.load(Ordering::SeqCst) {
-            return Err(Refusal::Failed(anyhow::anyhow!("this server isn't registered with the primary yet")));
+        // (Moments after it started, or after another server became the primary.)
+        let since = Instant::now();
+        while !self.registered.load(Ordering::SeqCst) {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(Refusal::Stopping);
+            }
+            if since.elapsed() > REGISTERING {
+                return Err(Refusal::Failed(anyhow::anyhow!("this server isn't registered with the primary yet")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         if org.server != self.me && org.moving_to.as_deref() != Some(&self.me) {
             return Err(Refusal::Elsewhere(org.value.server));

@@ -306,6 +306,17 @@ impl Servers {
         self.dir(i).join("storage").join(id)
     }
 
+    /// Whether the server `name` is drained, and whether it is joining, as server `i` knows it.
+    fn drained(&self, i: usize, name: &str) -> Option<(bool, bool)> {
+        let db = rusqlite::Connection::open(self.dir(i).join("data.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let of = "SELECT json FROM documents WHERE table_number = (SELECT table_number FROM _tables WHERE name = '_servers')";
+        let mut servers = db.prepare(of).unwrap();
+        let mut servers = servers.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap);
+        let server = servers.find_map(|s| serde_json::from_str::<Value>(&s).ok().filter(|s| s["name"] == name))?;
+        Some((server["draining"].as_bool()?, server["joining"].as_bool()?))
+    }
+
     fn history(&self, i: usize) -> Vec<String> {
         let db = rusqlite::Connection::open(self.dir(i).join("aux.db")).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -686,10 +697,24 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
     assert!(removed && said.contains("is gone from the servers"), "{said}{}", s.logs());
     assert!(s.ends(first).await);
 
-    // One that isn't: only it has them, so it has to come back for that.
+    // It comes back under its name, with nothing. (As one that is there for good, it can have orgs.)
+    s.empty(first);
+    let at = s.peers[primary].to_string();
+    s.start_with(first, &["--join", &at, "--server-address", &s.peers[first].to_string()]);
+    s.are(&NAMES).await;
+    s.until("it may have orgs", async || s.drained(primary, NAMES[first]) == Some((false, false))).await;
+
+    // One that isn't there: only it has its orgs, so it has to come back for that. Not any more, if it is to stay.
     s.kill(second);
     let leaves = tokio::spawn(leave(s.dir(primary), NAMES[second]));
     s.until("it is waited for", async || s.log(s.primary()).contains("start it, for them to move")).await;
+    s.until("it is drained", async || s.drained(primary, NAMES[second]) == Some((true, false))).await;
+    let (stays, said) = s.command(primary, &["remove", NAMES[second], "--cancel"]).await;
+    assert!(stays && said.contains("stays"), "{said}");
+    assert!(!leaves.await.unwrap().0, "it stays after all");
+    s.until("it may have orgs", async || s.drained(primary, NAMES[second]) == Some((false, false))).await;
+    let leaves = tokio::spawn(leave(s.dir(primary), NAMES[second]));
+    s.until("it is drained", async || s.drained(primary, NAMES[second]) == Some((true, false))).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!leaves.is_finished());
     s.start(second);
@@ -697,7 +722,8 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
     assert!(removed && said.contains("start it, for them to move"), "{said}{}", s.logs());
     assert!(s.ends(second).await);
 
-    let left: Vec<usize> = (0..5).filter(|i| *i != first && *i != second).collect();
+    let left: Vec<usize> = (0..5).filter(|i| *i != second).collect();
+    assert!(mine(&s, first) > 0, "it got some of them");
     for (name, texts) in &notes {
         let path = crate::orgs::app::notes::path();
         s.until("the org has all", async || {
@@ -711,7 +737,7 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
 
 /// `servers remove`, asked in the data directory `dir`.
 async fn leave(dir: PathBuf, name: &'static str) -> (bool, String) {
-    command(dir, &["remove", name]).await.expect("the command goes on")
+    command(dir, &["remove", name]).await.unwrap_or((false, "the command goes on".into()))
 }
 
 /// The directories of the orgs in the data directory `dir`.

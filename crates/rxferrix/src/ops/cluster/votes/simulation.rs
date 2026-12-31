@@ -606,7 +606,7 @@ impl Sim {
         {
             // One that has been counted already may have voted: it asks what the others know.
             let ballot = Ballot { term: *term, vote: Some(self.names[from].clone()), standing: Standing::Lost };
-            me.disk.ballot = Some(ballot).filter(|_| !list.votes(&self.names[to]));
+            me.disk.ballot = (!list.votes(&self.names[to])).then_some(ballot);
             me.disk.list = list.clone();
             me.part = Taking::Part;
             return self.start(to);

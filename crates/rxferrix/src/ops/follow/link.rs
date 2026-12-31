@@ -83,7 +83,7 @@ impl std::fmt::Display for WrongKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the primary has another {}: copy the primary's file into this server's data directory",
+            "the primary has another {}: copy the primary's file into this server's data directory, and restart it",
             crate::auth::tokens::SECRET_FILE
         )
     }
@@ -94,14 +94,14 @@ impl std::error::Error for WrongKey {}
 /// Accepts the peer that has the shared key.
 #[derive(Debug)]
 struct SameKey {
-    /// The key's public half (SubjectPublicKeyInfo).
-    public: Vec<u8>,
+    /// The key's public half (SubjectPublicKeyInfo). Two while it is being replaced (`crate::auth::keyfile`).
+    public: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl SameKey {
     fn check(&self, presented: &CertificateDer<'_>) -> Result<(), rustls::Error> {
-        if presented.as_ref() == self.public {
+        if self.public.iter().any(|key| presented.as_ref() == key) {
             return Ok(());
         }
         Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
@@ -213,17 +213,23 @@ pub(crate) struct Tls {
 }
 
 impl Tls {
-    /// `seed`: [`crate::auth::tokens::Keys::follow_key`].
-    pub(crate) fn new(seed: &[u8; 32]) -> crate::Result<Tls> {
+    /// `seeds`: [`crate::auth::tokens::Keys::follow_keys`].
+    pub(crate) fn new(seeds: &[[u8; 32]]) -> crate::Result<Tls> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(seed)
-            .map_err(|e| anyhow::anyhow!("deriving the followers' key: {e}"))?;
-        let pkcs8 = pair.to_pkcs8v1().map_err(|_| anyhow::anyhow!("encoding the followers' key"))?;
-        let signing = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_ref()))?;
-        let public = signing.public_key().context("an Ed25519 key has a public half")?.as_ref().to_vec();
+        let mut keys = Vec::new();
+        for seed in seeds {
+            let pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+                .map_err(|e| anyhow::anyhow!("deriving the followers' key: {e}"))?;
+            let pkcs8 = pair.to_pkcs8v1().map_err(|_| anyhow::anyhow!("encoding the followers' key"))?;
+            let signing = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(pkcs8.as_ref()))?;
+            let public = signing.public_key().context("an Ed25519 key has a public half")?.as_ref().to_vec();
+            keys.push((public, signing));
+        }
+        let all = keys.iter().map(|(public, _)| public.clone()).collect();
+        let (public, signing) = keys.into_iter().next().context("a key is needed")?;
         // With raw public keys, the "certificate" is the key.
         let ours = Arc::new(rustls::sign::CertifiedKey::new(vec![CertificateDer::from(public.clone())], signing));
-        let same_key = Arc::new(SameKey { public: public.clone(), provider: provider.clone() });
+        let same_key = Arc::new(SameKey { public: all, provider: provider.clone() });
 
         let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -413,7 +419,7 @@ mod tests {
     /// server's key, or not care.)
     #[tokio::test]
     async fn only_the_same_key_connects() {
-        let (tls, other) = (Tls::new(&[1; 32]).unwrap(), Tls::new(&[2; 32]).unwrap());
+        let (tls, other) = (Tls::new(&[[1; 32]]).unwrap(), Tls::new(&[[2; 32]]).unwrap());
         let timing = Timing::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -452,7 +458,7 @@ mod tests {
         let same_key = |tls: &Tls| {
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let public = tls.public.clone();
-            Arc::new(SameKey { public, provider })
+            Arc::new(SameKey { public: vec![public], provider })
         };
         stranger.dangerous().set_certificate_verifier(same_key(&tls));
         let refused = attempt(stranger).await;
@@ -477,5 +483,25 @@ mod tests {
             assert!(tls.accept(stream, timing).await.is_err());
         });
         assert!(e.unwrap_err().is::<WrongKey>());
+    }
+
+    /// While the key is replaced, servers at stages next to each other connect, whoever calls. (`crate::auth::keyfile`)
+    #[tokio::test]
+    async fn neighbouring_stages_connect() {
+        let (old, new) = ([1; 32], [2; 32]);
+        let stages = [&[old][..], &[old, new], &[new, old], &[new]].map(|seeds| Tls::new(seeds).unwrap());
+        let timing = Timing::default();
+        for (calls, client) in stages.iter().enumerate() {
+            for (answers, server) in stages.iter().enumerate() {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                let accepted = async { server.accept(listener.accept().await.unwrap().0, timing).await.is_ok() };
+                let (accepted, called) = tokio::join!(accepted, client.connect(&address, Protocol::Votes, timing));
+                let near = usize::abs_diff(calls, answers) <= 1;
+                assert_eq!(accepted && called.is_ok(), near, "stage {calls} to stage {answers}");
+                // (A client is done before the server has checked its key: it is the server that must not let it in.)
+                assert!(near || !accepted, "stage {calls} to stage {answers}");
+            }
+        }
     }
 }

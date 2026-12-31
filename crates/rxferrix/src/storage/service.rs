@@ -162,9 +162,10 @@ pub struct StorageService {
     signer: Option<Arc<dyn Signer>>,
     /// The app's clock (the test clock in tests): URL expiries count from it.
     clock: Arc<crate::db::Clock>,
-    key: [u8; 32],
-    /// Signs file URLs (`get_signed_url`); derived from `key`.
-    file_url_key: [u8; 32],
+    /// Of upload URLs: the first signs, any of them is accepted (two while the server secret is being replaced).
+    keys: Vec<[u8; 32]>,
+    /// Of file URLs (`get_signed_url`); derived from `keys`.
+    file_url_keys: Vec<[u8; 32]>,
     base_url: String,
     pub(crate) limiter: RateLimiter,
     /// Nonces of upload tokens whose upload is running (a second concurrent upload with one token is refused).
@@ -185,6 +186,17 @@ fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn mac(key: &[u8; 32], data: &[u8]) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(data);
+    mac
+}
+
+/// (Each compared in constant time.)
+fn signed_with_any(keys: &[[u8; 32]], data: &[u8], sig: &[u8]) -> bool {
+    keys.iter().any(|key| mac(key, data).verify_slice(sig).is_ok())
+}
+
 /// Removes an entry from an in-flight set when dropped.
 pub(crate) struct InFlight<'a, T: std::hash::Hash + Eq> {
     set: &'a Mutex<HashSet<T>>,
@@ -200,14 +212,14 @@ impl<T: std::hash::Hash + Eq> Drop for InFlight<'_, T> {
 }
 
 impl StorageService {
-    /// Open the configured backend. `public_url` is the fallback base URL (the auth public URL); `key` signs upload
-    /// URLs. `fsync`: a local directory syncs each blob to the disk before its upload is answered
+    /// Open the configured backend. `public_url` is the fallback base URL (the auth public URL); `keys`: of upload
+    /// URLs, the first of them signs. `fsync`: a local directory syncs each blob to the disk before its upload is answered
     /// (`AppOptions::fsync_commits`).
     pub(crate) fn new(
         data_dir: &std::path::Path,
         config: StorageConfig,
         public_url: Option<&str>,
-        key: [u8; 32],
+        keys: Vec<[u8; 32]>,
         clock: Arc<crate::db::Clock>,
         fsync: bool,
     ) -> crate::Result<StorageService> {
@@ -218,7 +230,8 @@ impl StorageService {
             .or(public_url)
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_default();
-        let file_url_key = blake3::derive_key("rxferrix storage v1 signed file url HMAC key", &key);
+        let file_url_key = |key: &[u8; 32]| blake3::derive_key("rxferrix storage v1 signed file url HMAC key", key);
+        let file_url_keys = keys.iter().map(file_url_key).collect();
         let thumbnail_permits = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
         Ok(StorageService {
             config,
@@ -226,8 +239,8 @@ impl StorageService {
             prefix,
             signer,
             clock,
-            key,
-            file_url_key,
+            keys,
+            file_url_keys,
             base_url,
             limiter: RateLimiter::default(),
             tokens_in_flight: Mutex::new(HashSet::new()),
@@ -303,16 +316,9 @@ impl StorageService {
         Ok(Some(url.to_string()))
     }
 
-    fn file_mac(&self, id: &str, expires: u64) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.file_url_key).expect("HMAC takes any key length");
-        mac.update(id.as_bytes());
-        mac.update(b"\n");
-        mac.update(expires.to_string().as_bytes());
-        mac
-    }
-
     fn file_signature(&self, id: &str, expires: u64) -> String {
-        BASE64URL_NOPAD.encode(&self.file_mac(id, expires).finalize().into_bytes())
+        let signed = mac(&self.file_url_keys[0], format!("{id}\n{expires}").as_bytes());
+        BASE64URL_NOPAD.encode(&signed.finalize().into_bytes())
     }
 
     /// Check a request's `exp` / `sig` for file `id` at `now_s` (constant-time comparison). Without either, the
@@ -332,7 +338,9 @@ impl StorageService {
         };
         let expires: u64 = exp.parse().map_err(|_| SignatureProblem::Invalid)?;
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| SignatureProblem::Invalid)?;
-        self.file_mac(id, expires).verify_slice(&sig).map_err(|_| SignatureProblem::Invalid)?;
+        if !signed_with_any(&self.file_url_keys, format!("{id}\n{expires}").as_bytes(), &sig) {
+            return Err(SignatureProblem::Invalid);
+        }
         if expires <= now_s {
             return Err(SignatureProblem::Expired);
         }
@@ -427,15 +435,9 @@ impl StorageService {
         format!("{}/api/storage/upload?token={}", self.base_url, self.sign(&claims))
     }
 
-    fn mac(&self, data: &[u8]) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("HMAC takes any key length");
-        mac.update(data);
-        mac
-    }
-
     pub(crate) fn sign(&self, claims: &UploadToken) -> String {
         let payload = BASE64URL_NOPAD.encode(&serde_json::to_vec(claims).expect("claims serialize"));
-        let sig = self.mac(payload.as_bytes()).finalize().into_bytes();
+        let sig = mac(&self.keys[0], payload.as_bytes()).finalize().into_bytes();
         format!("{payload}.{}", BASE64URL_NOPAD.encode(&sig))
     }
 
@@ -443,7 +445,9 @@ impl StorageService {
     pub(crate) fn verify(&self, token: &str) -> Result<UploadToken, TokenProblem> {
         let (payload, sig) = token.split_once('.').ok_or(TokenProblem::Invalid)?;
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| TokenProblem::Invalid)?;
-        self.mac(payload.as_bytes()).verify_slice(&sig).map_err(|_| TokenProblem::Invalid)?;
+        if !signed_with_any(&self.keys, payload.as_bytes(), &sig) {
+            return Err(TokenProblem::Invalid);
+        }
         let json = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| TokenProblem::Invalid)?;
         let claims: UploadToken = serde_json::from_slice(&json).map_err(|_| TokenProblem::Invalid)?;
         if claims.e <= now_s() {

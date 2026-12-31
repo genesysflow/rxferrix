@@ -714,7 +714,7 @@ impl App {
             &data_dir,
             storage_config,
             public_url.as_deref(),
-            *auth.keys.storage_key(),
+            auth.keys.storage_keys(),
             db.shared_clock(),
             options.fsync_commits,
         )?;

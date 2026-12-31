@@ -22,27 +22,27 @@ use crate::authkit::{Http, code_of, token};
 use crate::follow::fns;
 use crate::replication::pitr::Note;
 
-const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+pub const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 const PASSWORD: &str = "a long enough password";
 /// Of the notes a start hook leaves; `n` is whose.
 const STARTED: i64 = 77;
 /// Of those that a job leaves.
 const LATER: i64 = 78;
 
-struct Servers {
+pub struct Servers {
     /// How many of [`NAMES`] there are.
-    n: usize,
-    root: tempfile::TempDir,
+    pub n: usize,
+    pub root: tempfile::TempDir,
     children: [Option<Child>; 5],
-    http: [SocketAddr; 5],
-    peers: [SocketAddr; 5],
+    pub http: [SocketAddr; 5],
+    pub peers: [SocketAddr; 5],
     /// They have a directory for files that is all of theirs.
     shared: bool,
     /// The first three began; those after them join.
-    join: bool,
+    pub join: bool,
     more_args: Vec<String>,
     /// The app has a database per org.
-    orgs: bool,
+    pub orgs: bool,
     /// And a second copy of each.
     copies: bool,
     /// The app is built `without_admin`.
@@ -65,7 +65,7 @@ fn free() -> [SocketAddr; 5] {
 }
 
 /// As [`Servers::command`]; `None`: it doesn't end.
-async fn command(dir: PathBuf, args: &[&str]) -> Option<(bool, String)> {
+pub async fn command(dir: PathBuf, args: &[&str]) -> Option<(bool, String)> {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     let dir = ["--dir".to_string(), dir.display().to_string()];
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
@@ -78,7 +78,7 @@ async fn command(dir: PathBuf, args: &[&str]) -> Option<(bool, String)> {
 
 impl Servers {
     /// None of them started yet.
-    fn new() -> Servers {
+    pub fn new() -> Servers {
         let (root, http, peers) = (tempfile::tempdir().unwrap(), free(), free());
         std::fs::create_dir(root.path().join("files")).unwrap();
         let servers = Servers {
@@ -101,13 +101,13 @@ impl Servers {
     }
 
     /// A new disk, with the servers' key.
-    fn empty(&self, i: usize) {
+    pub fn empty(&self, i: usize) {
         let _ = std::fs::remove_dir_all(self.dir(i));
         std::fs::create_dir(self.dir(i)).unwrap();
         std::fs::write(self.dir(i).join("auth_secret.key"), "ab".repeat(32)).unwrap();
     }
 
-    fn dir(&self, i: usize) -> PathBuf {
+    pub fn dir(&self, i: usize) -> PathBuf {
         self.root.path().join(NAMES[i])
     }
 
@@ -132,12 +132,12 @@ impl Servers {
         args.chain(self.more_args.clone()).collect()
     }
 
-    fn start(&mut self, i: usize) {
+    pub fn start(&mut self, i: usize) {
         self.start_as(i, self.args(i));
     }
 
     /// With these arguments instead of those that say which servers there are.
-    fn start_with(&mut self, i: usize, args: &[&str]) {
+    pub fn start_with(&mut self, i: usize, args: &[&str]) {
         let mut all = self.args(i);
         for flag in
             ["--servers", "--join", "--server-address"].iter().chain(args.iter().filter(|a| a.starts_with("--")))
@@ -168,7 +168,7 @@ impl Servers {
 
     /// `servers` with these arguments, in the data directory of `i`: whether it did it, and what it said.
     /// An administrator in the first one's data directory, before it starts.
-    fn make_admin(&self) {
+    pub fn make_admin(&self) {
         let made = Command::new(std::env::current_exe().unwrap())
             .args(["servers::an_admin", "--exact", "--ignored"])
             .env("SERVER_DIR", self.dir(0))
@@ -177,19 +177,19 @@ impl Servers {
     }
 
     /// Their token, from server `i`.
-    async fn admin(&self, i: usize) -> String {
+    pub async fn admin(&self, i: usize) -> String {
         let body = json!({ "email": "ann@example.com", "password": PASSWORD });
         let (status, v) = Http::new(self.http[i]).post("/api/auth/admin/signin", None, body).await;
         assert_eq!(status, 200, "{v}");
         v["accessToken"].as_str().unwrap().to_string()
     }
 
-    async fn command(&self, i: usize, args: &[&str]) -> (bool, String) {
+    pub async fn command(&self, i: usize, args: &[&str]) -> (bool, String) {
         command(self.dir(i), args).await.unwrap_or_else(|| panic!("the command goes on{}", self.logs()))
     }
 
     /// Until these are the servers, all with everything, as every server says that is asked.
-    async fn are(&self, names: &[&str]) {
+    pub async fn are(&self, names: &[&str]) {
         let ask = names.iter().map(|name| NAMES.iter().position(|n| n == name).unwrap());
         for i in ask {
             self.until("they are the servers", async || {
@@ -204,7 +204,7 @@ impl Servers {
         }
     }
 
-    fn signal(&self, i: usize, signal: &str) {
+    pub fn signal(&self, i: usize, signal: &str) {
         let pid = self.children[i].as_ref().unwrap().id().to_string();
         assert!(Command::new("kill").args([format!("-{signal}"), pid]).status().unwrap().success());
     }
@@ -217,7 +217,7 @@ impl Servers {
     }
 
     /// The end of a server that ends by itself, or was asked to.
-    async fn ends(&mut self, i: usize) -> bool {
+    pub async fn ends(&mut self, i: usize) -> bool {
         let mut child = self.children[i].take().unwrap();
         let started = Instant::now();
         loop {
@@ -229,22 +229,22 @@ impl Servers {
         }
     }
 
-    fn log(&self, i: usize) -> String {
+    pub fn log(&self, i: usize) -> String {
         std::fs::read_to_string(self.root.path().join(format!("{}.log", NAMES[i]))).unwrap_or_default()
     }
 
-    fn logs(&self) -> String {
+    pub fn logs(&self) -> String {
         (0..self.n).map(|i| format!("\n{}:\n{}", NAMES[i], self.log(i))).collect()
     }
 
     /// Whether the server answers, of those that are asked.
-    async fn answers(&self, i: usize) -> bool {
+    pub async fn answers(&self, i: usize) -> bool {
         let asked = reqwest::Client::new().get(format!("http://{}/api/health", self.http[i]));
         let asked = asked.timeout(Duration::from_secs(1)).send().await;
         asked.is_ok_and(|r| r.status().is_success())
     }
 
-    async fn until(&self, what: &str, mut is: impl AsyncFnMut() -> bool) {
+    pub async fn until(&self, what: &str, mut is: impl AsyncFnMut() -> bool) {
         let started = Instant::now();
         while !is().await {
             assert!(started.elapsed() < Duration::from_secs(30), "not in time: {what}{}", self.logs());
@@ -252,14 +252,14 @@ impl Servers {
         }
     }
 
-    async fn all_answer(&self) {
+    pub async fn all_answer(&self) {
         for i in 0..self.n {
             self.until("all answer", async || self.answers(i).await).await;
         }
     }
 
     /// The one that serves as the primary: of those that run, the last to say so.
-    fn primary(&self) -> usize {
+    pub fn primary(&self) -> usize {
         let term = |i: usize| {
             let log = self.log(i);
             let said = log.lines().rfind(|l| l.contains("serving as the primary"))?;
@@ -270,7 +270,7 @@ impl Servers {
     }
 
     /// `n` of every note of `owner` that server `i` has.
-    async fn notes(&self, i: usize, owner: i64) -> Vec<i64> {
+    pub async fn notes(&self, i: usize, owner: i64) -> Vec<i64> {
         let path = notes_of::path();
         let (status, v) = Http::new(self.http[i]).call("query", &path, json!({ "owner": owner }), None).await;
         assert_eq!(status, 200, "{v}");
@@ -385,7 +385,9 @@ pub async fn delete_file(ctx: &rxferrix::MutationCtx, id: StorageId) -> rxferrix
 fn a_server() {
     if let Ok(args) = std::env::var("SERVERS_ARGS") {
         let args: Vec<String> = serde_json::from_str(&args).unwrap();
-        let args = ["server", "servers"].into_iter().map(String::from).chain(args);
+        // (`key` is a command of its own.)
+        let servers = (args[0] != "key").then_some("servers");
+        let args = ["server"].into_iter().chain(servers).map(String::from).chain(args);
         if let Err(e) = RxFerrix::new().run_args(args.map(Into::into)) {
             println!("refused: {e:#}");
             std::process::exit(1);
@@ -423,7 +425,7 @@ fn a_server() {
 
 /// Writes `n` = `first`, `first` + 1.. until told to stop, each until it is answered, asking another server when one
 /// doesn't. Returns how many, and the longest wait.
-async fn write(to: [SocketAddr; 5], first: i64, stop: Arc<AtomicBool>, all: Arc<AtomicUsize>) -> (i64, Duration) {
+pub async fn write(to: [SocketAddr; 5], first: i64, stop: Arc<AtomicBool>, all: Arc<AtomicUsize>) -> (i64, Duration) {
     let (mut done, mut longest, mut since, mut at) = (0, Duration::ZERO, Instant::now(), first as usize);
     let session = format!("00000000-0000-4000-8000-{first:012}");
     'socket: loop {

@@ -339,7 +339,7 @@ impl Feed {
         let shared = Arc::new(Shared {
             app: app.clone(),
             options,
-            tls: Tls::new(app.auth().keys.follow_key())?,
+            tls: Tls::new(&app.auth().keys.follow_keys())?,
             followers: Mutex::new(
                 known
                     .unwrap_or_default()
@@ -1148,7 +1148,7 @@ pub async fn copy_database(dir: &Path, options: &FollowOptions) -> crate::Result
         tracing::warn!("this follower's copy was made for another version of the app: getting a new one");
         discard_copy(dir)?;
     }
-    let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
+    let tls = Tls::new(&crate::auth::tokens::Keys::load_or_create(dir)?.follow_keys())?;
     let mut backoff = Backoff::default();
     loop {
         let mut began = false;
@@ -1254,7 +1254,7 @@ pub(crate) async fn follow_from(
     confirmed: watch::Sender<bool>,
 ) -> crate::Result<()> {
     anyhow::ensure!(app.options().role == Role::Follower, "the app must be opened with `Role::Follower`");
-    let tls = Tls::new(app.auth().keys.follow_key())?;
+    let tls = Tls::new(&app.auth().keys.follow_keys())?;
     if let Some(orgs) = app.org_registry()
         && options.cluster.is_none()
     {
@@ -1549,7 +1549,7 @@ mod tests {
             crate::testing::TestApp::configured_with(crate::RxFerrix::new(), |o| o.role = Role::Primary).await.unwrap();
         let feed = Feed::start(t.app(), "127.0.0.1:0".parse().unwrap(), FeedOptions::default()).await.unwrap();
         let options = FollowOptions::new("f", feed.addr.to_string());
-        let tls = Tls::new(t.app().auth().keys.follow_key()).unwrap();
+        let tls = Tls::new(&t.app().auth().keys.follow_keys()).unwrap();
         for wants in [Wants::Copy, Wants::Feed(1, 1.0), Wants::Calls] {
             let hello = Hello { build: "0.0.1-other".into(), ..options.hello(wants, 0) };
             let stream = tls.connect(&options.primary, Protocol::Frames, options.timing).await.unwrap();

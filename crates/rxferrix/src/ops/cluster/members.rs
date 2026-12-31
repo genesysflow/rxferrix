@@ -20,6 +20,7 @@ use tokio_rustls::TlsStream;
 use super::list::{Part, ServerList};
 use super::votes::{Ballot, Role, Standing};
 use super::{Cluster, Kept, Options, lock, read, write};
+use crate::auth::keyfile::KeyIds;
 use crate::ops::follow::link::{Backoff, Frames, Protocol, Timing, Tls};
 use crate::ops::follow::{self, WrongKey};
 use crate::runtime::App;
@@ -77,6 +78,8 @@ pub(crate) struct Status {
     pub(crate) behind: Option<u64>,
     /// What there is to wait for before it joins or leaves.
     pub(crate) waits: Option<String>,
+    /// Which keys it goes by, if it is connected.
+    pub(crate) key: Option<KeyIds>,
 }
 
 /// Why a server that was removed doesn't start.
@@ -132,7 +135,7 @@ pub(crate) async fn ask(tls: &Tls, addresses: &[String], request: &Request) -> c
 pub(crate) async fn ask_from(dir: &Path, at: &[String], request: &Request) -> crate::Result<Reply> {
     let secret = dir.join(crate::auth::tokens::SECRET_FILE);
     anyhow::ensure!(secret.exists(), "{} is needed: the servers answer only who has it", secret.display());
-    let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
+    let tls = Tls::new(&crate::auth::tokens::Keys::load_or_create(dir)?.follow_keys())?;
     let mut addresses = at.to_vec();
     if addresses.is_empty() {
         let list = read(dir)?.and_then(|kept| kept.list);
@@ -165,7 +168,7 @@ pub(crate) async fn join(dir: &Path, options: &Options) -> crate::Result<()> {
             kept
         }
     };
-    let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
+    let tls = Tls::new(&crate::auth::tokens::Keys::load_or_create(dir)?.follow_keys())?;
     let mut backoff = Backoff::default();
     loop {
         let request = Request::Join {
@@ -379,6 +382,10 @@ impl Cluster {
                 connected: primary || state.callers.contains_key(&s.name),
                 behind: if primary { Some(0) } else { acked.map(|ts| latest.saturating_sub(*ts)) },
                 waits: waits.get(&s.name).cloned(),
+                key: match primary {
+                    true => Some(self.key.clone()),
+                    false => state.callers.get(&s.name).map(|caller| caller.key.clone()),
+                },
             }
         };
         state.node.list().servers.iter().map(status).collect()

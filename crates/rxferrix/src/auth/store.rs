@@ -544,33 +544,52 @@ pub(crate) async fn delete_session(app: &App, session: Id<Session>) -> crate::Re
     app.write(|db| async move { delete_session_in(&db, session).await }).await
 }
 
+/// The session whose current refresh token has one of `hashes` ([`Keys::stored_hashes`]).
+async fn session_by_refresh(db: &QueryDb, hashes: &[String]) -> crate::Result<Option<Doc<Session>>> {
+    for hash in hashes {
+        let found = db
+            .query::<Session>()
+            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash.clone()))
+            .first()
+            .await?;
+        // The index lookup matched the keyed hash; compare again in constant time for good measure.
+        if let Some(session) = found.filter(|s| ct_eq(&s.refresh_token_hash, hash)) {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+/// The code whose link token has one of `hashes` ([`Keys::stored_hashes`]).
+async fn code_by_token(db: &QueryDb, hashes: &[String]) -> crate::Result<Option<Doc<VerificationCode>>> {
+    for hash in hashes {
+        let found = db
+            .query::<VerificationCode>()
+            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
+            .first()
+            .await?;
+        if let Some(row) = found.filter(|row| ct_eq(&row.token_hash, hash)) {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
 /// Delete the session whose current refresh token is `refresh` (sign-out with a refresh token). Checked in a
 /// snapshot first: an unknown token (the endpoint is unauthenticated) never takes the write lock.
 pub(crate) async fn delete_session_by_refresh(app: &App, keys: &Keys, refresh: &str) -> crate::Result<bool> {
-    let hash = keys.hash_token(refresh);
+    let hashes = keys.stored_hashes(refresh);
     let known = app
         .read(|db| {
-            let hash = hash.clone();
-            async move {
-                Ok(db
-                    .query::<Session>()
-                    .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
-                    .first()
-                    .await?
-                    .is_some())
-            }
+            let hashes = hashes.clone();
+            async move { Ok(session_by_refresh(&db, &hashes).await?.is_some()) }
         })
         .await?;
     if !known {
         return Ok(false);
     }
     app.write(|db| async move {
-        let session = db
-            .query::<Session>()
-            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
-            .first()
-            .await?;
-        match session {
+        match session_by_refresh(&db, &hashes).await? {
             Some(s) => {
                 delete_session_in(&db, s.id).await?;
                 Ok(true)
@@ -629,22 +648,14 @@ pub(crate) async fn rotate_refresh_token(
     ttl_ms: f64,
     grace_ms: f64,
 ) -> crate::Result<RefreshOutcome> {
-    let hash = keys.hash_token(refresh);
+    let hashes = keys.stored_hashes(refresh);
     // Derived from the token it replaces (`Keys::next_refresh_token`), so that the same refresh asked again within
     // the grace window can be given the same answer.
     let new_refresh = keys.next_refresh_token(refresh);
     let new_hash = keys.hash_token(&new_refresh);
+    let given = keys.given_successors(refresh);
     app.write(|db| async move {
-        let current = db
-            .query::<Session>()
-            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash.clone()))
-            .first()
-            .await?;
-        if let Some(s) = current {
-            // The index lookup matched the keyed hash; compare again in constant time for good measure.
-            if !ct_eq(&s.refresh_token_hash, &hash) {
-                return Ok(RefreshOutcome::Invalid);
-            }
+        if let Some(s) = session_by_refresh(&db, &hashes).await? {
             if s.expires_at <= now {
                 delete_session_in(&db, s.id).await?;
                 return Ok(RefreshOutcome::Expired);
@@ -654,9 +665,9 @@ pub(crate) async fn rotate_refresh_token(
                 (None, Some(a)) => Principal::Admin(a),
                 (None, None) => anyhow::bail!("session {} has no owner", s.id),
             };
-            db.insert(UsedRefreshToken { session: s.id, token_hash: hash, rotated_at: now }).await?;
             let mut session = s.value;
-            session.refresh_token_hash = new_hash;
+            let used = std::mem::replace(&mut session.refresh_token_hash, new_hash);
+            db.insert(UsedRefreshToken { session: s.id, token_hash: used, rotated_at: now }).await?;
             // Impersonation sessions keep their fixed expiry; others slide.
             if session.impersonated_by.is_none() {
                 session.expires_at = now + ttl_ms;
@@ -675,11 +686,17 @@ pub(crate) async fn rotate_refresh_token(
                 impersonated,
             });
         }
-        let used = db
-            .query::<UsedRefreshToken>()
-            .with_index(UsedRefreshToken::by_token_hash, |q| q.eq(UsedRefreshToken::token_hash, hash))
-            .first()
-            .await?;
+        let mut used = None;
+        for hash in hashes {
+            used = db
+                .query::<UsedRefreshToken>()
+                .with_index(UsedRefreshToken::by_token_hash, |q| q.eq(UsedRefreshToken::token_hash, hash))
+                .first()
+                .await?;
+            if used.is_some() {
+                break;
+            }
+        }
         match used {
             // Rotated a moment ago. If its successor is still the session's token, this is the same refresh asked
             // again (the answer was lost on the way, or two tabs refreshed at once): the same answer, and nothing
@@ -687,9 +704,10 @@ pub(crate) async fn rotate_refresh_token(
             // that, past the grace window, revokes the session.
             Some(u) if now - u.rotated_at < grace_ms => {
                 let Some(s) = db.get(u.session).await? else { return Ok(RefreshOutcome::Invalid) };
-                if !ct_eq(&s.refresh_token_hash, &new_hash) || s.expires_at <= now {
+                let given = given.into_iter().find(|(_, hash)| ct_eq(&s.refresh_token_hash, hash));
+                let Some((new_refresh, _)) = given.filter(|_| s.expires_at > now) else {
                     return Ok(RefreshOutcome::Stale);
-                }
+                };
                 let principal = match (s.user, s.admin) {
                     (Some(u), _) => Principal::User(u),
                     (None, Some(a)) => Principal::Admin(a),
@@ -781,18 +799,10 @@ pub(crate) async fn peek_token(
     token: &str,
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(token);
+    let hashes = keys.stored_hashes(token);
     app.read(|db| async move {
-        let row = db
-            .query::<VerificationCode>()
-            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
-            .first()
-            .await?;
-        let Some(row) = row else { return Ok(None) };
-        let valid = row.purpose == purpose
-            && ct_eq(&row.token_hash, &hash)
-            && row.attempts < MAX_CODE_ATTEMPTS
-            && row.expires_at > now;
+        let Some(row) = code_by_token(&db, &hashes).await? else { return Ok(None) };
+        let valid = row.purpose == purpose && row.attempts < MAX_CODE_ATTEMPTS && row.expires_at > now;
         Ok(valid.then_some(row.value))
     })
     .await
@@ -806,15 +816,10 @@ pub(crate) async fn consume_token(
     token: &str,
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(token);
+    let hashes = keys.stored_hashes(token);
     app.write(|db| async move {
-        let row = db
-            .query::<VerificationCode>()
-            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
-            .first()
-            .await?;
-        let Some(row) = row else { return Ok(None) };
-        if row.purpose != purpose || !ct_eq(&row.token_hash, &hash) || row.attempts >= MAX_CODE_ATTEMPTS {
+        let Some(row) = code_by_token(&db, &hashes).await? else { return Ok(None) };
+        if row.purpose != purpose || row.attempts >= MAX_CODE_ATTEMPTS {
             return Ok(None);
         }
         db.delete(row.id).await?;
@@ -850,7 +855,7 @@ pub(crate) async fn check_code(
     now: f64,
     consume: bool,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(code.trim());
+    let hashes = keys.stored_hashes(code.trim());
     app.write(|db| async move {
         let Some(row) = codes_for(&db, &email, purpose).await?.into_iter().next() else { return Ok(None) };
         let window_open = row.failures_since.is_some_and(|since| now - since < CODE_FAILURE_WINDOW_MS);
@@ -864,7 +869,7 @@ pub(crate) async fn check_code(
         {
             return Ok(None);
         }
-        if ct_eq(&row.code_hash, &hash) {
+        if hashes.iter().any(|hash| ct_eq(&row.code_hash, hash)) {
             if consume {
                 db.delete(row.id).await?;
             }

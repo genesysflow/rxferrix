@@ -73,7 +73,7 @@ const LOOK: Duration = Duration::from_secs(1);
 
 impl Peers {
     pub(super) fn new(main: &App) -> crate::Result<Peers> {
-        let (tls, timing) = (Tls::new(main.auth().keys.follow_key())?, Timing::default());
+        let (tls, timing) = (Tls::new(&main.auth().keys.follow_keys())?, Timing::default());
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(IDLE)

@@ -376,7 +376,7 @@ impl AuthService {
         now_ms: f64,
     ) -> AuthResult<()> {
         let secret_box = self.keys.secret_box();
-        let recovery_hash = totp::normalize_recovery_code(code).map(|c| self.keys.hash_token(&c));
+        let recovery_hashes = totp::normalize_recovery_code(code).map(|c| self.keys.stored_hashes(&c));
         let code = code.to_string();
         let long_window_ms = MFA_FAILURE_LONG_WINDOW.as_secs_f64() * 1000.0;
         app.write(|db| async move {
@@ -385,9 +385,10 @@ impl AuthService {
             };
             let locked = f.locked_until.filter(|until| *until > now_ms);
             let mut factor = f.value;
-            let recovery_at = recovery_hash
-                .as_deref()
-                .and_then(|h| factor.recovery_code_hashes.iter().position(|stored| ct_eq(stored, h)));
+            let recovery_at = recovery_hashes.as_deref().and_then(|hashes| {
+                let is_it = |stored: &String| hashes.iter().any(|hash| ct_eq(stored, hash));
+                factor.recovery_code_hashes.iter().position(is_it)
+            });
             if let Some(until) = locked {
                 // Locked: only a recovery code is checked (see the module docs). Anything else is refused without
                 // counting, so the lock is neither extended nor a way to learn more.
@@ -397,7 +398,7 @@ impl AuthService {
                     db.replace(f.id, factor).await?;
                     return Ok(Ok(()));
                 }
-                if recovery_hash.is_some() {
+                if recovery_hashes.is_some() {
                     return Ok(Err(invalid_code()));
                 }
                 return Ok(Err(AuthFailure {

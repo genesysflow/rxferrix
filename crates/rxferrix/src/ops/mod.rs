@@ -30,6 +30,7 @@ pub mod csv;
 pub mod follow;
 #[doc(hidden)]
 pub mod http;
+pub(crate) mod key;
 #[doc(hidden)]
 pub mod lock;
 #[doc(hidden)]

@@ -33,6 +33,7 @@ use tokio_rustls::TlsStream;
 
 use super::follow::link::{self, Frames, Protocol, Timing, Tls};
 use super::follow::{self, Incoming};
+use crate::auth::keyfile::KeyIds;
 use crate::db::gate::Gate;
 use crate::db::storage::{self, Terms};
 use crate::runtime::App;
@@ -301,6 +302,7 @@ struct Greeting {
     id: String,
     address: String,
     build: String,
+    key: KeyIds,
     /// The servers, as long as they are those they began with: the same everywhere.
     begins: Option<String>,
 }
@@ -318,6 +320,7 @@ struct Caller {
     id: String,
     address: String,
     build: String,
+    key: KeyIds,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -350,6 +353,7 @@ pub(crate) struct Cluster {
     pub(crate) options: Options,
     dir: PathBuf,
     pub(crate) tls: Tls,
+    key: KeyIds,
     started: Instant,
     state: Mutex<State>,
     /// Held while what this server has changes, and while it votes.
@@ -434,7 +438,8 @@ impl Cluster {
         listener: tokio::net::TcpListener,
     ) -> crate::Result<Arc<Cluster>> {
         options.check()?;
-        let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
+        let keys = crate::auth::tokens::Keys::load_or_create(dir)?;
+        let tls = Tls::new(&keys.follow_keys())?;
         let founder = options.servers.first().is_some_and(|(name, _)| *name == options.name);
         let log = read_log(dir)?;
         let known = read(dir)?;
@@ -484,6 +489,7 @@ impl Cluster {
         let cluster = Arc::new_cyclic(|myself| Cluster {
             dir: dir.to_path_buf(),
             tls: tls.clone(),
+            key: keys.ids().clone(),
             started: Instant::now(),
             state: Mutex::new(state),
             log: Default::default(),
@@ -791,8 +797,8 @@ impl Cluster {
         if let Some(known) = state.callers.get(&hello.from) {
             anyhow::ensure!(known.id == hello.id, "there are two servers called `{}`", hello.from);
         }
-        let Greeting { from, id, address, build, .. } = hello;
-        state.callers.insert(from, Caller { id, address, build, tx: tx.clone() });
+        let Greeting { from, id, address, build, key, .. } = hello;
+        state.callers.insert(from, Caller { id, address, build, key, tx: tx.clone() });
         Ok(())
     }
 
@@ -829,6 +835,7 @@ impl Cluster {
                             id: state.kept.id.clone(),
                             address: self.options.address.clone(),
                             build: follow::build().into(),
+                            key: self.key.clone(),
                             begins: (list.version == 0).then(|| list.names()),
                         }
                     };

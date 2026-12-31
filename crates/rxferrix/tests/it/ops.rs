@@ -1414,6 +1414,35 @@ async fn backup_and_other_dir() -> (TestApp, tempfile::TempDir, PathBuf, tempfil
     (t, target_dir, archive, dest)
 }
 
+/// A backup with the key from before it was replaced doesn't bring it back: whoever took it would be let in again.
+#[tokio::test]
+async fn a_restore_doesnt_bring_a_replaced_key_back() {
+    let (t, _target, archive, _dest) = backup_and_other_dir().await;
+    let dest = tempfile::tempdir().unwrap();
+    let secret = dest.path().join("auth_secret.key");
+    std::fs::copy(t.dir().join("auth_secret.key"), &secret).unwrap();
+    let old = std::fs::read_to_string(&secret).unwrap();
+    let restore = |archive: PathBuf| {
+        let args = ["app", "restore", archive.to_str().unwrap(), "--dir", dest.path().to_str().unwrap()];
+        rxferrix::RxFerrix::new().run_args(args.map(Into::into))
+    };
+    let replace = |step: &str| {
+        let args = ["app", "key", step, "--dir", dest.path().to_str().unwrap()];
+        rxferrix::RxFerrix::new().run_args(args.map(Into::into)).unwrap();
+    };
+    for step in ["new", "use", "finish"] {
+        replace(step);
+        let before = std::fs::read_to_string(&secret).unwrap();
+        let archive = archive.clone();
+        std::thread::scope(|s| s.spawn(|| restore(archive)).join().unwrap()).unwrap();
+        let after = std::fs::read_to_string(&secret).unwrap();
+        // (As long as the old key is in use, it is the backup's.)
+        assert_eq!(after, if step == "new" { old.clone() } else { before.clone() }, "after `{step}`");
+        std::fs::write(&secret, before).unwrap();
+    }
+    assert_eq!(pair_texts(dest.path()).await, ["one a", "one b"]);
+}
+
 async fn pair_texts(dir: &Path) -> Vec<String> {
     let app = App::open(dir, AppOptions::default()).await.unwrap();
     let texts = app.query::<all_pairs>(()).await.unwrap().into_iter().map(|p| p.value.text).collect();

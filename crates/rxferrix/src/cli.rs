@@ -53,6 +53,10 @@ enum Command {
     /// few are left for a vote.
     #[command(subcommand)]
     Servers(ServersCommand),
+    /// Replace the server's key (`auth_secret.key`), e.g. after a server or a backup with it was stolen: nobody is signed
+    /// out, and stored secrets stay readable.
+    #[command(subcommand)]
+    Key(crate::ops::key::KeyCommand),
     /// Export tables as JSONL or CSV; works while the server runs.
     Export(crate::ops::cli::ExportArgs),
     /// Import JSONL or CSV (an export directory or files) through the normal write path (offline).
@@ -716,6 +720,7 @@ impl RxFerrix {
             Some(Command::Backup(args)) => crate::ops::cli::run_backup(args, self.storage),
             Some(Command::Restore(args)) => crate::ops::cli::run_restore(args, self.storage),
             Some(Command::Servers(cmd)) => servers(cmd),
+            Some(Command::Key(cmd)) => crate::ops::key::run(cmd),
             Some(Command::Export(args)) => crate::ops::cli::run_export(args, self.storage),
             Some(Command::Import(args)) => crate::ops::cli::run_import(
                 args,
@@ -827,7 +832,16 @@ fn servers(command: ServersCommand) -> crate::Result<()> {
     match command {
         ServersCommand::Begin { dir, yes } => begin_with(dir, yes),
         ServersCommand::List(args) => asking()?.block_on(async {
-            list(&args).await?.iter().for_each(|server| println!("{}", describe(server)));
+            let all = list(&args).await?;
+            all.iter().for_each(|server| println!("{}", describe(server)));
+            // (Otherwise it is of no interest.)
+            if all.iter().any(|s| s.key.as_ref().is_some_and(|key| key.accepts.is_some())) {
+                println!("\nThe key is being replaced:");
+                for server in &all {
+                    let key = server.key.as_ref().map_or("not there".into(), ToString::to_string);
+                    println!("{:<16} {key}", server.name);
+                }
+            }
             Ok(())
         }),
         ServersCommand::Remove { name, cancel: true, servers } => asking()?.block_on(async {

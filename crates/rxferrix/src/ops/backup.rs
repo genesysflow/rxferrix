@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Table as _;
+use crate::auth::keyfile::KeyFile;
 use crate::auth::tokens::SECRET_FILE;
 use crate::id::DocId;
 use crate::prelude::*;
@@ -1005,7 +1006,17 @@ pub fn apply_staged(
         aside_names.extend(["aux.db", "aux.db-wal", "aux.db-shm", "aux.db-journal"].map(String::from));
     }
     if staged(SECRET_FILE) {
-        aside_names.push(SECRET_FILE.into());
+        let read = |dir: &Path| KeyFile::read(&dir.join(SECRET_FILE)).ok().flatten();
+        if let (Some(here), Some(theirs)) = (read(dir), read(staging))
+            && here.came_after(&theirs)
+        {
+            // The key was replaced since the backup. The one that is here reads what the backup has, and whoever has
+            // the other one is locked out: it doesn't come back.
+            tracing::info!("restore: {SECRET_FILE} stays: it has replaced the one in the backup");
+            std::fs::remove_file(staging.join(SECRET_FILE))?;
+        } else {
+            aside_names.push(SECRET_FILE.into());
+        }
     }
     for name in aside_names {
         let path = dir.join(&name);

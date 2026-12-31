@@ -39,6 +39,7 @@ mod hardening;
 mod index_keys;
 mod index_order;
 mod jwt;
+mod key;
 mod limits;
 mod macros;
 mod mfa;

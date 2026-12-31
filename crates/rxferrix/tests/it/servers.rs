@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use rxferrix::auth::AuthConfig;
 use rxferrix::ops::follow::Role;
 use rxferrix::scheduler::SchedulerOptions;
 use rxferrix::storage::{StorageConfig, StorageId};
@@ -17,7 +18,7 @@ use rxferrix::{App, AppOptions, FunctionRef, RxFerrix};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::authkit::{Http, code_of};
+use crate::authkit::{Http, code_of, token};
 use crate::follow::fns;
 use crate::replication::pitr::Note;
 
@@ -40,6 +41,8 @@ struct Servers {
     /// The first three began; those after them join.
     join: bool,
     more_args: Vec<String>,
+    /// The app has a database per org.
+    orgs: bool,
 }
 
 /// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
@@ -57,6 +60,18 @@ fn free() -> [SocketAddr; 5] {
     })
 }
 
+/// As [`Servers::command`]; `None`: it doesn't end.
+async fn command(dir: PathBuf, args: &[&str]) -> Option<(bool, String)> {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let dir = ["--dir".to_string(), dir.display().to_string()];
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["servers::a_server", "--exact", "--ignored", "--nocapture"]);
+    command.env("SERVERS_ARGS", serde_json::to_string(&[args, dir.to_vec()].concat()).unwrap());
+    let ended = tokio::time::timeout(Duration::from_secs(40), command.stdin(Stdio::null()).output());
+    let ended = ended.await.ok()?.unwrap();
+    Some((ended.status.success(), String::from_utf8_lossy(&ended.stdout).into_owned()))
+}
+
 impl Servers {
     /// None of them started yet.
     fn new() -> Servers {
@@ -71,6 +86,7 @@ impl Servers {
             shared: true,
             join: false,
             more_args: Vec::new(),
+            orgs: false,
         };
         for i in 0..5 {
             servers.empty(i);
@@ -134,6 +150,7 @@ impl Servers {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["servers::a_server", "--exact", "--ignored", "--nocapture"])
             .env("SERVER_ARGS", serde_json::to_string(&args).unwrap())
+            .env("SERVER_ORGS", if self.orgs { "1" } else { "" })
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -143,14 +160,7 @@ impl Servers {
 
     /// `servers` with these arguments, in the data directory of `i`: whether it did it, and what it said.
     async fn command(&self, i: usize, args: &[&str]) -> (bool, String) {
-        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        let dir = ["--dir".to_string(), self.dir(i).display().to_string()];
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command.args(["servers::a_server", "--exact", "--ignored", "--nocapture"]);
-        command.env("SERVERS_ARGS", serde_json::to_string(&[args, dir.to_vec()].concat()).unwrap());
-        let ended = tokio::time::timeout(Duration::from_secs(40), command.stdin(Stdio::null()).output());
-        let ended = ended.await.unwrap_or_else(|_| panic!("the command goes on{}", self.logs())).unwrap();
-        (ended.status.success(), String::from_utf8_lossy(&ended.stdout).into_owned())
+        command(self.dir(i), args).await.unwrap_or_else(|| panic!("the command goes on{}", self.logs()))
     }
 
     /// Until these are the servers, all with everything, as every server says that is asked.
@@ -356,7 +366,10 @@ fn a_server() {
         ..Default::default()
     };
     let storage = StorageConfig::default().sweep_interval(Some(Duration::from_secs(1)));
-    let app = RxFerrix::new().scheduler(scheduler).storage(storage);
+    let mut app = RxFerrix::new().scheduler(scheduler).storage(storage);
+    if std::env::var("SERVER_ORGS").is_ok_and(|orgs| !orgs.is_empty()) {
+        app = app.auth(AuthConfig::password().rate_limits(None)).orgs(crate::orgs::config());
+    }
     let ended = app.on_start(started).run_args(args.map(Into::into));
     if let Err(e) = ended {
         println!("ended: {e:#}");
@@ -611,6 +624,100 @@ async fn servers_join_and_leave_while_they_are_used() {
         there.sort();
         assert_eq!(there, written, "on {}", NAMES[i]);
     }
+}
+
+/// The orgs of a server that is to go move to others first, while they are used; also those of one that wasn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_with_orgs_leaves_once_they_have_moved() {
+    let mut s = Servers::new();
+    (s.orgs, s.n) = (true, 5);
+    (0..5).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let user = Http::new(s.http[0]).sign_up("ann@example.com", "a long enough password").await;
+    let user = token(&user, "accessToken");
+    let mut notes: Vec<(String, Vec<String>)> = Vec::new();
+    let org = |s: &Servers, i: usize, name: &str| {
+        let mut http = Http::new(s.http[i]);
+        http.base = format!("{}/api/orgs/{name}", http.base);
+        http
+    };
+    let add = async |s: &Servers, name: &str, text: &str| {
+        s.until("a note in an org", async || {
+            let asked = (0..5).rev().find(|i| s.children[*i].is_some()).unwrap();
+            let add = crate::orgs::app::add::path();
+            let (status, _) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
+            status == 200
+        })
+        .await;
+    };
+    // (Where each goes is chosen by its name, and by how busy they are.)
+    s.until("the servers are known", async || s.log(s.primary()).contains("serving as the primary")).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mine = |s: &Servers, i: usize| org_dirs(s.dir(i)).len();
+    for n in 0..12 {
+        let name = format!("org{n}");
+        let create = crate::orgs::app::create::path();
+        s.until("an org", async || {
+            Http::new(s.http[1]).call("mutation", &create, json!({ "org": name }), Some(&user)).await.0 == 200
+        })
+        .await;
+        add(&s, &name, "first").await;
+        notes.push((name, vec!["first".into()]));
+    }
+    let primary = s.primary();
+    let having: Vec<usize> = (0..5).filter(|i| *i != primary && mine(&s, *i) > 0).collect();
+    let [first, second, ..] = having[..] else { panic!("they are all on one") };
+    assert!(mine(&s, first) + mine(&s, second) < 12);
+
+    // One that is there: its orgs go on meanwhile.
+    let leaves = tokio::spawn(leave(s.dir(primary), NAMES[first]));
+    let mut n = 0;
+    while !leaves.is_finished() {
+        for (name, texts) in &mut notes {
+            n += 1;
+            let text = format!("note {n}");
+            let asked = Instant::now();
+            add(&s, name, &text).await;
+            assert!(asked.elapsed() < Duration::from_secs(5), "{:?}{}", asked.elapsed(), s.logs());
+            texts.push(text);
+        }
+    }
+    let (removed, said) = leaves.await.unwrap();
+    assert!(removed && said.contains("is gone from the servers"), "{said}{}", s.logs());
+    assert!(s.ends(first).await);
+
+    // One that isn't: only it has them, so it has to come back for that.
+    s.kill(second);
+    let leaves = tokio::spawn(leave(s.dir(primary), NAMES[second]));
+    s.until("it is waited for", async || s.log(s.primary()).contains("start it, for them to move")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!leaves.is_finished());
+    s.start(second);
+    let (removed, said) = leaves.await.unwrap();
+    assert!(removed && said.contains("start it, for them to move"), "{said}{}", s.logs());
+    assert!(s.ends(second).await);
+
+    let left: Vec<usize> = (0..5).filter(|i| *i != first && *i != second).collect();
+    for (name, texts) in &notes {
+        let path = crate::orgs::app::notes::path();
+        s.until("the org has all", async || {
+            org(&s, left[0], name).call("query", &path, json!({}), Some(&user)).await.1["value"] == json!(texts)
+        })
+        .await;
+        let on = left.iter().filter(|i| org_dirs(s.dir(**i)).iter().any(|dir| dir.starts_with(&format!("{name}."))));
+        assert_eq!(on.count(), 1, "{name}");
+    }
+}
+
+/// `servers remove`, asked in the data directory `dir`.
+async fn leave(dir: PathBuf, name: &'static str) -> (bool, String) {
+    command(dir, &["remove", name]).await.expect("the command goes on")
+}
+
+/// The directories of the orgs in the data directory `dir`.
+fn org_dirs(dir: PathBuf) -> Vec<String> {
+    let there = std::fs::read_dir(dir.join("orgs")).into_iter().flatten().flatten();
+    there.map(|e| e.file_name().into_string().unwrap()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]

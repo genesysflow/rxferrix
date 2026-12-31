@@ -88,6 +88,8 @@ For a compiled app, replace `cargo run --` with its path, such as `./target/rele
 | `migrate --dir DIR` | Run pending migrations. | No; use the dashboard or `serve --migrate` while serving. |
 | `migrate status --dir DIR` | Show migration progress offline. | No; use the dashboard while serving. |
 | `env list`, `env set NAME [VALUE]`, `env unset NAME` | Manage app variables offline. | No; use the dashboard while serving. |
+| `servers list --dir DIR` | Show [several servers](/operations/several-servers#add-or-remove-servers) and how they are. | Yes; it asks them. |
+| `servers remove NAME --dir DIR` | Take one of them away. `--cancel` has it stay. | Yes; the others go on. |
 | `servers begin --dir DIR` | Have [several servers](/operations/several-servers#when-most-of-them-are-lost) go on with this one's database. Without `--yes`, only show its last commit. | No; stop them first. |
 | `admin create EMAIL` | Create a dashboard administrator. | No; a running server prints a setup link for the first one. |
 | `admin reset-password EMAIL` | Reset an administrator's password. | No; stop the server first. |
@@ -118,7 +120,9 @@ Run a command's `--help` for its full options. Always pass the same `--dir` used
 | `--follow-stale-after 60s` | With `--follow`: when `/api/health` starts to answer 503 (`0s`: never). |
 | `--follower-grace 1h`, `--follower-max-pending 1GB` | How long, and how much, changes are kept for a follower or another of the `--servers` that is away. Past it, that one gets a new copy. |
 | `--servers a=HOST:PORT,b=HOST:PORT,c=HOST:PORT` | Be one of [several servers](/operations/several-servers) that elect their primary. |
-| `--server-name NAME` | With `--servers`: which of them this one is. |
+| `--join HOST:PORT` | Be [one more](/operations/several-servers#add-or-remove-servers) of those servers, while they run. Needs `--server-name` and `--server-address`. |
+| `--server-name NAME` | With `--servers`: which of them this one is. With `--join`: its name, which no other has. |
+| `--server-address HOST:PORT` | Where the other servers reach this one, if not where `--servers` says. |
 | `--primary-after 5s` | With `--servers`: how long the primary may be silent before another is elected. |
 | `--olap` | Enable the analytics copy; also requires the `olap` Cargo feature. |
 | `--olap-memory 2GB`, `--olap-threads N`, `--olap-temp-limit 4GB` | DuckDB's memory, threads, and disk spill cap (defaults: a quarter of the memory, half the cores, 4 GB). |

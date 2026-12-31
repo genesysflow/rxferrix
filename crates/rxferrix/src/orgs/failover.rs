@@ -218,7 +218,7 @@ impl Watch {
                 s.name != of.name
                     && Some(s.name.as_str()) != standby
                     && s.build == of.build
-                    && !s.draining
+                    && s.is_open()
                     && self.is_there(&s.name)
             };
             let by = |s: &&OrgServer| {

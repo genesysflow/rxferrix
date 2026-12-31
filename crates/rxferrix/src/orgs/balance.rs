@@ -107,7 +107,7 @@ impl<'a> Plan<'a> {
         let fits = |s: &&Server| {
             s.is.name != from.is.name
                 && s.is.group == group
-                && !s.is.draining
+                && s.is.is_open()
                 && self.there(s)
                 && s.is.build == from.is.build
                 && Self::count(&self.into, s) < AT_ONCE
@@ -339,6 +339,7 @@ mod tests {
             max_orgs: None,
             build: "1".into(),
             draining: false,
+            joining: false,
             seen: 0.0,
             cpu,
             open: 0,

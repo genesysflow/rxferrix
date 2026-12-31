@@ -1468,11 +1468,12 @@ impl App {
         }
     }
 
-    /// Whether `identity` may use this app: always, unless it is an org's and the app's access query says no.
-    pub(crate) async fn admits(&self, identity: &Identity) -> bool {
+    /// Whether `identity` may use this app: always, unless it is an org's and the app's access query says no. An error:
+    /// not known here ([`Unconfirmed`](crate::error::Unconfirmed)).
+    pub(crate) async fn admits(&self, identity: &Identity) -> crate::Result<bool> {
         match self.org() {
             Some(name) => admitted(&self.main_app(), name, identity).await,
-            None => true,
+            None => Ok(true),
         }
     }
 }
@@ -1487,12 +1488,17 @@ fn question(main: App, org: &str) -> (App, String, crate::Result<Value>) {
 }
 
 /// Whether the app's access query lets `identity` use the org `name`. Administrators always may.
-async fn admitted(main: &App, name: &str, identity: &Identity) -> bool {
+async fn admitted(main: &App, name: &str, identity: &Identity) -> crate::Result<bool> {
     if identity.admin_id.is_some() {
-        return true;
+        return Ok(true);
     }
     let (main, path, args) = question(main.clone(), name);
-    ask(&main, &path, args, identity).await
+    let allowed = ask(&main, &path, args, identity).await;
+    if !allowed {
+        // (The query fails, too, on a server that has just stopped being the primary. That says nothing of the user.)
+        main.db().gate().current().await?;
+    }
+    Ok(allowed)
 }
 
 async fn ask(main: &App, path: &str, args: crate::Result<Value>, identity: &Identity) -> bool {
@@ -1535,7 +1541,9 @@ pub(crate) struct OrgSocket {
 impl OrgSocket {
     /// An error: the org can't be opened (a message for the client).
     pub(crate) async fn enter(main: &App, name: String, identity: Identity) -> Result<OrgSocket, UserError> {
-        let access = Access::enter(main, &name, &identity).await;
+        let Some(access) = Access::enter(main, &name, &identity).await else {
+            return Err(UserError::new(STOPPING, "The server is stopping"));
+        };
         let unavailable = |message: &str| UserError::new("org_unavailable", message.to_string());
         let org = match (access.allowed, main.org_registry()) {
             (false, _) => None,
@@ -1579,7 +1587,8 @@ impl OrgSocket {
         }
         let Some(main) = self.main.upgrade() else { return false };
         let before = self.access.allowed;
-        self.access = Access::enter(&main, &self.name, identity).await;
+        let Some(access) = Access::enter(&main, &self.name, identity).await else { return false };
+        self.access = access;
         if let Some(org) = self.org.as_ref().filter(|_| self.access.allowed)
             && let Err(e) = welcome(&org.app, identity).await
         {
@@ -1614,28 +1623,30 @@ struct Access {
 }
 
 impl Access {
-    /// Ask for `identity`, and wait for the first answer.
-    async fn enter(main: &App, name: &str, identity: &Identity) -> Access {
+    /// Ask for `identity`, and wait for the first answer. `None`: this server can't tell, as it is stopping, or has just
+    /// stopped being the primary.
+    async fn enter(main: &App, name: &str, identity: &Identity) -> Option<Access> {
         if identity.admin_id.is_some() {
-            return Access { allowed: true, watch: None };
+            return Some(Access { allowed: true, watch: None });
         }
         let (main, path, args) = question(main.clone(), name);
-        let refused = Access { allowed: false, watch: None };
-        let (Ok(args), Ok(mut watch)) = (args, main.subscriptions().connect().await) else { return refused };
+        let (Ok(args), Ok(mut watch)) = (args, main.subscriptions().connect().await) else { return None };
         let bytes = 64 + path.len();
         let add = QuerySetModification::Add { query_id: 0, udf_path: path, args };
         if watch.0.authenticate(1, identity.clone()).await.is_err()
             || watch.0.modify(1, vec![add], bytes).await.is_err()
         {
-            return refused;
+            return None;
         }
-        loop {
-            match Self::answer(&mut watch).await {
-                Some(Some(allowed)) => return Access { allowed, watch: Some(watch) },
-                Some(None) => {}
-                None => return refused,
+        let allowed = loop {
+            if let Some(allowed) = Self::answer(&mut watch).await? {
+                break allowed;
             }
+        };
+        if !allowed {
+            main.db().gate().current().await.ok()?;
         }
+        Some(Access { allowed, watch: Some(watch) })
     }
 
     /// Wait for the next update; the answer in it, if any. `None`: no more will come.
@@ -1779,10 +1790,17 @@ pub(crate) async fn forward(State(main): State<App>, mut request: Request) -> Re
             Ok(identity) => identity,
             Err(e) => return e.into_response(),
         };
-        if !admitted(&main, name, &identity).await {
-            let denied = denied();
-            let user = UserError::of(&denied).expect("a user error");
-            return AuthFailure::new(403, &user.code, user.message.clone()).into_response();
+        match admitted(&main, name, &identity).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let denied = denied();
+                let user = UserError::of(&denied).expect("a user error");
+                return AuthFailure::new(403, &user.code, user.message.clone()).into_response();
+            }
+            Err(_) => {
+                let message = "Another server became the primary just now: the call did not run";
+                return AuthFailure::new(503, "primary_unavailable", message).into_response();
+            }
         }
         caller = Some(identity);
     }

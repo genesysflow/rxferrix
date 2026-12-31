@@ -571,11 +571,10 @@ impl Cluster {
             stays
         });
         for name in others {
-            if !links.to.contains_key(&name) {
+            links.to.entry(name).or_insert_with_key(|name| {
                 let (tx, rx) = mpsc::channel(64);
-                let talking = lock(&self.tasks).spawn_on(cluster.clone().talk(name.clone(), rx), &self.runtime);
-                links.to.insert(name, (tx, talking));
-            }
+                (tx, lock(&self.tasks).spawn_on(cluster.clone().talk(name.clone(), rx), &self.runtime))
+            });
         }
     }
 

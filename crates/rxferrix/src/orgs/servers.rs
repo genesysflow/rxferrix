@@ -123,6 +123,8 @@ pub struct OrgServer {
     pub build: String,
     // Its orgs are moved elsewhere, and it gets no others.
     pub draining: bool,
+    // It isn't a member yet of the servers that elect their primary: it gets no orgs, and no copies.
+    pub joining: bool,
     // When it was last heard of (ms since the epoch, by the primary's clock).
     pub seen: f64,
     // The part of its processors in use, 0 to 1, averaged over about 20 seconds.
@@ -147,6 +149,13 @@ pub struct Report {
     pub cpu: f64,
     pub open: u32,
     pub busiest: Vec<OrgLoad>,
+}
+
+impl OrgServer {
+    /// Whether orgs, and copies of them, may be given to it.
+    pub(super) fn is_open(&self) -> bool {
+        !self.draining && !self.joining
+    }
 }
 
 pub(super) async fn server(db: &crate::QueryDb, name: &str) -> crate::Result<Option<Doc<OrgServer>>> {
@@ -177,6 +186,7 @@ async fn report_in(db: &MutationDb, r: Report, now: f64) -> crate::Result<()> {
         return Err(UserError::new("server_name_taken", message).into());
     }
     let next = OrgServer {
+        joining: r.listed && crate::ops::cluster::list::is_joining(db, &r.name).await?,
         draining: known.as_ref().is_some_and(|known| known.draining),
         name: r.name,
         server_id: r.server_id,
@@ -805,7 +815,7 @@ pub(super) async fn choose(
 ) -> crate::Result<String> {
     let mut fit = Vec::new();
     for s in db.query::<OrgServer>().collect().await? {
-        if s.group != group || s.draining || now - s.seen > SILENT_MS {
+        if s.group != group || !s.is_open() || now - s.seen > SILENT_MS {
             continue;
         }
         if let Some(max) = s.max_orgs {

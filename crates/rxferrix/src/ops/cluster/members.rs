@@ -178,7 +178,7 @@ pub(crate) async fn join(dir: &Path, options: &Options) -> crate::Result<()> {
             Ok(Reply::Joined { primary, term, list }) => {
                 // One that votes in it may have done so, and forgotten: it asks the others what they know.
                 let ballot = Ballot { term, vote: Some(primary), standing: Standing::Lost };
-                kept.ballot = Some(ballot).filter(|_| !list.votes(&options.name));
+                kept.ballot = (!list.votes(&options.name)).then_some(ballot);
                 tracing::info!(servers = list.names(), "one of the servers now: it votes once it has everything");
                 kept.list = Some(list);
                 return write(dir, &kept);
@@ -431,7 +431,10 @@ async fn next(app: &App, cluster: &Arc<Cluster>, term: u64, since: Instant) -> c
         let next = list.with(&name, |s| s.part = Part::Member);
         let behind = cluster.status().into_iter().find(|s| s.name == name).and_then(|s| s.behind);
         match behind {
-            None => cluster.waits(&name, "it isn't there, or gets its copy".into()),
+            None => {
+                let there = cluster.caller(&name).is_some();
+                cluster.waits(&name, if there { "it gets its copy" } else { "it isn't there" }.into());
+            }
             Some(behind) if behind > NEAR => cluster.waits(&name, "it doesn't have everything yet".into()),
             Some(_) if !cluster.works(&next) => {
                 cluster.waits(&name, "too few of the other servers are there, with everything".into());
@@ -451,7 +454,14 @@ async fn next(app: &App, cluster: &Arc<Cluster>, term: u64, since: Instant) -> c
         if app.org_registry().is_some() {
             let left = crate::orgs::servers::set_draining(app, &name, true).await?;
             if left > 0 {
-                cluster.waits(&name, format!("{left} of its organizations have yet to move to another server"));
+                let there = name == cluster.options.name || cluster.caller(&name).is_some();
+                cluster.waits(
+                    &name,
+                    match there {
+                        true => format!("organizations that have yet to move to another server: {left}"),
+                        false => format!("it isn't there, and has organizations ({left}): start it, for them to move"),
+                    },
+                );
                 continue;
             }
         }

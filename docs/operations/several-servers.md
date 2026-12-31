@@ -19,7 +19,7 @@ On the others, only `--server-name` differs. Before the first start, copy the fi
 
 - **An app that has data already** becomes the first server of the list. The others start with an empty data directory and copy it. A server that has a database of its own and isn't the first refuses to start.
 - **All must come once** before anything is answered, because an empty server can't know what a missing one has. To begin without waiting, see [below](#when-most-of-them-are-lost).
-- **Use host names** in the list. They are looked up again for each connection, so a machine can get another address without a restart. With plain addresses, restart one server after another with the new list; the one that moved is away until the primary has been told.
+- **Use host names** in the list. They are looked up again for each connection, so a machine can get another address without a restart. With plain addresses, restart only the server that moved, with `--server-address` and its new address: it tells the others.
 
 A load balancer can send any request to any server. Queries and subscriptions are answered where they arrive; everything else goes to the primary and back, as with [followers](/operations/followers#what-the-primary-does).
 
@@ -66,13 +66,47 @@ The same command starts the servers for the first time while some are missing. R
 
 ## Add or remove servers
 
-The names in the list must be the same everywhere, so this takes a short stop:
+`--servers` only says who begins. After that the servers keep the list themselves, and it changes while they run. Clients and the other servers don't notice, and no other server needs a restart or another command line.
 
-1. Stop all servers, the primary last.
-2. On the server that was the primary (`servers begin` shows which has the latest commit), run `servers begin --yes`.
-3. Start all servers with the new list.
+**To add one,** copy `auth_secret.key` into an empty data directory on the new machine, and start the same version of the app there with `--join` and the address of any server:
 
-Without step 2, fewer servers could elect one that lacks the last writes.
+```sh
+./my-app serve --dir /var/lib/my-app --http 0.0.0.0:8090 \
+  --public-url https://app.example.com \
+  --join a.internal:8091 \
+  --server-name d --server-address d.internal:8091
+```
+
+It copies the database while the others go on, and they wait for nothing it does. Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
+
+**To remove one,** run this wherever a server's data directory is, also that of the one to go:
+
+```sh
+./my-app servers remove b --dir /var/lib/my-app
+```
+
+Take it out of the load balancer first. Its organizations [move to other servers](#a-database-per-organization) if it has any, another server becomes the primary if it was that, and then it stops by itself, with exit code 0. The command waits until that is done and says what it waits for. The removal goes on without it, and `--cancel` ends it. To start a server on that machine again, use an empty data directory and `--join`.
+
+**To replace one that is gone for good,** add the new one and remove the old one, which need not be there. Or start the new one under the old name, with an empty data directory: that is a server that [lost its disk](#what-happens-when).
+
+**To see them,** run `servers list`:
+
+```sh
+./my-app servers list --dir /var/lib/my-app
+# a                a.internal:8091              primary
+# b                b.internal:8091              up to date
+# c                c.internal:8091              not there
+# d                d.internal:8091              there, without everything yet, joining (it gets its copy)
+```
+
+- **Three must stay.** Removing one of three is refused: add another one first. Use an odd number: with four, as with three, only one can be away.
+- **One after another** is how changes are made. More than half of the servers must be there, before the change and after it. Otherwise it waits.
+- **A pause of writes** only comes when the primary itself is removed, for as long as it takes to elect another one, as when it stops.
+- **`--dir` needs only `auth_secret.key`** if you say with `--at a.internal:8091` where a server is, so both commands work from any machine that reaches them.
+
+### A database per organization
+
+In an app where each organization has a database of its own, a new server gets some once it has joined. One that is to go gives its own away first, a few at a time, and each goes on being used while it moves. If it isn't there, its organizations can't move, unless the app keeps copies of them on other servers (`OrgsConfig::failover`): start it again, and it leaves once they have moved. An organization moves only to a server of its group, so there has to be another one in it.
 
 ## Update the app
 
@@ -97,4 +131,4 @@ Copies on other servers are no backup: a mistake is copied too. `--backup-every`
 - **The analytics copy** (`--olap`) is made on each server from its own data.
 - **Logs** stay on the server where a function ran. The dashboard shows those of the primary. Collect the output of each process for all of them.
 
-`--followers` and `--follow` can't be combined with `--servers`. For more query capacity, add servers to the list; up to five or seven are reasonable, as every one of them applies every write.
+`--followers` and `--follow` can't be combined with `--servers`. For more query capacity, [add servers](#add-or-remove-servers); up to five or seven are reasonable, as every one of them applies every write.

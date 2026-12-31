@@ -220,6 +220,11 @@ pub(crate) fn spawn_in_org(
     (in_tx, out_rx)
 }
 
+/// An error for someone whom the app's access query doesn't let into the org, or if that can't be told here.
+async fn admits(app: &App, allowed: bool, identity: &Identity) -> crate::Result<()> {
+    if allowed && app.admits(identity).await? { Ok(()) } else { Err(crate::orgs::denied()) }
+}
+
 /// Resolves once an update can be queued for the socket.
 async fn room(app: App, out: mpsc::Sender<ServerMessage>) -> Result<mpsc::OwnedPermit<ServerMessage>, SendError<()>> {
     let permit = out.reserve_owned().await;
@@ -622,9 +627,9 @@ impl SyncWorker {
                 let key = session_id.map(|session_id| IdempotencyKey { session_id, request_id });
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = match allowed && app.admits(&identity).await {
-                        true => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
-                        false => MutationRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
+                    let run = match admits(&app, allowed, &identity).await {
+                        Ok(()) => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
+                        Err(e) => MutationRun { result: Err(e), log_lines: Vec::new() },
                     };
                     if run.result.as_ref().is_err_and(|e| e.is::<crate::error::Unconfirmed>()) {
                         // Not known here. This socket is about to end, and the client sends it again then.
@@ -638,9 +643,10 @@ impl SyncWorker {
             ClientMessage::Action { request_id, udf_path, args } => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = match allowed && app.admits(&identity).await {
-                        true => app.execute_action(&udf_path, args, &identity).await,
-                        false => ActionRun { result: Err(crate::orgs::denied()), log_lines: Vec::new() },
+                    let run = match admits(&app, allowed, &identity).await {
+                        Ok(()) => app.execute_action(&udf_path, args, &identity).await,
+                        Err(e) if e.is::<crate::error::Unconfirmed>() => return,
+                        Err(e) => ActionRun { result: Err(e), log_lines: Vec::new() },
                     };
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);

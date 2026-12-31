@@ -54,6 +54,12 @@ pub struct RemovedServer {
 /// How many of the removed servers are remembered.
 const REMOVED: usize = 100;
 
+/// Whether the server `name` is joining, by the list in `db`.
+pub(crate) async fn is_joining(db: &QueryDb, name: &str) -> crate::Result<bool> {
+    let list = db.query::<ServerList>().first().await?;
+    Ok(list.is_some_and(|list| list.get(name).is_some_and(|s| s.part == Part::Joining)))
+}
+
 impl ServerList {
     pub(crate) fn begin<'a>(servers: impl IntoIterator<Item = (&'a str, &'a str)>) -> ServerList {
         let listed = |(name, address): (&str, &str)| ListedServer {

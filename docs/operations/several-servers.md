@@ -79,7 +79,7 @@ The dashboard's **Servers** page shows them all and does both. The commands belo
   --server-name d --server-address d.internal:8091
 ```
 
-It copies the database while the others go on, and they wait for nothing it does. Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
+It copies the database while the others go on, and they wait for nothing it does. (In a test on one laptop, 1.4 GB took 14 to 34 seconds, and writes 7 to 9 ms instead of 6.) Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. If the app writes more than `--follower-max-pending` (1 GB) while a large database is copied, the copy starts again: raise that on all servers first. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
 
 Where all servers have to share one command line, as in a container setup, give the new one the same `--servers` as the others, and its `--server-name` and `--server-address`. A server that isn't in that list joins those that are.
 

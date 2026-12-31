@@ -406,9 +406,10 @@ fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
 fn check_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().mode() & 0o077 != 0
+        // (Its group may read it: a Kubernetes secret is root's, and in the group of who runs the server.)
+        && meta.permissions().mode() & 0o037 != 0
     {
-        tracing::warn!("auth: {} is readable by other users; run `chmod 600` on it", path.display());
+        tracing::warn!("auth: {} is open to other users; run `chmod 600` on it", path.display());
     }
 }
 

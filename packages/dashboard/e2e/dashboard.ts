@@ -16,7 +16,7 @@
 // live session revocation, the command palette, the phone layout, environment variables. A second server with private storage checks thumbnails and
 // downloads of signed URLs; others a staged restore with "Restart now", continuous replication (the status card and
 // a point-in-time restore by commit ts), and, with a fresh data dir, the printed /_/setup#token=… flow.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
@@ -1193,6 +1193,58 @@ try {
     if (after.generations.length !== 2 || after.generation === firstGeneration) throw new Error(`generations: ${JSON.stringify(after)}`);
     await p.getByTestId("replication-generations").locator("tbody tr").nth(1).waitFor({ timeout: 10_000 });
     if (await p.getByTestId("pending-restore").count()) throw new Error("still pending after the restart");
+    await p.close();
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Several servers: the page adds one (the command it shows, run as it is) and removes one, the primary.
+  await step("add and remove a server on the Servers page", async () => {
+    if (await nav(page, "Servers").count()) throw new Error("a server of its own has a Servers page");
+    const dirs = Object.fromEntries(["a", "b", "c", "d"].map((name) => [name, tempDir()]));
+    const made = Bun.spawnSync([bin, "admin", "create", EMAIL, "--password", PASSWORD, "--dir", dirs.a!]);
+    if (made.exitCode !== 0) throw new Error(`admin create failed: ${made.stderr.toString()}`);
+    for (const name of ["b", "c", "d"]) copyFileSync(join(dirs.a!, "auth_secret.key"), join(dirs[name]!, "auth_secret.key"));
+    const addresses = Object.fromEntries(Object.keys(dirs).map((name) => [name, `127.0.0.1:${freePort()}`]));
+    const three = ["a", "b", "c"].map((name) => `${name}=${addresses[name]}`).join(",");
+    const all = await Promise.all(["a", "b", "c"].map((name) => startServer(dirs[name]!, () => ["--servers", three, "--server-name", name])));
+    const token = await adminToken(all[1]!.base);
+    const servers = async () => {
+      const res = await fetch(`${all[1]!.base}/api/admin/servers`, { headers: { authorization: `Bearer ${token}` } });
+      return ((await res.json()) as { servers: { name: string; primary: boolean }[] }).servers;
+    };
+    const p = await newPage(browser!);
+    await signIn(p, all[1]!.base);
+    await nav(p, "Servers").click();
+    const row = (name: string) => p.getByTestId("servers").locator("tbody tr").filter({ has: p.getByText(name, { exact: true }) });
+    await p.getByTestId("servers").getByText("up to date").nth(1).waitFor({ timeout: 10_000 });
+    if (await row("c").getByRole("button", { name: "Remove" }).isEnabled()) throw new Error("one of three can be removed");
+
+    await p.getByRole("button", { name: "Add a server" }).click();
+    await p.getByLabel("Name", { exact: true }).fill("d");
+    await p.getByLabel("Its address for the other servers").fill(addresses.d!);
+    const command = (await p.getByTestId("join-command").innerText()).replaceAll("\\\n", " ");
+    await shot(p, "servers-add");
+    const http = `127.0.0.1:${freePort()}`;
+    const [, ...args] = command.replace("/var/lib/my-app", dirs.d!).replace("0.0.0.0:8090", http).trim().split(/\s+/);
+    const joined = Bun.spawn([bin, ...args], { stdout: "ignore", stderr: "ignore" });
+    cleanups.push(() => joined.kill());
+    await row("d").getByText("up to date").waitFor({ timeout: 20_000 });
+    await p.getByRole("button", { name: "Close" }).click();
+
+    const primary = (await servers()).find((server) => server.primary)!.name;
+    // (Writes pause while another one takes over, and the page says so for a moment.)
+    tolerated = /Failed to load resource|WebSocket/;
+    const goes = primary === "b" ? "c" : primary;
+    await shot(p, "servers");
+    await row(goes).getByRole("button", { name: "Remove" }).click();
+    await row(goes).waitFor({ state: "detached", timeout: 30_000 });
+    if ((await all[["a", "b", "c"].indexOf(goes)]!.exited) !== 0) throw new Error(`${goes} didn't stop by itself`);
+    await p.getByText("3 servers count for writes").waitFor({ timeout: 10_000 });
+    const left = (await servers()).map((server) => server.name).join();
+    if (left !== ["a", "b", "c", "d"].filter((name) => name !== goes).join()) throw new Error(`left: ${left}`);
+    await nav(p, "Audit log").click();
+    await p.locator("tbody").getByText("server: remove").first().waitFor({ timeout: 10_000 });
+    tolerated = null;
     await p.close();
   });
 

@@ -59,8 +59,8 @@ const OF_THE_CONNECTION: [HeaderName; 8] = [
     header::EXPECT,
 ];
 
-/// How long a request waits for a connection to the primary: a restart, or a handover to a new process.
-const RECONNECT: Duration = Duration::from_secs(5);
+/// How long a request, or a call, waits for a connection to the primary: a restart, or a handover to a new process.
+pub(super) const RECONNECT: Duration = Duration::from_secs(5);
 /// The longest an answer to a refresh waits for its commit: the session is known here, and the client gives up after
 /// 10 seconds.
 const REFRESH_CATCH_UP: Duration = Duration::from_secs(2);

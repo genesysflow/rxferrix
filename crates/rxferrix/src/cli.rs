@@ -346,9 +346,9 @@ struct ServeArgs {
     /// Take over from the server running on this data directory with no downtime: copy the database, open the copy
     /// with this version (index builds, schema check), catch up, then take over (its listening sockets too, in the
     /// same network namespace) and swap the copy in. If this version can't serve the data, it exits and the running
-    /// server carries on. `--takeover=auto`: take over if a server is running, else start normally (containers).
+    /// server carries on. `--takeover=auto`: take over if a server is running, else start normally (containers; it does
+    /// nothing with --servers, --join or --follow, where the others go on while one is replaced).
     #[arg(long, env = "RXFERRIX_TAKEOVER", value_enum, num_args = 0..=1, default_missing_value = "require", value_name = "WHEN")]
-    #[arg(conflicts_with = "follow")]
     takeover: Option<TakeoverMode>,
     /// Wait up to this long, e.g. `2m`, for another server to let go of the data directory, instead of failing at once:
     /// for a replacement that starts while the server it replaces is still stopping (a pod that failed over on the same
@@ -1652,7 +1652,8 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
 fn serve_among(args: ServeArgs, configured: Configured) -> crate::Result<()> {
     use crate::ops::cluster::serve::{Ended, Server};
     let Configured { options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
-    anyhow::ensure!(args.takeover.is_none(), "--takeover isn't for --servers: stop one server at a time");
+    let takes_over = args.takeover == Some(TakeoverMode::Require);
+    anyhow::ensure!(!takes_over, "--takeover isn't for --servers: stop one server at a time");
     let cluster = args.ops.cluster()?;
     let signals = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let mut stop = None;
@@ -1710,6 +1711,8 @@ fn serve_follower(args: ServeArgs, configured: Configured, primary: String) -> c
     use crate::ops::follow::{self, FollowOptions, NeedsCopy};
     /// Between two copies, so that a follower that can't keep up doesn't have the primary make one after another.
     const BETWEEN_COPIES: Duration = Duration::from_secs(60);
+    let takes_over = args.takeover == Some(TakeoverMode::Require);
+    anyhow::ensure!(!takes_over, "--takeover isn't for --follow: the primary goes on while a follower is replaced");
     let Configured { mut options, listen, web, on_start, lock_wait, max_worker_threads, .. } = configured;
     if !on_start.is_empty() {
         tracing::info!("not running the app's on_start hooks: they run on the primary");
@@ -1959,7 +1962,7 @@ mod tests {
         assert_eq!(role(&["--followers", "0.0.0.0:8091"]).unwrap(), Role::Primary);
         assert_eq!(role(&["--follow", "db.internal:8091"]).unwrap(), Role::Follower);
         assert!(role(&["--follow", "db.internal"]).is_err() && role(&["--follow", ":8091"]).is_err());
-        for primarys in [&["--followers", "0.0.0.0:8091"][..], &["--takeover"], &["--migrate"], &["--olap"]] {
+        for primarys in [&["--followers", "0.0.0.0:8091"][..], &["--migrate"], &["--olap"]] {
             assert!(role(&[&["--follow", "db:8091"], primarys].concat()).is_err(), "{primarys:?}");
         }
     }

@@ -48,8 +48,8 @@ Run your app's `codegen` command after changing its API. Generated projects also
 
 Codegen produces function references and types. It does not create HTTP routes you need to maintain, and it does not run a compiler watcher. See [Get started](/getting-started) for the development loop.
 
-## Production uses one active server
+## One server writes
 
-The live database is SQLite on local disk. Queries can run concurrently, but writes pass through one writer. A takeover temporarily runs an old and new process together so the new one can prepare before replacing the old one; it does not add a second active database writer.
+The live database is SQLite on local disk. Queries can run concurrently, but writes pass through one writer. A takeover temporarily runs an old and new process together so the new one can prepare before replacing the old one; it does not add a second active database writer. More servers can [answer queries and stand in for one that fails](/operations/scaling), and with [a database per organization](/guide/organizations), each server writes for some of them.
 
-Use [backups and replication](/operations/backups) for recovery, [takeover](/operations/zero-downtime) for updates, and [analytics](/guide/analytics) for SQL reports over a separate copy. Persistent offline client storage and a distributed multi-writer database are outside the framework's current model.
+Use [backups and replication](/operations/backups) for recovery, [takeover](/operations/zero-downtime) for updates, and [analytics](/guide/analytics) for SQL reports over a separate copy. Persistent offline client storage and one database with several writers are outside the framework's current model.

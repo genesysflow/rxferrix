@@ -8,8 +8,9 @@
 //! **Lost connections.** A mutation with an idempotency key (every one a client sends over a WebSocket) is sent again
 //! once the primary is back: it runs at most once, since the primary answers a repeat with the recorded response
 //! ([`dedup`]). That ends well before those responses expire ([`RESEND_FOR`]). Actions, and mutations over HTTP, have
-//! no such key: one the primary may have received is answered with `primary_lost`, as unknown to have run or not, and
-//! one that was never sent with `primary_unavailable`.
+//! no such key: one the primary may have received is answered with `primary_lost`, as unknown to have run or not. One
+//! that wasn't sent waits for a primary, but not for long ([`RECONNECT`]): then it is answered with
+//! `primary_unavailable`, and never sent.
 //!
 //! **Read-your-writes.** Each reply names a ts whose commits include the call's. The follower holds the reply until it
 //! has replayed them, at most [`CATCH_UP`]: the call succeeded either way, and saying otherwise would make clients
@@ -17,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+use super::http::RECONNECT;
 use super::link::{self, Backoff, Frames, Protocol, Tls};
 use super::{FollowOptions, UpToDate, Wants, greet, http, lock, send_frames, session};
 use crate::db::dedup::{self, IdempotencyKey, StoredResponse};
@@ -192,23 +195,51 @@ pub(crate) struct Primary {
 struct Pending {
     request: Request,
     since: Instant,
-    /// Written to a connection, whole or in part: the primary may have it.
-    sent: bool,
+    way: Arc<Way>,
     reply: oneshot::Sender<Result<Reply, UserError>>,
 }
 
+/// How far a call has come. Whoever waits for it gives it up only if it hasn't been sent, and it isn't sent after that.
+#[derive(Default)]
+struct Way(AtomicU8);
+
+impl Way {
+    const HERE: u8 = 0;
+    /// Written to a connection, whole or in part: the primary may have it.
+    const SENT: u8 = 1;
+    const GIVEN_UP: u8 = 2;
+
+    /// Whether it is `to` now: it was still here, or that already.
+    fn goes(&self, to: u8) -> bool {
+        let was = self.0.compare_exchange(Self::HERE, to, Ordering::AcqRel, Ordering::Acquire);
+        was.is_ok() || was == Err(to)
+    }
+
+    fn is(&self, what: u8) -> bool {
+        self.0.load(Ordering::Acquire) == what
+    }
+}
+
 impl Pending {
-    fn may_repeat(&self) -> bool {
-        let most = match self.request.call {
-            Kind::Mutation(Some(_)) => RESEND_FOR,
-            Kind::FirstSignIn => RESEND_SIGN_IN_FOR,
-            _ => return false,
-        };
-        self.since.elapsed() < most
+    /// How long it may be sent again for.
+    fn repeats_for(&self) -> Option<Duration> {
+        match self.request.call {
+            Kind::Mutation(Some(_)) => Some(RESEND_FOR),
+            Kind::FirstSignIn => Some(RESEND_SIGN_IN_FOR),
+            _ => None,
+        }
+    }
+
+    /// Whether it is kept while there is no connection. (Whoever asked gives up what hasn't been sent.)
+    fn may_wait(&self) -> bool {
+        match self.repeats_for() {
+            Some(most) => self.since.elapsed() < most,
+            None => self.way.is(Way::HERE),
+        }
     }
 
     fn fail(self) {
-        let _ = self.reply.send(Err(if self.sent {
+        let _ = self.reply.send(Err(if self.way.is(Way::SENT) {
             UserError::new("primary_lost", "The connection to the primary was lost: the call may or may not have run")
         } else {
             unavailable()
@@ -282,19 +313,31 @@ impl Primary {
             call,
         };
         let repeats = matches!(request.call, Kind::Mutation(Some(_)));
-        let (tx, rx) = oneshot::channel();
-        let pending = Pending { request, since: Instant::now(), sent: false, reply: tx };
+        let (tx, mut rx) = oneshot::channel();
+        let way = Arc::new(Way::default());
+        let pending = Pending { request, since: Instant::now(), way: way.clone(), reply: tx };
+        let waits = pending.repeats_for().is_some();
         if self.calls.send(pending).is_err() {
             // (This server closes. What is said below of a client that asks again goes for this call too.)
             let e = if repeats { crate::error::Unconfirmed.into() } else { unavailable().into() };
             return (Err(e), Vec::new());
         }
-        let reply = match rx.await {
+        let answer = tokio::select! {
+            answer = &mut rx => answer,
+            () = tokio::time::sleep(RECONNECT), if !waits => {
+                if way.goes(Way::GIVEN_UP) {
+                    return (Err(unavailable().into()), Vec::new());
+                }
+                rx.await
+            }
+        };
+        let reply = match answer {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => return (Err(e.into()), Vec::new()),
             // Dropped with the connection, as this server closes.
             // (The client's socket ends too, and it asks again, maybe another server: the primary finds out whether it ran.)
             Err(_) if repeats => return (Err(crate::error::Unconfirmed.into()), Vec::new()),
+            Err(_) if way.goes(Way::GIVEN_UP) => return (Err(unavailable().into()), Vec::new()),
             Err(_) => {
                 let e = UserError::new("primary_lost", "This server is closing: the call may or may not have run");
                 return (Err(e.into()), Vec::new());
@@ -339,13 +382,12 @@ pub(super) fn forward(
             let connection = connected(&options, &tls, (&address, term), &unanswered, &mut next_id, &mut rx);
             let Err(e) = options.while_primary(term, connection).await;
             tracing::warn!("no connection to the primary for calls, connecting again: {e:#}");
-            for (_, call) in lock(&unanswered).extract_if(.., |_, call| !call.may_repeat()) {
+            for (_, call) in lock(&unanswered).extract_if(.., |_, call| !call.may_wait()) {
                 call.fail();
             }
             if started.elapsed() > Backoff::MOST * 2 {
                 backoff.reset();
             }
-            // Meanwhile, a call that can't wait is answered.
             tokio::select! {
                 () = options.pause(&mut backoff, term) => {}
                 _ = there.notified() => {}
@@ -355,16 +397,20 @@ pub(super) fn forward(
     })
 }
 
-/// While there is no connection: calls that may be sent later wait for that, others are answered. Never ends.
+/// While there is no connection: calls wait to be sent, and those that nobody waits for any more go. Never ends.
 async fn waiting(unanswered: &Unanswered, next_id: &mut u64, rx: &mut mpsc::UnboundedReceiver<Pending>) {
+    let mut sweep = tokio::time::interval(Duration::from_secs(1));
+    let mut open = true;
     loop {
-        match rx.recv().await {
-            Some(call) if call.may_repeat() => {
-                *next_id += 1;
-                lock(unanswered).insert(*next_id, call);
-            }
-            Some(call) => call.fail(),
-            None => std::future::pending().await,
+        tokio::select! {
+            call = rx.recv(), if open => match call {
+                Some(call) => {
+                    *next_id += 1;
+                    lock(unanswered).insert(*next_id, call);
+                }
+                None => open = false,
+            },
+            _ = sweep.tick() => lock(unanswered).retain(|_, call| !call.way.is(Way::GIVEN_UP)),
         }
     }
 }
@@ -382,8 +428,8 @@ async fn connected(
     session(stream, options.timing, async |mut read, tx| {
         greet(&mut read, &tx, &options.hello(Wants::Calls, term)).await?;
         let mut out = Vec::new();
-        for (id, call) in lock(unanswered).iter_mut() {
-            call.sent = true;
+        lock(unanswered).retain(|_, call| call.way.goes(Way::SENT));
+        for (id, call) in lock(unanswered).iter() {
             frame(*id, &call.request, &mut out)?;
         }
         let requests = async {
@@ -392,13 +438,14 @@ async fn connected(
                     send_frames(&tx, std::mem::take(&mut out)).await?;
                 }
                 let mut next = rx.recv().await;
-                while let Some(mut call) = next {
-                    *next_id += 1;
-                    call.sent = true;
-                    let framed = frame(*next_id, &call.request, &mut out);
-                    // Before it is written: its reply finds it.
-                    lock(unanswered).insert(*next_id, call);
-                    framed?;
+                while let Some(call) = next {
+                    if call.way.goes(Way::SENT) {
+                        *next_id += 1;
+                        let framed = frame(*next_id, &call.request, &mut out);
+                        // Before it is written: its reply finds it.
+                        lock(unanswered).insert(*next_id, call);
+                        framed?;
+                    }
                     next = if out.len() < WRITE_BYTES { rx.try_recv().ok() } else { None };
                 }
             }

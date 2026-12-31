@@ -174,6 +174,10 @@
     width: 260px;
   }
   pre {
+    margin: 14px 0;
+    padding: 10px 12px;
+    background: var(--panel);
+    border-radius: var(--radius);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     user-select: all;

@@ -24,7 +24,7 @@ features:
     details: Queries track their database reads. Committed writes update the subscribers whose results may have changed.
   - title: A typed client API
     details: Generate TypeScript function references and data types from your Rust backend for React, Svelte 5, or the core client.
-  - title: One server to run
+  - title: One server is enough to begin
     details: SQLite, auth, file storage, scheduled jobs, search, and the admin dashboard run in your app. Frontend assets can be embedded too.
 ---
 
@@ -61,9 +61,10 @@ Tables are Rust structs. Functions live in normal Rust modules. Codegen produces
 | [Connect a client](/guide/clients) | [Update a running app](/operations/zero-downtime) |
 | [Authentication and authorization](/guide/auth) | [Backups and restores](/operations/backups) |
 | [Files](/guide/file-storage) and [background work](/guide/scheduler) | [Logs and metrics](/operations/monitoring) |
+| [A database per organization](/guide/organizations) | [Scale an app](/operations/scaling) |
 
 For a complete app, explore the repository's [todo](https://github.com/genesysflow/rxferrix/tree/master/examples/todo) or [chat](https://github.com/genesysflow/rxferrix/tree/master/examples/chat-react) example. For exact signatures and wire formats, use the [Rust API](/CONTRACT), [protocol](/PROTOCOL), and [command line](/reference/cli) references.
 
 ## Know the deployment model
 
-RxFerrix uses one active server and a SQLite database on local disk. It supports concurrent reads, transactional writes, takeover updates, and recovery from backups or replication. [Followers](/operations/followers) on other machines can take over queries and live subscriptions; every write still runs on the one active server. It does not distribute writes across nodes or persist offline client state. Read [Behavior and limits](/guide/things-to-know) when deciding whether this model fits your app.
+An app is one server with a SQLite database on local disk. It supports concurrent reads, transactional writes, takeover updates, and recovery from backups or replication. When that isn't enough, [more servers](/operations/scaling) answer queries and live subscriptions, and go on when one of them fails. Each database has one writer; an app with [a database per organization](/guide/organizations) spreads its writes over the servers. Clients' state isn't kept offline. Read [Behavior and limits](/guide/things-to-know) when deciding whether this model fits your app.

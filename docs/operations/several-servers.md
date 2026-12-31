@@ -2,7 +2,7 @@
 
 Three or more servers can run one app together. One of them, the *primary*, does the writing. When it crashes, loses its disk, or can't be reached, the others elect a new one within seconds, and no write that was answered is lost. Each server has a copy of everything, so they need no shared disk and no other service.
 
-Use this when a machine that fails must not stop the app. If you only need more CPU for queries, [read-only followers](/operations/followers) are simpler and work with two machines.
+Use this when a machine that fails must not stop the app. If you only need more CPU for queries, [read-only followers](/operations/followers) are simpler and work with two machines. [Scale an app](/operations/scaling) compares them.
 
 ## Start them
 
@@ -39,7 +39,7 @@ These rest on disks that keep what they were told to keep, and on not putting an
 | | |
 | --- | --- |
 | **The primary stops as usual** | It hands over its last commits, and another is elected at once. |
-| **The primary crashes** | Another one is elected after `--primary-after`. Writes through the client library wait and then run once. Other requests can fail with `primary_unavailable`, or `primary_lost` if they may have run. |
+| **The primary crashes** | Another one is elected after `--primary-after`. Writes through the client library wait and then run once. Other requests wait up to 5 seconds and then fail with `primary_unavailable`, or with `primary_lost` at once if they may have run. |
 | **A server was away for a while** | It gets the commits it lacks. After more than `--follower-grace` (1 hour), or when it lacks more than `--follower-max-pending` (1 GB), it copies the whole database again. Both happen by themselves. |
 | **A server lost its disk** | Give it an empty data directory with `auth_secret.key` and start it under the same name. It copies everything, and doesn't vote until it has. |
 | **More than half are away** | Nothing is written until enough are back. Nothing is lost. |
@@ -68,6 +68,8 @@ The same command starts the servers for the first time while some are missing. R
 
 `--servers` only says who begins. After that the servers keep the list themselves, and it changes while they run. Clients and the other servers don't notice, and no other server needs a restart or another command line.
 
+The dashboard's **Servers** page shows them all and does both. The commands below do the same.
+
 **To add one,** copy `auth_secret.key` into an empty data directory on the new machine, and start the same version of the app there with `--join` and the address of any server:
 
 ```sh
@@ -79,13 +81,15 @@ The same command starts the servers for the first time while some are missing. R
 
 It copies the database while the others go on, and they wait for nothing it does. Once it has everything it votes and counts like them. Then point the load balancer to it: `/api/health` answers 200 when it is ready. The command line can stay as it is, `--join` does nothing after that. Give several addresses, separated by commas, if one may be away.
 
+Where all servers have to share one command line, as in a container setup, give the new one the same `--servers` as the others, and its `--server-name` and `--server-address`. A server that isn't in that list joins those that are.
+
 **To remove one,** run this wherever a server's data directory is, also that of the one to go:
 
 ```sh
 ./my-app servers remove b --dir /var/lib/my-app
 ```
 
-Take it out of the load balancer first. Its organizations [move to other servers](#a-database-per-organization) if it has any, another server becomes the primary if it was that, and then it stops by itself, with exit code 0. The command waits until that is done and says what it waits for. The removal goes on without it, and `--cancel` ends it. To start a server on that machine again, use an empty data directory and `--join`.
+Take it out of the load balancer first. Its organizations [move to other servers](#a-database-per-organization) if it has any, another server becomes the primary if it was that, and then it stops by itself, with exit code 0. A supervisor that starts it again (`Restart=always`) gets an error that says it was removed: stop the service there. The command waits until that is done and says what it waits for. The removal goes on without it, and `--cancel` ends it. To start a server on that machine again, use an empty data directory and `--join`.
 
 **To replace one that is gone for good,** add the new one and remove the old one, which need not be there. Or start the new one under the old name, with an empty data directory: that is a server that [lost its disk](#what-happens-when).
 
@@ -106,7 +110,42 @@ Take it out of the load balancer first. Its organizations [move to other servers
 
 ### A database per organization
 
-In an app where each organization has a database of its own, a new server gets some once it has joined. One that is to go gives its own away first, a few at a time, and each goes on being used while it moves. If it isn't there, its organizations can't move, unless the app keeps copies of them on other servers (`OrgsConfig::failover`): start it again, and it leaves once they have moved. The copies that a leaving server keeps for others are made again on another one; until that is done, usually within seconds, those organizations have no second copy. An organization moves only to a server of its group, so there has to be another one in it.
+In an app where [each organization has a database of its own](/guide/organizations), a new server gets some once it has joined. One that is to go gives its own away first, a few at a time, and each goes on being used while it moves. If it isn't there, its organizations can't move, unless the app keeps copies of them on other servers (`OrgsConfig::failover`): start it again, and it leaves once they have moved. The copies that a leaving server keeps for others are made on another one first, and only then does it leave. So every organization goes on having two copies. An organization moves only to a server of its group, so there has to be another one in it.
+
+## On Kubernetes
+
+[`deploy/k8s-servers`](https://github.com/genesysflow/rxferrix/tree/master/deploy/k8s-servers) runs three servers as a StatefulSet, each with a volume of its own, on different nodes. They share no storage. Set your image in `kustomization.yaml` and your address in `rxferrix.yaml`, then make the key once and apply:
+
+```sh
+openssl rand -hex 64 > auth_secret.key
+kubectl create secret generic rxferrix-key --from-file=auth_secret.key
+kubectl apply -k deploy/k8s-servers
+kubectl exec rxferrix-0 -- /app servers list --dir /data
+```
+
+Keep a copy of `auth_secret.key` in a safe place. For an app that has data already, use its own key, and [restore a backup](#restore-a-backup) of it.
+
+**More servers:** scale it. The new pods copy the data and join.
+
+```sh
+kubectl scale statefulset rxferrix --replicas=5
+```
+
+**Fewer:** Kubernetes always stops the pod with the highest number. Have that one leave first, here or on the dashboard, then scale, one at a time:
+
+```sh
+kubectl exec rxferrix-0 -- /app servers remove rxferrix-4 --dir /data
+kubectl scale statefulset rxferrix --replicas=4
+kubectl delete pvc data-rxferrix-4
+```
+
+If you only scale down, the pod counts as a server that is away, and comes back with its data when you scale up again. Delete the volume of a server that has left: it can't join again with that.
+
+**A new version:** `kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2` replaces one server after another. If the new version has other tables, indexes, or another version of RxFerrix, this stops after the first one, because it [can't follow the others](#update-the-app). Then replace all of them at once, which pauses the app for some seconds:
+
+```sh
+kubectl delete pod -l app=rxferrix
+```
 
 ## Update the app
 

@@ -430,7 +430,8 @@ async fn a_followers_clients_write_on_the_primary() {
 }
 
 /// The connection to the primary is lost while calls run, and is gone for a while: a socket's mutation is answered
-/// once it is back, having run once; a call without an idempotency key is answered at once, saying what is known.
+/// once it is back, having run once; a call without an idempotency key is answered at once if it may have run, and
+/// waits for a while if it was never sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_through_a_follower_survive_a_lost_primary() {
     let t = primary().await;
@@ -459,7 +460,12 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     assert_eq!(unkeyed(3).await, "primary_unavailable");
     assert!(ws.recv_within(Duration::from_millis(1000)).await.is_none());
     assert_eq!(notes(&t).await, [0, 1], "both ended on the primary, without the connection");
-    let feed = feed_at(&t, feed_addr).await;
+    let back = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        feed_at(&t, feed_addr).await
+    };
+    let (sent, feed) = tokio::join!(unkeyed(4), back);
+    assert_eq!(sent, "", "it waited");
     let slow = answer(&mut ws, 0).await;
     assert_eq!((&slow["success"], &slow["result"]), (&json!(true), &json!(0)), "{slow}");
     assert_eq!(fns::STARTED.load(Ordering::SeqCst), 1, "its answer was recorded: it did not run again");
@@ -493,7 +499,7 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     for s in sockets {
         s.await.unwrap();
     }
-    let mut expected = vec![0, 1, 2];
+    let mut expected = vec![0, 1, 2, 4];
     expected.extend((0..8).flat_map(|s| (0..150).map(move |n| 1000 * (s + 1) + n)));
     assert_eq!(notes(&t).await, expected);
     f.reaches(t.app().db().write_log().latest()).await;

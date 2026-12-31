@@ -49,7 +49,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 
 use crate::runtime::App;
@@ -137,11 +137,21 @@ impl Content {
         match self {
             Content::Bytes(data) => Ok(data),
             Content::File(mut from) => {
+                // From the start, also after a [`Content::share`] was read.
+                from.rewind().await?;
                 let mut data = Vec::with_capacity(len as usize);
                 from.read_to_end(&mut data).await?;
                 Ok(data.into())
             }
         }
+    }
+
+    /// The same contents, for another to read; not both at the same time.
+    async fn share(&self) -> std::io::Result<Content> {
+        Ok(match self {
+            Content::Bytes(data) => Content::Bytes(data.clone()),
+            Content::File(from) => Content::File(from.try_clone().await?),
+        })
     }
 }
 
@@ -284,7 +294,8 @@ fn embedded(file: rust_embed::EmbeddedFile) -> Found {
 
 /// Tells a file's contents apart in more cases than its `ETag` does: tools that set modification times (`rsync -t`,
 /// reproducible builds) can put a file of the same length and time in its place. And two writes within one tick of the
-/// file system's clock leave the same time, so a file changed just now has no version yet.
+/// file system's clock leave the same time, so a file changed just now has no version yet. Nor has any where the system
+/// doesn't say more than the `ETag` does.
 fn version(meta: &std::fs::Metadata, etag: &str) -> Option<String> {
     if meta.modified().ok()?.elapsed().ok()? < SETTLED {
         return None;
@@ -295,7 +306,10 @@ fn version(meta: &std::fs::Metadata, etag: &str) -> Option<String> {
         Some(format!("{etag} {} {} {} {}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
     }
     #[cfg(not(unix))]
-    Some(etag.to_string())
+    {
+        let _ = etag;
+        None
+    }
 }
 
 fn accepts(headers: &HeaderMap, coding: &str) -> bool {
@@ -396,16 +410,17 @@ impl Copies {
         self.kept().find(place, version)
     }
 
-    /// Have `data`, the contents of the file at `place`, compressed, unless there is no room for it. That goes on if the
-    /// request that asked for it goes away: others may be waiting for the same copy.
-    fn make(&'static self, place: &Path, version: &str, data: Bytes) -> Option<Compressed> {
+    /// Have the file at `place`, `len` bytes of `content`, read and compressed, unless there is no room for it. That goes
+    /// on if the request that asked for it goes away: others may be waiting for the same copy. (It is read here and not by
+    /// each request, or many at once would each hold the whole file.)
+    fn make(&'static self, place: &Path, version: &str, content: Content, len: u64) -> Option<Compressed> {
         let mut kept = self.kept();
         // Another request may have begun since this one looked.
         if let Some(gzip) = kept.find(place, version) {
             return Some(gzip);
         }
         kept.remove(place);
-        let size = data.len() + COPY_OVERHEAD;
+        let size = len as usize + COPY_OVERHEAD;
         if kept.size + size > COPIES_SIZE {
             let idle = kept.copies.iter().filter(|(_, copy)| copy.used.elapsed() > COPY_IDLE);
             for place in idle.map(|(place, _)| place.clone()).collect::<Vec<_>>() {
@@ -418,6 +433,8 @@ impl Copies {
         let (at, of) = (place.to_path_buf(), version.to_string());
         let made = tokio::spawn(async move {
             let _turn = self.turns.acquire().await.ok()?;
+            // Another length: it is being written to.
+            let data = content.read(len).await.ok().filter(|data| data.len() as u64 == len)?;
             let copy = tokio::task::spawn_blocking(move || gzip(&data)).await.ok()?;
             self.kept().resize(&at, &of, copy.as_ref().map_or(0, Bytes::len) + COPY_OVERHEAD);
             Some(copy)
@@ -526,14 +543,10 @@ async fn send_compressed(place: &Path, mut file: Found, headers: &HeaderMap, hea
         }
         if let Some(version) = file.version.take() {
             let mut gzip = COPIES.find(place, &version);
-            if gzip.is_none() {
-                let Ok(data) = file.content.read(file.len).await else { return not_found() };
-                // Another length: it is being written to.
-                if data.len() as u64 == file.len {
-                    gzip = COPIES.make(place, &version, data.clone());
-                }
-                file.len = data.len() as u64;
-                file.content = Content::Bytes(data);
+            if gzip.is_none()
+                && let Ok(content) = file.content.share().await
+            {
+                gzip = COPIES.make(place, &version, content, file.len);
             }
             if let Some(gzip) = gzip
                 && let Some(copy) = COPIES.wait(place, &version, gzip).await
@@ -724,15 +737,21 @@ mod tests {
         Box::leak(Box::new(Copies::new()))
     }
 
+    fn make(copies: &'static Copies, place: &Path, version: &str, data: impl Into<Bytes>) -> Option<Compressed> {
+        let data = data.into();
+        let len = data.len() as u64;
+        copies.make(place, version, Content::Bytes(data), len)
+    }
+
     #[tokio::test]
     async fn a_file_is_compressed_once() {
         let copies = copies();
         let place = Path::new("a.js");
         let text = Bytes::from("some text ".repeat(500));
         // The request that asked for it first goes away.
-        drop(copies.make(place, "1", text.clone()).unwrap());
+        drop(make(copies, place, "1", text.clone()).unwrap());
         let made = futures::future::join_all((0..8).map(|_| async {
-            let gzip = copies.make(place, "1", text.clone()).unwrap();
+            let gzip = make(copies, place, "1", text.clone()).unwrap();
             copies.wait(place, "1", gzip).await.unwrap()
         }))
         .await;
@@ -741,7 +760,7 @@ mod tests {
 
         // Another version takes its place.
         assert!(copies.find(place, "2").is_none());
-        let gzip = copies.make(place, "2", Bytes::from("other text ".repeat(500))).unwrap();
+        let gzip = make(copies, place, "2", "other text ".repeat(500)).unwrap();
         let other = copies.wait(place, "2", gzip).await.unwrap();
         assert_ne!(other, made[0]);
         assert!(copies.find(place, "1").is_none());
@@ -750,7 +769,7 @@ mod tests {
         // One that isn't smaller is remembered, not kept.
         let noise: Vec<u8> = (0..200u32).flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes()).collect();
         let place = Path::new("noise.js");
-        let gzip = copies.make(place, "1", noise.into()).unwrap();
+        let gzip = make(copies, place, "1", noise).unwrap();
         assert!(copies.wait(place, "1", gzip).await.is_none());
         assert!(copies.find(place, "1").is_some());
         assert_eq!(copies.kept().size, other.len() + 2 * COPY_OVERHEAD);
@@ -760,15 +779,35 @@ mod tests {
     async fn copies_have_a_limit() {
         let copies = copies();
         let text = Bytes::from("some text ".repeat(500));
-        let gzip = copies.make(Path::new("a.js"), "1", text.clone()).unwrap();
+        let gzip = make(copies, Path::new("a.js"), "1", text.clone()).unwrap();
         copies.wait(Path::new("a.js"), "1", gzip).await.unwrap();
         copies.kept().size += COPIES_SIZE;
-        assert!(copies.make(Path::new("b.js"), "1", text.clone()).is_none(), "no room");
+        assert!(make(copies, Path::new("b.js"), "1", text.clone()).is_none(), "no room");
         assert!(copies.find(Path::new("a.js"), "1").is_some(), "it is in use");
         copies.kept().size -= COPIES_SIZE;
-        assert!(copies.make(Path::new("b.js"), "1", text).is_some());
+        assert!(make(copies, Path::new("b.js"), "1", text).is_some());
     }
 
+    /// Who has a file read to be compressed can still send it as it is.
+    #[tokio::test]
+    async fn a_file_that_does_not_compress_is_sent_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noise.js");
+        let noise: Vec<u8> = (0..200u32).flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes()).collect();
+        std::fs::write(&path, &noise).unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(hour_ago).unwrap();
+        let files = StaticFiles::Dir(dir.path().to_path_buf());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let responses = (0..4).map(|_| serve_static(&files, &Method::GET, "/noise.js", &headers));
+        for response in futures::future::join_all(responses).await {
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(), noise);
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_changed_just_now_is_sent_as_it_is() {
         let dir = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@ mod bench;
 mod bench_apps;
 mod bench_features;
 mod bench_indexes;
+mod bench_live;
 mod bench_network;
 mod bench_orgs;
 mod bench_readers;

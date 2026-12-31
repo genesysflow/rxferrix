@@ -15,7 +15,7 @@ Give each server a name, and the same list to all of them. Three on different ma
   --server-name a
 ```
 
-On the others, only `--server-name` differs. Before the first start, copy the first server's `auth_secret.key` into the data directory of each: it proves that they belong together, and encrypts what they send each other. (Run `./my-app serve` once by itself to have one made.) Whoever has that file can sign in as any user, so copy it over a secure channel. Let only the servers reach port 8091.
+On the others, only `--server-name` differs. Before the first start, copy the first server's `auth_secret.key` into the data directory of each: it proves that they belong together, and encrypts what they send each other. (Run `./my-app serve` once by itself to have one made.) Whoever has that file can sign in as any user, so copy it over a secure channel, and [replace it](/operations/server-key#several-servers-or-followers) if a server is stolen. Let only the servers reach port 8091.
 
 - **An app that has data already** becomes the first server of the list. The others start with an empty data directory and copy it. A server that has a database of its own and isn't the first refuses to start.
 - **All must come once** before anything is answered, because an empty server can't know what a missing one has. To begin without waiting, see [below](#when-most-of-them-are-lost).

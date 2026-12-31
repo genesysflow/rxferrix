@@ -1417,29 +1417,35 @@ async fn backup_and_other_dir() -> (TestApp, tempfile::TempDir, PathBuf, tempfil
 /// A backup with the key from before it was replaced doesn't bring it back: whoever took it would be let in again.
 #[tokio::test]
 async fn a_restore_doesnt_bring_a_replaced_key_back() {
-    let (t, _target, archive, _dest) = backup_and_other_dir().await;
+    let (t, target_dir, archive, _dest) = backup_and_other_dir().await;
+    let (_t, _target, other, _dest) = backup_and_other_dir().await;
     let dest = tempfile::tempdir().unwrap();
     let secret = dest.path().join("auth_secret.key");
     std::fs::copy(t.dir().join("auth_secret.key"), &secret).unwrap();
-    let old = std::fs::read_to_string(&secret).unwrap();
-    let restore = |archive: PathBuf| {
+    let restore = |archive: &Path| {
         let args = ["app", "restore", archive.to_str().unwrap(), "--dir", dest.path().to_str().unwrap()];
-        rxferrix::RxFerrix::new().run_args(args.map(Into::into))
+        std::thread::scope(|s| s.spawn(|| rxferrix::RxFerrix::new().run_args(args.map(Into::into))).join().unwrap())
     };
-    let replace = |step: &str| {
+    restore(&archive).unwrap();
+    // Also not one that was made in the middle of it.
+    let mut archives = vec![archive];
+    for step in ["new", "use", "finish"] {
         let args = ["app", "key", step, "--dir", dest.path().to_str().unwrap()];
         rxferrix::RxFerrix::new().run_args(args.map(Into::into)).unwrap();
-    };
-    for step in ["new", "use", "finish"] {
-        replace(step);
-        let before = std::fs::read_to_string(&secret).unwrap();
-        let archive = archive.clone();
-        std::thread::scope(|s| s.spawn(|| restore(archive)).join().unwrap()).unwrap();
-        let after = std::fs::read_to_string(&secret).unwrap();
-        // (As long as the old key is in use, it is the backup's.)
-        assert_eq!(after, if step == "new" { old.clone() } else { before.clone() }, "after `{step}`");
-        std::fs::write(&secret, before).unwrap();
+        let file = std::fs::read_to_string(&secret).unwrap();
+        for archive in &archives {
+            restore(archive).unwrap();
+            assert_eq!(std::fs::read_to_string(&secret).unwrap(), file, "after `{step}`");
+        }
+        let app = App::open(dest.path(), AppOptions::default()).await.unwrap();
+        let target = BackupTarget::parse(target_dir.path().to_str().unwrap(), dest.path()).unwrap();
+        let spec = BackupSpec { include_aux: false, include_files: false, include_secret: true };
+        let info = backup::create(&app, &spec, &target, false).await.unwrap();
+        archives.push(archive_path(target_dir.path(), &info));
     }
+    // One of another app has another key: that is needed.
+    restore(&other).unwrap();
+    assert_ne!(std::fs::read_to_string(&secret).unwrap().lines().count(), 2);
     assert_eq!(pair_texts(dest.path()).await, ["one a", "one b"]);
 }
 

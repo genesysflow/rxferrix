@@ -70,6 +70,7 @@ export default defineConfig({
           { text: "Scale an app", link: "/operations/scaling" },
           { text: "Read-only followers", link: "/operations/followers" },
           { text: "Several servers", link: "/operations/several-servers" },
+          { text: "Replace the server key", link: "/operations/server-key" },
           { text: "Upgrade RxFerrix", link: "/operations/upgrading" },
           { text: "Backups and restores", link: "/operations/backups" },
           { text: "Logs and metrics", link: "/operations/monitoring" },

@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::http::RECONNECT;
 use super::link::{self, Backoff, Frames, Protocol, Tls};
 use super::{FollowOptions, UpToDate, Wants, greet, http, lock, send_frames, session};
+use crate::auth::tokens::TokenError;
 use crate::db::dedup::{self, IdempotencyKey, StoredResponse};
 use crate::guard::Origin;
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
@@ -162,7 +163,11 @@ async fn run(app: &App, request: Request) -> Option<Reply> {
             // The primary checks the token itself.
             let signed_in = app.auth().authenticate(app, args.as_str().unwrap_or_default()).await;
             let result = signed_in.map(|_| (Value::Null, latest()));
-            (result.map_err(|e| UserError::new("invalid_token", e.to_string()).into()), Vec::new())
+            let refused = |e| match e {
+                TokenError::Unavailable => crate::error::Unconfirmed.into(),
+                _ => UserError::new("invalid_token", e.to_string()).into(),
+            };
+            (result.map_err(refused), Vec::new())
         }
     };
     match result {

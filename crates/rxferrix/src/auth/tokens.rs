@@ -419,6 +419,9 @@ pub enum TokenError {
     InvalidClaims,
     /// An external token whose `nbf` is still in the future.
     NotYetValid,
+    /// Whether it is good can't be told right now, e.g. because another server is becoming the primary. Nothing is
+    /// known against the token.
+    Unavailable,
 }
 
 impl std::fmt::Display for TokenError {
@@ -432,6 +435,7 @@ impl std::fmt::Display for TokenError {
             TokenError::UnknownKey => "unknown token signing key",
             TokenError::InvalidClaims => "invalid access token claims",
             TokenError::NotYetValid => "access token not yet valid",
+            TokenError::Unavailable => "the access token can't be checked right now",
         })
     }
 }

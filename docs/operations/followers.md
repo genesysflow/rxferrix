@@ -28,7 +28,7 @@ scp primary:/var/lib/my-app/auth_secret.key /var/lib/my-app/
 
 The follower copies the database, then starts serving. While the copy is made, the primary goes on serving, and needs free disk space for one more copy of the database.
 
-The two servers prove to each other that they have the same `auth_secret.key`, and the connection is encrypted (TLS 1.3). There are no certificates to manage. A server without the key gets nothing. Still, let only your followers reach the port: it is no public endpoint. Whoever has `auth_secret.key` can also sign in as any user, so copy it over a secure channel.
+The two servers prove to each other that they have the same `auth_secret.key`, and the connection is encrypted (TLS 1.3). There are no certificates to manage. A server without the key gets nothing. Still, let only your followers reach the port: it is no public endpoint. Whoever has `auth_secret.key` can also sign in as any user, so copy it over a secure channel, and [replace it](/operations/server-key) if someone else gets it.
 
 Give a follower the same auth, storage, and app options as the primary. `--followers`, `--replicate-to`, `--backup-every`, `--olap`, `--takeover`, and `--migrate` belong on the primary and are refused with `--follow`. The scheduler, crons, and `on_start` hooks run on the primary only.
 

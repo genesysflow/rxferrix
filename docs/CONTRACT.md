@@ -1015,7 +1015,8 @@ AuthConfig::default()
 - Claims: `exp` required and `nbf` optional, both with the leeway; `aud` (string or array) must contain a configured
   audience, unless `any_audience()` (startup fails if neither is set); the user id claim must be a non-empty string
   (or number) of at most 255 characters. Rejections are `AuthError` / 401 `invalid_token` with the messages listed in
-  docs/PROTOCOL.md.
+  docs/PROTOCOL.md. A token of any kind that can't be checked at the moment (the database fails, another server is
+  becoming the primary) isn't rejected: 503 `primary_unavailable`, or the socket ends and the client connects again.
 - Users: the subject maps to an `_accounts` row `{ provider: <issuer>, providerAccountId: <subject> }` and its
   `_users` row, both created on first sight, so `ctx.auth.user_id()` is an ordinary `Id<User>` for every sign-in
   method. External subjects are never linked to an existing user by email (the issuer vouches for its subjects, not
@@ -3278,7 +3279,7 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `POST /api/admin/restore/restart` | 202 `{ restarting: true, exitCode }`, then a graceful shutdown and exit with `--restart-exit-code`, for the supervisor (systemd, Docker) to start the server again, which applies the restore. 400 `restart_unavailable` without `--restart-exit-code`; 409 `no_pending_restore`; 400 `invalid_backup` when the staged restore has an `error`. Audited (`restore_restart`). |
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. A `_creationTime` must be a finite number of ms since the epoch at most a day past the server's clock (later inserts get creation times after the latest one, so a far-future one would put every later document there). Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
-| `GET /api/admin/servers` | `{ enabled: false }` without `--servers` or `--join`, else `{ enabled: true, fewest, servers: [{ name, address, part, primary, connected, behind, waits }] }`: the servers that run the app together, as the primary sees them. `part`: `member`, `joining` or `leaving`; `behind`: how many commits it lacks (null: it has no copy yet); `waits`: what a change waits for (null: nothing); `fewest`: how many members have to stay. 503 `primary_unavailable` while there is no primary, also for the two below. |
+| `GET /api/admin/servers` | `{ enabled: false }` without `--servers` or `--join`, else `{ enabled: true, fewest, servers: [{ name, address, part, primary, connected, behind, waits, key }] }`: the servers that run the app together, as the primary sees them. `key`: `{ uses, accepts }`, the ids of the server's keys (`key status`), `null` while it isn't connected. `part`: `member`, `joining` or `leaving`; `behind`: how many commits it lacks (null: it has no copy yet); `waits`: what a change waits for (null: nothing); `fewest`: how many members have to stay. 503 `primary_unavailable` while there is no primary, also for the two below. |
 | `DELETE /api/admin/servers/{name}` | Have that server leave, as `servers remove`: it answers `{ done: true }` at once, and the server goes once its orgs and copies are elsewhere. 400 `server_change_refused` with the reason (no such server, too few would be left); 404 `servers_off` without several servers. Audited (`server_remove`). |
 | `POST /api/admin/servers/{name}/keep` | Have a server that is leaving stay → `{ done: true }`. Errors as above. Audited (`server_keep`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
@@ -3402,7 +3403,8 @@ binary's tables (schema check, as `serve` does it: a table whose documents preda
 migration for it is declared) and runs `verify_indexes` (`--skip-verify` skips the last two, for an archive and for a
 point in time with `--from` alike). Only then are
 `data.db`(`-wal`, `-shm`), `aux.db` (when the archive has one), persisted HNSW indexes (`vector_index_<id>.hnsw`) and, if restored,
-`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place; blobs are added to the
+`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place (not an `auth_secret.key` that the one
+in the directory has replaced, see below: that one stays); blobs are added to the
 storage directory. A database with a trigger or a view (rxferrix creates neither) is refused. While a restore is staged
 (below), `restore` refuses (`restore --cancel` cancels the staged one, offline).
 
@@ -3487,8 +3489,17 @@ one (`reached: false`). Before the oldest snapshot is an error. File blobs are n
 
 A backup holds the whole database, system tables included (`_users`, `_settings`, `_audit_log`, ...); secrets in
 `_settings` are encrypted with a key derived from `auth_secret.key`, so they are readable after a restore only with
-the same key file. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
+the same key file, or one that has replaced it. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
 they are rebuilt from the restored database at startup.
+
+**The server key** (`auth_secret.key`, `crate::auth::keyfile`): the first line is the key in use (hex, at least 32 bytes).
+`next <hex>` is a new key and `previous <hex>` the one it replaced, at most one of the two; `stored <hex>` (96 bytes: the hash, settings
+and org keys derived from an earlier one) any number of times. The server reads the file when it starts, signs, encrypts, hashes
+and proves itself to other servers with the first line, accepts tokens, URLs, cookies and servers of that and of `next` or
+`previous`, and looks up stored hashes and opens stored secrets with all of them. `key new` adds `next`, `key use` makes it the
+first line and the one before `previous`, `key finish` makes `previous` a `stored` line; `key replace` does all three. Servers
+whose files are one step apart work together. The file is replaced whole, and keeps its owner and mode. With `--servers`, `new`
+needs all servers to have only this key, `use` all to accept the new one, and `finish` all to use it (or `--force`).
 
 **Export directories** (`rxferrix export`): `<table>.jsonl` or `<table>.csv` per table (all app tables by default;
 `--tables` may name system tables), `files/<storage id>` for exported `_storage` documents, and `manifest.json`:

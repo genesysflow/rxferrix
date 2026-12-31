@@ -88,6 +88,9 @@ For a compiled app, replace `cargo run --` with its path, such as `./target/rele
 | `migrate --dir DIR` | Run pending migrations. | No; use the dashboard or `serve --migrate` while serving. |
 | `migrate status --dir DIR` | Show migration progress offline. | No; use the dashboard while serving. |
 | `env list`, `env set NAME [VALUE]`, `env unset NAME` | Manage app variables offline. | No; use the dashboard while serving. |
+| `key replace --dir DIR` | [Replace the server key](/operations/server-key) of the only server. | Yes; restart it afterwards. |
+| `key new\|use\|finish --dir DIR` | The same for several servers, step by step. `--print` prints the new file and changes nothing. | Yes; restart them one after another. |
+| `key status --dir DIR` | Which key is in use, and whether it is being replaced. | Yes. |
 | `servers list --dir DIR` | Show [several servers](/operations/several-servers#add-or-remove-servers) and how they are. | Yes; it asks them. |
 | `servers remove NAME --dir DIR` | Take one of them away. `--cancel` has it stay. | Yes; the others go on. |
 | `servers begin --dir DIR` | Have [several servers](/operations/several-servers#when-most-of-them-are-lost) go on with this one's database. Without `--yes`, only show its last commit. | No; stop them first. |

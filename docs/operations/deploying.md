@@ -77,7 +77,7 @@ The default listener is `127.0.0.1:8090`. Use `--http` to change it. Configure a
 | `data.db` | Documents, indexes, auth data, jobs, settings, and migration state. |
 | `aux.db` | Execution logs and finished-job history. |
 | `storage/` | Local uploaded files, unless using an external object store. |
-| `auth_secret.key` | Session-signing and secret-encryption key. Preserve it independently. |
+| `auth_secret.key` | Session-signing and secret-encryption key. Preserve it independently, and [replace it](/operations/server-key) if someone else gets it. |
 | `backups/` | Default backup destination. |
 | `olap.duckdb` | Optional derived analytics copy; rebuilt when needed. |
 

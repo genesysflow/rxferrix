@@ -490,7 +490,7 @@ async fn external_users_first_come_to_a_follower() {
     two.feed.stop().await;
     assert_eq!(who(&two.http, "ann").await, ids[0]);
     let (status, e) = two.http.call("query", &crate::jwt::app::jwt_whoami::path(), json!({}), Some(&jwt("new"))).await;
-    assert_eq!((status, code_of(&e)), (401, "invalid_token"));
+    assert_eq!((status, code_of(&e)), (503, "primary_unavailable"), "{e}");
     two.f.stop().await;
 }
 

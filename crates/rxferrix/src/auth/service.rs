@@ -560,7 +560,7 @@ impl AuthService {
             Ok(table) => table.by_id().id,
             Err(e) => {
                 tracing::error!("auth: session lookup failed: {e:#}");
-                return Err(TokenError::SessionEnded);
+                return Err(TokenError::Unavailable);
             }
         };
         let now = now_ms();
@@ -588,9 +588,13 @@ impl AuthService {
                 Ok((authenticated, watch))
             }
             Ok(None) => Err(TokenError::SessionEnded),
+            // (Not that it has ended: the client would give up the session.)
             Err(e) => {
-                tracing::error!("auth: session lookup failed: {e:#}");
-                Err(TokenError::SessionEnded)
+                match e.is::<crate::error::Unconfirmed>() {
+                    true => tracing::debug!("auth: session lookup: {e:#}"),
+                    false => tracing::error!("auth: session lookup failed: {e:#}"),
+                }
+                Err(TokenError::Unavailable)
             }
         }
     }
@@ -606,7 +610,11 @@ impl AuthService {
         use super::external_cache::{Verified, token_key};
         let failed = |e: crate::Error| {
             tracing::error!("auth: provisioning the user of an external token failed: {e:#}");
-            TokenError::SessionEnded
+            // Refused, or it just didn't work.
+            match e.downcast_ref::<crate::UserError>() {
+                Some(refused) if refused.code != "primary_unavailable" => TokenError::SessionEnded,
+                _ => TokenError::Unavailable,
+            }
         };
         let (now, log) = (now_s(), app.db().write_log());
         let by_id = |table: &str| app.db().catalog().table(table).map(|t| t.by_id().id);
@@ -649,7 +657,8 @@ impl AuthService {
         let w = self.revocations.watch(app, user.to_string());
         match store::exists(app, user.to_string()).await {
             Ok(true) => Ok((authenticated, Some(w))),
-            _ => Err(TokenError::SessionEnded),
+            Ok(false) => Err(TokenError::SessionEnded),
+            Err(e) => Err(failed(e)),
         }
     }
 

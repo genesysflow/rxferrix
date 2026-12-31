@@ -152,6 +152,8 @@ impl KeyFile {
 
     /// Take the place of the file at `path`, whole or not at all. Whoever may read that one may read this one.
     pub(crate) fn replace(&self, path: &Path) -> crate::Result<()> {
+        // (Where a link to it points, so that whoever else reads that file has it too.)
+        let path = &std::fs::canonicalize(path).with_context(|| format!("finding {}", path.display()))?;
         let part = path.with_extension("key.new");
         let _ = std::fs::remove_file(&part);
         super::tokens::write_new_secret(&part, &self.render())?;
@@ -222,11 +224,15 @@ impl KeyFile {
         }
     }
 
-    /// Whether this one came after `other`: a key replaced it since, and with this one everything stored is readable.
-    pub(crate) fn came_after(&self, other: &KeyFile) -> bool {
-        let previous = self.previous.iter().map(|key| super::tokens::stored_part(key));
-        let earlier: Vec<Stored> = previous.chain(self.stored.iter().cloned()).collect();
-        earlier.contains(&super::tokens::stored_part(&other.current))
+    /// Whether all that was stored with a key of `other` can be read with this one.
+    pub(crate) fn covers(&self, other: &KeyFile) -> bool {
+        let ours = self.reads();
+        other.reads().iter().all(|key| ours.contains(key))
+    }
+
+    fn reads(&self) -> Vec<Stored> {
+        let whole = std::iter::once(&self.current).chain(&self.next).chain(&self.previous);
+        whole.map(|key| super::tokens::stored_part(key)).chain(self.stored.iter().cloned()).collect()
     }
 }
 
@@ -272,18 +278,21 @@ mod tests {
         for file in stages() {
             assert!(KeyFile::parse(&file.render()).unwrap() == file);
         }
-        let [old, .., done] = stages();
-        assert_eq!(old.render().len(), 128, "one key: as it always was");
-        assert!(!done.came_after(&stages()[0]), "of another key");
+        assert_eq!(stages()[0].render().len(), 128, "one key: as it always was");
     }
 
     #[test]
-    fn a_later_file_knows_the_earlier_ones() {
-        let [old, added, used, done] = stages();
-        assert!(used.came_after(&old) && used.came_after(&added) && done.came_after(&old) && done.came_after(&added));
-        assert!(!added.came_after(&old) && !done.came_after(&used) && !old.came_after(&done), "the same key");
-        let again = done.add().unwrap().switch().unwrap().finish().unwrap();
-        assert!(again.came_after(&old) && again.came_after(&done));
+    fn a_later_file_covers_the_earlier_ones() {
+        let files = stages();
+        for (n, file) in files.iter().enumerate() {
+            for (m, other) in files.iter().enumerate() {
+                // (From the first step on there are both keys.)
+                assert_eq!(file.covers(other), n > 0 || m == 0, "{n} covers {m}");
+            }
+            assert!(!file.covers(&stages()[0]), "another server's");
+        }
+        let again = files[3].add().unwrap().switch().unwrap().finish().unwrap();
+        assert!(files.iter().all(|file| again.covers(file) && !file.covers(&again)));
     }
 
     /// Servers at stages next to each other take what the other one signed, and nobody takes what the old key signed once

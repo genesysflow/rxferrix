@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::auth::tokens::TokenError;
 use crate::db::dedup::IdempotencyKey;
 use crate::error::ClientError;
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
@@ -544,6 +545,8 @@ impl SyncWorker {
                     None => (Identity::default(), None, None),
                     Some(token) => match accounts.auth().authenticate_watched(&accounts, &token).await {
                         Ok((a, watch)) => (a.identity, Some(deadline(a.expires_at)), watch),
+                        // (It connects again with the same token.)
+                        Err(e @ TokenError::Unavailable) => return Err(Fatal(e.to_string())),
                         Err(e) => {
                             self.auth_error = Some(e.to_string());
                             return Err(Fatal(e.to_string()));

@@ -326,6 +326,17 @@ fn the_steps_have_an_order() {
         key(dir, &["replace"]).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
     }
+    // Kept elsewhere, with a link to it.
+    #[cfg(unix)]
+    {
+        let (elsewhere, linked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let real = elsewhere.path().join("my-app.key");
+        std::fs::copy(dir.join("auth_secret.key"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, linked.path().join("auth_secret.key")).unwrap();
+        key(linked.path(), &["replace"]).unwrap();
+        assert!(linked.path().join("auth_secret.key").is_symlink());
+        assert_ne!(std::fs::read_to_string(&real).unwrap(), file(dir));
+    }
     let good = file(dir);
     for bad in ["", "xyz", "abcd", &format!("{good}next zz\n"), &format!("{good}{first}\n"), &format!("{good}{good}")] {
         std::fs::write(dir.join("auth_secret.key"), bad).unwrap();
@@ -340,7 +351,7 @@ struct Client {
     at: usize,
     access: String,
     refresh: String,
-    refused: usize,
+    refused: Vec<String>,
 }
 
 impl Client {
@@ -372,13 +383,13 @@ impl Client {
     }
 
     /// Until told to stop. Returns how often its token was refused, and it refreshed.
-    async fn go_on(mut self, stop: Arc<AtomicBool>) -> usize {
+    async fn go_on(mut self, stop: Arc<AtomicBool>) -> Vec<String> {
         let me = json!({ "path": "_system/auth:me", "args": {} });
         for n in 0.. {
             let access = self.access.clone();
             let (status, v) = self.ask("/api/query", Some(&access), &me).await;
             if status == 401 {
-                self.refused += 1;
+                self.refused.push(format!("{:?}: {v}", std::time::SystemTime::now()));
                 self.renew().await;
                 let access = self.access.clone();
                 let (status, v) = self.ask("/api/query", Some(&access), &me).await;
@@ -417,7 +428,7 @@ async fn several_servers_go_on_meanwhile() {
     for i in 0..4 {
         let up = Http::new(s.http[i % 3]).sign_up(&format!("u{i}@example.com"), PASSWORD).await;
         let (access, refresh) = (token(&up, "accessToken"), token(&up, "refreshToken"));
-        let client = Client { to: s.http, at: i, access, refresh, refused: 0 };
+        let client = Client { to: s.http, at: i, access, refresh, refused: Vec::new() };
         clients.push(tokio::spawn(client.go_on(stop.clone())));
     }
     let admin = s.admin(1).await;
@@ -471,7 +482,8 @@ async fn several_servers_go_on_meanwhile() {
 
     stop.store(true, Ordering::SeqCst);
     for client in clients {
-        assert_eq!(client.await.unwrap(), 0, "no token was refused");
+        let refused = client.await.unwrap();
+        assert!(refused.is_empty(), "{refused:?}{}", s.logs());
     }
     let mut written = Vec::new();
     for (i, writer) in writers.into_iter().enumerate() {

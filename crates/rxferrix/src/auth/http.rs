@@ -207,7 +207,12 @@ pub async fn identity_from_headers(app: &App, headers: &HeaderMap) -> Result<Ide
 }
 
 pub(crate) fn token_failure(e: TokenError) -> AuthFailure {
-    AuthFailure::new(401, "invalid_token", e.to_string())
+    match e {
+        TokenError::Unavailable => {
+            AuthFailure::new(503, "primary_unavailable", format!("Try again: {e}. The call did not run"))
+        }
+        _ => AuthFailure::new(401, "invalid_token", e.to_string()),
+    }
 }
 
 /// The bearer token an endpoint that acts on the signed-in account requires.

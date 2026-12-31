@@ -57,7 +57,7 @@ pub(crate) fn run(command: KeyCommand) -> crate::Result<()> {
         KeyCommand::Finish(args) => (args, KeyFile::finish),
     };
     let file = read(&args.dir)?;
-    let next = step(&file).with_context(|| describe(&file))?;
+    let next = step(&file).map_err(|e| anyhow::anyhow!("{e}. {}", describe(&file)))?;
     if !args.force {
         check(&command, &args.dir, &file)?;
     }

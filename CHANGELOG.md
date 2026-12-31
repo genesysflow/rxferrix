@@ -11,6 +11,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **A database per organization:** each customer's data in a database of its own (`RxFerrix::orgs`, `#[query(org)]`, `ctx.orgs`), with its own files, jobs, logs and backups. Several servers share the organizations and so the writes. They move between servers while they are used, by themselves when a server is busy (`OrgsConfig::balance`), to servers with few others for those who pay for it (`ctx.orgs.set_group`), and to a server with a copy when theirs fails (`OrgsConfig::failover`). [Guide](docs/guide/organizations.md).
 - **Servers on the dashboard:** add one, with the command to run, and have one leave. With several servers, any of them can be asked (`/api/admin/servers`).
 - **Several servers on Kubernetes:** [`deploy/k8s-servers`](deploy/k8s-servers/rxferrix.yaml), scaled with `kubectl scale`. A server that isn't in `--servers` and has a `--server-address` joins those that are, so all can have the same command line. `--takeover=auto`, which images set, does nothing for them and for followers.
+- **Replace the server key** (`auth_secret.key`) when someone else may have it, without signing anyone out or losing stored secrets: `key replace` for one server, and `key new`, `key use` and `key finish` for several, which go on meanwhile. The old key is of no use after that. Restoring an older backup doesn't bring it back. [Guide](docs/operations/server-key.md).
 - [A guide to scaling an app](docs/operations/scaling.md).
 - How long, and how much, changes are kept for a follower that is away: `--follower-grace` and `--follower-max-pending`.
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
@@ -25,6 +26,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Fixed
 
+- A request whose access token couldn't be checked because the database failed was answered with 401 `invalid_token`, as if its session had ended. It is 503 `primary_unavailable` now, and a socket connects again with the same token.
 - A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
 
 ## 0.28.3 - 2026-12-28

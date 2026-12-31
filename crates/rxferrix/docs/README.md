@@ -34,6 +34,7 @@ A link that starts with `/` is relative to this directory and leaves out the ext
 | [operations/scaling.md](operations/scaling.md) | Choose between a bigger machine, followers, several servers, and a database per organization. |
 | [operations/followers.md](operations/followers.md) | Serve queries and subscriptions from other machines. |
 | [operations/several-servers.md](operations/several-servers.md) | Go on when a machine fails: servers that elect their primary. |
+| [operations/server-key.md](operations/server-key.md) | Replace the key that signs sessions and encrypts secrets, when someone else may have it. |
 | [operations/backups.md](operations/backups.md) | Back up, replicate, and restore. |
 | [operations/monitoring.md](operations/monitoring.md) | Read logs and metrics. |
 | [operations/upgrading.md](operations/upgrading.md), [CHANGELOG.md](CHANGELOG.md) | Move to another RxFerrix version. |

@@ -1008,11 +1008,11 @@ pub fn apply_staged(
     if staged(SECRET_FILE) {
         let read = |dir: &Path| KeyFile::read(&dir.join(SECRET_FILE)).ok().flatten();
         if let (Some(here), Some(theirs)) = (read(dir), read(staging))
-            && here.came_after(&theirs)
+            && here.covers(&theirs)
         {
-            // The key was replaced since the backup. The one that is here reads what the backup has, and whoever has
-            // the other one is locked out: it doesn't come back.
-            tracing::info!("restore: {SECRET_FILE} stays: it has replaced the one in the backup");
+            // It reads what the backup has. If the key was replaced since, whoever has the earlier one is locked out:
+            // it doesn't come back.
+            tracing::info!("restore: the {SECRET_FILE} that is here stays, it reads what the backup has");
             std::fs::remove_file(staging.join(SECRET_FILE))?;
         } else {
             aside_names.push(SECRET_FILE.into());

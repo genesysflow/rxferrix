@@ -8,7 +8,8 @@
 // replaces all servers at once with that.
 //
 // 1. Three pods elect a primary and answer. 2. `kubectl scale` to 5: the new ones join. 3. The primary crashes, and its
-// pod is deleted. 4. A rollout of a version with the same tables. 5. `servers remove` and `kubectl scale` down to 3, and up to 4.
+// pod is deleted. 4. A rollout of a version with the same tables. 5. `servers remove` and `kubectl scale` down to 3, another key,
+// and up to 4.
 // 6. A pod and its volume are gone for good. 7. A backup is restored from the dashboard's API.
 // Every acknowledged write is on every server afterwards, once, and writes are only refused as the client library
 // expects it (`primary_unavailable`, `primary_lost`, or a connection that broke).
@@ -24,7 +25,8 @@ const MANIFEST = join(import.meta.dir, "../deploy/k8s-servers/rxferrix.yaml");
 const LIMIT = 300_000;
 const failures: string[] = [];
 
-async function run(cmd: string[], stdin?: string | ReadableStream): Promise<{ code: number; out: string }> {
+/** `out`: also what it says on stderr. */
+async function run(cmd: string[], stdin?: string | ReadableStream): Promise<{ code: number; out: string; stdout: string }> {
   const p = Bun.spawn(cmd, { stdin: typeof stdin === "string" ? new Blob([stdin]) : (stdin ?? "ignore"), stdout: "pipe", stderr: "pipe" });
   const ends = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   // (None takes this long.)
@@ -34,7 +36,7 @@ async function run(cmd: string[], stdin?: string | ReadableStream): Promise<{ co
     throw new Error(`no end after ${LIMIT / 1000} s: ${cmd.join(" ")}`);
   }
   const [out, err, code] = ended;
-  return { code, out: out + err };
+  return { code, out: out + err, stdout: out };
 }
 const kubectl = (args: string[], stdin?: string) => run(["docker", "exec", "-i", NAME, "kubectl", ...args], stdin);
 async function must(args: string[], stdin?: string): Promise<string> {
@@ -102,7 +104,7 @@ const writers = Array.from({ length: 3 }, async (_, w) => {
     } finally {
       calls--;
     }
-    await Bun.sleep(400);
+    await Bun.sleep(600);
   }
 });
 /** How the last step went for the writers. `pause`: the longest, in ms; `hangs`: requests may have got no answer. */
@@ -165,7 +167,8 @@ const list = async () => {
   return code === 0 ? out : "";
 };
 const allUpToDate = async (n: number) => {
-  const lines = (await list()).trim().split("\n");
+  // (While the key is being replaced, it says more after them.)
+  const lines = (await list()).split("\n").filter((l) => l.includes(":8091 "));
   return lines.length === n && lines.every((l) => /(primary|up to date)$/.test(l.trim()));
 };
 const rolledOut = (ms: number) => kubectl(["rollout", "status", "statefulset/rxferrix", `--timeout=${ms}ms`]);
@@ -242,6 +245,25 @@ try {
   const less = await app(0, "servers", "remove", "rxferrix-2");
   check("three have to stay", less.code !== 0, less.out.trim());
   await step("scaled to three", 5000);
+
+  // Another key, as docs/operations/server-key.md has it: a rollout after each step.
+  const early = await app(0, "key", "finish", "--print");
+  check("no key is being replaced yet", early.code !== 0 && early.out.includes("no key is being replaced"), early.out.trim());
+  for (const how of ["new", "use", "finish"]) {
+    // (What it says besides goes to stderr.)
+    const { code, out, stdout: next } = await app(0, "key", how, "--print");
+    // (What it says besides goes to stderr, without the key.)
+    check(`key ${how}`, code === 0, code ? out : out.slice(next.length).split("\n")[0]);
+    const secret = await must(["create", "secret", "generic", "rxferrix-key", `--from-literal=auth_secret.key=${next}`, "--dry-run=client", "-o", "yaml"]);
+    await must(["replace", "-f", "-"], secret);
+    await must(["rollout", "restart", "statefulset/rxferrix"]);
+    const done = await rolledOut(120_000);
+    check(`key ${how}: all have it`, done.code === 0, done.out.trim().split("\n").at(-1));
+    await until("three servers", 60_000, () => allUpToDate(3));
+    check(`key ${how}: the old one is ${how === "finish" ? "gone" : "there"}`, next.includes(key) === (how !== "finish"));
+    await step(`key ${how}`, 5000);
+    await everyoneHasAll(`key ${how}`, 3);
+  }
 
   // One that comes back has another disk, and joins again.
   await until("the disk is gone", 60_000, async () => !(await must(["get", "pvc"])).includes("data-rxferrix-3"));

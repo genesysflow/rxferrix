@@ -54,6 +54,8 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 // the token's user (or admin), every query is re-evaluated for the new identity, and the next Transition carries
 // endVersion.identity = baseVersion + 1 (with the results that changed). Invalid, expired, or its session ended
 // (signed out, revoked): AuthError, then the server closes the socket; the identity is unchanged.
+// Can't be checked right now (the database fails, another server is becoming the primary): FatalError, and the client
+// connects again with the same token.
 { "type": "Authenticate", "baseVersion": 0, "token": "eyJ…" }
 
 // Keepalive answer to a server Ping (optional for the client to send unprompted).

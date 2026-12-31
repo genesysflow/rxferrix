@@ -490,7 +490,13 @@ async fn external_users_first_come_to_a_follower() {
     two.feed.stop().await;
     assert_eq!(who(&two.http, "ann").await, ids[0]);
     let (status, e) = two.http.call("query", &crate::jwt::app::jwt_whoami::path(), json!({}), Some(&jwt("new"))).await;
+    // (Its token is good: a client that was told otherwise would sign its user out.)
     assert_eq!((status, code_of(&e)), (503, "primary_unavailable"), "{e}");
+    let mut ws = Ws::connect(two.f.addr).await;
+    ws.send(json!({ "type": "Authenticate", "baseVersion": 0, "token": jwt("new") })).await;
+    // (It asks the primary for 10 seconds.)
+    let answer = ws.recv_within(Duration::from_secs(20)).await.expect("no answer");
+    assert_eq!(answer["type"], "FatalError", "{answer}");
     two.f.stop().await;
 }
 

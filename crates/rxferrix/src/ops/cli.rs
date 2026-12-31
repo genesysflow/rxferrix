@@ -99,6 +99,14 @@ pub struct OpsServeArgs {
     #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
     #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow"])]
     pub servers: Vec<(String, String)>,
+    /// Be one more of the servers of --servers, which go on meanwhile: the address of any of them (or several, should one
+    /// be gone). It gets a copy of everything, then counts like the others. Only with the same version of the app and
+    /// the same `auth_secret.key`. Once it has joined, this changes nothing: it can stay. `servers remove` is the way
+    /// back.
+    #[arg(long, env = "RXFERRIX_JOIN", value_name = "HOST:PORT", value_delimiter = ',', value_parser = host_port)]
+    #[arg(requires = "server_name", requires = "server_address")]
+    #[arg(conflicts_with_all = ["servers", "followers", "follow"])]
+    pub join: Vec<String>,
     /// With --servers: how long the primary may be silent before the others elect another one. Too short a time loses
     /// nothing, but has them change for no reason.
     #[arg(long, env = "RXFERRIX_PRIMARY_AFTER", value_name = "DURATION", default_value = "5s")]
@@ -107,7 +115,8 @@ pub struct OpsServeArgs {
 
     /// With --follow, for an app with a database per org: have orgs on this server too, which are then read and written
     /// here. Every server serves every org, wherever it is, and orgs move between servers while they are used. A name
-    /// for this server that no other has, and that it keeps. With --servers: which of them this is.
+    /// for this server that no other has, and that it keeps. With --servers: which of them this is. With --join: a new
+    /// name.
     #[arg(long, env = "RXFERRIX_SERVER_NAME", value_name = "NAME")]
     pub server_name: Option<String>,
     /// With --server-name: listen for the other servers on this address, e.g. `0.0.0.0:8092`. Encrypted like
@@ -115,7 +124,9 @@ pub struct OpsServeArgs {
     /// the port of this server's address in the list, on every interface.
     #[arg(long, env = "RXFERRIX_PEERS", value_name = "ADDR", requires = "server_name")]
     pub peers: Option<SocketAddr>,
-    /// With --server-name: where the other servers reach --peers, if that isn't an address of one interface.
+    /// With --server-name: where the other servers reach --peers, if that isn't an address of one interface. With
+    /// --servers, by default the address in the list. When it changes, start this server with the new one: it tells the
+    /// others.
     #[arg(long, env = "RXFERRIX_SERVER_ADDRESS", value_name = "HOST:PORT", requires = "server_name")]
     #[arg(value_parser = host_port)]
     pub server_address: Option<String>,
@@ -259,11 +270,20 @@ impl OpsServeArgs {
         }
     }
 
-    /// `--servers`, `--server-name` and `--primary-after`.
+    /// One of several servers that elect their primary.
+    pub(crate) fn elects(&self) -> bool {
+        !self.servers.is_empty() || !self.join.is_empty()
+    }
+
+    /// `--servers` or `--join`, `--server-name` and `--primary-after`.
     pub(crate) fn cluster(&self) -> crate::Result<super::cluster::Options> {
+        let name = self.server_name.clone().unwrap_or_default();
+        let listed = self.servers.iter().find(|(of, _)| *of == name).map(|(_, address)| address);
         let options = super::cluster::Options {
-            name: self.server_name.clone().unwrap_or_default(),
+            address: self.server_address.as_ref().or(listed).cloned().unwrap_or_default(),
+            name,
             servers: self.servers.clone(),
+            join: self.join.clone(),
             after: self.primary_after,
         };
         options.check()?;
@@ -272,7 +292,7 @@ impl OpsServeArgs {
 
     /// With `--servers`: where to listen for the others.
     pub(crate) fn peers_address(&self, cluster: &super::cluster::Options) -> crate::Result<SocketAddr> {
-        let port = cluster.address().rsplit_once(':').and_then(|(_, port)| port.parse().ok());
+        let port = cluster.address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
         let port: u16 = port.context("--servers: this server's address has no port")?;
         Ok(self.peers.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port))))
     }
@@ -296,7 +316,7 @@ impl OpsServeArgs {
             "--replicate-to with --follow is for the orgs of a server with a --server-name; the main database's \
              replica is made by the primary"
         );
-        if !self.servers.is_empty() {
+        if self.elects() {
             self.cluster()?;
             anyhow::ensure!(
                 self.backup_every.is_none() || self.backup_to.as_ref().is_some_and(|to| !to.trim().is_empty()),
@@ -977,7 +997,7 @@ mod tests {
         ops.check(false).unwrap();
         ops.check(true).unwrap();
         let cluster = ops.cluster().unwrap();
-        assert_eq!((cluster.address(), cluster.after), ("10.0.0.2:8091", Duration::from_secs(5)));
+        assert_eq!((cluster.address.as_str(), cluster.after), ("10.0.0.2:8091", Duration::from_secs(5)));
         assert_eq!(ops.peers_address(&cluster).unwrap().to_string(), "0.0.0.0:8091");
         let ops = parse(&["--servers", three, "--server-name", "c", "--peers", "10.0.0.3:9000"]).unwrap();
         assert_eq!(ops.peers_address(&ops.cluster().unwrap()).unwrap().to_string(), "10.0.0.3:9000");
@@ -1000,6 +1020,19 @@ mod tests {
         assert!(backups(&[]).unwrap_err().to_string().contains("needs --backup-to"));
         backups(&["--backup-to", "s3://bucket/backups"]).unwrap();
         assert!(parse(&["--servers", three]).is_err());
+        // One that has moved says so.
+        let ops = parse(&["--servers", three, "--server-name", "c", "--server-address", "c.internal:9000"]).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!(cluster.address, "c.internal:9000");
+        assert_eq!(ops.peers_address(&cluster).unwrap().port(), 9000);
+        // One that joins says who it is, and where.
+        let join = ["--join", "a.internal:8091,b.internal:8091", "--server-name", "d"];
+        assert!(parse(&join).is_err());
+        let ops = parse(&[&join[..], &["--server-address", "d.internal:8091"]].concat()).unwrap();
+        ops.check(false).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.join.len(), cluster.name.as_str(), cluster.address.as_str()), (2, "d", "d.internal:8091"));
+        assert!(parse(&[&join[..], &["--server-address", "d:1", "--servers", three]].concat()).is_err());
         for other in [["--followers", "10.0.0.1:8091"], ["--follow", "main:8091"]] {
             assert!(parse(&[&["--servers", three, "--server-name", "a"], &other[..]].concat()).is_err());
         }

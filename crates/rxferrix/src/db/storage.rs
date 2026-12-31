@@ -343,6 +343,19 @@ pub(crate) fn write_terms(conn: &Connection, terms: &Terms) -> anyhow::Result<()
     Ok(())
 }
 
+/// The only document of the table `table`, as JSON, if there is one. Without the app's catalog: before it is opened.
+pub(crate) fn read_only_document(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    let sql = "SELECT json FROM documents WHERE table_number = (SELECT table_number FROM _tables WHERE name = ?1)";
+    Ok(conn.query_row(sql, [table], |r| r.get(0)).optional()?)
+}
+
+/// Put `json` in its place, if there is one: for a table without indexes, in a database that isn't open.
+pub(crate) fn replace_only_document(conn: &Connection, table: &str, json: &str) -> anyhow::Result<()> {
+    let sql = "UPDATE documents SET json = ?2 WHERE table_number = (SELECT table_number FROM _tables WHERE name = ?1)";
+    conn.execute(sql, params![table, json])?;
+    Ok(())
+}
+
 pub fn get_document(conn: &Connection, id: &[u8; 16]) -> anyhow::Result<Option<String>> {
     Ok(conn
         .prepare_cached("SELECT json FROM documents WHERE id = ?1")?

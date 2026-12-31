@@ -48,7 +48,8 @@ use crate::App;
 use crate::db::dedup;
 use crate::db::journal::{self, Consumer, JournalEntry};
 use crate::db::storage;
-use crate::ops::cluster::Cluster;
+use crate::ops::cluster::list::ServerList;
+use crate::ops::cluster::{Cluster, read_list};
 
 pub(crate) mod calls;
 pub(crate) mod files;
@@ -324,11 +325,11 @@ impl Feed {
             // Wherever each of the others is, what they were all sent is there: it was kept for this.
             let kept = |c: &rusqlite::Connection| storage::read_meta_u64(c, journal::META_FOLLOWERS_TS);
             let kept = app.db().with_writer(kept).await? + 1;
-            let options = &elected.cluster.options;
-            let others = options.servers.iter().filter(|(name, _)| *name != options.name);
-            known = Some(others.map(|(name, _)| (name.clone(), kept)).collect());
+            let (me, list) = (&elected.cluster.options.name, elected.cluster.list());
+            let others = list.servers.iter().filter(|s| s.name != *me);
+            known = Some(others.map(|s| (s.name.clone(), kept)).collect());
             if files::place(app.dir(), app.options()).is_some() {
-                app.set_file_spread(files::Spread::new(options.servers.len()));
+                app.set_file_spread(files::Spread::new(list.majority()));
             }
         }
         let gone = Instant::now();
@@ -367,6 +368,10 @@ impl Feed {
                     }
                     Protocol::Orgs => crate::orgs::proxy::serve(&shared.app, stream).await,
                     Protocol::Votes => Ok(()),
+                    Protocol::Servers => match &shared.elected {
+                        Some(e) => crate::ops::cluster::members::serve(&shared.app, &e.cluster, e.term, stream).await,
+                        None => Ok(()),
+                    },
                 }
             }
         }));
@@ -376,6 +381,15 @@ impl Feed {
                 let mut released = None;
                 loop {
                     tokio::time::sleep(RELEASE_EVERY).await;
+                    if let Some(elected) = &shared.elected {
+                        // One that isn't one of the servers any more hears of it before it goes, and keeps nothing.
+                        let list = elected.cluster.list();
+                        let stays = |name: &str, f: &Follower| f.connection.is_ok() || list.get(name).is_some();
+                        lock(&shared.followers).retain(|name, f| stays(name, f));
+                        if let Some(spread) = shared.app.file_spread() {
+                            spread.among(list.majority());
+                        }
+                    }
                     if let Err(e) = release(&shared, &mut released).await {
                         tracing::warn!("releasing the followers' journal rows: {e:#}");
                     }
@@ -526,10 +540,9 @@ async fn welcome(shared: &Shared, mut read: Frames, tx: mpsc::Sender<Vec<u8>>) -
 impl Elected {
     /// Whether a server is one of the others, and takes this one for what it is.
     fn expects(&self, hello: &Hello) -> Result<(), String> {
-        let options = &self.cluster.options;
-        let known = hello.follower != options.name && options.servers.iter().any(|(name, _)| *name == hello.follower);
+        let known = hello.follower != self.cluster.options.name && self.cluster.list().get(&hello.follower).is_some();
         match hello.member {
-            _ if !known => Err(format!("`{}` is not in its --servers", hello.follower)),
+            _ if !known => Err(format!("`{}` isn't one of the servers", hello.follower)),
             Some(member) if member.term == self.term => Ok(()),
             _ => Err("it is the primary of another term".into()),
         }
@@ -1348,6 +1361,9 @@ async fn follow_once(
                         let all = u64::from_be_bytes(*all);
                         app.db().gate().has(all);
                         settled.send_replace(all);
+                        if let Some(Elections(cluster)) = &options.cluster {
+                            cluster.settled(all)?;
+                        }
                         floor.store(u64::from_be_bytes(kept.try_into()?), Ordering::Relaxed);
                         continue;
                     }
@@ -1413,7 +1429,15 @@ async fn follow_once(
                         }
                         let ts = runtime.block_on(app.db().replay_batch_recording(&batch, responses))?;
                         if let Some((still, cluster)) = still {
-                            cluster.applied(&still, ts);
+                            // (Seldom, and it costs nothing to look when it was only a word in someone's text.)
+                            let list = match batch
+                                .iter()
+                                .any(|e| e.changes.contains(<ServerList as crate::schema::Table>::NAME))
+                            {
+                                true => runtime.block_on(app.db().keep_books(read_list))?,
+                                false => None,
+                            };
+                            cluster.applied(&still, ts, list)?;
                         }
                         Ok::<_, crate::Error>(ts)
                     })

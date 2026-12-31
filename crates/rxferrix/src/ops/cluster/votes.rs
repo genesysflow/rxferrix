@@ -25,6 +25,12 @@
 //!   term, which is later than all. Should it not come to that, this server is one that lost its disk. So there must be
 //!   a majority without it that has every commit that counts, before the old database goes.
 //!
+//! - **The servers change** while they run ([`ServerList`], a commit like any other), one at a time: any majority before
+//!   shares a server with any majority after. A server goes by the list it has on its disk, whether that is settled or
+//!   not. The primary counts by the new one from before it writes it, and until it is settled by the old one as well
+//!   ([`Node::changing`]): only then may there be another change. A server votes for one that isn't in its list, and
+//!   follows it: that one may be further on.
+//!
 //! Clocks are only needed for there to be a primary at all, and for how soon the old one knows that it isn't any more
 //! ([`Node::lease`]): wrong ones lose nothing. But what was read from an old primary may then not be the latest.
 
@@ -32,6 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use super::list::{Part, ServerList};
 
 /// The part of `after` for which a primary counts on not being replaced: another server's clock may run faster.
 const LEASE: f64 = 0.9;
@@ -106,6 +114,8 @@ pub(crate) enum Message {
         n: u64,
         term: Option<u64>,
         whole: bool,
+        /// The servers, as its last commit has them.
+        list: Option<(Last, ServerList)>,
     },
 }
 
@@ -137,9 +147,10 @@ enum State {
 
 pub(crate) struct Node {
     me: String,
-    others: Vec<String>,
-    /// The first of the list.
-    founder: String,
+    /// As it is on its disk.
+    list: ServerList,
+    /// What the primary is about to write, or has, as the next one.
+    coming: Option<ServerList>,
     after: Duration,
     ballot: Option<Ballot>,
     state: State,
@@ -152,6 +163,8 @@ pub(crate) struct Node {
     /// For what `Recall` asked: each other server's term, if it has one, and whether it has a database that counts.
     recall: u64,
     recalled: BTreeMap<String, (Option<u64>, bool)>,
+    /// The latest list of which an answer to that told.
+    told: Option<(Last, ServerList)>,
     held: bool,
     /// The highest term of which its database has something.
     seen: u64,
@@ -159,11 +172,11 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    /// `servers`: all of them, this one included. `after`: without a word from the primary for this long, there is a
+    /// `list`: the servers, as its database has them, or was told. `after`: without a word from the primary for this long, there is a
     /// vote. `ballot`: from the disk.
     pub(crate) fn new(
         me: &str,
-        servers: &[String],
+        list: ServerList,
         after: Duration,
         ballot: Option<Ballot>,
         now: Duration,
@@ -172,8 +185,8 @@ impl Node {
         let chosen = ballot.as_ref().is_some_and(|b| matches!(b.standing, Standing::Chosen { .. }));
         let mut node = Node {
             me: me.to_string(),
-            others: servers.iter().filter(|s| *s != me).cloned().collect(),
-            founder: servers.first().cloned().unwrap_or_default(),
+            list,
+            coming: None,
             after,
             ballot,
             state: State::Waiting,
@@ -183,6 +196,7 @@ impl Node {
             next: now,
             recall: 0,
             recalled: BTreeMap::new(),
+            told: None,
             held: false,
             seen: 0,
             random: seed,
@@ -195,6 +209,66 @@ impl Node {
     /// what they voted.
     pub(crate) fn seen(&mut self, term: u64) {
         self.seen = self.seen.max(term);
+    }
+
+    /// The servers, as this one goes by them.
+    pub(crate) fn list(&self) -> &ServerList {
+        &self.list
+    }
+
+    /// Its database has this list now.
+    pub(crate) fn listed(&mut self, now: Duration, list: ServerList) {
+        self.coming = None;
+        self.list = list;
+        let others = self.others();
+        if let State::Primary { heard } = &mut self.state {
+            heard.retain(|name, _| others.contains(name));
+            for name in others {
+                heard.entry(name).or_insert((now, false));
+            }
+        }
+    }
+
+    /// As the primary: before it writes this list. (What becomes of that isn't known if it isn't the primary any more:
+    /// then [`listed`](Self::listed) with what the database has.)
+    pub(crate) fn changing(&mut self, to: ServerList) {
+        self.coming = Some(to);
+    }
+
+    pub(crate) fn is_changing(&self) -> bool {
+        self.coming.is_some()
+    }
+
+    /// Those by which it counts.
+    fn lists(&self) -> impl Iterator<Item = &ServerList> {
+        std::iter::once(&self.list).chain(&self.coming)
+    }
+
+    /// Whether those that `are`, and this one, make a majority.
+    fn quorum(&self, are: impl Fn(&str) -> bool) -> bool {
+        self.lists().all(|list| list.quorum(|name| name == self.me || are(name)))
+    }
+
+    /// Up to which ts the commits of the primary are on the disks of a majority: `own` are its own, `acked` what each of
+    /// the others said it has. `from`: the first commit of its term. Nothing counts before one of those does: an older
+    /// commit that a majority has can still be lost, to a primary that never had it but later commits of its own.
+    pub(crate) fn settled(&self, own: u64, acked: &BTreeMap<String, u64>, from: u64) -> Option<u64> {
+        let has = |name: &str| match name == self.me {
+            true => Some(own),
+            false => acked.get(name).map(|ts| *ts.min(&own)),
+        };
+        let all: Option<Vec<u64>> = self.lists().map(|list| list.reached(has)).collect();
+        all?.into_iter().min().filter(|ts| *ts >= from)
+    }
+
+    fn founder(&self) -> Option<&str> {
+        self.list.servers.first().filter(|_| self.list.version == 0).map(|s| s.name.as_str())
+    }
+
+    /// All but this one.
+    pub(crate) fn others(&self) -> BTreeSet<String> {
+        let all = self.lists().flat_map(|list| &list.servers).map(|s| s.name.clone());
+        all.filter(|name| *name != self.me).collect()
     }
 
     pub(crate) fn ballot(&self) -> Option<&Ballot> {
@@ -216,10 +290,12 @@ impl Node {
     /// As the primary: until when there can't be another one, because a majority votes for none ([`LEASE`]).
     pub(crate) fn lease(&self) -> Option<Duration> {
         let State::Primary { heard } = &self.state else { return None };
-        let mut answered: Vec<Duration> = heard.values().filter(|(_, there)| *there).map(|(at, _)| *at).collect();
-        answered.sort_unstable_by(|a, b| b.cmp(a));
-        // (With this one it is a majority.)
-        answered.get(self.majority() - 2).map(|at| *at + self.after.mul_f64(LEASE))
+        let answered = |name: &str| match name == self.me {
+            true => Some(Duration::MAX),
+            false => heard.get(name).filter(|(_, there)| *there).map(|(at, _)| *at),
+        };
+        let all: Option<Vec<Duration>> = self.lists().map(|list| list.reached(answered)).collect();
+        all?.into_iter().min().map(|at| at.saturating_add(self.after.mul_f64(LEASE)))
     }
 
     /// Whether it takes commits from the primary of `term`.
@@ -244,10 +320,6 @@ impl Node {
         self.filled();
     }
 
-    fn majority(&self) -> usize {
-        self.others.len().div_ceil(2) + 1
-    }
-
     fn random(&mut self) -> u64 {
         // SplitMix64.
         self.random = self.random.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -264,7 +336,7 @@ impl Node {
     }
 
     fn all(&self, message: Message, out: &mut Out) {
-        out.extend(self.others.iter().map(|to| (to.clone(), message.clone())));
+        out.extend(self.others().into_iter().map(|to| (to, message.clone())));
     }
 
     fn whole(&self) -> Option<&Ballot> {
@@ -275,8 +347,8 @@ impl Node {
     /// it did as the primary counts until then.)
     pub(crate) fn tick(&mut self, now: Duration, last: Last, out: &mut Out) {
         if let State::Primary { heard } = &self.state {
-            let there = heard.values().filter(|(at, _)| now.saturating_sub(*at) < self.after).count() + 1;
-            if there < self.majority() {
+            let there = |name: &str| heard.get(name).is_some_and(|(at, _)| now.saturating_sub(*at) < self.after);
+            if !self.quorum(there) {
                 self.step_down(now);
             } else if now >= self.next {
                 self.beat(now, out);
@@ -289,8 +361,16 @@ impl Node {
         if self.ballot.is_none() {
             self.next = now + self.after / 5;
             self.all(Message::Recall { n: self.recall }, out);
-        } else if self.whole().is_some() && now >= self.bound.max(self.yields) && !self.held {
-            self.ask(now, last, true, out);
+        } else if self.whole().is_some() && !self.held {
+            let mut from = self.bound.max(self.yields);
+            if self.list.get(&self.me).is_none_or(|me| me.part != Part::Member) {
+                // One that stays, if there can be one. (But this one may be the only one with the last commits, whose list
+                // it is that says so, and then votes for no other. Its own vote only counts if it is in the list.)
+                from += self.after;
+            }
+            if now >= from {
+                self.ask(now, last, true, out);
+            }
         }
     }
 
@@ -332,7 +412,7 @@ impl Node {
     }
 
     fn lead(&mut self, now: Duration, out: &mut Out) {
-        self.state = State::Primary { heard: self.others.iter().map(|name| (name.clone(), (now, false))).collect() };
+        self.state = State::Primary { heard: self.others().into_iter().map(|name| (name, (now, false))).collect() };
         self.beat(now, out);
     }
 
@@ -377,9 +457,17 @@ impl Node {
         }
     }
 
-    /// All others have said what they know.
+    /// All others have said what they know, that is, all of the latest list that any of them has.
     fn recalled(&mut self, now: Duration, out: &mut Out) {
-        if self.recalled.len() < self.others.len() || self.ballot.is_some() {
+        if self.ballot.is_some() {
+            return;
+        }
+        if let Some((_, list)) = &self.told
+            && *list != self.list
+        {
+            self.list = list.clone();
+        }
+        if self.list.voters().any(|name| name != self.me && !self.recalled.contains_key(name)) {
             return;
         }
         let vote = Some(self.me.clone());
@@ -387,13 +475,14 @@ impl Node {
             // It may have voted in that term.
             Some(term) => {
                 // Had a majority ever had a commit, with this server but not the founder (which would know), the rest
-                // of it would still be there.
-                let whole = self.recalled.iter().filter(|(name, (_, whole))| *whole && **name != self.founder);
-                let new = whole.count() + 1 < self.majority();
+                // of it would still be there. (Once they have changed, one had.)
+                let founder = self.founder();
+                let whole = self.recalled.iter().filter(|(name, (_, whole))| *whole && Some(name.as_str()) != founder);
+                let new = founder.is_some() && whole.count() + 1 < self.list.majority();
                 let standing = if new { Standing::New } else { Standing::Lost };
                 self.ballot = Some(Ballot { term: term.max(self.seen), vote, standing });
             }
-            None if self.me == self.founder => {
+            None if self.founder() == Some(&self.me) => {
                 self.ballot = Some(Ballot { term: self.seen + 1, vote, standing: Standing::Founder });
                 self.lead(now, out);
             }
@@ -406,17 +495,25 @@ impl Node {
     /// `from` says something. (After a [`tick`](Self::tick), with `last` read after it: by that the primary whose time is
     /// up knows it.)
     pub(crate) fn hear(&mut self, now: Duration, last: Last, from: &str, message: Message, out: &mut Out) {
-        if !self.others.iter().any(|name| name == from) {
+        if from == self.me {
             return;
         }
         let mut tell = |message| out.push((from.to_string(), message));
         match message {
             Message::Recall { n } => {
                 let (term, whole) = (self.ballot.as_ref().map(|b| b.term), self.whole().is_some());
-                tell(Message::Recalled { n, term, whole });
+                // (Not one that a person chose, before the others go on with it: what it has may not be what counts.)
+                let settled = self.ballot.as_ref().is_some_and(|b| b.standing == Standing::Whole);
+                let list = settled.then(|| (last, self.list.clone()));
+                tell(Message::Recalled { n, term, whole, list });
             }
-            Message::Recalled { n, term, whole } => {
+            Message::Recalled { n, term, whole, list } => {
                 if n == self.recall {
+                    if let Some(list) = list
+                        && self.told.as_ref().is_none_or(|(at, _)| list.0 >= *at)
+                    {
+                        self.told = Some(list);
+                    }
                     self.recalled.insert(from.to_string(), (term, whole));
                     self.recalled(now, out);
                 }
@@ -465,16 +562,16 @@ impl Node {
                     }
                     return;
                 }
-                let majority = self.majority();
                 let State::Asking { trial, n: asked, term: of, yes: all } = &mut self.state else { return };
                 if *asked != n || *of != term {
                     return;
                 }
                 all.insert(from.to_string());
-                if all.len() + 1 < majority {
+                let (trial, all) = (*trial, all.clone());
+                if !self.quorum(|name| all.contains(name)) {
                     return;
                 }
-                match *trial {
+                match trial {
                     true => self.ask(now, last, false, out),
                     false => self.lead(now, out),
                 }
@@ -523,16 +620,6 @@ impl Node {
         }
     }
 }
-
-/// Up to which ts the commits of the primary are on the disks of a majority: `own` are its own, `others` what each of the
-/// others said it has. `from`: the first commit of its term. Nothing counts before one of those does: an older commit
-/// that a majority has can still be lost, to a primary that never had it but later commits of its own.
-pub(crate) fn settled(own: u64, others: impl Iterator<Item = u64>, servers: usize, from: u64) -> Option<u64> {
-    let mut has: Vec<u64> = std::iter::once(own).chain(others.map(|ts| ts.min(own))).collect();
-    has.sort_unstable_by(|a, b| b.cmp(a));
-    has.get(servers / 2).copied().filter(|ts| *ts >= from)
-}
-
 #[cfg(test)]
 mod simulation;
 
@@ -543,14 +630,20 @@ mod tests {
     /// All servers but the first have lost everything, and that one was told to begin anew.
     #[test]
     fn a_new_beginning_is_a_new_term() {
-        let names = ["a", "b", "c"].map(String::from);
-        let mut a = Node::new("a", &names, Duration::from_secs(1), None, Duration::ZERO, 1);
+        let list = ServerList::begin(["a", "b", "c"].map(|name| (name, "")));
+        let mut a = Node::new("a", list, Duration::from_secs(1), None, Duration::ZERO, 1);
         a.seen(7);
         let (last, mut out) = (Last { term: 7, ts: 100 }, Out::new());
         a.tick(Duration::ZERO, last, &mut out);
         let Some((_, Message::Recall { n })) = out.first().cloned() else { panic!("{out:?}") };
         for other in ["b", "c"] {
-            a.hear(Duration::ZERO, last, other, Message::Recalled { n, term: None, whole: false }, &mut out);
+            a.hear(
+                Duration::ZERO,
+                last,
+                other,
+                Message::Recalled { n, term: None, whole: false, list: None },
+                &mut out,
+            );
         }
         assert_eq!((a.role(), a.term()), (Role::Primary, 8));
     }

@@ -665,6 +665,56 @@ pub async fn remove_server(ctx: &MutationCtx, name: String) -> Result<()> {
     ctx.db.delete(s.id).await
 }
 
+/// Have the orgs of the server `name` moved to others, and give it no more, or let it have some again. How many it has, and
+/// is getting.
+pub(crate) async fn set_draining(main: &App, name: &str, on: bool) -> crate::Result<u64> {
+    let of = name.to_string();
+    let count = main.read(|db| async move {
+        let differs = server(&db, &of).await?.is_some_and(|s| s.draining != on);
+        let has = db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, of.clone())).count().await?;
+        let gets = db.query::<Org>().with_index(Org::by_moving_to, |q| q.eq(Org::moving_to, Some(of))).count().await?;
+        Ok((differs, has + gets))
+    });
+    let (differs, count) = count.await?;
+    if differs {
+        let of = name.to_string();
+        let set = main.write(|db| async move {
+            let Some(s) = server(&db, &of).await? else { return Ok(()) };
+            db.replace(s.id, OrgServer { draining: on, ..s.value }).await
+        });
+        set.await?;
+    }
+    Ok(count)
+}
+
+/// Those that aren't `there`, among the servers that elect their primary, are gone for good, once they are silent and
+/// have no orgs.
+pub(crate) async fn forget_others(main: &App, there: std::collections::BTreeSet<String>) -> crate::Result<()> {
+    let now = crate::db::wall_clock_ms();
+    let gone = main.read(|db| async move {
+        let mut gone = Vec::new();
+        for s in db.query::<OrgServer>().collect().await? {
+            let name = s.name.clone();
+            if there.contains(&name) || name == PRIMARY || now - s.seen <= SILENT_MS {
+                continue;
+            }
+            if db.query::<Org>().with_index(Org::by_server, |q| q.eq(Org::server, name)).first().await?.is_none() {
+                gone.push(s.id);
+            }
+        }
+        Ok(gone)
+    });
+    for id in gone.await? {
+        let forget = main.write(|db| async move {
+            let Some(s) = db.get(id).await? else { return Ok(()) };
+            no_standby(&db, &s.name).await?;
+            db.delete(id).await
+        });
+        forget.await?;
+    }
+    Ok(())
+}
+
 /// The server `name` has no copies any more.
 async fn no_standby(db: &MutationDb, name: &str) -> crate::Result<()> {
     let kept = Some(name.to_string());

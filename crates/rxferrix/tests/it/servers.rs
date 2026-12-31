@@ -37,6 +37,8 @@ struct Servers {
     peers: [SocketAddr; 5],
     /// They have a directory for files that is all of theirs.
     shared: bool,
+    /// The first three began; those after them join.
+    join: bool,
     more_args: Vec<String>,
 }
 
@@ -67,6 +69,7 @@ impl Servers {
             http,
             peers,
             shared: true,
+            join: false,
             more_args: Vec::new(),
         };
         for i in 0..5 {
@@ -87,33 +90,83 @@ impl Servers {
     }
 
     fn args(&self, i: usize) -> Vec<String> {
-        let list: Vec<String> =
-            NAMES[..self.n].iter().zip(self.peers).map(|(name, at)| format!("{name}={at}")).collect();
+        let begin = if self.join { 3 } else { self.n };
+        let list = NAMES[..begin].iter().zip(self.peers).map(|(name, at)| format!("{name}={at}")).collect::<Vec<_>>();
+        let there = self.peers[..3].iter().map(SocketAddr::to_string).collect::<Vec<_>>();
+        let which = match i < begin {
+            true => vec![("--servers", list.join(","))],
+            false => vec![("--join", there.join(",")), ("--server-address", self.peers[i].to_string())],
+        };
         let (dir, files) = (self.dir(i), self.root.path().join("files"));
         let args = [
             ("--http", self.http[i].to_string()),
             ("--dir", dir.display().to_string()),
-            ("--servers", list.join(",")),
             ("--server-name", NAMES[i].into()),
             ("--primary-after", "1s".into()),
             ("--lock-wait", "10s".into()),
         ];
         let shared = self.shared.then(|| ("--storage", files.display().to_string()));
-        let args = args.into_iter().chain(shared).flat_map(|(flag, value)| [flag.to_string(), value]);
+        let args = args.into_iter().chain(which).chain(shared).flat_map(|(flag, value)| [flag.to_string(), value]);
         args.chain(self.more_args.clone()).collect()
     }
 
     fn start(&mut self, i: usize) {
+        self.start_as(i, self.args(i));
+    }
+
+    /// With these arguments instead of those that say which servers there are.
+    fn start_with(&mut self, i: usize, args: &[&str]) {
+        let mut all = self.args(i);
+        for flag in
+            ["--servers", "--join", "--server-address"].iter().chain(args.iter().filter(|a| a.starts_with("--")))
+        {
+            if let Some(at) = all.iter().position(|arg| arg == flag) {
+                all.drain(at..at + 2);
+            }
+        }
+        all.extend(args.iter().map(|arg| arg.to_string()));
+        self.start_as(i, all);
+    }
+
+    fn start_as(&mut self, i: usize, args: Vec<String>) {
         let log = self.root.path().join(format!("{}.log", NAMES[i]));
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["servers::a_server", "--exact", "--ignored", "--nocapture"])
-            .env("SERVER_ARGS", serde_json::to_string(&self.args(i)).unwrap())
+            .env("SERVER_ARGS", serde_json::to_string(&args).unwrap())
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn();
         self.children[i] = Some(child.unwrap());
+    }
+
+    /// `servers` with these arguments, in the data directory of `i`: whether it did it, and what it said.
+    async fn command(&self, i: usize, args: &[&str]) -> (bool, String) {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let dir = ["--dir".to_string(), self.dir(i).display().to_string()];
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["servers::a_server", "--exact", "--ignored", "--nocapture"]);
+        command.env("SERVERS_ARGS", serde_json::to_string(&[args, dir.to_vec()].concat()).unwrap());
+        let ended = tokio::time::timeout(Duration::from_secs(40), command.stdin(Stdio::null()).output());
+        let ended = ended.await.unwrap_or_else(|_| panic!("the command goes on{}", self.logs())).unwrap();
+        (ended.status.success(), String::from_utf8_lossy(&ended.stdout).into_owned())
+    }
+
+    /// Until these are the servers, all with everything, as every server says that is asked.
+    async fn are(&self, names: &[&str]) {
+        let ask = names.iter().map(|name| NAMES.iter().position(|n| n == name).unwrap());
+        for i in ask {
+            self.until("they are the servers", async || {
+                let (done, said) = self.command(i, &["list"]).await;
+                let lines: Vec<&str> = said.lines().filter(|l| l.contains("127.0.0.1")).collect();
+                let fine =
+                    |l: &&str| l.ends_with(" primary") || l.ends_with("up to date") || l.ends_with("commits behind");
+                let there = |name: &&str| lines.iter().any(|l| l.split(' ').next() == Some(name));
+                done && lines.len() == names.len() && lines.iter().all(fine) && names.iter().all(there)
+            })
+            .await;
+        }
     }
 
     fn signal(&self, i: usize, signal: &str) {
@@ -192,6 +245,14 @@ impl Servers {
 
 /// Files, and jobs that are done.
 impl Servers {
+    /// Whether these are the notes there. (A server that has just answered may be about to close what it has.)
+    async fn has_notes(&self, i: usize, owner: i64, notes: &[i64]) -> bool {
+        let body = json!({ "path": notes_of::path(), "args": { "owner": owner } });
+        let asked = reqwest::Client::new().post(format!("http://{}/api/query", self.http[i])).json(&body).send().await;
+        let Ok(answer) = asked else { return false };
+        answer.json::<Value>().await.is_ok_and(|v| v["value"] == json!(notes))
+    }
+
     /// A mutation's value, once a primary has answered it.
     async fn mutate(&self, i: usize, path: String, args: Value) -> Value {
         let mut value = Value::Null;
@@ -276,6 +337,15 @@ pub async fn delete_file(ctx: &rxferrix::MutationCtx, id: StorageId) -> rxferrix
 #[test]
 #[ignore = "a process of the tests below"]
 fn a_server() {
+    if let Ok(args) = std::env::var("SERVERS_ARGS") {
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        let args = ["server", "servers"].into_iter().map(String::from).chain(args);
+        if let Err(e) = RxFerrix::new().run_args(args.map(Into::into)) {
+            println!("refused: {e:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     let Ok(args) = std::env::var("SERVER_ARGS") else { return };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let started = |app: App| async move { app.mutation::<note_of>((STARTED, 0)).await };
@@ -450,6 +520,136 @@ async fn there_can_be_more_servers_or_fewer() {
     s.kill(primary);
     s.until("another primary", async || s.primary() != primary).await;
     s.mutate(s.primary(), fns::follow_write::path(), json!({ "n": 20 })).await;
+}
+
+/// Servers join and leave, also the primary, and one that is gone, while clients write. The others don't notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_join_and_leave_while_they_are_used() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    s.join = true;
+    let (stop, all) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let writers: Vec<_> =
+        (0..4).map(|i| tokio::spawn(write(s.http, i * 1_000_000, stop.clone(), all.clone()))).collect();
+    let more = async |s: &Servers| {
+        let before = all.load(Ordering::SeqCst);
+        s.until("writes go on", async || all.load(Ordering::SeqCst) > before + 20).await;
+    };
+    let opened = |s: &Servers, i: usize| s.log(i).matches("rxferrix listening on").count();
+    more(&s).await;
+
+    // Two of three have to be left when one is gone.
+    let (removed, said) = s.command(1, &["remove", "b"]).await;
+    assert!(!removed && said.contains("add another one first"), "{said}");
+    let (removed, said) = s.command(1, &["remove", "x"]).await;
+    assert!(!removed && said.contains("there is no server `x`, only a, b, c"), "{said}");
+
+    // A fourth: it counts from the moment it has everything.
+    s.n = 4;
+    s.start(3);
+    s.all_answer().await;
+    s.are(&["a", "b", "c", "d"]).await;
+    more(&s).await;
+    // One of the first three is gone for good, and is taken away without having been there.
+    let primary = s.primary();
+    let gone = (0..3).find(|i| *i != primary).unwrap();
+    let stays = (0..3).find(|i| *i != primary && *i != gone).unwrap();
+    s.kill(gone);
+    more(&s).await;
+    let (removed, said) = s.command(3, &["remove", NAMES[gone]]).await;
+    assert!(removed && said.contains("is gone from the servers"), "{said}{}", s.logs());
+    s.are(&[NAMES[primary], NAMES[stays], "d"]).await;
+    more(&s).await;
+    // When it comes back, it is told so, and stops. It isn't taken for one of them again, until its directory is empty.
+    s.start(gone);
+    assert!(s.ends(gone).await);
+    s.start(gone);
+    assert!(!s.ends(gone).await);
+    assert!(s.log(gone).contains("was removed from the servers"), "{}", s.log(gone));
+
+    // A fifth, then the primary leaves: it stops by itself, and another one takes over.
+    s.n = 5;
+    s.start(4);
+    s.until("the fifth answers", async || s.answers(4).await).await;
+    s.are(&[NAMES[primary], NAMES[stays], "d", "e"]).await;
+    assert_eq!((opened(&s, primary), opened(&s, stays), opened(&s, 3)), (1, 1, 1), "nobody noticed{}", s.logs());
+    let (removed, said) = s.command(stays, &["remove", NAMES[primary]]).await;
+    assert!(removed && said.contains("is gone from the servers"), "{said}{}", s.logs());
+    assert!(s.ends(primary).await);
+    more(&s).await;
+    s.are(&[NAMES[stays], "d", "e"]).await;
+    s.start(primary);
+    assert!(!s.ends(primary).await);
+
+    // Of the first three only one is left. Another comes back, with nothing.
+    s.empty(gone);
+    let http = s.http;
+    s.start_with(gone, &["--join", &s.peers[3].to_string(), "--server-address", &s.peers[gone].to_string()]);
+    s.are(&[NAMES[gone], NAMES[stays], "d", "e"]).await;
+    more(&s).await;
+    // All at once: they know each other, whatever they were started with.
+    let left = [gone, stays, 3, 4];
+    left.iter().for_each(|i| s.kill(*i));
+    left.iter().for_each(|i| s.start(*i));
+    for i in left {
+        s.until("it answers", async || s.answers(i).await).await;
+    }
+    more(&s).await;
+
+    stop.store(true, Ordering::SeqCst);
+    let mut written = Vec::new();
+    for (i, writer) in writers.into_iter().enumerate() {
+        let (done, longest) = tokio::time::timeout(Duration::from_secs(30), writer).await.unwrap().unwrap();
+        assert!(longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
+        written.extend((0..done).map(|n| i as i64 * 1_000_000 + n));
+    }
+    assert_eq!(http, s.http);
+    for i in left {
+        s.until("it has all", async || s.notes(i, 9).await.len() >= written.len()).await;
+        let mut there = s.notes(i, 9).await;
+        there.sort();
+        assert_eq!(there, written, "on {}", NAMES[i]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_every_server_can_join() {
+    let mut s = Servers::new();
+    s.join = true;
+    s.n = 4;
+    // Nobody there yet: it waits, and joins when they have begun.
+    s.start(3);
+    s.until("it asks", async || s.log(3).contains("not one of the servers yet, asking again")).await;
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    s.are(&["a", "b", "c", "d"]).await;
+
+    // Another one of the same name, while that one runs.
+    let join =
+        |s: &Servers| ["--join".into(), s.peers[1].to_string(), "--server-address".into(), s.peers[4].to_string()];
+    let args = join(&s);
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(["--server-name", "d"]).collect();
+    s.start_with(4, &args);
+    assert!(!s.ends(4).await);
+    assert!(s.log(4).contains("there is a server called `d`, and it runs"), "{}", s.log(4));
+    // One with data of its own.
+    s.empty(4);
+    let app = App::open(s.dir(4), AppOptions { role: Role::Alone, ..Default::default() }).await.unwrap();
+    app.db().seal().await.unwrap();
+    drop(app);
+    s.start(4);
+    assert!(!s.ends(4).await);
+    assert!(s.log(4).contains("isn't a copy of the others'"), "{}", s.log(4));
+
+    // One that lost its disk gets another copy, and is what it was.
+    s.kill(3);
+    s.empty(3);
+    s.start(3);
+    s.are(&["a", "b", "c", "d"]).await;
+    // One that is to leave stays after all.
+    let (kept, said) = s.command(0, &["remove", "d", "--cancel"]).await;
+    assert!(kept && said.contains("d stays"), "{said}");
 }
 
 /// The servers are told one after another where one of them is now, while they are used.
@@ -641,6 +841,11 @@ async fn a_restored_backup_is_every_servers_database() {
     let primary = s.primary();
     let away = (primary + 1) % 3;
     s.kill(away);
+    s.until("its end is noticed", async || {
+        let (_, said) = s.command(primary, &["list"]).await;
+        said.lines().any(|l| l.starts_with(NAMES[away]) && l.ends_with("not there"))
+    })
+    .await;
     s.until("it is missed", async || {
         let (status, v) = post(&s, primary, "/api/admin/restore/restart", &token).await;
         assert!(status >= 400, "{v}");
@@ -651,7 +856,7 @@ async fn a_restored_backup_is_every_servers_database() {
     s.all_answer().await;
     s.until("it is restored", async || post(&s, 0, "/api/admin/restore/restart", &token).await.0 == 202).await;
     for i in 0..3 {
-        s.until("it has the backup", async || s.answers(i).await && s.notes(i, 9).await == [1]).await;
+        s.until("it has the backup", async || s.has_notes(i, 9, &[1]).await).await;
         s.until("with the file", async || s.file(i, &file).exists()).await;
         assert!(s.download(i, &file).await == Some(content(1, 200_000)));
     }
@@ -674,7 +879,7 @@ async fn a_restored_backup_is_every_servers_database() {
     tokio::task::spawn_blocking(move || RxFerrix::new().run_args(args)).await.unwrap().unwrap();
     (0..3).for_each(|i| s.start(i));
     for i in 0..3 {
-        s.until("it has the backup", async || s.answers(i).await && s.notes(i, 9).await == [1]).await;
+        s.until("it has the backup", async || s.has_notes(i, 9, &[1]).await).await;
     }
     write(&s, 0, 5).await;
     for i in 0..3 {

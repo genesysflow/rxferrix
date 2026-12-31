@@ -7,6 +7,10 @@
 //! (`crate::db::gate`) until the followers' acknowledgements say so ([`Cluster::acked`]). A follower shows a commit once
 //! the primary says that it is settled.
 //!
+//! **Which servers** there are is in the database ([`list`]), and changes while they run ([`members`]): `--servers` is only
+//! where they begin, and `--join` where a new one asks to be one of them. A server that hears from one that isn't in
+//! its list yet talks with it all the same, over that one's connection.
+//!
 //! **What is where.** The votes are in [`FILE`], written and synced before anything that follows from them is said. The
 //! terms are in the database (`_terms`), so that they are copied and kept with the commits they are of. What a server
 //! has (its last commit) changes only under [`Cluster::applying`], which voting takes too.
@@ -27,68 +31,70 @@ use tokio::sync::{OwnedMutexGuard, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsStream;
 
-use super::follow::link::{self, Protocol, Timing, Tls};
+use super::follow::link::{self, Frames, Protocol, Timing, Tls};
 use super::follow::{self, Incoming};
 use crate::db::gate::Gate;
 use crate::db::storage::{self, Terms};
+use crate::runtime::App;
 
+pub(crate) mod list;
+pub(crate) mod members;
 pub(crate) mod serve;
 pub(crate) mod votes;
 
+use list::{Part, ServerList};
 use votes::{Ballot, Last, Message, Node, Out, Role, Standing};
 
 /// In the data directory: what this server must not forget.
 pub(crate) const FILE: &str = "servers.json";
 
-/// `serve --servers`.
+/// `serve --servers`, or `--join`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
-    /// Which of `servers` this one is.
+    /// Which of the servers this one is.
     pub name: String,
-    /// Every server's name, the same list everywhere, and its address as this one reaches it. The first one's database
+    /// Where the others reach it.
+    pub address: String,
+    /// Every server's name, the same list everywhere, and its address, to begin with ([`list`]). The first one's database
     /// is the one they start with.
     pub servers: Vec<(String, String)>,
+    /// Instead: servers of which one is there to ask.
+    pub join: Vec<String>,
     /// Without a word from the primary for this long, the others elect another.
     pub after: Duration,
 }
 
 impl Options {
     pub fn check(&self) -> crate::Result<()> {
-        let names: std::collections::BTreeSet<&str> = self.servers.iter().map(|(name, _)| name.as_str()).collect();
-        anyhow::ensure!(names.len() == self.servers.len(), "--servers names a server twice");
-        anyhow::ensure!(
-            names.contains(self.name.as_str()),
-            "--servers doesn't have this server, `{}` (--server-name)",
-            self.name
-        );
-        for name in names {
+        for name in self.servers.iter().map(|(name, _)| name).chain([&self.name]) {
             anyhow::ensure!(
                 crate::orgs::valid_name(name) && name != crate::orgs::servers::PRIMARY,
-                "--servers: `{name}` isn't 1 to 63 lowercase letters, digits and dashes, or is `{}`",
+                "`{name}` can't be the name of a server: 1 to 63 lowercase letters, digits and dashes, and not `{}`",
                 crate::orgs::servers::PRIMARY
             );
         }
-        anyhow::ensure!(
-            self.servers.len() >= 3,
-            "--servers needs three or more: with two, neither could tell whether the other is gone or just can't be \
-             reached (--followers and --follow are for two)"
-        );
+        if self.join.is_empty() {
+            let names: std::collections::BTreeSet<&str> = self.servers.iter().map(|(name, _)| name.as_str()).collect();
+            anyhow::ensure!(names.len() == self.servers.len(), "--servers names a server twice");
+            anyhow::ensure!(
+                names.contains(self.name.as_str()),
+                "--servers doesn't have this server, `{}` (--server-name)",
+                self.name
+            );
+            anyhow::ensure!(
+                self.servers.len() >= 3,
+                "--servers needs three or more: with two, neither could tell whether the other is gone or just can't \
+                 be reached (--followers and --follow are for two)"
+            );
+        }
         anyhow::ensure!(self.after >= Duration::from_millis(100), "--primary-after: at least 100ms");
         Ok(())
     }
 
-    /// Where this one is reached.
-    pub fn address(&self) -> &str {
-        self.servers.iter().find(|(name, _)| *name == self.name).map_or("", |(_, address)| address)
-    }
-
-    /// (Not the addresses: one that changes is given to one server after another.)
-    fn list(&self) -> String {
-        self.servers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(",")
-    }
-
-    fn majority(&self) -> usize {
-        self.servers.len() / 2 + 1
+    /// What the servers begin with.
+    fn list(&self) -> Option<ServerList> {
+        let servers = self.servers.iter().map(|(name, address)| (name.as_str(), address.as_str()));
+        (!self.servers.is_empty()).then(|| ServerList::begin(servers))
     }
 }
 
@@ -107,6 +113,26 @@ struct Kept {
     /// there.
     #[serde(default)]
     restoring: bool,
+    /// The one it goes by: without a database there is no other.
+    #[serde(default)]
+    list: Option<ServerList>,
+    /// It isn't one of the servers any more.
+    #[serde(default)]
+    removed: bool,
+}
+
+impl Kept {
+    fn new(own: bool) -> Kept {
+        Kept {
+            id: crate::auth::tokens::random_token(),
+            ballot: None,
+            build: String::new(),
+            own,
+            restoring: false,
+            list: None,
+            removed: false,
+        }
+    }
 }
 
 fn whole(b: &Ballot) -> bool {
@@ -133,21 +159,20 @@ fn write(dir: &Path, kept: &Kept) -> crate::Result<()> {
 /// What a server that is stopped has, to compare it with the others: the last commit, its time (ms since the epoch) and
 /// the term it was made in.
 pub(crate) fn what_it_has(dir: &Path) -> crate::Result<(u64, f64, u64)> {
-    let (ts, terms) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
+    let (ts, terms, _) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
     let conn = storage::open_writer(&dir.join("data.db"))?;
     Ok((ts, storage::read_meta_f64(&conn, storage::META_TIME)?, term_at(&terms, ts)))
 }
 
 /// The servers go on with the database in `dir`, whatever the others have or had. While nothing runs there.
 pub(crate) fn begin_with(dir: &Path) -> crate::Result<()> {
-    let (_, terms) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
-    let known = read(dir)?;
-    let ballot = known.as_ref().and_then(|kept| kept.ballot.as_ref()).map_or(0, |ballot| ballot.term);
+    let (_, terms, list) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
+    let known = read(dir)?.unwrap_or_else(|| Kept::new(false));
+    let ballot = known.ballot.as_ref().map_or(0, |ballot| ballot.term);
     let after = terms.iter().map(|(term, _)| *term).max().unwrap_or(0).max(ballot);
-    let id = known.as_ref().map_or_else(crate::auth::tokens::random_token, |kept| kept.id.clone());
-    let build = known.map(|kept| kept.build).unwrap_or_default();
+    let list = list.or(known.list);
     let ballot = Some(chosen(after, false));
-    write(dir, &Kept { id, ballot, build, own: false, restoring: false })
+    write(dir, &Kept { ballot, list, own: false, restoring: false, removed: false, ..known })
 }
 
 /// A ballot of a later term than any that the others may have come to in the meantime, or another person's choice.
@@ -157,12 +182,15 @@ fn chosen(after: u64, restored: bool) -> Ballot {
 }
 
 /// The database in `dir` was restored from a backup: no other server has any commit of it, whatever their number, and
-/// all of `term` or before make way for it.
-fn renew(dir: &Path, term: u64) -> crate::Result<()> {
+/// all of `term` or before make way for it. The servers are the same as before.
+fn renew(dir: &Path, term: u64, list: Option<&ServerList>) -> crate::Result<()> {
     let conn = storage::open_writer(&dir.join("data.db"))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     crate::db::journal::scrub(&conn)?;
     storage::write_terms(&conn, &vec![(term, 0)])?;
+    if let Some(list) = list {
+        write_list(&conn, list)?;
+    }
     conn.close().map_err(|(_, e)| e)?;
     Ok(())
 }
@@ -170,13 +198,18 @@ fn renew(dir: &Path, term: u64) -> crate::Result<()> {
 /// Have the staged restore take the place of the database in `dir`, which nothing has open. Goes on where it was
 /// interrupted. The ballot with which all make way for it; `None`: it can't be used (its marker says why), and the
 /// database is the one there was.
-fn put_restored(dir: &Path, storage_dir: Option<PathBuf>, after: u64) -> crate::Result<Option<Ballot>> {
+fn put_restored(
+    dir: &Path,
+    storage_dir: Option<PathBuf>,
+    after: u64,
+    list: Option<&ServerList>,
+) -> crate::Result<Option<Ballot>> {
     super::restore::apply_pending(dir, storage_dir)?;
     if super::restore::pending(dir)?.is_some() {
         return Ok(None);
     }
     let ballot = chosen(after, true);
-    renew(dir, ballot.term)?;
+    renew(dir, ballot.term, list)?;
     Ok(Some(ballot))
 }
 
@@ -184,7 +217,7 @@ fn put_restored(dir: &Path, storage_dir: Option<PathBuf>, after: u64) -> crate::
 pub(crate) fn finish_restore(dir: &Path, storage_dir: Option<PathBuf>) -> crate::Result<()> {
     let Some(mut kept) = read(dir)?.filter(|kept| kept.restoring) else { return Ok(()) };
     let after = kept.ballot.as_ref().map_or(0, |ballot| ballot.term);
-    if let Some(ballot) = put_restored(dir, storage_dir, after)? {
+    if let Some(ballot) = put_restored(dir, storage_dir, after, kept.list.as_ref())? {
         kept.ballot = Some(ballot);
     }
     kept.restoring = false;
@@ -196,7 +229,7 @@ pub(crate) fn begin_with_restored(dir: &Path) -> crate::Result<()> {
     let mut kept = read(dir)?.context("not one of several servers")?;
     let after = kept.ballot.as_ref().map_or(0, |ballot| ballot.term);
     let ballot = chosen(after, true);
-    renew(dir, ballot.term)?;
+    renew(dir, ballot.term, kept.list.as_ref())?;
     kept.ballot = Some(ballot);
     kept.own = false;
     write(dir, &kept)
@@ -235,8 +268,14 @@ struct State {
     /// The last commit in the database (while this is the primary: when it became that).
     ts: u64,
     leading: Option<Leading>,
-    /// Of the others that are connected.
-    builds: BTreeMap<String, String>,
+    /// The others that are connected.
+    callers: BTreeMap<String, Caller>,
+    /// Where each of the others was last reached.
+    reached: BTreeMap<String, String>,
+    /// The last commit when this server took the list it has: once that is settled, so is the list.
+    list_at: u64,
+    /// As one of the others: up to where the primary says that a majority has the commits.
+    settled: u64,
     /// The ballot can't be written: this server has no part in anything any more.
     broken: bool,
 }
@@ -253,12 +292,39 @@ impl State {
     }
 }
 
-/// What two servers say first on a connection about votes.
+/// What a server says first on a connection about votes.
 #[derive(Debug, Serialize, Deserialize)]
 struct Greeting {
     from: String,
-    servers: String,
+    /// [`Kept::id`].
+    id: String,
+    address: String,
     build: String,
+    /// The servers, as long as they are those they began with: the same everywhere.
+    begins: Option<String>,
+}
+
+/// What it says then.
+#[derive(Debug, Serialize, Deserialize)]
+enum Said {
+    Vote(Message),
+    /// You aren't one of the servers any more.
+    Removed,
+}
+
+/// Another server, while it is connected.
+struct Caller {
+    id: String,
+    address: String,
+    build: String,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+/// The connections to other servers that this one makes, and keeps up.
+#[derive(Default)]
+struct Links {
+    to: BTreeMap<String, (mpsc::Sender<Message>, tokio::task::AbortHandle)>,
+    stopped: bool,
 }
 
 /// Where the connections for the app go, and where they wait for it: those that come once this server is the primary are
@@ -288,9 +354,17 @@ pub(crate) struct Cluster {
     /// Held while what this server has changes, and while it votes.
     log: Arc<tokio::sync::Mutex<()>>,
     view: watch::Sender<View>,
-    links: BTreeMap<String, mpsc::Sender<Message>>,
+    removed: watch::Sender<bool>,
+    links: Mutex<Links>,
     app: Mutex<Door>,
+    /// Where its tasks run, whoever starts one.
+    runtime: tokio::runtime::Handle,
     tasks: Mutex<JoinSet<()>>,
+    /// Held while the list changes.
+    changes: Arc<tokio::sync::Mutex<()>>,
+    /// As the primary: what a server waits for that is to join or leave.
+    waits: Mutex<BTreeMap<String, String>>,
+    myself: std::sync::Weak<Cluster>,
 }
 
 impl std::fmt::Debug for Cluster {
@@ -303,14 +377,52 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The last commit's ts, and the terms, of the database in `dir`, if there is one.
-fn read_log(dir: &Path) -> crate::Result<Option<(u64, Terms)>> {
+pub(crate) fn read_list(conn: &rusqlite::Connection) -> crate::Result<Option<ServerList>> {
+    let json = storage::read_only_document(conn, <ServerList as crate::schema::Table>::NAME)?;
+    json.map(|json| serde_json::from_str(&json).context("the list of servers")).transpose()
+}
+
+/// Have this list in the place of the one there is. (Without one, whoever has a copy goes by the one it had.)
+fn write_list(conn: &rusqlite::Connection, list: &ServerList) -> crate::Result<()> {
+    let table = <ServerList as crate::schema::Table>::NAME;
+    let Some(json) = storage::read_only_document(conn, table)? else { return Ok(()) };
+    let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&json)?;
+    if let serde_json::Value::Object(list) = serde_json::to_value(list)? {
+        doc.extend(list);
+    }
+    storage::replace_only_document(conn, table, &serde_json::to_string(&doc)?)
+}
+
+/// The last commit's ts, the terms, and the list of servers.
+type Log = (u64, Terms, Option<ServerList>);
+
+/// Of the database in `dir`, if there is one.
+fn read_log(dir: &Path) -> crate::Result<Option<Log>> {
     let path = dir.join("data.db");
     if !path.exists() {
         return Ok(None);
     }
     let conn = storage::open_writer(&path)?;
-    Ok(Some((storage::read_meta_u64(&conn, storage::META_TS)?, storage::read_terms(&conn)?)))
+    Ok(Some((storage::read_meta_u64(&conn, storage::META_TS)?, storage::read_terms(&conn)?, read_list(&conn)?)))
+}
+
+/// The list that a server goes by when it starts: `in_log` is what its database has, and `flag` what it is started with.
+fn begin_list(kept: &Kept, in_log: Option<ServerList>, flag: Option<ServerList>) -> Option<ServerList> {
+    let standing = kept.ballot.as_ref().map(|ballot| ballot.standing);
+    let known = match standing {
+        Some(Standing::Whole | Standing::Founder) => in_log.or_else(|| kept.list.clone()),
+        // (After a restore the database has that of the backup, before the servers go on with it.)
+        _ => kept.list.clone(),
+    };
+    match (standing, known, flag) {
+        // A person began with this server: with whom, `--servers` says.
+        (Some(Standing::Chosen { restored: false, .. }), Some(known), Some(flag)) => {
+            Some(ServerList { version: known.version + 1, removed: known.removed, ..flag })
+        }
+        // They haven't begun yet.
+        (None | Some(Standing::Founder | Standing::New), Some(known), Some(flag)) if known.version == 0 => Some(flag),
+        (_, known, flag) => known.or(flag),
+    }
 }
 
 impl Cluster {
@@ -322,7 +434,7 @@ impl Cluster {
     ) -> crate::Result<Arc<Cluster>> {
         options.check()?;
         let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
-        let founder = options.servers[0].0 == options.name;
+        let founder = options.servers.first().is_some_and(|(name, _)| *name == options.name);
         let log = read_log(dir)?;
         let known = read(dir)?;
         let was_follower = dir.join(follow::MARKER).exists();
@@ -333,41 +445,56 @@ impl Cluster {
                 dir.display()
             );
         }
-        let mut kept = known.unwrap_or_else(|| Kept {
-            id: crate::auth::tokens::random_token(),
-            ballot: None,
-            build: String::new(),
-            own: log.is_some() && !was_follower,
-            restoring: false,
-        });
+        let mut kept = known.unwrap_or_else(|| Kept::new(log.is_some() && !was_follower));
+        anyhow::ensure!(!kept.removed, members::removed(&options.name));
         if log.is_none() && kept.ballot.as_ref().is_some_and(whole) {
             tracing::error!("this server's database is gone: it needs a copy, and doesn't vote before it has one");
             kept.ballot = None;
         }
         // (A copy of another server's: it counts for nothing here.)
-        let (ts, terms) = log.filter(|_| !was_follower || founder).unwrap_or_default();
+        let (ts, terms, in_log) = log.filter(|_| !was_follower || founder).unwrap_or_default();
+        let list =
+            begin_list(&kept, in_log, options.list()).context("--servers or --join: which servers are there?")?;
+        if let Some(flag) = options.list().filter(|flag| flag.names() != list.names()) {
+            tracing::info!(
+                servers = list.names(),
+                "not going by --servers ({}): the servers have changed since they began (`servers list`)",
+                flag.names()
+            );
+        }
+        kept.list = Some(list.clone());
         write(dir, &kept)?;
-        let names: Vec<String> = options.servers.iter().map(|(name, _)| name.clone()).collect();
         let (seed, after) = (rand::random(), options.after);
-        let mut node = Node::new(&options.name, &names, after, kept.ballot.clone(), Duration::ZERO, seed);
+        let mut node = Node::new(&options.name, list, after, kept.ballot.clone(), Duration::ZERO, seed);
         node.seen(terms.iter().map(|(term, _)| *term).max().unwrap_or(0));
         let view = View { term: node.term(), role: Role::Waiting };
-        let (mut links, mut outgoing) = (BTreeMap::new(), Vec::new());
-        for (name, address) in options.servers.iter().filter(|(name, _)| *name != options.name) {
-            let (tx, rx) = mpsc::channel(64);
-            links.insert(name.clone(), tx);
-            outgoing.push((name.clone(), address.clone(), rx));
-        }
-        let cluster = Arc::new(Cluster {
+        let state = State {
+            node,
+            kept,
+            terms,
+            ts,
+            leading: None,
+            callers: BTreeMap::new(),
+            reached: BTreeMap::new(),
+            list_at: ts,
+            settled: 0,
+            broken: false,
+        };
+        let cluster = Arc::new_cyclic(|myself| Cluster {
             dir: dir.to_path_buf(),
             tls: tls.clone(),
             started: Instant::now(),
-            state: Mutex::new(State { node, kept, terms, ts, leading: None, builds: BTreeMap::new(), broken: false }),
+            state: Mutex::new(state),
             log: Default::default(),
             view: watch::Sender::new(view),
-            links,
+            removed: watch::Sender::new(false),
+            links: Mutex::default(),
             app: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
             tasks: Mutex::default(),
+            changes: Default::default(),
+            waits: Mutex::default(),
+            myself: myself.clone(),
             options,
         });
         let mut tasks = lock(&cluster.tasks);
@@ -378,6 +505,9 @@ impl Cluster {
                 if protocol == Protocol::Votes {
                     return cluster.listen(stream).await;
                 }
+                if protocol == Protocol::Servers && cluster.view.borrow().role != Role::Primary {
+                    return members::elsewhere(&cluster, stream).await;
+                }
                 let app = lock(&cluster.app).to.clone();
                 if let Some(app) = app {
                     // (Without an app at the moment, the connection ends: it is tried again.)
@@ -386,16 +516,15 @@ impl Cluster {
                 Ok(())
             }
         }));
-        for (name, address, rx) in outgoing {
-            tasks.spawn(cluster.clone().talk(name, address, rx));
-        }
         tasks.spawn(cluster.clone().tick());
         drop(tasks);
+        cluster.dial(&lock(&cluster.state).node);
         Ok(cluster)
     }
 
     /// Take no part any more. Nothing is said after this.
     pub(crate) async fn stop(&self) {
+        lock(&self.links).stopped = true;
         let mut tasks = std::mem::take(&mut *lock(&self.tasks));
         tasks.shutdown().await;
     }
@@ -427,6 +556,29 @@ impl Cluster {
     // -----------------------------------------------------------------------------------------------------------------
     // Votes
 
+    /// Have a connection to each of the other servers, and to none that isn't one of them.
+    fn dial(&self, node: &Node) {
+        let mut links = lock(&self.links);
+        let (others, Some(cluster)) = (node.others(), self.myself.upgrade()) else { return };
+        if links.stopped {
+            return;
+        }
+        links.to.retain(|name, (_, talking)| {
+            let stays = others.contains(name);
+            if !stays {
+                talking.abort();
+            }
+            stays
+        });
+        for name in others {
+            if !links.to.contains_key(&name) {
+                let (tx, rx) = mpsc::channel(64);
+                let talking = lock(&self.tasks).spawn_on(cluster.clone().talk(name.clone(), rx), &self.runtime);
+                links.to.insert(name, (tx, talking));
+            }
+        }
+    }
+
     /// Have the node do something. What it must not forget is on the disk before anything is sent.
     fn step(&self, f: impl FnOnce(&mut Node, Duration, Last, &mut Out)) {
         let mut state = lock(&self.state);
@@ -446,6 +598,7 @@ impl Cluster {
         if let Some(leading) = &state.leading {
             leading.gate.lease(Some(self.started + state.node.lease().unwrap_or_default()));
         }
+        let told = state.kept.list.as_ref() != Some(state.node.list());
         if let Err(e) = Self::save(&self.dir, &mut state.kept, &state.node) {
             tracing::error!("this server can't take part in choosing the primary any more: writing {FILE}: {e:#}");
             state.broken = true;
@@ -471,17 +624,27 @@ impl Cluster {
             }
             changed
         });
+        if told {
+            // (Another server told it.)
+            self.dial(&state.node);
+        }
+        let links = lock(&self.links);
         for (to, message) in out {
             // (Full, or not connected: as good as lost on the way.)
-            if let Some(link) = self.links.get(&to) {
+            if let Some((link, _)) = links.to.get(&to) {
                 let _ = link.try_send(message);
+            } else if let Some(caller) = state.callers.get(&to)
+                && let Ok(frame) = link::json_frame(&Said::Vote(message))
+            {
+                let _ = caller.tx.try_send(frame);
             }
         }
     }
 
     fn save(dir: &Path, kept: &mut Kept, node: &Node) -> crate::Result<()> {
-        if kept.ballot.as_ref() != node.ballot() {
+        if kept.ballot.as_ref() != node.ballot() || kept.list.as_ref() != Some(node.list()) {
             kept.ballot = node.ballot().cloned();
+            kept.list = Some(node.list().clone());
             kept.own &= !kept.ballot.as_ref().is_some_and(whole);
             write(dir, kept)?;
         }
@@ -512,8 +675,15 @@ impl Cluster {
 
     fn say_why_it_waits(&self) {
         let state = lock(&self.state);
+        let list = state.node.list();
+        if list.get(&self.options.name).is_none() {
+            return tracing::warn!(
+                servers = list.names(),
+                "still waiting: this server isn't one of the others' list. A new one is started with --join"
+            );
+        }
         let missing: Vec<&str> =
-            self.links.keys().map(String::as_str).filter(|name| !state.builds.contains_key(*name)).collect();
+            list.voters().filter(|name| *name != self.options.name && !state.callers.contains_key(*name)).collect();
         let (missing, whole) = (missing.join(", "), state.node.ballot().is_some_and(whole));
         match whole {
             true => tracing::warn!(
@@ -532,8 +702,8 @@ impl Cluster {
     /// Whether a majority runs another version of the app, which can't follow this one.
     fn outdated(&self) -> bool {
         let state = lock(&self.state);
-        let others = state.builds.values().filter(|build| *build != follow::build()).count();
-        others >= self.options.majority()
+        let another = |name: &str| state.callers.get(name).is_some_and(|caller| caller.build != follow::build());
+        state.node.list().quorum(another)
     }
 
     async fn hear(&self, from: &str, message: Message) {
@@ -554,69 +724,261 @@ impl Cluster {
 
     /// Another server's connection, on which it says something.
     async fn listen(&self, stream: TlsStream<TcpStream>) -> crate::Result<()> {
-        follow::session(stream, self.timing(), async |mut read, _tx| {
+        follow::session(stream, self.timing(), async |mut read, tx| {
             let hello: Greeting = read.next_json().await?;
-            anyhow::ensure!(
-                hello.servers == self.options.list() && self.links.contains_key(&hello.from),
-                "`{}` was started with another list of servers: {} there, {} here",
-                hello.from,
-                hello.servers,
-                self.options.list()
-            );
-            lock(&self.state).builds.insert(hello.from.clone(), hello.build);
-            let e = loop {
-                match read.next_json().await {
-                    Ok(message) => self.hear(&hello.from, message).await,
-                    Err(e) => break e,
+            let (from, id) = (hello.from.clone(), hello.id.clone());
+            if self.knows_removed(&id) {
+                follow::send(&tx, &Said::Removed).await?;
+                return follow::read_out(read, tx).await;
+            }
+            self.admit(hello, &tx)?;
+            struct There<'a>(&'a Cluster, &'a str, mpsc::Sender<Vec<u8>>);
+            impl Drop for There<'_> {
+                fn drop(&mut self) {
+                    let mut state = lock(&self.0.state);
+                    if state.callers.get(self.1).is_some_and(|caller| caller.tx.same_channel(&self.2)) {
+                        state.callers.remove(self.1);
+                    }
                 }
+            }
+            let there = There(self, &from, tx);
+            // (It may be removed while it is connected, and have lost the primary before it heard.)
+            let removed = async {
+                while !self.knows_removed(&id) {
+                    tokio::time::sleep(self.options.after / 2).await;
+                }
+                follow::send(&there.2, &Said::Removed).await
             };
-            lock(&self.state).builds.remove(&hello.from);
-            Err(e)
+            tokio::select! {
+                r = self.listen_to(&from, &mut read) => r,
+                r = removed => r,
+            }
         })
         .await
     }
 
-    /// Say to `name` what there is to say, over a connection of this server's own.
-    async fn talk(self: Arc<Self>, name: String, address: String, mut rx: mpsc::Receiver<Message>) {
-        let mut told = None;
+    async fn listen_to(&self, from: &str, read: &mut Frames) -> crate::Result<()> {
         loop {
+            match read.next_json().await? {
+                Said::Vote(message) => self.hear(from, message).await,
+                Said::Removed => self.is_removed()?,
+            }
+        }
+    }
+
+    /// Whether the server with that data directory isn't one of them any more, for certain.
+    fn knows_removed(&self, id: &str) -> bool {
+        let state = lock(&self.state);
+        let settled = state.leading.as_ref().map_or(state.settled, |leading| *leading.settled.borrow());
+        settled >= state.list_at && state.node.list().has_removed(id)
+    }
+
+    /// Take the server that says this for the one of its name.
+    fn admit(&self, hello: Greeting, tx: &mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        let list = state.node.list();
+        anyhow::ensure!(hello.from != self.options.name, "another server is called `{}` as well", hello.from);
+        let begins = (list.version == 0).then(|| list.names());
+        if let (Some(there), Some(here)) = (&hello.begins, &begins) {
+            anyhow::ensure!(
+                there == here,
+                "`{}` was started with another list of servers: {there} there, {here} here. (To add one to those that \
+                 there are, start it with --join instead of --servers)",
+                hello.from
+            );
+        }
+        if let Some(known) = state.callers.get(&hello.from) {
+            anyhow::ensure!(known.id == hello.id, "there are two servers called `{}`", hello.from);
+        }
+        let Greeting { from, id, address, build, .. } = hello;
+        state.callers.insert(from, Caller { id, address, build, tx: tx.clone() });
+        Ok(())
+    }
+
+    /// Where the server may be reached: where it says itself, what the list has, what this one was started with.
+    fn addresses(&self, state: &State, name: &str) -> Vec<String> {
+        let says = state.callers.get(name).map(|caller| caller.address.clone());
+        let listed = state.node.list().get(name).map(|s| s.address.clone());
+        let flag = self.options.servers.iter().find(|(of, _)| of == name).map(|(_, address)| address.clone());
+        let mut all: Vec<String> = Vec::new();
+        for address in says.into_iter().chain(listed).chain(flag).filter(|a| !a.is_empty()) {
+            if !all.contains(&address) {
+                all.push(address);
+            }
+        }
+        all
+    }
+
+    /// Say to `name` what there is to say, over a connection of this server's own.
+    async fn talk(self: Arc<Self>, name: String, mut rx: mpsc::Receiver<Message>) {
+        let mut told = None;
+        let mut tried = 0;
+        loop {
+            let addresses = self.addresses(&lock(&self.state), &name);
             let talking = async {
-                let stream = self.tls.connect(&address, Protocol::Votes, self.timing()).await?;
+                let address = addresses.get(tried % addresses.len().max(1)).context("nobody knows its address")?;
+                let stream = self.tls.connect(address, Protocol::Votes, self.timing()).await?;
+                lock(&self.state).reached.insert(name.clone(), address.clone());
                 follow::session(stream, self.timing(), async |mut read, tx| {
-                    let (from, servers) = (self.options.name.clone(), self.options.list());
-                    follow::send(&tx, &Greeting { from, servers, build: follow::build().into() }).await?;
+                    let greeting = {
+                        let state = lock(&self.state);
+                        let list = state.node.list();
+                        Greeting {
+                            from: self.options.name.clone(),
+                            id: state.kept.id.clone(),
+                            address: self.options.address.clone(),
+                            build: follow::build().into(),
+                            begins: (list.version == 0).then(|| list.names()),
+                        }
+                    };
+                    follow::send(&tx, &greeting).await?;
                     // (What waited until now is old.)
                     while rx.try_recv().is_ok() {}
-                    let mut ends = std::pin::pin!(read.next());
-                    loop {
-                        tokio::select! {
-                            r = &mut ends => anyhow::bail!("it said something: {} bytes", r?.len()),
-                            message = rx.recv() => {
-                                let message = message.context("this server stops")?;
-                                follow::send_frames(&tx, link::json_frame(&message)?).await?;
-                            }
+                    let saying = async {
+                        loop {
+                            let message = Said::Vote(rx.recv().await.context("this server stops")?);
+                            follow::send_frames(&tx, link::json_frame(&message)?).await?;
                         }
+                    };
+                    // (One in whose list this server isn't yet answers here.)
+                    tokio::select! {
+                        r = self.listen_to(&name, &mut read) => r,
+                        r = saying => r,
                     }
-                    #[allow(unreachable_code)]
-                    Ok::<_, crate::Error>(())
                 })
                 .await
             };
+            let connected = Instant::now();
             if let Err(e) = talking.await
                 && told.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(30))
             {
                 told = Some(Instant::now());
                 tracing::warn!(server = name, "no connection to another server: {e:#}");
             }
+            if connected.elapsed() < self.options.after * 2 {
+                tried += 1;
+            }
             tokio::time::sleep(self.options.after / 10).await;
         }
     }
 
     // -----------------------------------------------------------------------------------------------------------------
+    // The list
+
+    /// The servers, as this one goes by them.
+    pub(crate) fn list(&self) -> ServerList {
+        lock(&self.state).node.list().clone()
+    }
+
+    /// The database has this list now, with `ts` its last commit.
+    fn listed(&self, state: &mut State, list: ServerList, ts: u64) -> crate::Result<()> {
+        let parts = |list: &ServerList| list.servers.iter().map(|s| (s.name.clone(), s.part)).collect::<Vec<_>>();
+        if parts(state.node.list()) != parts(&list) {
+            let (joining, leaving) = (list.are(Part::Joining), list.are(Part::Leaving));
+            tracing::info!(servers = list.names(), joining, leaving, "the servers have changed");
+        }
+        state.node.listed(self.started.elapsed(), list);
+        state.list_at = ts;
+        self.dial(&state.node);
+        Self::save(&self.dir, &mut state.kept, &state.node)
+    }
+
+    /// Once nothing has the database open: this server was the primary while the list was changing, and has yet to see
+    /// what became of that.
+    pub(crate) fn look(&self) -> crate::Result<()> {
+        if !lock(&self.state).node.is_changing() {
+            return Ok(());
+        }
+        if let Some((ts, _, Some(list))) = read_log(&self.dir)? {
+            self.listed(&mut lock(&self.state), list, ts)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves once this server isn't one of them any more.
+    pub(crate) async fn removed(&self) {
+        let mut removed = self.removed.subscribe();
+        if removed.wait_for(|removed| *removed).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn is_removed(&self) -> crate::Result<()> {
+        let mut state = lock(&self.state);
+        if !state.kept.removed {
+            state.kept.removed = true;
+            write(&self.dir, &state.kept)?;
+            drop(state);
+            self.removed.send_replace(true);
+        }
+        Ok(())
+    }
+
+    /// As one of the others: the primary says that a majority has the commits up to `ts`.
+    pub(crate) fn settled(&self, ts: u64) -> crate::Result<()> {
+        let me = {
+            let mut state = lock(&self.state);
+            state.settled = state.settled.max(ts);
+            state.kept.id.clone()
+        };
+        if self.knows_removed(&me) { self.is_removed() } else { Ok(()) }
+    }
+
+    /// As the primary of `term`, whose app is `app`: have the list that `to` makes of the one there is, if it makes one. Once
+    /// that is settled, and at one time only one. Goes on to its end if this is dropped. The list there is then.
+    pub(crate) async fn change(
+        &self,
+        app: &App,
+        term: u64,
+        to: impl FnOnce(&ServerList) -> crate::Result<Option<ServerList>> + Send + 'static,
+    ) -> crate::Result<ServerList> {
+        let (cluster, app) = (self.myself.upgrade().context("the server stops")?, app.clone());
+        let changing = tokio::spawn(async move {
+            let _one = cluster.changes.lock().await;
+            let next = {
+                let mut state = lock(&cluster.state);
+                anyhow::ensure!(state.leading.as_ref().is_some_and(|l| l.term == term), "not the primary any more");
+                anyhow::ensure!(!state.node.is_changing(), "it isn't known what became of the last change");
+                let Some(next) = to(state.node.list())? else { return Ok(state.node.list().clone()) };
+                state.node.changing(next.clone());
+                next
+            };
+            let written = app.write(|db| async move {
+                match db.query::<ServerList>().first().await? {
+                    Some(there) => db.replace(there.id, next).await,
+                    None => db.insert(next).await.map(|_| ()),
+                }
+            });
+            let written = written.await;
+            if let Err(e) = &written
+                && e.is::<crate::error::Unconfirmed>()
+            {
+                // (Another one is the primary, or this one stops. It looks when it goes on: [`look`](Cluster::look).)
+                return written.map(|()| ServerList::default());
+            }
+            let list = app.db().with_writer(read_list).await?;
+            let list = {
+                let mut state = lock(&cluster.state);
+                let state = &mut *state;
+                let list = list.unwrap_or_else(|| state.node.list().clone());
+                let ts = app.db().gate().latest();
+                cluster.listed(state, list.clone(), ts)?;
+                cluster.settle(state)?;
+                list
+            };
+            written?;
+            Ok(list)
+        });
+        changing.await?
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
     // The primary
 
-    /// The first commit in the database will be of `term`. Before the app opens, which makes commits.
-    pub(crate) fn begin(&self, term: u64) -> crate::Result<()> {
+    /// The first commit in the database will be of `term`. Before the app opens, which makes commits. True: with it, the
+    /// servers begin, or begin anew, and it has to have their list.
+    pub(crate) fn begin(&self, term: u64) -> crate::Result<bool> {
         super::backup::create_private_dir_all(&self.dir)?;
         let conn = storage::open_writer(&self.dir.join("data.db"))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -628,9 +990,19 @@ impl Cluster {
             term_at(&terms, began) == term && terms.contains(&(term, began)),
             "the database knows of a later term than {term}: {terms:?}"
         );
+        let in_log = read_list(&conn)?;
+        let mut state = lock(&self.state);
+        let state = &mut *state;
+        state.terms = terms;
+        let standing = state.node.ballot().map(|ballot| ballot.standing);
+        let begins = matches!(standing, Some(Standing::Founder | Standing::Chosen { .. })) || in_log.is_none();
+        match in_log {
+            Some(list) if !begins => self.listed(state, list, began)?,
+            // (Whoever gets a copy before that commit must not go by what was there.)
+            _ => write_list(&conn, state.node.list())?,
+        }
         conn.close().map_err(|(_, e)| e)?;
-        lock(&self.state).terms = terms;
-        Ok(())
+        Ok(begins)
     }
 
     /// The primary's app is open, with this gate, which is shut. `None`: it isn't the primary any more. Else the ts up to
@@ -654,12 +1026,15 @@ impl Cluster {
         let state = &mut *state;
         let leading = state.leading.as_mut().filter(|l| l.term == term).context("not the primary any more")?;
         leading.acked.insert(name.to_string(), ts);
+        self.settle(state)
+    }
+
+    /// See up to where a majority has the commits now.
+    fn settle(&self, state: &mut State) -> crate::Result<()> {
+        let Some(leading) = &state.leading else { return Ok(()) };
         // (What another one has, this one had before.)
-        let own = leading.gate.latest().max(ts);
-        let acked = leading.acked.values().copied();
-        let Some(settled) = votes::settled(own, acked, self.options.servers.len(), leading.from) else {
-            return Ok(());
-        };
+        let own = leading.acked.values().copied().max().unwrap_or(0).max(leading.gate.latest());
+        let Some(settled) = state.node.settled(own, &leading.acked, leading.from) else { return Ok(()) };
         if settled <= *leading.settled.borrow() {
             return Ok(());
         }
@@ -691,14 +1066,15 @@ impl Cluster {
     /// `behind`: by how many commits they may be (while there are more).
     pub(crate) fn may_restore(&self, behind: u64) -> crate::Result<()> {
         let state = lock(&self.state);
+        let list = state.node.list();
         let have = state.leading.as_ref().map_or(0, |leading| {
             let settled = *leading.settled.borrow();
-            leading.acked.values().filter(|ts| **ts + behind >= settled).count()
+            leading.acked.iter().filter(|(name, ts)| list.votes(name) && **ts + behind >= settled).count()
         });
-        if have < self.options.majority() {
+        if have < list.majority() {
             let message = format!(
                 "A backup is only restored while {} of the other servers are there and up to date, and {have} are",
-                self.options.majority()
+                list.majority()
             );
             return Err(crate::UserError::new("servers_missing", message).into());
         }
@@ -720,16 +1096,18 @@ impl Cluster {
             state.kept.restoring = true;
             write(&self.dir, &state.kept)?;
         }
-        let dir = self.dir.clone();
+        self.look()?;
+        let (dir, list) = (self.dir.clone(), self.list());
         let put = tokio::task::spawn_blocking(move || {
-            let ballot = put_restored(&dir, storage_dir, term)?;
+            let ballot = put_restored(&dir, storage_dir, term, Some(&list))?;
             Ok::<_, crate::Error>((ballot, read_log(&dir)?))
         });
         let (restored, log) = put.await??;
         let mut state = lock(&self.state);
         state.leading = None;
         state.kept.restoring = false;
-        (state.ts, state.terms) = log.context("the database is gone")?;
+        (state.ts, state.terms, _) = log.context("the database is gone")?;
+        (state.list_at, state.settled) = (state.ts, 0);
         let done = restored.is_some();
         if let Some(ballot) = restored {
             state.kept.ballot = Some(ballot);
@@ -762,11 +1140,13 @@ impl Cluster {
         let mut view = self.view();
         loop {
             {
-                let view = view.borrow_and_update();
-                if let Role::Following(primary) = &view.role
-                    && let Some((_, address)) = self.options.servers.iter().find(|(name, _)| name == primary)
-                {
-                    return (address.clone(), view.term);
+                let view = view.borrow_and_update().clone();
+                if let Role::Following(primary) = &view.role {
+                    let state = lock(&self.state);
+                    let last = state.reached.get(primary).cloned();
+                    if let Some(address) = last.or_else(|| self.addresses(&state, primary).into_iter().next()) {
+                        return (address, view.term);
+                    }
                 }
             }
             if view.changed().await.is_err() {
@@ -824,9 +1204,19 @@ impl Cluster {
         may.then_some(still)
     }
 
-    /// With that lock: every commit up to `ts` is on the disk.
-    pub(crate) fn applied(&self, _still: &OwnedMutexGuard<()>, ts: u64) {
-        lock(&self.state).ts = ts;
+    /// With that lock: every commit up to `ts` is on the disk, and with them this list, if it is another one.
+    pub(crate) fn applied(&self, _still: &OwnedMutexGuard<()>, ts: u64, list: Option<ServerList>) -> crate::Result<()> {
+        let Some(list) = list else {
+            lock(&self.state).ts = ts;
+            return Ok(());
+        };
+        {
+            let mut state = lock(&self.state);
+            state.ts = ts;
+            self.listed(&mut state, list, ts)?;
+        }
+        // (It may have been said already how far that is settled.)
+        self.settled(0)
     }
 
     /// With that lock: the terms are on the disk.
@@ -840,10 +1230,14 @@ impl Cluster {
         let _still = self.log.clone().lock_owned().await;
         anyhow::ensure!(lock(&self.state).node.may_replace(term), "there is another primary meanwhile");
         let (dir, copy) = (self.dir.clone(), copy.to_path_buf());
-        let (ts, terms) = tokio::task::spawn_blocking(move || put_in_place(&dir, &copy)).await??;
+        let (ts, terms, list) = tokio::task::spawn_blocking(move || put_in_place(&dir, &copy)).await??;
         let mut state = lock(&self.state);
-        (state.ts, state.terms) = (ts, terms);
+        let state = &mut *state;
+        (state.ts, state.terms, state.settled) = (ts, terms, 0);
         state.node.filled();
+        if let Some(list) = list {
+            self.listed(state, list, ts)?;
+        }
         state.kept.ballot = state.node.ballot().cloned();
         state.kept.build = follow::build().to_string();
         write(&self.dir, &state.kept)
@@ -852,7 +1246,7 @@ impl Cluster {
 
 /// At no moment is there neither the old database nor the new one: what a server has said it has, it must have, whenever
 /// it is killed.
-fn put_in_place(dir: &Path, copy: &Path) -> crate::Result<(u64, Terms)> {
+fn put_in_place(dir: &Path, copy: &Path) -> crate::Result<Log> {
     let path = dir.join("data.db");
     if path.exists() {
         // Its last commits are in its WAL, which must not be there when the new one is.

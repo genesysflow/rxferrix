@@ -1,12 +1,13 @@
 //! Servers that crash, stand still, lose their disks and hear each other late, twice, in one direction or not at all,
 //! with the time running at another speed on each: what was answered must stay. The same with one of the rules left out
-//! must go wrong ([`Broken`]), or this proves nothing. When the clocks run nearly alike, what a primary may answer from
+//! must go wrong ([`Broken`]), or this proves nothing. Meanwhile servers join and leave. When the clocks run nearly alike, what a primary may answer from
 //! what it has must also be the latest.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{Ballot, Last, Message, Node, Out, Role, Standing, settled};
+use super::{Ballot, Last, Message, Node, Out, Role, ServerList, Standing};
+use crate::ops::cluster::list::{ListedServer, Part};
 
 /// A rule that is left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,12 +31,19 @@ enum Broken {
     LeaseFromTheStart,
     /// A primary answers reads as long as it doesn't know of another.
     NoLease,
+    /// The list changes again before the last change is settled.
+    ChangesAtOnce,
+    /// The primary counts by the new list alone, and changes it before it knows that an earlier primary's changes are
+    /// settled or gone.
+    ChangesUnsettled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Entry {
     term: u64,
     value: u64,
+    /// The servers from here on: which of [`Sim::lists`].
+    list: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +76,16 @@ enum Packet {
         n: u64,
         ts: u64,
     },
+    /// To a server that asked to be one: it is in this list, not as one that votes.
+    Joined {
+        id: String,
+        term: u64,
+        list: ServerList,
+    },
+    /// The server with this id isn't one of them any more.
+    Removed {
+        id: String,
+    },
 }
 
 /// What survives a crash.
@@ -75,6 +93,8 @@ enum Packet {
 struct Disk {
     ballot: Option<Ballot>,
     log: Option<Vec<Entry>>,
+    /// The one it went by last; without a database it has no other.
+    list: ServerList,
 }
 
 /// The primary's side of a follower's connection.
@@ -101,13 +121,32 @@ struct Server {
     shown: u64,
     /// When it last became the primary, by its clock.
     elected: Duration,
+    part: Taking,
+    id: String,
+    /// As the primary: the commit with which the list changes, until that is settled.
+    changing: Option<u64>,
+    /// It was the primary when the list was changing: it has yet to look what became of that.
+    unsure: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    Part,
+    /// It has asked to be one of the servers.
+    Asked,
+    No,
 }
 
 struct Sim {
     broken: Broken,
     /// The clocks run nearly alike.
     even: bool,
+    /// How many there are to begin with; those after them may join.
+    begin: usize,
     names: Vec<String>,
+    lists: Vec<ServerList>,
+    joined: usize,
+    removed: usize,
     servers: Vec<Server>,
     /// By when they arrive.
     network: Vec<(u64, usize, usize, Packet)>,
@@ -144,11 +183,16 @@ fn last(log: &Option<Vec<Entry>>) -> Last {
 }
 
 impl Sim {
-    fn new(servers: usize, seed: u64, broken: Broken, even: bool) -> Sim {
+    fn new(begin: usize, seed: u64, broken: Broken, even: bool) -> Sim {
+        // (With some that may join later. What takes many runs to go wrong takes even more with them.)
+        let changes = !matches!(broken, Broken::NoCommitOfItsTerm | Broken::ForgetsVotes);
+        let servers = begin + if changes { 3 } else { 0 };
         let names: Vec<String> = (0..servers).map(|i| format!("s{i}")).collect();
+        let list = ServerList::begin(names[..begin].iter().map(|name| (name.as_str(), "")));
         let mut sim = Sim {
             broken,
             even,
+            begin,
             servers: Vec::new(),
             network: Vec::new(),
             cut: vec![vec![[false; 2]; servers]; servers],
@@ -165,14 +209,17 @@ impl Sim {
             before: Vec::new(),
             omen: None,
             names,
+            lists: Vec::new(),
+            joined: 0,
+            removed: 0,
         };
         for i in 0..servers {
             let pace = sim.pace();
             let clock = Duration::from_millis(sim.below(1 << 20));
             // The first one had a database before there were others.
-            let log = (i == 0).then(|| vec![Entry { term: 0, value: 0 }; 3]);
+            let log = (i == 0).then(|| vec![Entry { term: 0, value: 0, list: None }; 3]);
             sim.servers.push(Server {
-                disk: Disk { ballot: None, log },
+                disk: Disk { ballot: None, log, list: list.clone() },
                 node: None,
                 pace,
                 clock,
@@ -182,6 +229,10 @@ impl Sim {
                 welcome: 0,
                 shown: 0,
                 elected: Duration::ZERO,
+                part: if i < begin { Taking::Part } else { Taking::No },
+                id: format!("{i}"),
+                changing: None,
+                unsure: false,
             });
             sim.start(i);
         }
@@ -202,7 +253,42 @@ impl Sim {
         (self.random >> 33) % n
     }
 
+    /// The servers, as the disk of `i` has them.
+    fn list(&self, i: usize) -> ServerList {
+        let Disk { ballot, log, list } = &self.servers[i].disk;
+        let chosen = |b: &Ballot| matches!(b.standing, Standing::Founder | Standing::Chosen { .. });
+        let whole = ballot.as_ref().is_some_and(|b| Self::has_all(b) && !chosen(b));
+        let latest = log.iter().flatten().rev().find_map(|e| e.list);
+        match latest.filter(|_| whole) {
+            Some(n) => self.lists[n].clone(),
+            None => list.clone(),
+        }
+    }
+
+    /// The server's node goes by what is on its disk.
+    fn listed(&mut self, i: usize) {
+        let list = self.list(i);
+        let me = &mut self.servers[i];
+        if let Some(node) = &mut me.node {
+            node.listed(me.clock, list.clone());
+            me.disk.list = list;
+        }
+    }
+
+    /// Some server counts it.
+    fn counts(&self, i: usize) -> bool {
+        (0..self.names.len()).any(|of| self.servers[of].part == Taking::Part && self.list(of).votes(&self.names[i]))
+    }
+
+    /// All that count, but for these, have what they said they have.
+    fn others_are_whole(&self, but: &[usize]) -> bool {
+        (0..self.names.len()).all(|i| but.contains(&i) || !self.counts(i) || self.settled_in(i))
+    }
+
     fn start(&mut self, i: usize) {
+        if self.servers[i].part != Taking::Part {
+            return;
+        }
         let seed = self.below(1 << 30);
         let me = &mut self.servers[i];
         if me.disk.log.is_none() && me.disk.ballot.as_ref().is_some_and(Self::has_all) {
@@ -213,13 +299,117 @@ impl Sim {
             me.disk.ballot = Some(Ballot { term: 0, vote: None, standing: Standing::Whole });
             me.disk.log = Some(Vec::new());
         }
-        me.node = Some(Node::new(&self.names[i], &self.names, AFTER, me.disk.ballot.clone(), me.clock, seed));
-        (me.leads, me.follows, me.shown) = (None, None, 0);
+        (me.leads, me.follows, me.shown, me.changing, me.unsure) = (None, None, 0, None, false);
+        let list = self.list(i);
+        let me = &mut self.servers[i];
+        me.node = Some(Node::new(&self.names[i], list, AFTER, me.disk.ballot.clone(), me.clock, seed));
     }
 
     fn crash(&mut self, i: usize) {
         self.servers[i].node = None;
         (self.servers[i].leads, self.servers[i].follows) = (None, None);
+    }
+
+    /// It isn't one of the servers any more. It may ask to be, as another one.
+    fn leaves(&mut self, i: usize) {
+        self.crash(i);
+        self.servers[i].part = Taking::No;
+        self.servers[i].disk = Disk::default();
+        self.removed += 1;
+    }
+
+    /// A new disk.
+    fn wipe(&mut self, i: usize) {
+        self.crash(i);
+        self.values += 1;
+        self.servers[i].id = format!("{i}-{}", self.values);
+        self.servers[i].disk = Disk::default();
+        self.servers[i].part = Taking::Asked;
+    }
+
+    /// As the primary: the next commit has this list.
+    fn change_to(&mut self, i: usize, list: ServerList) {
+        self.lists.push(list.clone());
+        self.values += 1;
+        let entry = Entry {
+            term: self.servers[i].leads.as_ref().unwrap().0,
+            value: self.values,
+            list: Some(self.lists.len() - 1),
+        };
+        let me = &mut self.servers[i];
+        let node = me.node.as_mut().unwrap();
+        match self.broken {
+            Broken::ChangesUnsettled => {
+                node.listed(me.clock, list.clone());
+                me.disk.list = list;
+            }
+            _ => node.changing(list),
+        }
+        let log = me.disk.log.as_mut().unwrap();
+        log.push(entry);
+        me.changing = Some(log.len() as u64);
+        self.count(i);
+    }
+
+    /// As the primary: what there is to do about the list.
+    fn change(&mut self, i: usize) {
+        // (Not always at once, and not always the first: several may be joining.)
+        let (grows, skip) = (self.calm || self.below(3) == 0, self.below(3) as usize);
+        let me = &self.servers[i];
+        let Some((term, from, peers)) = &me.leads else { return };
+        if self.broken != Broken::ChangesUnsettled && me.shown < *from {
+            return;
+        }
+        if self.broken != Broken::ChangesAtOnce && me.changing.is_some() {
+            return;
+        }
+        let (term, log) = (*term, me.disk.log.as_ref().unwrap());
+        let list = log.iter().rev().find_map(|e| e.list).map(|n| self.lists[n].clone()).expect("the first of its term");
+        let near = log.len().saturating_sub(20) as u64;
+        let mut has: Vec<&str> = peers.iter().filter(|(_, p)| p.acked >= near).map(|(name, _)| name.as_str()).collect();
+        let near = |s: &&ListedServer| grows && s.part == Part::Joining && has.contains(&s.name.as_str());
+        let joining: Vec<_> = list.servers.iter().filter(near).collect();
+        let grown = joining.get(skip % joining.len().max(1));
+        let gone = list.servers.iter().find(|s| s.part == Part::Leaving);
+        has.push(&self.names[i]);
+        if list.get(&self.names[i]).is_none() {
+            return self.step(i, |node, now, _, out| node.resign(now, out));
+        }
+        let unknown = list.servers.iter().find(|s| s.id.is_none() && has.contains(&s.name.as_str()));
+        let next = if let Some(s) = unknown {
+            let n = self.names.iter().position(|name| *name == s.name).unwrap();
+            list.with(&s.name, |s| s.id = Some(self.servers[n].id.clone()))
+        } else if let Some(s) = grown {
+            self.joined += 1;
+            list.with(&s.name, |s| s.part = Part::Member)
+        } else if let Some(s) = gone {
+            if s.name == self.names[i] {
+                return self.step(i, |node, now, _, out| node.resign(now, out));
+            }
+            list.without(&s.name)
+        } else if let Some(n) = (0..self.names.len()).find(|n| self.servers[*n].part == Taking::Asked) {
+            let (name, id) = (self.names[n].clone(), self.servers[n].id.clone());
+            match list.get(&name) {
+                None => list.joined_by(&name, "", &id),
+                Some(s) if s.id.as_ref() != Some(&id) => list.with(&name, |s| s.id = Some(id)),
+                Some(_) => return self.send(i, n, Packet::Joined { id, term, list }),
+            }
+        } else if !self.calm {
+            let n = self.below(self.names.len() as u64) as usize;
+            if self.servers[n].part == Taking::No {
+                return self.wipe(n);
+            }
+            if list.voters().count() <= 3 || !list.votes(&self.names[n]) {
+                return;
+            }
+            list.with(&self.names[n], |s| s.part = Part::Leaving)
+        } else {
+            return;
+        };
+        if self.broken == Broken::ChangesAtOnce {
+            self.listed(i);
+        }
+        self.change_to(i, next);
     }
 
     fn send(&mut self, from: usize, to: usize, packet: Packet) {
@@ -273,12 +463,16 @@ impl Sim {
         }
         f(node, now, has, &mut out);
         me.disk.ballot = node.ballot().cloned();
+        me.disk.list = node.list().clone();
         if broken == Broken::ForgetsVotes
             && let Some(ballot) = &mut me.disk.ballot
         {
             ballot.vote = None;
         }
         let (role, term) = (node.role(), node.term());
+        if role != Role::Primary && me.changing.take().is_some() {
+            me.unsure = true;
+        }
         match role {
             Role::Primary if me.leads.as_ref().is_none_or(|(of, ..)| *of != term) => {
                 let log = me.disk.log.get_or_insert_default();
@@ -290,7 +484,20 @@ impl Sim {
                 assert!(other.is_none_or(|o| o == i), "two primaries of term {term}");
                 self.omen = Some((self.now + 1 + self.random % 300, i, (self.random >> 20) % 12));
                 self.values += 1;
-                log.push(Entry { term, value: self.values });
+                // The first commit of a beginning has the list.
+                let standing = me.disk.ballot.as_ref().unwrap().standing;
+                let begins = matches!(standing, Standing::Founder | Standing::Chosen { .. });
+                let list = (begins || log.iter().all(|e| e.list.is_none())).then(|| {
+                    let mut list = me.disk.list.clone();
+                    list.version += u32::from(standing != Standing::Founder);
+                    self.lists.push(list);
+                    self.lists.len() - 1
+                });
+                log.push(Entry { term, value: self.values, list });
+                (me.changing, me.unsure) = (None, false);
+                if list.is_none() {
+                    self.listed(i);
+                }
             }
             Role::Primary => {}
             Role::Following(primary) => {
@@ -346,20 +553,63 @@ impl Sim {
         let from = if self.broken == Broken::NoCommitOfItsTerm { 0 } else { *from };
         let ts = match self.broken {
             Broken::AnsweredAtOnce => Some(own),
-            _ => settled(own, peers.values().map(|p| p.acked), self.names.len(), from),
+            _ => {
+                let acked = peers.iter().map(|(name, p)| (name.clone(), p.acked)).collect();
+                me.node.as_ref().unwrap().settled(own, &acked, from)
+            }
         };
         if let Some(ts) = ts {
             self.step(i, |node, _, _, _| node.founded());
             self.show(i, ts);
+            if self.servers[i].changing.is_some_and(|at| at <= ts) {
+                self.servers[i].changing = None;
+                self.listed(i);
+                // (A smaller majority may have more.)
+                self.count(i);
+            }
         }
     }
 
+    /// What a server says to one that it knows isn't one of them any more.
+    fn tells(&mut self, i: usize, to: usize) -> bool {
+        let me = &self.servers[i];
+        let shown = &me.disk.log.as_deref().unwrap_or_default()[..me.shown as usize];
+        let Some(list) = shown.iter().rev().find_map(|e| e.list) else { return false };
+        let id = self.servers[to].id.clone();
+        let removed = self.lists[list].has_removed(&id);
+        if removed {
+            self.send(i, to, Packet::Removed { id });
+        }
+        removed
+    }
+
     fn arrive(&mut self, from: usize, to: usize, packet: Packet) {
+        let me = &mut self.servers[to];
+        if let Packet::Joined { id, term, list } = &packet
+            && me.part == Taking::Asked
+            && me.id == *id
+        {
+            // One that has been counted already may have voted: it asks what the others know.
+            let ballot = Ballot { term: *term, vote: Some(self.names[from].clone()), standing: Standing::Lost };
+            me.disk.ballot = Some(ballot).filter(|_| !list.votes(&self.names[to]));
+            me.disk.list = list.clone();
+            me.part = Taking::Part;
+            return self.start(to);
+        }
         if self.servers[to].node.is_none() {
             return;
         }
         match packet {
+            Packet::Joined { .. } => {}
+            Packet::Removed { id } => {
+                if self.servers[to].id == id {
+                    self.leaves(to);
+                }
+            }
             Packet::Vote(message) => {
+                if self.tells(to, from) {
+                    return;
+                }
                 self.step(to, |node, now, last, out| node.tick(now, last, out));
                 let from = self.names[from].clone();
                 self.step(to, |node, now, last, out| node.hear(now, last, &from, message, out));
@@ -449,6 +699,7 @@ impl Sim {
         // (With another history before it, what it showed is none of this process's any more: it starts over.)
         me.shown = me.shown.min(ts);
         self.show(i, if broken == Broken::ShownEarly { ts } else { settled });
+        self.listed(i);
         self.send(i, from, Packet::Ack { term, n, ts });
     }
 
@@ -465,18 +716,41 @@ impl Sim {
     /// A majority loses its disks. A person has the servers go on with the best of what is left.
     fn disaster(&mut self) {
         let n = self.names.len();
-        if !(0..n).all(|i| self.settled_in(i)) {
+        if !self.others_are_whole(&[]) {
             return;
         }
         (0..n).for_each(|i| self.crash(i));
-        let mut lost: Vec<usize> = (0..n).collect();
-        while lost.len() > n / 2 + 1 {
+        let mut lost: Vec<usize> = (0..n).filter(|i| self.counts(*i)).collect();
+        let all = lost.len();
+        // (Not one that is about to hear that it isn't one of them any more.)
+        let is_one: Vec<bool> = (0..n).map(|i| self.settled_in(i) && self.list(i).votes(&self.names[i])).collect();
+        while lost.len() > all / 2 + 1 {
             lost.remove(self.below(lost.len() as u64) as usize);
         }
+        let left = (0..n).filter(|i| !lost.contains(i) && is_one[*i]);
+        let Some(best) = left.max_by_key(|i| last(&self.servers[*i].disk.log)) else { return };
         for i in &lost {
             self.servers[*i].disk = Disk::default();
         }
-        let best = (0..n).filter(|i| !lost.contains(i)).max_by_key(|i| last(&self.servers[*i].disk.log)).unwrap();
+        // They are started with this one's list. (Whoever joined or left in what is lost, didn't.)
+        let mut list = self.list(best);
+        list.version += 1;
+        list.servers.retain(|s| s.part != Part::Joining);
+        list.servers.iter_mut().for_each(|s| s.id = None);
+        for i in 0..n {
+            let one = list.votes(&self.names[i]);
+            if !one || self.servers[i].part != Taking::Part {
+                self.servers[i].disk = Disk::default();
+            }
+            if self.servers[i].disk.ballot.is_none() {
+                self.values += 1;
+                self.servers[i].id = format!("{i}-{}", self.values);
+            }
+            self.servers[i].part = if one { Taking::Part } else { Taking::No };
+            if one {
+                self.servers[i].disk.list = list.clone();
+            }
+        }
         let disk = &mut self.servers[best].disk;
         let after = disk.ballot.as_ref().unwrap().term;
         let term = (after + 1).max(1000 + self.now);
@@ -505,20 +779,26 @@ impl Sim {
         // Enough others have everything.
         let settled = self.servers[i].shown;
         let peers = &self.servers[i].leads.as_ref().unwrap().2;
+        let list = self.list(i);
         let there = |name: &str| {
             let peer = self.names.iter().position(|n| n == name).unwrap();
             self.servers[peer].node.is_some() && self.whole(peer)
         };
-        let have = peers.iter().filter(|(name, p)| p.acked >= settled && there(name)).count();
-        if settled == 0 || have < self.names.len() / 2 + 1 {
+        let have = peers.iter().filter(|(name, p)| p.acked >= settled && list.votes(name) && there(name)).count();
+        if settled == 0 || have < list.majority() {
             return;
         }
         self.restoring = None;
         let log = self.servers[i].disk.log.clone().unwrap();
         let term = (self.servers[i].disk.ballot.as_ref().unwrap().term + 1).max(1000 + self.now);
         let keep = 1 + self.below(log.len() as u64) as usize;
-        let log: Vec<Entry> = log[..keep].iter().map(|e| Entry { term, ..*e }).collect();
+        // The servers are those there are, not those there were.
+        self.lists.push(list);
+        let mut log: Vec<Entry> = log[..keep].iter().map(|e| Entry { term, list: None, ..*e }).collect();
+        log[0].list = Some(self.lists.len() - 1);
         self.servers[i].disk.log = Some(log.clone());
+        self.listed(i);
+        self.servers[i].changing = None;
         (self.servers[i].leads, self.servers[i].shown) = (None, 0);
         self.restored.push(log);
         self.step(i, |node, now, last, out| node.choose(now, last, term, out));
@@ -556,10 +836,17 @@ impl Sim {
             0..25 => self.crash(i),
             25..30 => {
                 // Only one at a time: with its disk goes what it had.
-                if (0..self.names.len()).all(|o| o == i || self.settled_in(o)) {
-                    self.crash(i);
-                    self.servers[i].disk = Disk::default();
+                if self.servers[i].part == Taking::Part && self.others_are_whole(&[i]) {
+                    let begin = self.begin;
                     self.wipes += 1;
+                    if begin == self.names.len() || i < begin && self.below(2) == 0 {
+                        // It was there when they began, and is started with that list again.
+                        self.crash(i);
+                        let names = self.names[..begin].iter().map(|name| (name.as_str(), ""));
+                        self.servers[i].disk = Disk { list: ServerList::begin(names), ..Disk::default() };
+                    } else {
+                        self.wipe(i);
+                    }
                 }
             }
             30..32 => self.disaster(),
@@ -627,6 +914,9 @@ impl Sim {
             let me = &mut self.servers[i];
             me.clock += Duration::from_micros((1000.0 * me.pace) as u64);
             if me.node.is_none() {
+                if self.servers[i].part != Taking::Part {
+                    continue;
+                }
                 if self.calm || self.below(600) == 0 {
                     self.start(i);
                 }
@@ -644,11 +934,21 @@ impl Sim {
             if self.below(30) == 0 {
                 self.replicate(i);
             }
+            if self.servers[i].unsure && self.below(100) == 0 {
+                self.servers[i].unsure = false;
+                self.listed(i);
+            }
             let restoring = self.restoring.is_some_and(|(of, ..)| of == i);
+            // (Without that rule, it takes a change right after an election.)
+            let often = if self.broken == Broken::ChangesUnsettled { 30 } else { 300 };
+            let changes = self.names.len() > self.begin;
+            if self.servers[i].leads.is_some() && !restoring && changes && self.below(often) == 0 {
+                self.change(i);
+            }
             if self.servers[i].leads.is_some() && !restoring && self.below(40) == 0 {
                 self.values += 1;
                 let (term, ..) = *self.servers[i].leads.as_ref().unwrap();
-                self.servers[i].disk.log.as_mut().unwrap().push(Entry { term, value: self.values });
+                self.servers[i].disk.log.as_mut().unwrap().push(Entry { term, value: self.values, list: None });
                 self.count(i);
             }
         }
@@ -669,13 +969,19 @@ impl Sim {
     fn state(&self) -> String {
         let of =
             |s: &Server| format!("{:?} {:?} {:?}", last(&s.disk.log), s.node.as_ref().map(Node::role), s.disk.ballot);
-        self.servers.iter().map(of).collect::<Vec<_>>().join("\n")
+        let lists = (0..self.names.len()).map(|i| format!("{:?} {:?}", self.servers[i].part, self.list(i)));
+        self.servers.iter().map(of).chain(lists).collect::<Vec<_>>().join("\n")
     }
 
     /// Whether all have what was shown, but for the last few.
     fn agree(&self) -> bool {
         let most = self.seen.len().saturating_sub(100);
-        self.servers.iter().all(|s| {
+        let latest = self.seen.values().rev().find_map(|e| e.list).map(|n| &self.lists[n]);
+        let is_one = |i: usize| latest.is_none_or(|list| list.get(&self.names[i]).is_some());
+        self.servers.iter().enumerate().all(|(i, s)| {
+            if !is_one(i) {
+                return true;
+            }
             let log = s.disk.log.as_deref().unwrap_or_default();
             log.len() >= most && log.iter().zip(self.seen.values()).all(|(has, seen)| has == seen)
         })
@@ -697,18 +1003,40 @@ impl Sim {
         while waited < 15_000 || !self.agree() {
             self.millisecond();
             waited += 1;
+            if waited == 30_000 {
+                // Someone sees that these are started with a list of long ago.
+                let list = self.seen.values().rev().find_map(|e| e.list).map(|n| self.lists[n].clone());
+                for i in 0..self.names.len() {
+                    let me = &mut self.servers[i];
+                    if let Some(list) = &list
+                        && me.part == Taking::Part
+                        && me.disk.ballot.is_none()
+                    {
+                        me.disk.list = list.clone();
+                        self.start(i);
+                    }
+                }
+            }
             assert!(waited < 60_000, "{STUCK}: they don't agree: {}", self.state());
         }
         let before = self.seen.len();
         (0..5000).for_each(|_| self.millisecond());
         assert!(self.seen.len() > before, "{STUCK}: nothing is answered any more: {}", self.state());
-        (self.seen.len(), self.primaries.len(), self.wipes, self.disasters, self.before.len())
+        [
+            self.seen.len(),
+            self.primaries.len(),
+            self.wipes,
+            self.disasters,
+            self.before.len(),
+            self.joined,
+            self.removed,
+        ]
     }
 }
 
-/// The commits shown, the primaries, the disks lost, the times that a majority of them were at once, and the backups
-/// restored.
-type Ran = (usize, usize, usize, usize, usize);
+/// The commits shown, the primaries, the disks lost, the times that a majority of them were at once, the backups
+/// restored, and the servers that joined and left.
+type Ran = [usize; 7];
 
 fn runs(servers: usize, seeds: std::ops::Range<u64>, broken: Broken, even: bool) -> Vec<Result<Ran, String>> {
     std::thread::scope(|scope| {
@@ -753,45 +1081,62 @@ fn nothing_goes_wrong(even: bool) {
             all.len(),
             &failed[..failed.len().min(5)]
         );
-        let sum =
-            all.iter().flatten().fold((0, 0, 0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4));
+        let sum = all.iter().flatten().fold([0; 7], |sum: Ran, ran| std::array::from_fn(|n| sum[n] + ran[n]));
+        let [shown, primaries, wiped, disasters, restored, joined, left] = sum;
         println!(
-            "{servers} servers, even: {even}: {} runs, {} commits shown, {} primaries, {} disks lost, {} times a majority, {} backups restored",
+            "{servers} servers, even: {even}: {} runs, {shown} commits shown, {primaries} primaries, {wiped} disks \
+             lost, {disasters} times a majority, {restored} backups restored, {joined} joined, {left} left",
             all.len(),
-            sum.0,
-            sum.1,
-            sum.2,
-            sum.3,
-            sum.4
         );
-        assert!(sum.0 > 100 * all.len() && sum.1 > 3 * all.len() && sum.2 > 0 && sum.3 > 0 && sum.4 > 0, "{sum:?}");
+        assert!(shown > 100 * all.len() && primaries > 3 * all.len() && sum.iter().all(|n| *n > 0), "{sum:?}");
     }
 }
 
-/// Each rule is needed, and this would show it.
+/// Each rule is needed, and this would show it. (With where to begin: some take thousands of runs to go wrong.)
 #[test]
 fn without_a_rule_it_goes_wrong() {
     use Broken::*;
-    std::panic::set_hook(Box::new(|_| {}));
-    const AT_ONCE: u64 = 500;
-    // (With where to begin: some take thousands of runs to go wrong.)
-    for (broken, servers, begin) in [
+    it_goes_wrong(&[
         (AnsweredAtOnce, 3, 0),
         (AnyLog, 3, 0),
         (AppliedAfterVoting, 3, 0),
-        (NoCommitOfItsTerm, 5, 16_000),
         (HollowVotes, 3, 0),
-        (ForgetsVotes, 3, 34_000),
         (ShownEarly, 3, 0),
         (LeaseFromTheStart, 3, 0),
         (NoLease, 3, 0),
-    ] {
+    ]);
+}
+
+#[test]
+fn without_a_commit_of_its_term_it_goes_wrong() {
+    it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_000)]);
+}
+
+#[test]
+fn when_votes_are_forgotten_it_goes_wrong() {
+    it_goes_wrong(&[(Broken::ForgetsVotes, 3, 34_000)]);
+}
+
+#[test]
+fn without_a_rule_for_changes_it_goes_wrong() {
+    use Broken::*;
+    it_goes_wrong(&[(ChangesUnsettled, 4, 0), (ChangesAtOnce, 3, 0)]);
+}
+
+fn it_goes_wrong(without: &[(Broken, usize, u64)]) {
+    std::panic::set_hook(Box::new(|_| {}));
+    const AT_ONCE: u64 = 500;
+    let noticed = |e: &String| ["shown before", "two primaries", "answers without"].iter().any(|what| e.contains(what));
+    // `VOTES_FROM`: to look for where to begin.
+    let from: Option<u64> = std::env::var("VOTES_FROM").ok().and_then(|n| n.parse().ok());
+    for (broken, servers, begin) in without.iter().copied() {
+        let begin = from.unwrap_or(begin);
         let wrong = (0..100).find_map(|i| {
             let from = begin + i * AT_ONCE;
-            let even = matches!(broken, LeaseFromTheStart | NoLease);
+            let even = matches!(broken, Broken::LeaseFromTheStart | Broken::NoLease);
             let all = runs(servers, from..from + AT_ONCE, broken, even);
-            let wrong: Vec<_> = all.into_iter().filter_map(Result::err).filter(|e| !e.contains(STUCK)).collect();
-            wrong.first().map(|first| format!("{} of {AT_ONCE}, {first}", wrong.len()))
+            let wrong: Vec<_> = all.into_iter().filter_map(Result::err).filter(noticed).collect();
+            wrong.first().map(|first| format!("from {from}, {} of {AT_ONCE}, {first}", wrong.len()))
         });
         println!("{broken:?}: {wrong:?}");
         assert!(wrong.is_some(), "{broken:?} was not noticed");

@@ -13,6 +13,7 @@ use anyhow::Context;
 use futures::future::BoxFuture;
 use tokio::sync::watch;
 
+use super::list::ServerList;
 use super::votes::Role as Voted;
 use super::{Cluster, Options};
 use crate::ops::follow::{self, Elected, Feed, FeedOptions, FollowOptions, Incoming, NeedsCopy, Role};
@@ -53,10 +54,13 @@ pub(crate) enum Ended {
     Stopped,
     /// It isn't the primary any more, and its start hooks have run: they can't once more in this process.
     StartAgain,
+    /// It isn't one of the servers any more.
+    Removed,
 }
 
 enum Round {
     Stopped,
+    Removed,
     Next,
     NeedsCopy,
     /// The database is another one, from a backup, with which the others are to go on.
@@ -100,11 +104,18 @@ impl Server {
         );
         // For the votes: it lives as long as the server does, whatever the app does.
         let outer = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let cluster = outer.block_on(async {
-            let listener = tokio::net::TcpListener::bind(self.peers).await;
-            let listener = listener.with_context(|| format!("listening for other servers on {}", self.peers))?;
-            Cluster::start(&self.dir, self.cluster.clone(), listener).await
-        })?;
+        let listener = outer.block_on(tokio::net::TcpListener::bind(self.peers));
+        let listener = listener.with_context(|| format!("listening for other servers on {}", self.peers))?;
+        let joined = outer.block_on(async {
+            tokio::select! {
+                joined = super::members::join(&self.dir, &self.cluster) => joined.map(|()| true),
+                _ = stopped.wait_for(|s| *s) => Ok(false),
+            }
+        });
+        if !joined? {
+            return Ok(Ended::Stopped);
+        }
+        let cluster = outer.block_on(Cluster::start(&self.dir, self.cluster.clone(), listener))?;
         self.options.elects = true;
         if let Some(mut server) = self.org_server.take().filter(|_| self.options.orgs.is_some()) {
             server.name = self.cluster.name.clone();
@@ -112,7 +123,7 @@ impl Server {
             let id = blake3::hash(format!("server {}", cluster.id()).as_bytes()).to_hex();
             server.id = id[..16].to_string();
             server.listed = true;
-            server.address = Some(self.cluster.address().to_string());
+            server.address = Some(self.cluster.address.clone());
             self.options.org_server = Some(server);
         }
         let had_hooks = !self.on_start.is_empty();
@@ -127,6 +138,10 @@ impl Server {
             tracing::debug!("nothing is left of it");
             match round {
                 Ok(Round::Stopped) => break Ok(Ended::Stopped),
+                Ok(Round::Removed) => {
+                    tracing::warn!("{}", super::members::removed(&self.cluster.name));
+                    break Ok(Ended::Removed);
+                }
                 Ok(Round::Next) if had_hooks && self.on_start.is_empty() => break Ok(Ended::StartAgain),
                 // (They don't look for another one before this one is back.)
                 Ok(Round::Restored) if had_hooks && self.on_start.is_empty() => {
@@ -159,6 +174,10 @@ impl Server {
         needs_copy: bool,
         stopped: &mut watch::Receiver<bool>,
     ) -> crate::Result<Round> {
+        {
+            let cluster = cluster.clone();
+            tokio::task::spawn_blocking(move || cluster.look()).await??;
+        }
         let mut view = cluster.view();
         let files = follow::files::place(&self.dir, &self.options);
         if let Some(files) = files.clone() {
@@ -170,6 +189,7 @@ impl Server {
             crate::ops::takeover::sd_notify(status);
             tokio::select! {
                 known = view.wait_for(|view| view.role != Voted::Waiting) => known?.clone(),
+                () = cluster.removed() => return Ok(Round::Removed),
                 _ = stopped.wait_for(|s| *s) => return Ok(Round::Stopped),
             }
         };
@@ -182,6 +202,7 @@ impl Server {
             crate::ops::takeover::sd_notify("STATUS=copying the database\nEXTEND_TIMEOUT_USEC=60000000");
             let copied = tokio::select! {
                 copied = follow::copy_from_elected(&self.dir, files.as_deref(), &options, cluster) => copied,
+                () = cluster.removed() => return Ok(Round::Removed),
                 _ = stopped.wait_for(|s| *s) => return Ok(Round::Stopped),
             };
             if let Err(e) = copied {
@@ -220,10 +241,10 @@ impl Server {
         let started = Instant::now();
         // (Kept until the end: whoever connects waits for the app.)
         let handed = cluster.serve();
-        {
+        let begins = {
             let cluster = cluster.clone();
-            tokio::task::spawn_blocking(move || cluster.begin(term)).await??;
-        }
+            tokio::task::spawn_blocking(move || cluster.begin(term)).await??
+        };
         let mut options = self.options.clone();
         options.role = Role::Primary;
         // (An administrator may ask for it, whatever starts this process.)
@@ -251,9 +272,16 @@ impl Server {
         };
         tokio::pin!(lost);
         // Earlier commits, whose servers may all be gone, are settled by one of this term.
+        let first = async {
+            if begins {
+                let begin = |list: &ServerList| Ok(Some(list.clone()));
+                return cluster.change(&app, term, begin).await.map(|_| ());
+            }
+            app.db().commit_nothing().await.map(|_| ())
+        };
         let confirmed = tokio::select! {
-            ts = app.db().commit_nothing() => match ts {
-                Ok(_) => true,
+            first = first => match first {
+                Ok(()) => true,
                 Err(e) if e.is::<crate::error::Unconfirmed>() => false,
                 Err(e) => return Err(e),
             },
@@ -268,7 +296,8 @@ impl Server {
             crate::server::warn_without_socket_limit_per_ip(&app);
             if app.org_registry().is_some() {
                 // Orgs from before there were several servers.
-                crate::orgs::servers::adopt(&app, &cluster.options.servers[0].0).await?;
+                let first = cluster.list().servers.first().map(|s| s.name.clone());
+                crate::orgs::servers::adopt(&app, &first.unwrap_or_default()).await?;
             }
             let pending = if self.migrate { Vec::new() } else { app.complete_empty_migrations().await? };
             for hook in std::mem::take(&mut self.on_start) {
@@ -302,6 +331,7 @@ impl Server {
             () = &mut lost => End::Lost,
             _ = stopped.wait_for(|s| *s) => End::Stopping,
             _ = restart.requested() => End::Restoring,
+            () = super::members::keep(&app, cluster, term) => unreachable!("it never ends"),
         };
         let closed = self.close(cluster, app, Some(server), Some(feed), end).await?;
         if end != End::Restoring {
@@ -404,12 +434,13 @@ impl Server {
         };
         tokio::pin!(elected);
         let mut ended = None;
-        let mut stopping = false;
+        let (mut stopping, mut removed) = (false, false);
         // Until then what is here may be commits that nobody else has.
         let ready = tokio::select! {
             r = confirms.wait_for(|c| *c) => r.is_ok(),
             r = &mut following => { ended = Some(r); false }
             () = &mut elected => false,
+            () = cluster.removed() => { (stopping, removed) = (true, true); false }
             _ = stopped.wait_for(|s| *s) => { stopping = true; false }
         };
         if ready {
@@ -431,6 +462,11 @@ impl Server {
                         stopping = true;
                     }
                     () = &mut elected => {}
+                    () = cluster.removed() => {
+                        tracing::info!("this server isn't one of the servers any more");
+                        crate::ops::takeover::sd_notify("STOPPING=1");
+                        (stopping, removed) = (true, true);
+                    }
                     r = &mut following => ended = Some(r),
                 }
                 app.begin_drain();
@@ -451,6 +487,7 @@ impl Server {
         app.logs().flush().await?;
         app.db().seal().await?;
         match ended? {
+            _ if removed => Ok(Round::Removed),
             _ if stopping => Ok(Round::Stopped),
             Ok(()) => Ok(Round::Next),
             Err(e) if e.is::<NeedsCopy>() => {

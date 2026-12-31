@@ -451,7 +451,9 @@ impl Listener {
                 match protocol {
                     Protocol::Orgs => serve(&main, stream).await,
                     Protocol::Frames => super::moving::serve(&main, stream, timing).await,
-                    Protocol::Http | Protocol::Votes => anyhow::bail!("this server isn't a primary"),
+                    Protocol::Http | Protocol::Votes | Protocol::Servers => {
+                        anyhow::bail!("this server isn't a primary")
+                    }
                 }
             }
         }));

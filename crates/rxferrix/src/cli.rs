@@ -49,7 +49,8 @@ enum Command {
     Backup(crate::ops::cli::BackupArgs),
     /// Restore a backup into the data directory (offline: refuses while a server uses it).
     Restore(crate::ops::cli::RestoreArgs),
-    /// Servers that elect their primary (`serve --servers`), when too few are left, or come, for a vote.
+    /// Servers that elect their primary (`serve --servers`): which there are, taking one away, and what to do when too
+    /// few are left for a vote.
     #[command(subcommand)]
     Servers(ServersCommand),
     /// Export tables as JSONL or CSV; works while the server runs.
@@ -146,8 +147,32 @@ enum AdminCommand {
     Disable2fa(AdminEmailArgs),
 }
 
+/// How a command reaches the servers.
+#[derive(Args, Debug, Clone)]
+struct ServersArgs {
+    /// The data directory of one of the servers: it has their key (`auth_secret.key`), and says where they are.
+    #[arg(long, default_value = "fx_data")]
+    dir: PathBuf,
+    /// Where one of the servers is (`host:port`, as in --servers), if the directory has only the key.
+    #[arg(long, value_name = "HOST:PORT", value_delimiter = ',')]
+    at: Vec<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum ServersCommand {
+    /// Which servers there are, and how they are. (To add one: `serve --join`.)
+    List(ServersArgs),
+    /// Take a server away, while the others go on: its organizations move to others, another one is the primary, then
+    /// it stops. Also one that is gone for good. Three others must be left. Waits until it is done; it goes on without
+    /// this command.
+    Remove {
+        name: String,
+        /// It isn't to go any more.
+        #[arg(long)]
+        cancel: bool,
+        #[command(flatten)]
+        servers: ServersArgs,
+    },
     /// Have the servers go on with the database of this one, without waiting for those that have not come, or lost their
     /// disks. Run it where this server's data is, while it is stopped, then start it. Writes that only missing servers
     /// have are lost: use the server with the latest commit. (While a majority works, it goes on without this.)
@@ -779,7 +804,85 @@ fn check(args: CheckArgs) -> crate::Result<()> {
     Ok(())
 }
 
-fn servers(ServersCommand::Begin { dir, yes }: ServersCommand) -> crate::Result<()> {
+fn servers(command: ServersCommand) -> crate::Result<()> {
+    use crate::ops::cluster::members::{Reply, Request, Status, ask_from};
+    let asking = || tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let refused = |reply: Reply| match reply {
+        Reply::Refused(why) => anyhow::anyhow!("{why}"),
+        other => anyhow::anyhow!("an answer to something else: {other:?}"),
+    };
+    let list = async |args: &ServersArgs| match ask_from(&args.dir, &args.at, &Request::List).await? {
+        Reply::Servers(all) => Ok(all),
+        other => Err(refused(other)),
+    };
+    match command {
+        ServersCommand::Begin { dir, yes } => begin_with(dir, yes),
+        ServersCommand::List(args) => asking()?.block_on(async {
+            list(&args).await?.iter().for_each(|server| println!("{}", describe(server)));
+            Ok(())
+        }),
+        ServersCommand::Remove { name, cancel: true, servers } => asking()?.block_on(async {
+            match ask_from(&servers.dir, &servers.at, &Request::Keep { name: name.clone() }).await? {
+                Reply::Done => println!("{name} stays."),
+                other => return Err(refused(other)),
+            }
+            Ok(())
+        }),
+        ServersCommand::Remove { name, cancel: false, servers } => asking()?.block_on(async {
+            match ask_from(&servers.dir, &servers.at, &Request::Remove { name: name.clone() }).await? {
+                Reply::Done => println!("{name} is to go. (This only waits: `--cancel` has it stay.)"),
+                other => return Err(refused(other)),
+            }
+            let mut said = None;
+            let mut failed = 0;
+            loop {
+                let all: Vec<Status> = match list(&servers).await {
+                    Ok(all) => all,
+                    // (Another one is becoming the primary.)
+                    Err(e) if failed < 30 => {
+                        failed += 1;
+                        tracing::debug!("{e:#}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                failed = 0;
+                let Some(server) = all.into_iter().find(|s| s.name == name) else { break };
+                if server.part == crate::ops::cluster::list::Part::Member {
+                    anyhow::bail!("{name} stays after all: someone said so");
+                }
+                if server.waits.is_some() && server.waits != said {
+                    println!("Waiting: {}.", server.waits.as_deref().unwrap_or_default());
+                    said = server.waits;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            println!("{name} is gone from the servers.");
+            Ok(())
+        }),
+    }
+}
+
+fn describe(server: &crate::ops::cluster::members::Status) -> String {
+    use crate::ops::cluster::list::Part;
+    let what = match (server.primary, server.part, server.connected, server.behind) {
+        (true, ..) => "primary".to_string(),
+        (_, _, false, _) => "not there".to_string(),
+        (_, _, true, None) => "there, without everything yet".to_string(),
+        (_, _, true, Some(0)) => "up to date".to_string(),
+        (_, _, true, Some(n)) => format!("{n} commits behind"),
+    };
+    let part = match server.part {
+        Part::Member => "",
+        Part::Joining => ", joining",
+        Part::Leaving => ", leaving",
+    };
+    let waits = server.waits.as_ref().map(|waits| format!(" ({waits})")).unwrap_or_default();
+    format!("{:<16} {:<28} {what}{part}{waits}", server.name, server.address)
+}
+
+fn begin_with(dir: PathBuf, yes: bool) -> crate::Result<()> {
     let _lock = crate::ops::DirLock::acquire(&dir).context("stop this server first")?;
     let (ts, time, term) = crate::ops::cluster::what_it_has(&dir)?;
     let at = crate::ops::file_timestamp(time);
@@ -1307,7 +1410,7 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
     if let Some(primary) = args.ops.follow.clone() {
         return serve_follower(args, configured, primary);
     }
-    if !args.ops.servers.is_empty() {
+    if args.ops.elects() {
         return serve_among(args, configured);
     }
     let Configured { mut options, listen, web, on_start, public_url, lock_wait, max_worker_threads } = configured;

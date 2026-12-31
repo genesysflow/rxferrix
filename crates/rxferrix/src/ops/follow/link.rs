@@ -40,10 +40,12 @@ pub(crate) enum Protocol {
     Orgs,
     /// Frames, about who is the primary (`crate::ops::cluster`).
     Votes,
+    /// Frames, about which servers there are (`crate::ops::cluster::members`).
+    Servers,
 }
 
 impl Protocol {
-    const ALL: [Protocol; 4] = [Protocol::Frames, Protocol::Http, Protocol::Orgs, Protocol::Votes];
+    const ALL: [Protocol; 5] = [Protocol::Frames, Protocol::Http, Protocol::Orgs, Protocol::Votes, Protocol::Servers];
 
     fn name(self) -> &'static [u8] {
         match self {
@@ -51,6 +53,7 @@ impl Protocol {
             Protocol::Http => b"rxferrix-follow-http/1",
             Protocol::Orgs => b"rxferrix-orgs/1",
             Protocol::Votes => b"rxferrix-votes/1",
+            Protocol::Servers => b"rxferrix-servers/1",
         }
     }
 }

@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -432,13 +433,18 @@ impl Drop for Ticket {
 /// The connections of [`Wants::NewFiles`].
 pub(crate) struct Spread {
     /// How many others make a majority with this one.
-    enough: usize,
+    enough: AtomicUsize,
     to: Mutex<HashMap<u64, mpsc::UnboundedSender<Ticket>>>,
 }
 
 impl Spread {
-    pub(super) fn new(servers: usize) -> Spread {
-        Spread { enough: servers / 2, to: Mutex::default() }
+    pub(super) fn new(majority: usize) -> Spread {
+        Spread { enough: AtomicUsize::new(majority - 1), to: Mutex::default() }
+    }
+
+    /// The servers have changed.
+    pub(super) fn among(&self, majority: usize) {
+        self.enough.store(majority - 1, Ordering::Relaxed);
     }
 
     fn to(&self) -> MutexGuard<'_, HashMap<u64, mpsc::UnboundedSender<Ticket>>> {
@@ -456,7 +462,8 @@ impl Spread {
             sending.state.send_modify(|(_, left)| *left += 1);
             let _ = to.send(Ticket(sending.clone()));
         }
-        let _ = state.wait_for(|(have, left)| *have >= self.enough || have + left < self.enough).await;
+        let enough = self.enough.load(Ordering::Relaxed);
+        let _ = state.wait_for(|(have, left)| *have >= enough || have + left < enough).await;
     }
 
     pub(super) async fn serve(&self, connection: u64, app: &App, mut read: Frames, tx: Out) -> crate::Result<()> {

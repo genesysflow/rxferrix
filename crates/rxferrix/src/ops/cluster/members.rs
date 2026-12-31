@@ -59,6 +59,8 @@ pub(crate) enum Reply {
         term: u64,
         list: ServerList,
     },
+    /// To one that wants to join: with that id it was one of them, and was removed. Another id is another server.
+    Removed,
     Done,
     Refused(String),
 }
@@ -164,14 +166,14 @@ pub(crate) async fn join(dir: &Path, options: &Options) -> crate::Result<()> {
         }
     };
     let tls = Tls::new(crate::auth::tokens::Keys::load_or_create(dir)?.follow_key())?;
-    let request = Request::Join {
-        name: options.name.clone(),
-        address: options.address.clone(),
-        id: kept.id.clone(),
-        build: follow::build().into(),
-    };
     let mut backoff = Backoff::default();
     loop {
+        let request = Request::Join {
+            name: options.name.clone(),
+            address: options.address.clone(),
+            id: kept.id.clone(),
+            build: follow::build().into(),
+        };
         match ask(&tls, &options.join, &request).await {
             Ok(Reply::Joined { primary, term, list }) => {
                 // One that votes in it may have done so, and forgotten: it asks the others what they know.
@@ -180,6 +182,11 @@ pub(crate) async fn join(dir: &Path, options: &Options) -> crate::Result<()> {
                 tracing::info!(servers = list.names(), "one of the servers now: it votes once it has everything");
                 kept.list = Some(list);
                 return write(dir, &kept);
+            }
+            // (It had lost its disk, asked, and was removed before it heard the answer.)
+            Ok(Reply::Removed) => {
+                kept = Kept::new(false);
+                write(dir, &kept)?;
             }
             Ok(Reply::Refused(why)) => anyhow::bail!("the other servers don't take this one: {why}"),
             Ok(other) => anyhow::bail!("an answer to something else: {other:?}"),
@@ -267,6 +274,9 @@ async fn add(
     }
     if !crate::orgs::valid_name(&name) || name == crate::orgs::servers::PRIMARY {
         return refuse(format!("`{name}` can't be the name of a server"));
+    }
+    if cluster.list().has_removed(&id) {
+        return Ok(Reply::Removed);
     }
     let there = cluster.caller(&name).is_some_and(|caller| caller != id) || name == cluster.options.name;
     let list = cluster.change(app, term, move |list| {

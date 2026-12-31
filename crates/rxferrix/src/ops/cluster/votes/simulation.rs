@@ -366,21 +366,22 @@ impl Sim {
         let (term, log) = (*term, me.disk.log.as_ref().unwrap());
         let list = log.iter().rev().find_map(|e| e.list).map(|n| self.lists[n].clone()).expect("the first of its term");
         let near = log.len().saturating_sub(20) as u64;
-        let mut has: Vec<&str> = peers.iter().filter(|(_, p)| p.acked >= near).map(|(name, _)| name.as_str()).collect();
-        let near = |s: &&ListedServer| grows && s.part == Part::Joining && has.contains(&s.name.as_str());
-        let joining: Vec<_> = list.servers.iter().filter(near).collect();
-        let grown = joining.get(skip % joining.len().max(1));
-        let gone = list.servers.iter().find(|s| s.part == Part::Leaving);
-        has.push(&self.names[i]);
+        let mut has: Vec<String> =
+            peers.iter().filter(|(_, p)| p.acked >= near).map(|(name, _)| name.clone()).collect();
+        has.push(self.names[i].clone());
+        let has = |name: &str| has.iter().any(|has| has == name);
         if list.get(&self.names[i]).is_none() {
             return self.step(i, |node, now, _, out| node.resign(now, out));
         }
-        let unknown = list.servers.iter().find(|s| s.id.is_none() && has.contains(&s.name.as_str()));
+        let unknown = list.servers.iter().find(|s| s.id.is_none() && has(&s.name));
+        let near = |s: &&ListedServer| grows && s.part == Part::Joining && has(&s.name);
+        let joining: Vec<_> = list.servers.iter().filter(near).collect();
+        let grown = joining.get(skip % joining.len().max(1));
+        let gone = list.servers.iter().find(|s| s.part == Part::Leaving);
         let next = if let Some(s) = unknown {
             let n = self.names.iter().position(|name| *name == s.name).unwrap();
             list.with(&s.name, |s| s.id = Some(self.servers[n].id.clone()))
         } else if let Some(s) = grown {
-            self.joined += 1;
             list.with(&s.name, |s| s.part = Part::Member)
         } else if let Some(s) = gone {
             if s.name == self.names[i] {
@@ -388,6 +389,10 @@ impl Sim {
             }
             list.without(&s.name)
         } else if let Some(n) = (0..self.names.len()).find(|n| self.servers[*n].part == Taking::Asked) {
+            if list.has_removed(&self.servers[n].id) {
+                self.values += 1;
+                self.servers[n].id = format!("{n}-{}", self.values);
+            }
             let (name, id) = (self.names[n].clone(), self.servers[n].id.clone());
             match list.get(&name) {
                 None => list.joined_by(&name, "", &id),
@@ -406,9 +411,19 @@ impl Sim {
         } else {
             return;
         };
+        let there = |name: &str| {
+            let n = self.names.iter().position(|of| of == name).unwrap();
+            self.servers[n].node.is_some() && self.whole(n)
+        };
+        let careless = matches!(self.broken, Broken::ChangesAtOnce | Broken::ChangesUnsettled);
+        if !careless && !next.quorum(|name| has(name) && there(name)) {
+            // (Nothing would be answered before more of them are there.)
+            return;
+        }
         if self.broken == Broken::ChangesAtOnce {
             self.listed(i);
         }
+        self.joined += usize::from(next.voters().count() > list.voters().count());
         self.change_to(i, next);
     }
 

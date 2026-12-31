@@ -20,6 +20,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
 - A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
+- A cleanup of old jobs that fails at startup is logged and tried again later, instead of failing the start.
+- The app's frontend: `Accept-Encoding: gzip;q=0, *` no longer gets gzip. The dashboard's files have `ETag`s, so a browser that has them gets a 304.
 
 ### Performance
 
@@ -29,11 +31,24 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Queries that return lists run 7% to 10% faster**, as documents are decoded without being copied out of the database first.
 - **Changes of long lists reach live queries sooner:** 6.1 instead of 6.9 ms with 1,000 sockets watching 10 lists of 500 documents.
 - HTTP calls do a little less work, and in `--dev`, functions that return many numbers or strings are checked for integers past 2^53 much faster.
+- **Live queries that only check that someone is signed in run once for all signed-in users**, not once per user: those with an unused `SignedIn` parameter (`_: SignedIn`, `_user: SignedIn`) or that start with `ctx.auth.require_user()?;`. Queries that read who the user is are kept apart as before.
+- **Reconnecting after a deploy takes fewer query runs.** When many sessions start the same query at once, the first result answers everyone it is valid for, instead of each session running it.
+- **A subscribed `.count()` no longer reruns when a document in its range is edited**, only when one enters, leaves or moves within the range. The same for `.scan_keys()`. A count with a `.filter()` still reruns on edits.
+- A mutation that gets a document and then patches, replaces or deletes it reads it from the database once instead of twice.
+- **The app's frontend (`static_dir`, `embed_static`) and the dashboard are sent compressed** with gzip to browsers that accept it, without a proxy or a build step. Each file is compressed once, and the copy kept in memory until the file changes. `.br` and `.gz` files next to the originals are still served first.
+- **Back online sooner:** when the access token expired while a device was offline, live queries resume as soon as the connection is back. They used to wait for the next token retry, up to a minute later.
+- **`useCurrentUser` loads with the session:** the user is requested together with the sign-in, not after the server has confirmed it, which saves a round trip per page load.
+- **A new thumbnail is rendered once**, however many clients ask for it at the same moment. Only the request that starts it counts against `StorageConfig::thumbnail_rate_limit`.
+- **Cleaning up old finished jobs no longer holds up other jobs**, crons, the server's start or a takeover: it runs in the background.
+- **Replication's cleanup of old data stays fast with many saved segments.** Its work grew with the square of their number, and an app that writes nearly every second makes tens of thousands a day.
+- **Lighter commits on Linux:** SQLite waits for the data to reach the disk, not for the file's timestamps, which can help on ext4 and xfs and is just as safe. In an existing app, add `-DHAVE_FDATASYNC=1` to `LIBSQLITE3_FLAGS` in `.cargo/config.toml`.
+- **Faster tests and debug builds:** new apps compile SQLite with some optimization in debug builds too, for a few more seconds per clean build. In an existing app, add `[profile.dev.package.libsqlite3-sys]` with `opt-level = 1` to `Cargo.toml`. Opening a new database is also faster for apps with many tables, and `rxferrix dev` replaces the server a little sooner after a build.
 
 ### Fixed
 
 - A request whose access token couldn't be checked because the database failed was answered with 401 `invalid_token`, as if its session had ended. It is 503 `primary_unavailable` now, and a socket connects again with the same token.
 - A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
+- A query that formatted `ctx.auth` with `{:?}` could share a result with that text in it with other users.
 
 ## 0.28.3 - 2026-12-28
 

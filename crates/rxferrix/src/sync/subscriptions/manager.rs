@@ -207,6 +207,9 @@ pub(super) struct Manager {
     queries: IdMap<SharedQuery>,
     next_id: SharedId,
     by_key: HashMap<QueryKey, SharedId>,
+    /// Queries whose first run hasn't finished, by each of the keys that run may give them, but for their own (the
+    /// session's): [`Manager::share_first_run`] finds those a finished run can answer.
+    first_runs: HashMap<QueryKey, BTreeSet<SharedId>>,
     index: IntervalIndex<SharedId>,
     conns: IdMap<Conn>,
     /// Connections with a `cover` ts.
@@ -302,6 +305,7 @@ impl Manager {
             queries: IdMap::default(),
             next_id: 0,
             by_key: HashMap::new(),
+            first_runs: HashMap::new(),
             index: IntervalIndex::new(),
             conns: IdMap::default(),
             covering: BTreeSet::new(),
@@ -554,6 +558,14 @@ impl Manager {
             }
         }
         assert_eq!(self.by_key.len(), self.queries.len());
+        for (key, ids) in &self.first_runs {
+            assert!(!ids.is_empty(), "an empty entry of first runs is kept");
+            for id in ids {
+                let q = &self.queries[id];
+                assert!(q.versions.is_empty() && q.in_flight.is_some(), "a query whose first run isn't due any more");
+                assert_eq!(key.scope, Scope::of(key.scope.deps(), &q.identity), "listed for another identity");
+            }
+        }
         assert_eq!(idle_bytes, self.idle_bytes, "idle bytes out of sync");
         assert_eq!(self.idle.len(), self.queries.values().filter(|q| q.idle.is_some()).count());
         assert_eq!(subs, self.subscriptions);

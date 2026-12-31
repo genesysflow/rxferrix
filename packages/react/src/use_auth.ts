@@ -1,7 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { getAuth, systemApi, type AuthState, type RxFerrixAuth, type User } from "@rxferrix/client";
 import { useRxFerrix } from "./context.js";
-import { useQuery } from "./use_query.js";
+import { useQueryWithStatus } from "./use_query.js";
 
 /**
  * The auth state of the client from `RxFerrixProvider`: `{ isLoading, isAuthenticated, userId, isAdmin }`, re-rendering
@@ -82,8 +82,14 @@ export function useAuthActions(): AuthActions {
  */
 export function useCurrentUser(): User | null | undefined {
   const { isLoading, isAuthenticated } = useRxFerrixAuth();
-  const user = useQuery(systemApi.auth.me, isAuthenticated ? {} : "skip");
+  const auth = getAuth(useRxFerrix());
+  const subscribe = useMemo(() => (cb: () => void) => auth._subscribeLoadsUser(cb), [auth]);
+  const getLoadsUser = useMemo(() => () => auth._loadsUser, [auth]);
+  // Subscribed before the server has confirmed the session, so that the user arrives along with that.
+  const loadsUser = useSyncExternalStore(subscribe, getLoadsUser, getLoadsUser);
+  const { data, error } = useQueryWithStatus(systemApi.auth.me, loadsUser ? {} : "skip");
   if (isLoading) return undefined;
   if (!isAuthenticated) return null;
-  return user;
+  if (error) throw error;
+  return data;
 }

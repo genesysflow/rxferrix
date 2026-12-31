@@ -101,7 +101,8 @@ pub fn run(
     for def in defs_by_name.values() {
         let fp = fingerprint(def);
         let stored: Option<String> = conn
-            .query_row("SELECT fingerprint FROM _schema_fingerprints WHERE table_name = ?1", [def.name], |r| r.get(0))
+            .prepare_cached("SELECT fingerprint FROM _schema_fingerprints WHERE table_name = ?1")?
+            .query_row([def.name], |r| r.get(0))
             .optional()?;
         if stored.as_deref() != Some(fp.as_str()) {
             changed.push((def, fp));
@@ -189,11 +190,11 @@ pub fn record_fingerprint(conn: &Connection, def: &TableDef) -> anyhow::Result<(
 }
 
 fn record_fingerprint_hex(conn: &Connection, table: &str, fp: &str) -> anyhow::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO _schema_fingerprints (table_name, fingerprint) VALUES (?1, ?2)
          ON CONFLICT(table_name) DO UPDATE SET fingerprint = excluded.fingerprint",
-        params![table, fp],
-    )?;
+    )?
+    .execute(params![table, fp])?;
     Ok(())
 }
 

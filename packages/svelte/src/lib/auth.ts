@@ -103,14 +103,23 @@ export function useCurrentUser(options: { client?: RxFerrixClient } = {}): {
 } {
   const client = options.client ?? getRxFerrixClient();
   const auth = useAuth({ client });
-  const me = useQuery(systemApi.auth.me, () => (auth.isAuthenticated ? {} : "skip"), { client });
+  // Subscribed before the server has confirmed the session, so that the user arrives along with that.
+  const subscribe = createSubscriber((update) => auth.auth._subscribeLoadsUser(update));
+  const loadsUser = () => {
+    subscribe();
+    return auth.auth._loadsUser;
+  };
+  const me = useQuery(systemApi.auth.me, () => (loadsUser() ? {} : "skip"), { client });
   return {
+    // The query is read first, also while its answer isn't used yet: reading it is what keeps it subscribed.
     get data() {
+      const user = me.data;
       if (auth.isLoading) return undefined;
-      return auth.isAuthenticated ? me.data : null;
+      return auth.isAuthenticated ? user : null;
     },
     get isLoading() {
-      return auth.isLoading || (auth.isAuthenticated && me.isLoading);
+      const loadingUser = me.isLoading;
+      return auth.isLoading || (auth.isAuthenticated && loadingUser);
     },
   };
 }

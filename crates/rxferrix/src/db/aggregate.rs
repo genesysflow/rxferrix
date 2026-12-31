@@ -190,7 +190,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
 /// Every aggregate, by table number.
 pub(crate) fn load(conn: &Connection) -> anyhow::Result<BTreeMap<u32, Vec<AggregateInfo>>> {
     let mut out: BTreeMap<u32, Vec<AggregateInfo>> = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT agg_id, table_number, name, definition FROM _aggregates ORDER BY agg_id")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT agg_id, table_number, name, definition FROM _aggregates ORDER BY agg_id")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let definition: String = r.get(3)?;

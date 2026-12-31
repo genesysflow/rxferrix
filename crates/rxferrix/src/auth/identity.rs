@@ -24,8 +24,9 @@ use crate::schema::Doc;
 /// `ctx.run_mutation::<leave>(channel)` and `TestApp` calls pass only `channel`. The check runs before the arguments
 /// are decoded. A call with no signed-in caller fails with a `UserError` with code `"unauthenticated"`: an anonymous
 /// client, an admin session, and a scheduled job, cron or workflow step (they run with no identity; pass the user as
-/// an argument there). Like `require_user`, a query that takes it is cached per user. Lint attributes
-/// (`#[allow(..)]`) are kept on it; others are an error.
+/// an argument there). Like `require_user`, a query that takes it is cached per user, unless it leaves the user unused
+/// (`_: SignedIn`, `_user: SignedIn`): then all signed-in users share it. Lint attributes (`#[allow(..)]`) are kept on
+/// it; others are an error.
 ///
 /// The macros recognize the parameter by how its type is written: `SignedIn`, or `rxferrix::auth::SignedIn`. An app
 /// type of the same name stays an ordinary argument when written with another path (`models::SignedIn`). A workflow
@@ -96,6 +97,22 @@ impl Identity {
         self.user_id.is_none() && self.admin_id.is_none()
     }
 
+    /// The user id, if there is one and it is valid. Everything functions are told about the user goes through here,
+    /// and so does the scope of a query that only checks for one ([`Identity::role`]): the two must agree.
+    fn parsed_user(&self) -> Option<Id<User>> {
+        self.user_id.as_deref().and_then(|s| s.parse().ok())
+    }
+
+    /// [`Identity::parsed_user`], for the admin id.
+    fn parsed_admin(&self) -> Option<Id<Admin>> {
+        self.admin_id.as_deref().and_then(|s| s.parse().ok())
+    }
+
+    /// Whether a user is signed in, and whether an admin is: all that a run with [`AuthDeps::Role`] can have seen.
+    pub(crate) fn role(&self) -> (bool, bool) {
+        (self.parsed_user().is_some(), self.parsed_admin().is_some())
+    }
+
     /// Who this is, for logs: `user:<id>`, `admin:<id>`, or `None` when anonymous. Identities never hold tokens;
     /// this also leaves out the session id.
     pub fn log_summary(&self) -> Option<String> {
@@ -122,12 +139,19 @@ impl Identity {
 ///     ctx.db.insert(Todo { owner, text, done: false }).await
 /// }
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Auth {
     identity: Identity,
     /// What the function has read of `identity` so far (shared with the runtime, which uses it to decide which
     /// subscribers can share a query's result).
     access: Arc<AuthAccess>,
+}
+
+/// Shows the identity, so formatting it in a query reads the identity like [`Auth::identity`].
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth").field("identity", self.identity()).field("access", &self.access).finish()
+    }
 }
 
 /// How much of the caller's identity a query run depended on. Ordered from least to most specific.
@@ -136,10 +160,19 @@ pub(crate) enum AuthDeps {
     /// Never looked at `ctx.auth`: the result is the same for every caller.
     #[default]
     None,
-    /// Read the user or admin id (`user_id`, `require_user`, `user`, `is_admin`, `admin_id`, `require_admin`).
+    /// Checked whether a user, or an admin, is signed in, but not which ([`Identity::role`]): `is_admin`, and in a
+    /// query, a `SignedIn` parameter it doesn't use or a `ctx.auth.require_user()?;` that it starts with and whose
+    /// result it drops (the macros see to those: [`Auth::check_user`]).
+    Role,
+    /// Read the user or admin id (`user_id`, `require_user`, `user`, `admin_id`, `require_admin`).
     Principal,
     /// Read the session id or the raw identity.
     Session,
+}
+
+impl AuthDeps {
+    /// Every level, least specific first.
+    pub(crate) const ALL: [AuthDeps; 4] = [AuthDeps::None, AuthDeps::Role, AuthDeps::Principal, AuthDeps::Session];
 }
 
 /// The [`AuthDeps`] of one run, recorded as the function reads `ctx.auth`.
@@ -154,7 +187,8 @@ impl AuthAccess {
     pub(crate) fn deps(&self) -> AuthDeps {
         match self.0.load(Ordering::Relaxed) {
             0 => AuthDeps::None,
-            1 => AuthDeps::Principal,
+            1 => AuthDeps::Role,
+            2 => AuthDeps::Principal,
             _ => AuthDeps::Session,
         }
     }
@@ -186,12 +220,20 @@ impl Auth {
     /// The signed-in user's id, if any. `None` for anonymous callers and for admin sessions.
     pub fn user_id(&self) -> Option<Id<User>> {
         self.access.mark(AuthDeps::Principal);
-        self.identity.user_id.as_deref().and_then(|s| s.parse().ok())
+        self.identity.parsed_user()
     }
 
     /// The signed-in user's id, or a `UserError` with code `"unauthenticated"`.
     pub fn require_user(&self) -> crate::Result<Id<User>> {
-        self.user_id().ok_or_else(|| UserError::new(UNAUTHENTICATED, "You must be signed in").into())
+        self.access.mark(AuthDeps::Principal);
+        self.check_user()
+    }
+
+    /// [`Auth::require_user`] for a caller that only wants the check: all signed-in users can share the result of a
+    /// query that does no more. The id must not reach the query's code.
+    pub(crate) fn check_user(&self) -> crate::Result<Id<User>> {
+        self.access.mark(AuthDeps::Role);
+        self.identity.parsed_user().ok_or_else(|| UserError::new(UNAUTHENTICATED, "You must be signed in").into())
     }
 
     /// Load the signed-in user's document through `db` (`ctx.db` of a query or mutation). The read is tracked like
@@ -212,13 +254,14 @@ impl Auth {
 
     /// True for admin sessions (signed in through `/api/auth/admin/signin`).
     pub fn is_admin(&self) -> bool {
-        self.admin_id().is_some()
+        self.access.mark(AuthDeps::Role);
+        self.identity.parsed_admin().is_some()
     }
 
     /// The admin's id for admin sessions.
     pub fn admin_id(&self) -> Option<Id<Admin>> {
         self.access.mark(AuthDeps::Principal);
-        self.identity.admin_id.as_deref().and_then(|s| s.parse().ok())
+        self.identity.parsed_admin()
     }
 
     /// The admin's id, or a `UserError`: `"unauthenticated"` when nobody is signed in, `"forbidden"` otherwise.

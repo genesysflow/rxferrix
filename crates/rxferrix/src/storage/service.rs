@@ -2,15 +2,17 @@
 //! streaming writes with hashing and a size limit, the `_storage` document writes, the thumbnail cache, and the
 //! orphan sweep.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::body::Bytes;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use futures::{Stream, StreamExt};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::{SignedUrlOptions, Signer};
@@ -21,6 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::config::{StorageConfig, upload_rule};
+use super::thumbs::{ThumbError, ThumbSpec};
 use super::{StoredFile, UsedUpload};
 use crate::auth::rate_limit::RateLimiter;
 use crate::id::{DocId, Id};
@@ -174,6 +177,8 @@ pub struct StorageService {
     blobs_in_flight: Mutex<HashSet<DocId>>,
     /// Thumbnails generated at the same time.
     pub(crate) thumbnail_permits: tokio::sync::Semaphore,
+    /// The thumbnails that requests are being answered with ([`StorageService::want_thumbnail`]).
+    wanted_thumbnails: Mutex<HashMap<(DocId, ThumbSpec), WantedEntry>>,
 }
 
 impl fmt::Debug for StorageService {
@@ -208,6 +213,69 @@ impl<T: std::hash::Hash + Eq> Drop for InFlight<'_, T> {
         if let Some(v) = self.value.take() {
             self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&v);
         }
+    }
+}
+
+/// What rendering a thumbnail came to, for each request that waited for it.
+pub(crate) type Rendered = Result<Bytes, Arc<Result<ThumbError, anyhow::Error>>>;
+
+#[derive(Default)]
+struct WantedEntry {
+    /// How many requests want it. The entry goes with the last of them.
+    requests: usize,
+    /// Under way or done. It runs as long as one of the requests waits for it, whichever that is.
+    render: Option<Shared<BoxFuture<'static, Rendered>>>,
+}
+
+/// One request's interest in a thumbnail ([`StorageService::want_thumbnail`]).
+pub(crate) struct WantedThumbnail {
+    service: Arc<StorageService>,
+    key: (DocId, ThumbSpec),
+}
+
+impl WantedThumbnail {
+    /// The rendering of this thumbnail that another request started, or else a new one: `start` makes it, or refuses to
+    /// (which is this request's own problem: another one may still start it). A failed one is forgotten once it has
+    /// failed, so only those that waited for it get the error.
+    pub(crate) fn render<E>(
+        &self,
+        start: impl FnOnce() -> Result<BoxFuture<'static, Rendered>, E>,
+    ) -> Result<Shared<BoxFuture<'static, Rendered>>, E> {
+        let mut wanted = self.service.wanted_thumbnails();
+        let entry = wanted.get_mut(&self.key).expect("the entry stays while a request wants it");
+        if let Some(render) = &entry.render {
+            return Ok(render.clone());
+        }
+        let work = start()?;
+        let (service, key) = (self.service.clone(), self.key);
+        let render = async move {
+            let rendered = AssertUnwindSafe(work).catch_unwind().await;
+            let rendered =
+                rendered.unwrap_or_else(|_| Err(Arc::new(Err(anyhow::anyhow!("rendering a thumbnail panicked")))));
+            if rendered.is_err()
+                && let Some(entry) = service.wanted_thumbnails().get_mut(&key)
+            {
+                entry.render = None;
+            }
+            rendered
+        };
+        let render = render.boxed().shared();
+        entry.render = Some(render.clone());
+        Ok(render)
+    }
+}
+
+impl Drop for WantedThumbnail {
+    fn drop(&mut self) {
+        let mut wanted = self.service.wanted_thumbnails();
+        let last = wanted.get_mut(&self.key).is_some_and(|entry| {
+            entry.requests -= 1;
+            entry.requests == 0
+        });
+        let entry = if last { wanted.remove(&self.key) } else { None };
+        // Unlocked first: with the entry goes a rendering that nobody waits for any more.
+        drop(wanted);
+        drop(entry);
     }
 }
 
@@ -246,6 +314,7 @@ impl StorageService {
             tokens_in_flight: Mutex::new(HashSet::new()),
             blobs_in_flight: Mutex::new(HashSet::new()),
             thumbnail_permits: tokio::sync::Semaphore::new(thumbnail_permits),
+            wanted_thumbnails: Mutex::new(HashMap::new()),
         })
     }
 
@@ -359,6 +428,18 @@ impl StorageService {
     /// The cache key of one thumbnail variant (`200x200-cover`) of a file.
     pub fn thumbnail_path(&self, id: &str, variant: &str) -> ObjectPath {
         self.thumbs_dir(id).join(variant)
+    }
+
+    fn wanted_thumbnails(&self) -> std::sync::MutexGuard<'_, HashMap<(DocId, ThumbSpec), WantedEntry>> {
+        self.wanted_thumbnails.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say that a request wants a thumbnail, *before* looking for it in the cache: a rendering that ends while the
+    /// request looks is then still there for it ([`WantedThumbnail::render`]), and isn't done twice.
+    pub(crate) fn want_thumbnail(self: &Arc<Self>, file: DocId, spec: ThumbSpec) -> WantedThumbnail {
+        let key = (file, spec);
+        self.wanted_thumbnails().entry(key).or_default().requests += 1;
+        WantedThumbnail { service: self.clone(), key }
     }
 
     /// A cached thumbnail, if any.
@@ -825,7 +906,8 @@ pub(crate) fn check_upload_rate(service: &StorageService, ip: &str) -> Result<()
 }
 
 /// The thumbnail generation rate limit check for `ip` (`StorageConfig::thumbnail_rate_limit`): `Err(retry_after)`
-/// when exhausted. Called for cache misses only.
+/// when exhausted. Called only when a thumbnail is about to be rendered: neither for cached ones nor by requests that
+/// wait for another one's rendering.
 pub(crate) fn check_thumbnail_rate(service: &StorageService, ip: &str) -> Result<(), Duration> {
     match service.config.thumbnail_rate_limit {
         Some((burst, per_minute)) => {
@@ -864,5 +946,128 @@ mod used_upload_tests {
             let left = "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1";
             assert_eq!(raw().query_row(left, [EARLIER_USED_TOKENS], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod wanted_thumbnail_tests {
+    use std::convert::Infallible;
+
+    use futures::poll;
+    use tokio::sync::oneshot;
+
+    use super::super::thumbs::Fit;
+    use super::*;
+
+    const SPEC: ThumbSpec = ThumbSpec { width: 10, height: 10, fit: Fit::Contain };
+
+    fn service() -> (tempfile::TempDir, Arc<StorageService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig::default();
+        let service = StorageService::new(dir.path(), config, None, vec![[1; 32]], Default::default(), false).unwrap();
+        (dir, Arc::new(service))
+    }
+
+    /// A rendering that ends when the sender says how (or panics when it is dropped).
+    fn rendering() -> (oneshot::Sender<Rendered>, BoxFuture<'static, Rendered>) {
+        let (tx, rx) = oneshot::channel();
+        (tx, async move { rx.await.expect("a rendering that panics") }.boxed())
+    }
+
+    fn started(wanted: &WantedThumbnail, work: BoxFuture<'static, Rendered>) -> Shared<BoxFuture<'static, Rendered>> {
+        wanted.render(|| Ok::<_, Infallible>(work)).unwrap()
+    }
+
+    /// The rendering that is there already.
+    fn joined(wanted: &WantedThumbnail) -> Shared<BoxFuture<'static, Rendered>> {
+        wanted.render(|| -> Result<_, Infallible> { panic!("rendered twice") }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rendering_is_shared_and_outlives_the_request_that_started_it() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second, late) =
+            (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        let (done, work) = rendering();
+        let mut render = started(&first, work);
+        assert!(poll!(&mut render).is_pending());
+        let waiting = tokio::spawn({
+            let render = joined(&second);
+            async move { (render.await, second) }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "it waits, with a waker of its own");
+        // The first client is gone.
+        drop((render, first));
+        // Other variants and files have renderings of their own.
+        let cover = service.want_thumbnail(id, ThumbSpec { fit: Fit::Cover, ..SPEC });
+        let other = service.want_thumbnail(DocId::new_random(1), SPEC);
+        for (wanted, bytes) in [(&cover, "cover"), (&other, "other")] {
+            let work = async move { Ok(Bytes::from(bytes)) }.boxed();
+            assert_eq!(started(wanted, work).await.unwrap(), bytes);
+        }
+        assert!(done.send(Ok(Bytes::from("thumbnail"))).is_ok(), "the rendering goes on");
+        let (rendered, second) = waiting.await.unwrap();
+        assert_eq!(rendered.unwrap(), "thumbnail");
+        drop(second);
+        // One that was still looking in the cache when the rendering ended doesn't start another.
+        assert_eq!(joined(&late).await.unwrap(), "thumbnail");
+        drop((late, cover, other));
+        assert!(service.wanted_thumbnails().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_rendering_is_not_remembered() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        for panics in [false, true] {
+            let (done, work) = rendering();
+            let (a, b) = (started(&first, work), joined(&second));
+            if panics {
+                drop(done);
+            } else {
+                done.send(Err(Arc::new(Ok(ThumbError::Unsupported)))).unwrap();
+            }
+            for render in [a, b] {
+                let e = render.await.unwrap_err();
+                assert_eq!(matches!(&*e, Ok(ThumbError::Unsupported)), !panics);
+                assert_eq!(e.is_err(), panics);
+            }
+        }
+        // The next one tries again.
+        assert_eq!(started(&second, async { Ok(Bytes::from("fine")) }.boxed()).await.unwrap(), "fine");
+        drop((first, second));
+        assert!(service.wanted_thumbnails().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_leaves_the_rendering_to_others() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (refused, allowed) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        assert_eq!(refused.render(|| Err("rate limited")).err(), Some("rate limited"));
+        let (done, work) = rendering();
+        let render = started(&allowed, work);
+        // Now that somebody else renders it, waiting for it is free.
+        let waiting = joined(&refused);
+        done.send(Ok(Bytes::from("thumbnail"))).unwrap();
+        assert_eq!((render.await.unwrap(), waiting.await.unwrap()), ("thumbnail".into(), "thumbnail".into()));
+    }
+
+    #[tokio::test]
+    async fn a_rendering_that_nobody_waits_for_is_dropped() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        let (done, work) = rendering();
+        let (mut a, mut b) = (started(&first, work), joined(&second));
+        assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
+        drop((a, first));
+        assert!(!done.is_closed());
+        drop((b, second));
+        assert!(done.is_closed());
+        assert!(service.wanted_thumbnails().is_empty());
     }
 }

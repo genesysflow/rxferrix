@@ -67,7 +67,7 @@ impl QueryCache {
             return None;
         }
         let (path, args): (Arc<str>, Arc<str>) = (path.into(), canonical_args(args).into());
-        for deps in [AuthDeps::None, AuthDeps::Principal, AuthDeps::Session] {
+        for deps in AuthDeps::ALL {
             let key = QueryKey { path: path.clone(), args: args.clone(), scope: Scope::of(deps, identity) };
             if let Some(p) = entries.get(&key)
                 && p.ts <= latest

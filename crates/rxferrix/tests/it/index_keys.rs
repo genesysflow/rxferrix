@@ -1,5 +1,6 @@
-//! `Query::scan_keys` and `SearchQuery::ids`: the same rows as reading the documents, and the same read set.
+//! `Query::scan_keys` and `SearchQuery::ids`: the same rows as reading the documents, from the same range.
 
+use rxferrix::db::readset::{ReadSet, SAME_KEY};
 use rxferrix::testing::TestApp;
 use rxferrix::{FunctionRef, Identity};
 use serde_json::json;
@@ -254,7 +255,14 @@ async fn keys_hold_what_the_documents_do() {
                 };
                 let read = run(&notes::keys::path()).await;
                 assert!(!read.is_empty());
-                assert_eq!(read, run(&notes::documents::path()).await, "the same read set: {args}");
+                assert!(read.ranges().all(|(id, _)| id & SAME_KEY == 0), "it read a document: {args}");
+                // A scan of the documents reads the same range, and the documents in it.
+                let keys = |read: &ReadSet| -> Vec<_> {
+                    read.ranges().filter(|(id, _)| id & SAME_KEY == 0).map(|(id, range)| (id, range.clone())).collect()
+                };
+                let documents = run(&notes::documents::path()).await;
+                assert_eq!(keys(&read), keys(&documents), "the same range: {args}");
+                assert_eq!(documents.ranges().count(), 2 * read.ranges().count(), "{args}");
             }
         }
     }

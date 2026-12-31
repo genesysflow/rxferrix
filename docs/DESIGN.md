@@ -51,7 +51,7 @@ WAL checkpoints normally run off the write path. By default a commit waits for t
 
 A query records document reads, index ranges, search/filter dependencies, environment reads, and the parts of identity it uses. A write log tracks committed changes. The subscription manager matches those changes to read sets and reruns affected queries.
 
-A bounded scan such as `take(50)` records the span actually scanned. A post-read filter does not narrow that span. Changes to a document can invalidate its readers even when the fields relevant to the UI did not change.
+A bounded scan such as `take(50)` records the span actually scanned. A post-read filter does not narrow that span. Changes to a document can invalidate its readers even when the fields relevant to the UI did not change. A read of index entries alone (`count` without a filter, `scan_keys`) depends only on the entries: the write log marks keys that a write left as they were, and those don't invalidate it.
 
 Identical queries share executions when their arguments and relevant identity match. A query that never reads auth can be shared across callers. Authorization reads therefore belong in the query or its guard, where they participate in tracking.
 

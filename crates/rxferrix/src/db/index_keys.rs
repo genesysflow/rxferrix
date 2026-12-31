@@ -12,7 +12,7 @@ use serde::de::{DeserializeOwned, IntoDeserializer, Visitor};
 use serde_json::Value;
 
 use crate::db::catalog::IndexInfo;
-use crate::db::query::{RecordOnUnwind, ScanPlan};
+use crate::db::query::{QueryDb, RecordOnUnwind, ScanPlan};
 use crate::db::readset::KeyRange;
 use crate::db::storage;
 use crate::id::DocId;
@@ -76,8 +76,9 @@ impl<T: Table> Query<'_, T> {
     ///     .await?;
     /// ```
     ///
-    /// Reads the same as a scan of the documents would for reactivity: the range up to where `f` broke. Fails after
-    /// [`Query::filter`], which needs the documents.
+    /// A query depends on the entries it read this way, the range up to where `f` broke, and not on their documents: it
+    /// reruns when an entry enters or leaves that range, and not when a document changes in fields the index doesn't
+    /// have. Fails after [`Query::filter`], which needs the documents.
     pub async fn scan_keys(
         self,
         mut f: impl FnMut(IndexKey<'_, T>) -> crate::Result<ControlFlow<()>> + Send,
@@ -95,7 +96,7 @@ async fn scan(plan: ScanPlan<'_>, sink: KeySink<'_>) -> crate::Result<()> {
     let ScanPlan { db, index, range, order, .. } = plan;
     let mut cursor: Option<Vec<u8>> = None;
     let mut stopped = false;
-    let guard = RecordOnUnwind::new(db, index.id, &range);
+    let guard = RecordOnUnwind::new(db, index.id, &range, QueryDb::record);
     let result: anyhow::Result<()> = async {
         // The first batch is small, for a scan that stops early.
         let mut size = 64;

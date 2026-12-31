@@ -8,5 +8,9 @@
 # Without them reads scale with threads (see docs/DESIGN.md, "Measurements"). RxFerrix never uses sqlite3_release_memory or
 # sqlite3_soft_heap_limit, which is all ENABLE_MEMORY_MANAGEMENT is for. Apps built outside this workspace should set
 # the same variable (rxferrix logs a warning at startup when it is missing).
+#
+# HAVE_FDATASYNC: on Linux, commits wait for the data to reach the disk, but not for the file's timestamps, which saves
+# ext4 and xfs a write of their own journal. Just as safe: a change of the file's size is still waited for. Without it,
+# SQLite uses fsync. No effect on macOS and Windows, which sync in their own way.
 [env]
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC=1"

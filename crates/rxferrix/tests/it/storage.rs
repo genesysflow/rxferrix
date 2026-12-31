@@ -10,18 +10,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt};
 use rxferrix::FunctionRef;
 use rxferrix::auth::AuthConfig;
 use rxferrix::runtime::{AppOptions, Identity};
 use rxferrix::storage::object_store::memory::InMemory;
 use rxferrix::storage::object_store::path::Path as ObjectPath;
-use rxferrix::storage::object_store::{ObjectStore, ObjectStoreExt};
+use rxferrix::storage::object_store::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use rxferrix::storage::{StorageConfig, StoredFile};
 use rxferrix::testing::TestApp;
 use rxferrix::{Id, UserError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 pub mod app {
@@ -1156,6 +1161,160 @@ async fn thumbnails_are_generated_cached_and_invalidated() {
     s.t.mutation::<app::delete_file>((id, false)).await.unwrap();
     eventually(async || storage.object_store().head(&cached).await.is_err()).await;
     assert_eq!(s.get_url(&thumb("thumb=100x100"), &[]).await.status(), 404);
+}
+
+/// Counts the reads of files (each thumbnail rendered reads its file once) and the lookups of cached thumbnails. Files
+/// can only be read once `open` has a permit.
+#[derive(Debug)]
+struct GatedStore {
+    inner: InMemory,
+    open: Semaphore,
+    files: watch::Sender<usize>,
+    lookups: watch::Sender<usize>,
+}
+
+impl GatedStore {
+    fn new() -> Arc<GatedStore> {
+        Arc::new(GatedStore {
+            inner: InMemory::new(),
+            open: Semaphore::new(0),
+            files: watch::Sender::new(0),
+            lookups: watch::Sender::new(0),
+        })
+    }
+
+    async fn reached(count: &watch::Sender<usize>, n: usize) {
+        count.subscribe().wait_for(|count| *count >= n).await.unwrap();
+    }
+}
+
+impl std::fmt::Display for GatedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GatedStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for GatedStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<GetResult> {
+        if location.as_ref().contains("_thumbs/") {
+            self.lookups.send_modify(|n| *n += 1);
+        } else {
+            self.files.send_modify(|n| *n += 1);
+            let _open = self.open.acquire().await.unwrap();
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &ObjectPath, to: &ObjectPath, options: CopyOptions) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// `GET` a URL in a task of its own.
+fn fetch(s: &Server, url: &str) -> tokio::task::JoinHandle<(u16, Vec<u8>)> {
+    let request = s.client.get(url);
+    tokio::spawn(async move {
+        let res = request.send().await.unwrap();
+        (res.status().as_u16(), res.bytes().await.unwrap().to_vec())
+    })
+}
+
+#[tokio::test]
+async fn simultaneous_requests_for_a_new_thumbnail_share_one_rendering() {
+    let store = GatedStore::new();
+    // Two renderings are all that the caller may cause.
+    let config = StorageConfig::object_store(store.clone(), "files").thumbnail_rate_limit(Some((2, 1)));
+    let s = server_with(config).await;
+    let id = s.upload(&png_bytes(400, 300, false), "image/png", None).await;
+    let thumb = |size: u32| format!("{}/api/storage/{id}?thumb={size}x{size}", s.base);
+    let requests: Vec<_> = (0..20).map(|i| fetch(&s, &thumb(if i % 2 == 0 { 100 } else { 40 }))).collect();
+    // Every request has found nothing in the cache before anything is rendered.
+    GatedStore::reached(&store.lookups, 20).await;
+    store.open.add_permits(1);
+    let mut answers = Vec::new();
+    for request in requests {
+        let (status, bytes) = request.await.unwrap();
+        assert_eq!(status, 200);
+        answers.push(bytes);
+    }
+    assert_eq!((dimensions(&answers[0]), dimensions(&answers[1])), ((100, 75), (40, 30)));
+    assert!(answers.chunks(2).all(|pair| pair == &answers[..2]));
+    assert_eq!(*store.files.borrow(), 2, "each size is rendered once");
+    // From the cache now; a third rendering is over the limit.
+    assert_eq!(fetch(&s, &thumb(100)).await.unwrap(), (200, answers[0].clone()));
+    assert_eq!(fetch(&s, &thumb(50)).await.unwrap().0, 429);
+    assert_eq!(*store.files.borrow(), 2);
+}
+
+#[tokio::test]
+async fn a_thumbnail_is_still_rendered_when_the_first_client_leaves() {
+    let store = GatedStore::new();
+    let s = server_with(StorageConfig::object_store(store.clone(), "files")).await;
+    let id = s.upload(&png_bytes(400, 300, false), "image/png", None).await;
+    let url = format!("{}/api/storage/{id}?thumb=100x100", s.base);
+    let first = fetch(&s, &url);
+    GatedStore::reached(&store.files, 1).await;
+    let second = fetch(&s, &url);
+    GatedStore::reached(&store.lookups, 2).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    store.open.add_permits(1);
+    let (status, bytes) = second.await.unwrap();
+    assert_eq!((status, dimensions(&bytes)), (200, (100, 75)));
+    assert_eq!(*store.files.borrow(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_thumbnail_is_the_same_answer_for_all_and_is_tried_again() {
+    let store = GatedStore::new();
+    let s = server_with(StorageConfig::object_store(store.clone(), "files")).await;
+    let id = s.upload(b"\x89PNG\r\n\x1a\n but broken", "image/png", None).await;
+    let url = format!("{}/api/storage/{id}?thumb=100x100", s.base);
+    let requests: Vec<_> = (0..10).map(|_| fetch(&s, &url)).collect();
+    GatedStore::reached(&store.lookups, 10).await;
+    store.open.add_permits(1);
+    for request in requests {
+        let (status, body) = request.await.unwrap();
+        assert_eq!((status, code_of(&serde_json::from_slice(&body).unwrap())), (422, "invalid_image"));
+    }
+    // Nothing is remembered: with a readable image in its place, the next request gets a thumbnail.
+    let photo = png_bytes(400, 300, false);
+    store.inner.put(&ObjectPath::from(format!("files/{id}")), photo.into()).await.unwrap();
+    let (status, bytes) = fetch(&s, &url).await.unwrap();
+    assert_eq!((status, dimensions(&bytes)), (200, (100, 75)));
 }
 
 #[tokio::test]

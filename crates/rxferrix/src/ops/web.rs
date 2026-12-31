@@ -28,18 +28,29 @@
 //!
 //! **Precompressed files.** When `<file>.br` or `<file>.gz` exists next to a file and the client accepts that
 //! encoding (`Accept-Encoding`), it is served instead with `Content-Encoding` and `Vary: Accept-Encoding` (Brotli
-//! preferred). Nothing is compressed on the fly.
+//! preferred).
+//!
+//! **Compression.** Other text files (scripts, styles, HTML, SVG, JSON, WebAssembly, ..) of 1 KiB to 8 MiB are sent
+//! compressed with gzip to clients that accept it. A file is compressed once, by the first request for it, and the copy
+//! kept in memory until the file changes. The dashboard's files are sent the same way; nothing else is
+//! compressed (the API, stored files, the app's routes).
 
 use std::borrow::Cow;
-use std::path::{Component, PathBuf};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
 
 use crate::runtime::App;
 
@@ -109,14 +120,29 @@ pub fn router(app: App, web: &WebOptions) -> Router {
 struct Found {
     len: u64,
     etag: String,
+    /// What a compressed copy of it is kept by ([`Copies`]). `None`: it may still be changing, so none is made.
+    version: Option<String>,
     content: Content,
 }
 
 /// A file's bytes. One in a directory is read once it is known to be sent, from the file its `ETag` was made of: another
 /// may have been put in its place since.
 enum Content {
-    Embedded(Cow<'static, [u8]>),
+    Bytes(Bytes),
     File(tokio::fs::File),
+}
+
+impl Content {
+    async fn read(self, len: u64) -> std::io::Result<Bytes> {
+        match self {
+            Content::Bytes(data) => Ok(data),
+            Content::File(mut from) => {
+                let mut data = Vec::with_capacity(len as usize);
+                from.read_to_end(&mut data).await?;
+                Ok(data.into())
+            }
+        }
+    }
 }
 
 fn not_found() -> Response {
@@ -229,15 +255,7 @@ fn content_type(rel: &str) -> HeaderValue {
 
 async fn lookup(files: &StaticFiles, rel: &str) -> Option<Found> {
     match files {
-        StaticFiles::Embedded(get) => {
-            let file = get(rel)?;
-            let hash = data_encoding::HEXLOWER.encode(&file.metadata.sha256_hash()[..16]);
-            Some(Found {
-                len: file.data.len() as u64,
-                content: Content::Embedded(file.data),
-                etag: format!("\"{hash}\""),
-            })
-        }
+        StaticFiles::Embedded(get) => get(rel).map(embedded),
         StaticFiles::Dir(root) => {
             let file = tokio::fs::File::open(root.join(rel)).await.ok()?;
             let meta = file.metadata().await.ok().filter(|m| m.is_file())?;
@@ -248,23 +266,55 @@ async fn lookup(files: &StaticFiles, rel: &str) -> Option<Found> {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let etag = format!("W/\"{:x}-{mtime:x}\"", meta.len());
-            Some(Found { len: meta.len(), content: Content::File(file), etag })
+            let version = version(&meta, &etag);
+            Some(Found { len: meta.len(), content: Content::File(file), etag, version })
         }
     }
 }
 
+fn embedded(file: rust_embed::EmbeddedFile) -> Found {
+    let hash = data_encoding::HEXLOWER.encode(&file.metadata.sha256_hash()[..16]);
+    let etag = format!("\"{hash}\"");
+    let data = match file.data {
+        Cow::Borrowed(data) => Bytes::from_static(data),
+        Cow::Owned(data) => data.into(),
+    };
+    Found { len: data.len() as u64, version: Some(etag.clone()), etag, content: Content::Bytes(data) }
+}
+
+/// Tells a file's contents apart in more cases than its `ETag` does: tools that set modification times (`rsync -t`,
+/// reproducible builds) can put a file of the same length and time in its place. And two writes within one tick of the
+/// file system's clock leave the same time, so a file changed just now has no version yet.
+fn version(meta: &std::fs::Metadata, etag: &str) -> Option<String> {
+    if meta.modified().ok()?.elapsed().ok()? < SETTLED {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{etag} {} {} {} {}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    Some(etag.to_string())
+}
+
 fn accepts(headers: &HeaderMap, coding: &str) -> bool {
-    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(
-        |item| {
-            let mut parts = item.split(';');
-            let name = parts.next().unwrap_or("").trim();
-            let q_zero = parts.any(|p| {
-                let p = p.trim();
-                p.strip_prefix("q=").is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|q| q == 0.0))
-            });
-            (name.eq_ignore_ascii_case(coding) || name == "*") && !q_zero
-        },
-    )
+    let mut any = false;
+    let values = headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok());
+    for item in values.flat_map(|v| v.split(',')) {
+        let mut parts = item.split(';');
+        let name = parts.next().unwrap_or("").trim();
+        let q_zero = parts.any(|p| {
+            let q = p.trim().strip_prefix(['q', 'Q']).and_then(|p| p.trim_start().strip_prefix('='));
+            q.is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|q| q == 0.0))
+        });
+        // What is said about the coding itself counts, whatever `*` says.
+        if name.eq_ignore_ascii_case(coding) {
+            return !q_zero;
+        }
+        any |= name == "*" && !q_zero;
+    }
+    any
 }
 
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
@@ -275,64 +325,287 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-/// Serve `rel` (found as `file`), negotiating a precompressed variant.
+/// How long a file must have been left alone for a compressed copy of it to be kept ([`version`]).
+const SETTLED: Duration = Duration::from_secs(2);
+/// Smaller files gain nothing worth having; larger ones would take long to compress, and much of the memory for copies.
+const COMPRESSED: std::ops::RangeInclusive<u64> = 1 << 10..=8 << 20;
+/// The memory all copies may take.
+const COPIES_SIZE: usize = 32 << 20;
+/// What a copy takes besides its bytes, roughly. A file that isn't worth compressing is remembered at this price.
+const COPY_OVERHEAD: usize = 1 << 10;
+/// A copy unused for this long makes room for others. Others stay, and new files are sent as they are: if they took
+/// turns, files would be compressed again and again.
+const COPY_IDLE: Duration = Duration::from_secs(600);
+/// How many files are compressed at once: the first visit after a start asks for all of a page's files.
+const COMPRESSING: usize = 2;
+
+/// Whether files of this name are text, or compress as well as text does. Images, fonts and archives are compressed
+/// already.
+fn compressible(place: &Path) -> bool {
+    const EXTENSIONS: &str = "js mjs cjs css html htm svg json map webmanifest wasm txt md xml rss atom";
+    let extension = place.extension().and_then(|e| e.to_str()).unwrap_or("");
+    EXTENSIONS.split(' ').any(|e| extension.eq_ignore_ascii_case(e))
+}
+
+/// The gzip of `data`, unless it isn't clearly smaller.
+fn gzip(data: &[u8]) -> Option<Bytes> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).ok()?;
+    let copy = encoder.finish().ok()?;
+    (copy.len() <= data.len() / 10 * 9).then(|| Bytes::from(copy.into_boxed_slice()))
+}
+
+/// A file's gzip, once it is made (`Ok(None)`: not worth it). `Err`: it couldn't be made.
+type Compressed = Shared<BoxFuture<'static, Result<Option<Bytes>, ()>>>;
+
+/// The compressed copies of static files, by where the file is. One per file: a changed file's takes the old one's
+/// place, and is told from it by its [`version`].
+struct Copies {
+    kept: Mutex<Kept>,
+    turns: Semaphore,
+}
+
+#[derive(Default)]
+struct Kept {
+    copies: HashMap<PathBuf, Entry>,
+    /// The sum of the copies' sizes.
+    size: usize,
+}
+
+struct Entry {
+    version: String,
+    gzip: Compressed,
+    /// While the copy is being made, that of the file: it is in memory until then.
+    size: usize,
+    used: Instant,
+}
+
+/// One for the process: a server that changes roles sets up its router again (`ops::cluster`).
+static COPIES: std::sync::LazyLock<Copies> = std::sync::LazyLock::new(Copies::new);
+
+impl Copies {
+    fn new() -> Copies {
+        Copies { kept: Mutex::default(), turns: Semaphore::new(COMPRESSING) }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn find(&self, place: &Path, version: &str) -> Option<Compressed> {
+        self.kept().find(place, version)
+    }
+
+    /// Have `data`, the contents of the file at `place`, compressed, unless there is no room for it. That goes on if the
+    /// request that asked for it goes away: others may be waiting for the same copy.
+    fn make(&'static self, place: &Path, version: &str, data: Bytes) -> Option<Compressed> {
+        let mut kept = self.kept();
+        // Another request may have begun since this one looked.
+        if let Some(gzip) = kept.find(place, version) {
+            return Some(gzip);
+        }
+        kept.remove(place);
+        let size = data.len() + COPY_OVERHEAD;
+        if kept.size + size > COPIES_SIZE {
+            let idle = kept.copies.iter().filter(|(_, copy)| copy.used.elapsed() > COPY_IDLE);
+            for place in idle.map(|(place, _)| place.clone()).collect::<Vec<_>>() {
+                kept.remove(&place);
+            }
+            if kept.size + size > COPIES_SIZE {
+                return None;
+            }
+        }
+        let (at, of) = (place.to_path_buf(), version.to_string());
+        let made = tokio::spawn(async move {
+            let _turn = self.turns.acquire().await.ok()?;
+            let copy = tokio::task::spawn_blocking(move || gzip(&data)).await.ok()?;
+            self.kept().resize(&at, &of, copy.as_ref().map_or(0, Bytes::len) + COPY_OVERHEAD);
+            Some(copy)
+        });
+        let gzip = async move { made.await.ok().flatten().ok_or(()) }.boxed().shared();
+        let entry = Entry { version: version.to_string(), gzip: gzip.clone(), size, used: Instant::now() };
+        kept.copies.insert(place.to_path_buf(), entry);
+        kept.size += size;
+        Some(gzip)
+    }
+
+    /// Wait for a copy. One that couldn't be made is forgotten, so that a later request tries again.
+    async fn wait(&self, place: &Path, version: &str, gzip: Compressed) -> Option<Bytes> {
+        if let Ok(copy) = gzip.await {
+            return copy;
+        }
+        let mut kept = self.kept();
+        if kept.copies.get(place).is_some_and(|copy| copy.version == version) {
+            kept.remove(place);
+        }
+        None
+    }
+}
+
+impl Kept {
+    fn find(&mut self, place: &Path, version: &str) -> Option<Compressed> {
+        let copy = self.copies.get_mut(place).filter(|copy| copy.version == version)?;
+        copy.used = Instant::now();
+        Some(copy.gzip.clone())
+    }
+
+    fn remove(&mut self, place: &Path) {
+        if let Some(copy) = self.copies.remove(place) {
+            self.size -= copy.size;
+        }
+    }
+
+    fn resize(&mut self, place: &Path, version: &str, size: usize) {
+        if let Some(copy) = self.copies.get_mut(place).filter(|copy| copy.version == version) {
+            self.size = self.size - copy.size + size;
+            copy.size = size;
+        }
+    }
+}
+
+/// `data`, or no body for `None` (`HEAD`).
+fn send(data: Option<Bytes>, len: u64, etag: &str, coding: Option<&'static str>) -> Response {
+    let mut response = Response::new(data.map_or_else(Body::empty, Body::from));
+    response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    with_etag(response, etag, coding)
+}
+
+fn not_modified(etag: &str, coding: Option<&'static str>) -> Response {
+    with_etag(StatusCode::NOT_MODIFIED.into_response(), etag, coding)
+}
+
+fn with_etag(mut response: Response, etag: &str, coding: Option<&'static str>) -> Response {
+    let h = response.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        h.insert(header::ETAG, v);
+    }
+    if let Some(coding) = coding {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+    }
+    response
+}
+
+/// A file as it is found.
+async fn send_plain(
+    file: Found,
+    etag: &str,
+    coding: Option<&'static str>,
+    headers: &HeaderMap,
+    head: bool,
+) -> Response {
+    if etag_matches(headers, etag) {
+        return not_modified(etag, coding);
+    }
+    if head {
+        return send(None, file.len, etag, coding);
+    }
+    match file.content.read(file.len).await {
+        Ok(data) => {
+            let len = data.len() as u64;
+            send(Some(data), len, etag, coding)
+        }
+        Err(_) => not_found(),
+    }
+}
+
+/// The file at `place` (what its compressed copy is kept under), compressed if that is worth it and the client accepts
+/// it.
+async fn send_compressed(place: &Path, mut file: Found, headers: &HeaderMap, head: bool) -> Response {
+    let plain = file.etag.clone();
+    // A client that has the file as it is needs no other form of it.
+    if etag_matches(headers, &plain) {
+        return not_modified(&plain, None);
+    }
+    // A part of a file is a part of the file as it is.
+    let wanted = COMPRESSED.contains(&file.len) && accepts(headers, "gzip") && !headers.contains_key(header::RANGE);
+    if wanted {
+        // Weak: another version of the compressor may make other bytes of the same file.
+        let etag = format!("W/\"{}-gzip\"", plain.trim_start_matches("W/").trim_matches('"'));
+        if etag_matches(headers, &etag) {
+            return not_modified(&etag, Some("gzip"));
+        }
+        if let Some(version) = file.version.take() {
+            let mut gzip = COPIES.find(place, &version);
+            if gzip.is_none() {
+                let Ok(data) = file.content.read(file.len).await else { return not_found() };
+                // Another length: it is being written to.
+                if data.len() as u64 == file.len {
+                    gzip = COPIES.make(place, &version, data.clone());
+                }
+                file.len = data.len() as u64;
+                file.content = Content::Bytes(data);
+            }
+            if let Some(gzip) = gzip
+                && let Some(copy) = COPIES.wait(place, &version, gzip).await
+            {
+                let len = copy.len() as u64;
+                return send((!head).then_some(copy), len, &etag, Some("gzip"));
+            }
+        }
+    }
+    send_plain(file, &plain, None, headers, head).await
+}
+
+fn vary(response: &mut Response) {
+    response.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+}
+
+/// Serve `rel` (found as `file`), negotiating a precompressed variant, or else a compressed copy.
 async fn respond(files: &StaticFiles, rel: &str, file: Found, headers: &HeaderMap, head: bool) -> Response {
     let mut variant = None;
-    let mut vary = false;
+    let mut varies = compressible(Path::new(rel));
     for (coding, ext) in [("br", "br"), ("gzip", "gz")] {
         let candidate = format!("{rel}.{ext}");
         if let Some(found) = lookup(files, &candidate).await {
-            vary = true;
+            varies = true;
             if variant.is_none() && accepts(headers, coding) {
                 variant = Some((coding, found));
             }
         }
     }
-    let (file, etag, encoding) = match variant {
+    let mut response = match variant {
         Some((coding, found)) => {
             let etag = format!("{}-{coding}\"", found.etag.trim_end_matches('"'));
-            (found, etag, Some(coding))
+            send_plain(found, &etag, Some(coding), headers, head).await
+        }
+        None if compressible(Path::new(rel)) => {
+            let place = match files {
+                StaticFiles::Dir(root) => root.join(rel),
+                StaticFiles::Embedded(_) => PathBuf::from(rel),
+            };
+            send_compressed(&place, file, headers, head).await
         }
         None => {
             let etag = file.etag.clone();
-            (file, etag, None)
+            send_plain(file, &etag, None, headers, head).await
         }
     };
-    let mut response = if etag_matches(headers, &etag) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let (body, len) = if head {
-            (Body::empty(), file.len)
-        } else {
-            match file.content {
-                Content::Embedded(data) => (Body::from(data), file.len),
-                Content::File(mut from) => {
-                    let mut data = Vec::with_capacity(file.len as usize);
-                    if from.read_to_end(&mut data).await.is_err() {
-                        return not_found();
-                    }
-                    let len = data.len() as u64;
-                    (Body::from(data), len)
-                }
-            }
-        };
-        let mut r = Response::new(body);
-        r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        r
-    };
+    if response.status() == StatusCode::NOT_FOUND {
+        return response;
+    }
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, content_type(rel));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(rel)));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if let Some(coding) = encoding {
-        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+    if varies {
+        vary(&mut response);
     }
-    if vary {
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    response
+}
+
+/// A file of the dashboard (`crate::dashboard::assets`), which adds the other headers. axum leaves out the body for
+/// `HEAD`.
+#[cfg(feature = "dashboard")]
+pub(crate) async fn dashboard_file(name: &str, file: rust_embed::EmbeddedFile, headers: &HeaderMap) -> Response {
+    // Apart from the app's own `index.html`: no static file is ever served under `/_`.
+    let place = Path::new("/_").join(name);
+    let file = embedded(file);
+    if !compressible(&place) {
+        let etag = file.etag.clone();
+        return send_plain(file, &etag, None, headers, false).await;
     }
+    let mut response = send_compressed(&place, file, headers, false).await;
+    vary(&mut response);
     response
 }
 
@@ -441,5 +714,83 @@ mod tests {
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
         assert!(accepts(&h, "br"));
         assert!(!accepts(&HeaderMap::new(), "gzip"));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*, gzip;Q=0.0"));
+        assert!(accepts(&h, "br") && !accepts(&h, "gzip"));
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.5, *;q=0"));
+        assert!(accepts(&h, "gzip") && !accepts(&h, "br"));
+    }
+
+    fn copies() -> &'static Copies {
+        Box::leak(Box::new(Copies::new()))
+    }
+
+    #[tokio::test]
+    async fn a_file_is_compressed_once() {
+        let copies = copies();
+        let place = Path::new("a.js");
+        let text = Bytes::from("some text ".repeat(500));
+        // The request that asked for it first goes away.
+        drop(copies.make(place, "1", text.clone()).unwrap());
+        let made = futures::future::join_all((0..8).map(|_| async {
+            let gzip = copies.make(place, "1", text.clone()).unwrap();
+            copies.wait(place, "1", gzip).await.unwrap()
+        }))
+        .await;
+        assert!(made.iter().all(|copy| copy.as_ptr() == made[0].as_ptr()), "the same copy");
+        assert_eq!(copies.kept().size, made[0].len() + COPY_OVERHEAD);
+
+        // Another version takes its place.
+        assert!(copies.find(place, "2").is_none());
+        let gzip = copies.make(place, "2", Bytes::from("other text ".repeat(500))).unwrap();
+        let other = copies.wait(place, "2", gzip).await.unwrap();
+        assert_ne!(other, made[0]);
+        assert!(copies.find(place, "1").is_none());
+        assert_eq!(copies.kept().size, other.len() + COPY_OVERHEAD);
+
+        // One that isn't smaller is remembered, not kept.
+        let noise: Vec<u8> = (0..200u32).flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes()).collect();
+        let place = Path::new("noise.js");
+        let gzip = copies.make(place, "1", noise.into()).unwrap();
+        assert!(copies.wait(place, "1", gzip).await.is_none());
+        assert!(copies.find(place, "1").is_some());
+        assert_eq!(copies.kept().size, other.len() + 2 * COPY_OVERHEAD);
+    }
+
+    #[tokio::test]
+    async fn copies_have_a_limit() {
+        let copies = copies();
+        let text = Bytes::from("some text ".repeat(500));
+        let gzip = copies.make(Path::new("a.js"), "1", text.clone()).unwrap();
+        copies.wait(Path::new("a.js"), "1", gzip).await.unwrap();
+        copies.kept().size += COPIES_SIZE;
+        assert!(copies.make(Path::new("b.js"), "1", text.clone()).is_none(), "no room");
+        assert!(copies.find(Path::new("a.js"), "1").is_some(), "it is in use");
+        copies.kept().size -= COPIES_SIZE;
+        assert!(copies.make(Path::new("b.js"), "1", text).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_just_now_is_sent_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.js");
+        let text = "some text ".repeat(500);
+        std::fs::write(&path, &text).unwrap();
+        let files = StaticFiles::Dir(dir.path().to_path_buf());
+        let changed = |at: std::time::SystemTime| {
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        // (Ahead of the clock, so that it stays recent however long this test takes.)
+        let hour = Duration::from_secs(3600);
+        for (at, coding) in
+            [(std::time::SystemTime::now() + hour, None), (std::time::SystemTime::now() - hour, Some("gzip"))]
+        {
+            changed(at);
+            let response = serve_static(&files, &Method::GET, "/a.js", &headers).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()), coding);
+            assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        }
     }
 }

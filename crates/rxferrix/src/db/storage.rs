@@ -6,6 +6,7 @@
 //! range scan.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -400,7 +401,7 @@ const INSERT_DOCUMENT: &str = "INSERT INTO documents (rid, id, table_number, jso
              ?1, ?2, ?3, ?4)";
 
 /// [`get_document`], with the document's rid.
-pub fn get_row(conn: &Connection, id: &[u8; 16]) -> anyhow::Result<Option<(i64, String)>> {
+pub fn get_row(conn: &Connection, id: &[u8; 16]) -> anyhow::Result<Option<(i64, Arc<str>)>> {
     Ok(conn
         .prepare_cached("SELECT rid, json FROM documents WHERE id = ?1")?
         .query_row([&id[..]], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -467,11 +468,12 @@ fn scan_table(
     let mut stmt;
     let mut rows = match &end {
         Some(end) => {
-            stmt = conn.prepare(&format!("SELECT {columns} FROM documents WHERE id >= ?1 AND id < ?2 ORDER BY id"))?;
+            let sql = format!("SELECT {columns} FROM documents WHERE id >= ?1 AND id < ?2 ORDER BY id");
+            stmt = conn.prepare_cached(&sql)?;
             stmt.query(params![start, end])?
         }
         None => {
-            stmt = conn.prepare(&format!("SELECT {columns} FROM documents WHERE id >= ?1 ORDER BY id"))?;
+            stmt = conn.prepare_cached(&format!("SELECT {columns} FROM documents WHERE id >= ?1 ORDER BY id"))?;
             stmt.query(params![start])?
         }
     };

@@ -45,7 +45,7 @@
 //! when the target is beyond it). Blobs of stored files are not journaled: keep files in S3 (`--storage s3://…`) or back them
 //! up separately.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -238,12 +238,20 @@ impl Generation {
 fn chain(segments: &[SegmentInfo], from: u64, until: Option<u64>) -> (Vec<SegmentInfo>, u64) {
     let mut out = Vec::new();
     let mut cur = from;
+    // One pass in the order of `from` (a listing is sorted by it already, which the sort notices): those that `cur`
+    // reaches only grow in number, so the furthest of them so far is all there is to remember.
+    let mut sorted: Vec<(usize, &SegmentInfo)> = segments.iter().enumerate().collect();
+    sorted.sort_by_key(|(_, s)| s.from);
+    let mut ahead = sorted.into_iter().peekable();
+    // By where it ends, then the last one listed.
+    let mut furthest: Option<(u64, usize)> = None;
     while until.is_none_or(|u| cur < u) {
-        let Some(next) = segments.iter().filter(|s| s.from <= cur + 1 && s.to > cur).max_by_key(|s| s.to) else {
-            break;
-        };
-        out.push(*next);
-        cur = next.to;
+        while let Some((i, s)) = ahead.next_if(|(_, s)| s.from <= cur.saturating_add(1)) {
+            furthest = furthest.max(Some((s.to, i)));
+        }
+        let Some((to, i)) = furthest.filter(|(to, _)| *to > cur) else { break };
+        out.push(segments[i]);
+        cur = to;
     }
     (out, cur)
 }
@@ -501,10 +509,14 @@ pub async fn apply_retention(
 }
 
 fn without(generations: &mut Vec<Generation>, plan: &RetentionPlan) {
-    generations.retain(|g| !plan.generations.contains(&g.id));
+    let gone: HashSet<&str> = plan.generations.iter().map(String::as_str).collect();
+    let snapshots: HashSet<(&str, &str)> = plan.snapshots.iter().map(|(g, name)| (g.as_str(), name.as_str())).collect();
+    let segments: HashSet<(&str, u64, u64)> = plan.segments.iter().map(|(g, f, t)| (g.as_str(), *f, *t)).collect();
+    generations.retain(|g| !gone.contains(g.id.as_str()));
     for g in generations.iter_mut() {
-        g.snapshots.retain(|s| !plan.snapshots.iter().any(|(id, n)| id == &g.id && n == &s.name));
-        g.segments.retain(|s| !plan.segments.iter().any(|(id, f, t)| id == &g.id && *f == s.from && *t == s.to));
+        let id = g.id.as_str();
+        g.snapshots.retain(|s| !snapshots.contains(&(id, s.name.as_str())));
+        g.segments.retain(|s| !segments.contains(&(id, s.from, s.to)));
     }
 }
 
@@ -1582,6 +1594,8 @@ pub(crate) async fn restore_locked(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn snap(ts: u64, at: f64) -> SnapshotInfo {
@@ -1643,6 +1657,80 @@ mod tests {
         assert_eq!(end, 10);
         assert_eq!(chain(&segs, 3, Some(6)).0, [seg(1, 7)]);
         assert_eq!(chain(&segs, 10, None).1, 10, "a gap ends the chain");
+    }
+
+    /// What `chain` has to return, as directly as it can be said (it looks at every segment for each one it takes).
+    fn chain_by_scanning(segments: &[SegmentInfo], from: u64, until: Option<u64>) -> (Vec<SegmentInfo>, u64) {
+        let mut out = Vec::new();
+        let mut cur = from;
+        while until.is_none_or(|u| cur < u) {
+            let Some(next) = segments.iter().filter(|s| s.from <= cur + 1 && s.to > cur).max_by_key(|s| s.to) else {
+                break;
+            };
+            out.push(*next);
+            cur = next.to;
+        }
+        (out, cur)
+    }
+
+    /// The same for `without`.
+    fn without_by_scanning(generations: &mut Vec<Generation>, plan: &RetentionPlan) {
+        generations.retain(|g| !plan.generations.contains(&g.id));
+        for g in generations.iter_mut() {
+            g.snapshots.retain(|s| !plan.snapshots.iter().any(|(id, n)| id == &g.id && n == &s.name));
+            g.segments.retain(|s| !plan.segments.iter().any(|(id, f, t)| id == &g.id && *f == s.from && *t == s.to));
+        }
+    }
+
+    /// Segments of a few commits near each other, in any order: with overlaps, gaps, the same `from` or the same `to`,
+    /// and the same range twice (told apart by `bytes`).
+    fn any_segments() -> impl Strategy<Value = Vec<SegmentInfo>> {
+        proptest::collection::vec((0u64..24, 0u64..6), 0..20).prop_map(|ranges| {
+            let segment = |(i, (from, len))| SegmentInfo { from, to: from + len, bytes: i as u64 };
+            ranges.into_iter().enumerate().map(segment).collect()
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn chains_are_those_found_by_scanning(
+            mut segs in any_segments(),
+            from in 0u64..30,
+            until in proptest::option::of(0u64..30),
+        ) {
+            prop_assert_eq!(chain(&segs, from, until), chain_by_scanning(&segs, from, until));
+            // As listed.
+            segs.sort_by_key(|s| (s.from, s.to));
+            prop_assert_eq!(chain(&segs, from, until), chain_by_scanning(&segs, from, until));
+        }
+
+        #[test]
+        fn what_is_left_after_retention_is_what_scanning_leaves(
+            all in proptest::collection::vec((any_segments(), proptest::collection::vec(0u64..24, 0..4)), 0..4),
+            planned in proptest::collection::vec((0usize..5, 0u64..24, 0u64..6), 0..20),
+            gone in proptest::collection::vec(0usize..5, 0..2),
+        ) {
+            let id = |i: usize| format!("g{i}");
+            let generations: Vec<Generation> = all
+                .into_iter()
+                .enumerate()
+                .map(|(i, (segments, snapshots))| Generation {
+                    id: id(i),
+                    created_at: 0.0,
+                    snapshots: snapshots.into_iter().map(|ts| snap(ts, ts as f64)).collect(),
+                    segments,
+                })
+                .collect();
+            let plan = RetentionPlan {
+                generations: gone.into_iter().map(id).collect(),
+                snapshots: planned.iter().map(|(g, ts, _)| (id(*g), snap(*ts, *ts as f64).name)).collect(),
+                segments: planned.iter().map(|(g, from, len)| (id(*g), *from, from + len)).collect(),
+            };
+            let (mut left, mut expected) = (generations.clone(), generations);
+            without(&mut left, &plan);
+            without_by_scanning(&mut expected, &plan);
+            prop_assert_eq!(left, expected);
+        }
     }
 
     #[test]

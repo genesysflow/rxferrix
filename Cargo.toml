@@ -19,6 +19,11 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# SQLite does much of the work in tests and in debug builds, and is several times slower unoptimized. Costs a few
+# seconds, once per clean build.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1
+
 # Release binaries (`scripts/release.sh`): release plus link-time optimization, one codegen unit and no symbols.
 # Panics must keep unwinding: a panicking function becomes an error instead of killing the server.
 [profile.dist]

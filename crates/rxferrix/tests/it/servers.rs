@@ -857,10 +857,11 @@ async fn a_server_leaves_every_org_with_two_copies() {
     assert!(removed || lost == asked, "{said}{}", s.logs());
     let left = (0..5).find(|i| *i != goes && *i != lost).unwrap();
     for n in 0..ORGS {
-        let path = crate::orgs::app::notes::path();
+        let ask = json!({ "path": crate::orgs::app::notes::path(), "args": {} });
         s.until("the org has all", async || {
-            let asked = org(&s, left, &format!("org{n}")).call("query", &path, json!({}), Some(&user)).await;
-            asked.1["value"] == json!(["first"])
+            // (While it becomes the primary, in place of the one that is lost, it takes no connections.)
+            let asked = org(&s, left, &format!("org{n}")).try_post("/api/query", Some(&user), ask.clone()).await;
+            asked.is_ok_and(|(_, said)| said["value"] == json!(["first"]))
         })
         .await;
     }

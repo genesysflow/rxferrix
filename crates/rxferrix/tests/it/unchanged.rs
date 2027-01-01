@@ -161,11 +161,19 @@ async fn what_has_not_changed_is_not_sent_again_after_a_restart() {
     assert_eq!(all, 8);
     drop(s);
 
-    // Changed while the client was away.
-    add(t.app(), "meanwhile").await;
+    // Changed while the client was away. (On a busy machine, the subscriptions may not have seen the commit yet: then the
+    // results are still the ones from before it, as the Transition's ts says, and the change follows.)
+    let ts = add(t.app(), "meanwhile").await;
     let mut s = Socket::open(t.app(), FEATURES).await;
     s.add(&queries, &mut held).await;
-    assert_eq!(s.came(), ["value"; 3]);
+    if s.ts >= ts {
+        assert_eq!(s.came(), ["value"; 3]);
+    } else {
+        assert_eq!(s.came(), ["unchanged", "value", "unchanged"]);
+        assert_eq!(held.results[&1].as_array().unwrap().len(), 8);
+        s.next(&mut held).await;
+        assert!(s.ts >= ts && s.came().contains(&"diff"), "{:?}", s.last);
+    }
     assert_eq!(held.results[&1].as_array().unwrap().len(), 9);
 }
 

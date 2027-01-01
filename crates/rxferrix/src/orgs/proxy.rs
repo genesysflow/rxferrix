@@ -7,6 +7,10 @@
 //! of this one's copy of the main database: the other waits until its own copy is as new, so a session or a membership
 //! that is known here is known there. The headers count on these connections only.
 //!
+//! **Lost connections.** A request that the other server may have received, and that may have written, is answered with
+//! `org_lost` when its answer is lost. Otherwise it is `org_unavailable`: to ask again does no harm. A server that stops
+//! waits for the requests of others that it still answers, or passes on ([`answered`]).
+//!
 //! **While an org moves** its old server holds requests back until the org has arrived, and passes them on then. A
 //! WebSocket it sends back to where it came from ([`GO_TO`]), which connects to the new server itself: so no socket is
 //! left that goes through a server which has nothing to do with the org any more.
@@ -21,7 +25,7 @@ use anyhow::Context as _;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hyper::upgrade::OnUpgrade;
@@ -29,7 +33,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::{Client, Error as ClientError};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsStream;
 
 use super::servers;
@@ -50,6 +54,8 @@ const MOST_HOPS: u8 = 4;
 const CATCH_UP: Duration = Duration::from_secs(5);
 /// Unused connections are closed after this long.
 const IDLE: Duration = Duration::from_secs(60);
+/// More connections than there can be from other servers.
+const CONNECTIONS: u32 = 1 << 24;
 
 /// On a request from another server: how many it has been through.
 #[derive(Clone, Copy)]
@@ -66,6 +72,8 @@ pub(super) struct Peers {
     warned: Mutex<HashMap<String, Instant>>,
     /// Told when the org isn't on that server any more, by org and server: the WebSockets that are passed on.
     sockets: Mutex<HashMap<(String, String), watch::Sender<bool>>>,
+    /// A permit for each connection with other servers' requests, so that [`answered`] can wait for them.
+    serving: Semaphore,
 }
 
 /// How often the orgs of passed-on WebSockets are looked at.
@@ -86,6 +94,7 @@ impl Peers {
             primary: Mutex::default(),
             warned: Mutex::default(),
             sockets: Mutex::default(),
+            serving: Semaphore::new(CONNECTIONS as usize),
         })
     }
 
@@ -225,6 +234,19 @@ fn unavailable(retry: bool) -> Response {
     failure.into_response()
 }
 
+/// The other server may have carried the request out, and its answer is lost.
+fn lost() -> Response {
+    let message =
+        "The connection to this organization's server was lost: the request may or may not have been carried out";
+    AuthFailure::new(503, "org_lost", message).into_response()
+}
+
+/// Whether a request that failed with `e` can't have got to the other server.
+fn unsent(e: &crate::Error) -> bool {
+    // (Every other error of the client can come once something was sent.)
+    e.downcast_ref::<ClientError>().is_none_or(ClientError::is_connect)
+}
+
 /// Whether the server that sent the request can be sent to another one instead: with a WebSocket, there is no body
 /// that has been read.
 pub(super) fn may_send_back(request: &Request) -> bool {
@@ -260,6 +282,8 @@ pub(super) async fn pass_on(
         parts.headers.insert(header::UPGRADE, protocol.clone());
     }
     let mut body = Some(body);
+    let path = target.split('?').next().unwrap_or_default();
+    let reads = matches!(parts.method, Method::GET | Method::HEAD) || path.ends_with("/api/query");
     loop {
         hops += 1;
         if hops > MOST_HOPS {
@@ -284,7 +308,7 @@ pub(super) async fn pass_on(
                     Ok(peers) => peers.warn(&server, &e),
                     Err(e) => tracing::error!("reaching other servers: {e:#}"),
                 }
-                return Ok(unavailable(true));
+                return Ok(if reads || unsent(&e) { unavailable(true) } else { lost() });
             }
         };
         if response.status() == StatusCode::MISDIRECTED_REQUEST
@@ -383,8 +407,26 @@ async fn back_up(State(app): State<App>, axum::Json(ask): axum::Json<BackUp>) ->
     axum::Json(failed).into_response()
 }
 
+/// Wait until `main` closes, and then until the requests of other servers that are under way are answered, for at most
+/// `grace`.
+pub async fn answered(main: &App, grace: Duration) {
+    main.closed().await;
+    if let Some(peers) = main.org_registry().and_then(|registry| registry.peers(main).ok()) {
+        // Each connection ends with its last request ([`serve`]).
+        let _ = tokio::time::timeout(grace, peers.serving.acquire_many(CONNECTIONS)).await;
+    }
+}
+
 /// Answer another server's requests until its connection ends, or this server closes (then those under way).
 pub(crate) async fn serve(app: &App, stream: TlsStream<TcpStream>) -> crate::Result<()> {
+    if app.is_closing() {
+        return Ok(());
+    }
+    let peers = app.org_registry().map(|registry| registry.peers(app)).transpose()?;
+    let _serving = match &peers {
+        Some(peers) => Some(peers.serving.acquire().await?),
+        None => None,
+    };
     let router = Router::new()
         .nest_service("/api/orgs", axum::routing::any(super::forward).with_state(app.clone()))
         .route(BACK_UP, axum::routing::post(back_up))
@@ -428,7 +470,7 @@ async fn from_another_server(State(app): State<App>, mut request: Request, next:
 }
 
 /// Where the other servers reach this one, if it isn't the primary (which they reach where its followers do).
-/// Dropping it stops listening.
+/// Dropping it stops listening, and ends the connections: [`answered`] comes first.
 pub struct Listener {
     pub addr: SocketAddr,
     _tasks: tokio::task::JoinSet<()>,

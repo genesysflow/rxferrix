@@ -1836,8 +1836,8 @@ async fn follow_and_serve(
     crate::ops::takeover::sd_notify(&format!("READY=1\nSTATUS=following\nMAINPID={}", std::process::id()));
     let pauser = server.pauser();
     let mut ended = None;
-    server
-        .run_until(async {
+    let serving = async {
+        let closing = async {
             tokio::select! {
                 _ = stopped.wait_for(|s| *s) => {
                     tracing::info!("shutting down");
@@ -1852,8 +1852,15 @@ async fn follow_and_serve(
             // First: the primary is told of each, through what ends with the app.
             app.close_orgs().await;
             app.begin_close();
-        })
-        .await?;
+        };
+        let served = server.run_until(closing).await;
+        // (It may have ended by itself.)
+        app.begin_close();
+        served
+    };
+    // The other servers' requests get as long to finish as those of this one's clients.
+    let (served, ()) = tokio::join!(serving, crate::orgs::proxy::answered(&app, crate::ops::tls::DRAIN_TIMEOUT));
+    served?;
     drop(peers);
     let ended = match ended {
         Some(r) => r,

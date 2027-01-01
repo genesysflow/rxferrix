@@ -409,9 +409,13 @@ impl Feed {
 
     /// Stop serving followers. Calls of theirs that run do go on, like those of clients whose connection ends.
     pub async fn stop(mut self) {
-        if futures::FutureExt::now_or_never(self.shared.app.closed()).is_some() {
+        if self.shared.app.is_closing() {
             // Each connection ends with its last request, like those of the server's own clients.
-            let _ = tokio::time::timeout(REQUESTS_GRACE, self.shared.requests.acquire_many(REQUEST_CONNECTIONS)).await;
+            let requests = self.shared.requests.acquire_many(REQUEST_CONNECTIONS);
+            let _ = tokio::join!(
+                tokio::time::timeout(REQUESTS_GRACE, requests),
+                crate::orgs::proxy::answered(&self.shared.app, REQUESTS_GRACE),
+            );
         }
         self.tasks.shutdown().await;
     }

@@ -95,6 +95,11 @@ With [several servers](/operations/several-servers), each org is on one of them,
 
 An org **moves while it is used.** The new server gets a copy, then the commits made meanwhile. Only the last step pauses the org, usually for less than a second: clients connect again by themselves, and their calls wait. On the dashboard, move one org with **Move to…**, or empty a server with **Drain**.
 
+If the server that has the org can't be reached, calls over plain HTTP fail with status 503 and one of these codes:
+
+- `org_unavailable`: the call did not run, or only read. Try it again.
+- `org_lost`: the connection broke before the answer came. A mutation or an action may have run, so look before you repeat it. Mutations sent through the client library don't need this: they run once.
+
 ### Relieve busy servers
 
 By itself, an org stays where it is. To have the servers even out how busy they are:

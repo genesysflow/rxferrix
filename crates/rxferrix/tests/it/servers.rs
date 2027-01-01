@@ -296,7 +296,11 @@ impl Servers {
     async fn mutate(&self, i: usize, path: String, args: Value) -> Value {
         let mut value = Value::Null;
         self.until("it writes", async || {
-            let (status, v) = Http::new(self.http[i]).call("mutation", &path, args.clone(), None).await;
+            // (A server that becomes the primary may refuse a connection meanwhile.)
+            let call = json!({ "path": path, "args": args });
+            let Ok((status, v)) = Http::new(self.http[i]).try_post("/api/mutation", None, call).await else {
+                return false;
+            };
             value = v["value"].clone();
             status == 200
         })
@@ -1210,8 +1214,10 @@ async fn a_primary_that_cant_write_makes_way() {
     assert!(limited.success());
     let other = (0..3).find(|i| *i != full).unwrap();
     let large = json!({ "op": "insert", "id": null, "owner": 5, "body": "x".repeat(700_000), "n": 1 });
-    let call = Http::new(s.http[full]).call("mutation", &crate::replication::pitr::pitr_op::path(), large, None).await;
-    assert_ne!(call.0, 200, "{call:?}");
+    let call = json!({ "path": crate::replication::pitr::pitr_op::path(), "args": large });
+    // (It may have noticed by itself before that, and accept no connection while it starts again.)
+    let answer = Http::new(s.http[full]).try_post("/api/mutation", None, call).await;
+    assert!(answer.as_ref().map_or(true, |(status, _)| *status != 200), "{answer:?}");
     s.until("another one is the primary", async || {
         let (_, said) = s.command(other, &["list"]).await;
         said.lines().any(|l| l.ends_with(" primary") && !l.starts_with(NAMES[full]))

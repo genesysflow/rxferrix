@@ -20,7 +20,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 - The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
 - **A `patch` or `replace` that leaves the document as it is writes nothing:** the queries that read it don't run again for it, and the commit gets no new timestamp. It is still validated. An app that did this to make a query run again must change a field.
-- A scheduled mutation that fails is recorded as failed a moment later than before: due jobs that were queued behind it may run first. Jobs still run one at a time and in order, and see what the ones before them wrote.
+- A scheduled mutation that fails is recorded as failed a moment later than before: due jobs that were queued behind it may run first. So may they when a commit that jobs shared fails (a full disk): each of these runs again by itself, up to three times in all. Jobs still run one at a time and in order, and see what the ones before them wrote.
 - A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
 - A cleanup of old jobs that fails at startup is logged and tried again later, instead of failing the start.
 - The app's frontend: `Accept-Encoding: gzip;q=0, *` no longer gets gzip. The dashboard's files have `ETag`s, so a browser that has them gets a 304.

@@ -50,14 +50,18 @@ pub struct Servers {
 }
 
 /// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
-/// that isn't started yet, or again, must find its own free.)
+/// that isn't started yet, or again, must find its own free. The tests that run beside this one are kept off them by a
+/// UDP socket on each, which is in nobody else's way.)
 fn free() -> [SocketAddr; 5] {
     static NEXT: std::sync::LazyLock<AtomicUsize> =
         std::sync::LazyLock::new(|| AtomicUsize::new(std::process::id() as usize * 97));
+    static KEPT: std::sync::Mutex<Vec<std::net::UdpSocket>> = std::sync::Mutex::new(Vec::new());
     [(); 5].map(|()| {
         loop {
             let port = 10_240 + NEXT.fetch_add(1, Ordering::SeqCst) % 22_000;
+            let Ok(kept) = std::net::UdpSocket::bind(("127.0.0.1", port as u16)) else { continue };
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port as u16)) {
+                KEPT.lock().unwrap().push(kept);
                 return listener.local_addr().unwrap();
             }
         }

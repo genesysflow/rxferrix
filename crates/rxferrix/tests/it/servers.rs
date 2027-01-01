@@ -697,8 +697,9 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
         s.until("a note in an org", async || {
             let asked = (0..5).rev().find(|i| s.children[*i].is_some()).unwrap();
             let add = crate::orgs::app::add::path();
-            let (status, _) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
-            if status != 200 {
+            let (status, body) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
+            // (These two say that it didn't.)
+            if status != 200 && !["org_unavailable", "primary_unavailable"].contains(&code_of(&body)) {
                 again.lock().unwrap().push((name.to_string(), text.to_string()));
             }
             status == 200

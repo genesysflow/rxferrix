@@ -511,7 +511,16 @@ impl Server {
                 pauser.close();
                 close_orgs(&app, stopping).await;
             };
-            server.run_until_for(closing, cluster.options.after.min(tls::DRAIN_TIMEOUT)).await?;
+            let drain = cluster.options.after.min(tls::DRAIN_TIMEOUT);
+            let serving = async {
+                let served = server.run_until_for(closing, drain).await;
+                // (It may have ended by itself.)
+                app.begin_close();
+                served
+            };
+            // The other servers' requests get as long to finish as those of this one's clients.
+            let (served, ()) = tokio::join!(serving, crate::orgs::proxy::answered(&app, drain));
+            served?;
         } else {
             app.db().gate().fail();
             app.begin_close();

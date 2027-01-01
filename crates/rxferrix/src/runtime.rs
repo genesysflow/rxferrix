@@ -911,6 +911,11 @@ impl App {
         self.inner.closing.send_replace(true);
     }
 
+    /// Whether [`App::begin_close`] was called.
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.inner.closing.borrow()
+    }
+
     /// Resolves once [`App::begin_close`] was called.
     pub async fn closed(&self) {
         let mut rx = self.inner.closing.subscribe();

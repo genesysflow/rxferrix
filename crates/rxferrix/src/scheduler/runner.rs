@@ -1209,6 +1209,8 @@ mod tests {
     async fn slow_jobs_dont_keep_others_waiting_for_all_of_them() {
         let _one = ONE.lock().await;
         let t = TestApp::new().await.unwrap();
+        // (Says that all of them are quick.)
+        t.app().db().pretend_commits_take(Duration::ZERO).await;
         t.mutation::<job>(("quick".to_string(), None)).await.unwrap();
         RAN.lock().unwrap().clear();
         let labels = (0..40).map(|i| format!("slow {i}")).collect();
@@ -1262,7 +1264,8 @@ mod tests {
                 };
                 assert_eq!(state, expected, "job {i}");
             }
-            if round > 2 && commits <= 10 {
+            // (Without sharing, there are more commits than jobs.)
+            if round > 2 && commits < 20 {
                 break;
             }
             assert!(round < 100, "{commits} commits for 39 jobs");

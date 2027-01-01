@@ -1154,7 +1154,8 @@ mod tests {
             ctx.scheduler.cancel(other).await?;
         }
         if label.starts_with("slow") {
-            std::thread::sleep(Duration::from_millis(20));
+            // (Those behind it queue meanwhile.)
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         if label.starts_with("lose") {
             // (As SQLite does by itself when the disk is full.)

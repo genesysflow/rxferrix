@@ -27,6 +27,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, bail, ensure};
@@ -93,26 +94,35 @@ impl Graph {
     /// Link the allocated nodes from `from` on, on up to `threads` threads, then [reconnect](Graph::reconnect) any
     /// node the concurrent inserts left without a way in.
     pub fn link_all(&self, from: usize, threads: usize) {
+        self.link_all_unless(from, threads, &AtomicBool::new(false));
+    }
+
+    /// [`Graph::link_all`], given up as soon as `stop` is set: false, and the graph is of no use then.
+    pub(crate) fn link_all_unless(&self, from: usize, threads: usize, stop: &AtomicBool) -> bool {
+        let stopped = || stop.load(Relaxed);
         let n = self.len();
         if from >= n {
-            return;
+            return !stopped();
         }
         let threads = threads.clamp(1, 64).min(n - from);
         if threads == 1 {
             for i in from..n {
+                if stopped() {
+                    return false;
+                }
                 self.link(i as u32);
             }
-            return;
+            return true;
         }
         // The first node of an empty graph becomes the entry point; the others need one to start from.
         self.link(from as u32);
-        let next = std::sync::atomic::AtomicUsize::new(from + 1);
+        let next = AtomicUsize::new(from + 1);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= n || stopped() {
                             break;
                         }
                         self.link(i as u32);
@@ -120,7 +130,11 @@ impl Graph {
                 });
             }
         });
-        self.reconnect((from as u32..n as u32).collect());
+        if stopped() {
+            return false;
+        }
+        self.reconnect((from as u32..n as u32).collect(), stop);
+        !stopped()
     }
 
     /// Give each of `nodes` that has no incoming link on layer 0 (the entry point aside) one, so searches can reach it.
@@ -133,17 +147,21 @@ impl Graph {
     ///
     /// Only the nodes just linked can be left so (and those a forced link drops, checked again in the next round). The
     /// check is local ([`Graph::linked_back`]): a batch costs in proportion to its size, not to the graph's.
-    fn reconnect(&self, mut nodes: Vec<u32>) {
+    fn reconnect(&self, mut nodes: Vec<u32>, stop: &AtomicBool) {
         let ep = self.entry.lock().unwrap_or_else(|e| e.into_inner()).map(|(ep, _)| ep);
         // Forcing a link into a full list drops another one, which may leave that node without a way in: a few rounds.
         for _ in 0..4 {
-            let orphans: Vec<u32> = nodes.into_iter().filter(|&n| Some(n) != ep && !self.linked_back(n)).collect();
+            let orphans: Vec<u32> =
+                nodes.into_iter().filter(|&n| !stop.load(Relaxed) && Some(n) != ep && !self.linked_back(n)).collect();
             if orphans.is_empty() {
                 return;
             }
             nodes = Vec::new();
             let mut visited = self.take_visited();
             for node in orphans {
+                if stop.load(Relaxed) {
+                    return;
+                }
                 let q = self.vector(node);
                 let mut found = self.nearest(q, self.params.ef_construction, &mut visited, Some(node));
                 if found.is_empty() {
@@ -828,7 +846,7 @@ mod tests {
         let ep = g.entry.lock().unwrap().unwrap().0;
         let expected: Vec<u32> = cut.into_iter().filter(|&n| n != ep).collect();
         assert_eq!(g.orphans(), expected);
-        g.reconnect((0..g.len() as u32).collect());
+        g.reconnect((0..g.len() as u32).collect(), &AtomicBool::new(false));
         assert!(g.orphans().is_empty());
         for n in cut {
             assert_eq!(g.search(&vectors[n as usize], 1, 64, |_| true)[0].1, n);

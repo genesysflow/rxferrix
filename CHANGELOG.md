@@ -22,6 +22,10 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Changes of long lists reach live queries sooner:** 6.1 instead of 6.9 ms with 1,000 sockets watching 10 lists of 500 documents.
 - HTTP calls do a little less work, and in `--dev`, functions that return many numbers or strings are checked for integers past 2^53 much faster.
 
+### Fixed
+
+- **A server that stops no longer finishes building its vector indexes first** (`kind = "hnsw"`, which are built at every start, or loaded from a file from 10,000 vectors on). The next server waited for it, for minutes with many vectors, and so did a `--takeover`. What was built is dropped, as before, and the next server builds it.
+
 ## 0.28.3 - 2026-12-28
 
 ### Added

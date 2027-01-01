@@ -675,3 +675,51 @@ async fn dropping_the_database_stops_the_vector_index_thread() {
         assert!(!dir.join("data.db-wal").exists(), "round {round}: a connection outlived the database");
     }
 }
+
+/// A server that stops while it still builds a graph doesn't finish that first, and the next one builds it.
+#[tokio::test]
+async fn a_database_closes_while_it_builds_a_vector_index() {
+    use super::search_pages::ann;
+    rxferrix::db::search::ann::set_persist_threshold(1);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut rng = StdRng::seed_from_u64(31);
+    {
+        let app = App::open(dir, AppOptions::default()).await.unwrap();
+        for _ in 0..4 {
+            let items: Vec<(String, Vec<f32>)> = (0..2000)
+                .map(|_| ("c".into(), (0..ann::DIMS).map(|_| rng.random_range(-1.0f32..1.0)).collect()))
+                .collect();
+            app.mutation::<ann::add_many>((items,)).await.unwrap();
+        }
+    }
+    let defs = [ann::AnnItem::table_def()];
+    let open = || {
+        let db = Database::open(dir, &defs, 1).unwrap();
+        let id = db.catalog().table("ann_items").unwrap().search_indexes[0].id;
+        let file = dir.join(format!("vector_index_{id}.hnsw"));
+        (db.ann().index(id).unwrap().clone(), db, file)
+    };
+    let (_, db, file) = open();
+    drop(db);
+    // (On a busy machine the build can be over before the database is closed.)
+    let gave_up = async || {
+        // (A saved graph would only be loaded.)
+        let _ = std::fs::remove_file(&file);
+        let (index, db, _) = open();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(db);
+        assert!(!dir.join("data.db-wal").exists(), "a connection outlived the database");
+        assert!(index.is_ready() || !file.exists());
+        !index.is_ready()
+    };
+    let mut tries = 0;
+    while !gave_up().await {
+        tries += 1;
+        assert!(tries < 10, "it always finished first");
+    }
+    let (index, db, _) = open();
+    assert!(index.wait_ready(Duration::from_secs(60)).await);
+    assert_eq!(index.status().live, 8000);
+    assert!(db.verify_indexes().await.unwrap().is_empty());
+}

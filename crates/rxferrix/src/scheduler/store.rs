@@ -207,11 +207,11 @@ pub(crate) async fn cancel(
     value.state = JobState::Canceled;
     value.completed_at = Some(now);
     let reason = truncate(if running { format!("{reason} (while running)") } else { reason.to_string() });
-    value.error = Some(reason.clone());
+    value.error = Some(reason);
     finished(db, id, &value, WorkResult::Canceled, now).await?;
     db.replace(id, value).await?;
     if running {
-        db.txn().on_commit(move || super::cancellation::signal(id, &reason));
+        db.txn().on_commit(move || super::cancellation::signal(id));
     }
     Ok(CancelOutcome::Canceled)
 }

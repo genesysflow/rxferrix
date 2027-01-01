@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use super::cancellation::{self as cancel, ActionAborted, Registration};
 use super::cron::{self, ParsedCron};
@@ -105,6 +105,9 @@ pub struct SchedulerState {
     init: tokio::sync::OnceCell<()>,
     started: AtomicBool,
     dispatch: tokio::sync::Mutex<()>,
+    /// The app has closed without waiting any longer for the actions that run: they stop
+    /// ([`CancelSignal::stop`](cancel::CancelSignal::stop)).
+    stop_actions: watch::Sender<bool>,
     /// When the last periodic cleanup was started.
     last_cleanup: std::sync::Mutex<Option<f64>>,
     /// Held by the cleanup that runs, periodic or not: one at a time, so each counts only what it moved itself.
@@ -162,6 +165,7 @@ impl SchedulerState {
             init: tokio::sync::OnceCell::new(),
             started: AtomicBool::new(false),
             dispatch: tokio::sync::Mutex::new(()),
+            stop_actions: watch::Sender::new(false),
             last_cleanup: std::sync::Mutex::new(None),
             cleaning: Default::default(),
         })
@@ -212,8 +216,9 @@ impl App {
     }
 
     /// Wait up to `grace` for the scheduled actions still running to finish (the server is stopping: nothing new
-    /// starts once it drains). One still running then is left `inProgress`; the next start retries it if it has
-    /// attempts left (`recover_interrupted`).
+    /// starts once it drains). One still running then is told to stop, and aborted soon after
+    /// ([`STOP_GRACE`](cancel::STOP_GRACE)): this process may go on without the app, and another may have the database.
+    /// Its job is left `inProgress`; the next start retries it if it has attempts left (`recover_interrupted`).
     pub(crate) async fn finish_running_actions(&self, grace: Duration) {
         let st = self.scheduler_state();
         let pools = st.all_slots();
@@ -226,9 +231,10 @@ impl App {
         };
         if tokio::time::timeout(grace, all).await.is_err() {
             tracing::warn!(
-                "scheduled actions still running {grace:?} after shutdown; at the next start they count as a failed \
-                 attempt: retried if they have retries left, else marked failed"
+                "scheduled actions still running {grace:?} after shutdown are stopped; at the next start they count as a \
+                 failed attempt: retried if they have retries left, else marked failed"
             );
+            st.stop_actions.send_replace(true);
         }
     }
 
@@ -919,7 +925,8 @@ async fn claim_actions(app: &App, ids: Vec<Id<ScheduledJob>>) -> crate::Result<V
     .await
 }
 
-/// Run a claimed action in a task of its own, holding its pool slot (`permit`) and cancel `registration`.
+/// Run a claimed action in a task of its own, holding its pool slot (`permit`) and cancel `registration`. It stops if
+/// this server loses the database (another one may run the job again), or closes it and has waited long enough.
 fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit, registration: Registration) {
     let app = app.clone();
     let signal = registration.signal.clone();
@@ -928,7 +935,12 @@ fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit,
         (),
         cancel::scope(signal, async move {
             // The outcome's bookkeeping too: an `onComplete` it schedules is linked to this run.
-            crate::log::job_run(id, span, false, run_action_job(&app, job, &registration)).await;
+            tokio::select! {
+                biased;
+                // (First, so that the action doesn't even begin if it is lost already.)
+                never = stop_when_lost(&app, &registration) => match never {},
+                () = crate::log::job_run(id, span, false, run_action_job(&app, job, &registration)) => {}
+            }
             drop(registration);
             drop(permit);
             // A slot is free: its pool's next due action can start.
@@ -937,15 +949,38 @@ fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit,
     ));
 }
 
+/// Has the action of `registration` stop once its job may be another server's. Never returns.
+async fn stop_when_lost(app: &App, registration: &Registration) -> std::convert::Infallible {
+    let mut lost = app.db().gate().failures();
+    let mut closed = app.scheduler_state().stop_actions.subscribe();
+    tokio::select! {
+        _ = lost.wait_for(|lost| *lost) => {}
+        _ = closed.wait_for(|closed| *closed) => {}
+    }
+    registration.signal.stop();
+    std::future::pending().await
+}
+
 /// Run a claimed action and record its outcome (or schedule a retry). A job canceled while it ran keeps its
-/// `canceled` state; how the action ended is appended to its `error` (and a value it still returned is kept).
+/// `canceled` state; how the action ended is appended to its `error` (and a value it still returned is kept). Nothing is
+/// recorded for one that had to stop because its job may be another server's: the job stays `inProgress`, which whoever
+/// has the database next counts as interrupted (`recover_interrupted`).
 async fn run_action_job(app: &App, job: Doc<ScheduledJob>, registration: &Registration) {
     let signal = &registration.signal;
     if signal.is_canceled() {
-        // Canceled between the claim and the start: never started.
+        // Canceled (or stopped) between the claim and the start: never started.
         return;
     }
     let run = app.call_action(&job.path, job.args.clone(), &Identity::anonymous(), Origin::Server).await;
+    if signal.is_stopped() {
+        // (Even if it returned a value: it may have been told to stop halfway.)
+        let how = match &run.result {
+            Ok(_) => "it returned".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!(job = %job.id, path = job.path, "a scheduled action had to stop, as this server gave up its database: {how}");
+        return;
+    }
     let st = app.scheduler_state();
     let canceled = signal.is_canceled();
     let recorded = app
@@ -1316,6 +1351,60 @@ mod tests {
         assert_eq!(app.run_due_jobs().await.unwrap(), 1, "started once a slot is free");
         app.finish_running_actions(Duration::from_secs(10)).await;
         assert_eq!(get().await.unwrap().unwrap().state, JobState::Success);
+    }
+
+    /// How often [`goes_on`] has done something, and whether it was told to stop.
+    static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TOLD: AtomicBool = AtomicBool::new(false);
+
+    /// Goes on though it is told to stop.
+    #[crate::internal_action]
+    async fn goes_on(ctx: &crate::runtime::ActionCtx) -> crate::Result<()> {
+        loop {
+            TICKS.fetch_add(1, Ordering::SeqCst);
+            TOLD.store(ctx.is_canceled(), Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An action doesn't outlive its app's database: neither when that is closed, nor when another server may have it.
+    /// Its job is left for the next one to have it, which starts it again.
+    #[tokio::test]
+    async fn actions_stop_when_the_database_is_closed_or_lost() {
+        for lost in [false, true] {
+            let t = TestApp::new().await.unwrap();
+            let app = t.app();
+            let now = app.db().clock().now_ms();
+            let path = <goes_on as crate::FunctionRef>::path();
+            let job = store::NewJob::new(path, JobKind::Action, serde_json::json!({}), now, 2, None);
+            let id = app.write(|db| async move { store::insert(&db, job, now).await }).await.unwrap();
+            app.init_scheduler().await.unwrap();
+            TICKS.store(0, Ordering::SeqCst);
+            TOLD.store(false, Ordering::SeqCst);
+            assert_eq!(dispatch(app, Cleanup::First).await.unwrap(), 1);
+            let until = async |what: &str, is: &dyn Fn() -> bool| {
+                let all = async {
+                    while !is() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), all).await.expect(what);
+            };
+            until("it runs", &|| TICKS.load(Ordering::SeqCst) > 2).await;
+            assert!(!TOLD.load(Ordering::SeqCst));
+            match lost {
+                true => app.db().gate().fail(),
+                false => app.finish_running_actions(Duration::from_millis(50)).await,
+            }
+            until("it is told to stop", &|| TOLD.load(Ordering::SeqCst)).await;
+            until("it is stopped", &|| !app.has_running_actions()).await;
+            let ticks = TICKS.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(TICKS.load(Ordering::SeqCst), ticks);
+            let job = app.read(|db| async move { db.get(id).await }).await;
+            let job = job.unwrap().unwrap();
+            assert_eq!((job.state, job.attempts, &job.error), (JobState::InProgress, 1, &None));
+        }
     }
 
     /// An app that isn't started, with `n` jobs that finished two hours ago: a cleanup moves them to the history.

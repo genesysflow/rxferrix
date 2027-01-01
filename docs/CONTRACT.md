@@ -1310,7 +1310,8 @@ impl Scheduler {
     pub fn with_retries(&self, retries: u32) -> ScheduleWith<'_>;   // .run_after::<F>(..) / .run_at::<F>(..); actions only
 }
 impl ActionCtx {
-    pub fn is_canceled(&self) -> bool;     // this scheduled action's job was canceled (false outside scheduled jobs)
+    pub fn is_canceled(&self) -> bool;     // this scheduled action's job was canceled, or its server gave up the
+                                           // database (false outside scheduled jobs)
     pub async fn canceled(&self);          // resolves when it is (never outside scheduled jobs); for `select!`
 }
 ```
@@ -1347,6 +1348,12 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
   A job canceled between its claim and its start never starts.
 - The cron no-pile-up rule sees a canceled job as finished, so a cron's next run may start while a canceled action
   is still winding down (for at most `cancel_grace`). The action keeps its concurrency slot until it really stops.
+
+**A server that gives up its database** signals the scheduled actions it runs in the same way: a primary that is cut
+off from the others or that they have replaced, a server whose organization another one has or may have, and one that
+closes its database and has waited long enough for them. The action is aborted 1 s later (or `cancel_grace`, if that is
+less). Nothing is recorded, whatever it returned: the job stays `inProgress`, and the next server to open the database
+counts it as interrupted (`"server restarted while running"`: retried if it has retries left, else `failed`).
 
 **Delivery guarantees** (`crate::scheduler::runner`).
 - **Mutations: exactly once.** The runner calls the mutation with a hook inside its write transaction: first it

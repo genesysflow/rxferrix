@@ -47,6 +47,8 @@ pub struct Servers {
     copies: bool,
     /// The app is built `without_admin`.
     no_admin: bool,
+    /// `--primary-after`.
+    after: &'static str,
 }
 
 /// Addresses that nothing listens on. (Not of the ports that connections are made from, and never the same twice: a server
@@ -97,6 +99,7 @@ impl Servers {
             orgs: false,
             copies: false,
             no_admin: false,
+            after: "1s",
         };
         for i in 0..5 {
             servers.empty(i);
@@ -128,7 +131,7 @@ impl Servers {
             ("--http", self.http[i].to_string()),
             ("--dir", dir.display().to_string()),
             ("--server-name", NAMES[i].into()),
-            ("--primary-after", "1s".into()),
+            ("--primary-after", self.after.into()),
             ("--lock-wait", "10s".into()),
         ];
         let shared = self.shared.then(|| ("--storage", files.display().to_string()));
@@ -386,6 +389,31 @@ pub async fn note_later(ctx: &rxferrix::MutationCtx, n: i64) -> rxferrix::Result
     Ok(ctx.scheduler.run_after::<note_of>(Duration::ZERO, (LATER, n)).await?.to_string())
 }
 
+/// Goes on until another run of it has begun, also when it is told to stop. Each run adds lines to `file`: its name, and
+/// what it does.
+#[rxferrix::internal_action]
+pub async fn keeps_on(ctx: &rxferrix::ActionCtx, file: String) -> rxferrix::Result<()> {
+    let name = rand::random::<u64>().to_string();
+    let add = |what: &str| {
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&file)?;
+        std::io::Write::write_all(&mut file, format!("{name} {what}\n").as_bytes())
+    };
+    while std::fs::read_to_string(&file).unwrap_or_default().lines().all(|l| l.starts_with(&name)) {
+        add(if ctx.is_canceled() { "was told to stop" } else { "runs" })?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..50 {
+        add("runs after another")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(add("is done")?)
+}
+
+#[rxferrix::mutation]
+pub async fn keep_on(ctx: &rxferrix::MutationCtx, file: String) -> rxferrix::Result<String> {
+    Ok(ctx.scheduler.with_retries(3).run_after::<keeps_on>(Duration::ZERO, (file,)).await?.to_string())
+}
+
 #[rxferrix::mutation]
 pub async fn delete_file(ctx: &rxferrix::MutationCtx, id: StorageId) -> rxferrix::Result<()> {
     ctx.storage.delete(id).await
@@ -556,6 +584,39 @@ async fn another_server_is_the_primary_when_it_is_gone() {
         assert_eq!(there, written, "on {name}");
         assert!(s.notes(i, STARTED).await.len() >= 5, "one for each primary there was");
     }
+}
+
+/// A primary that is cut off from the others stops the scheduled actions it runs, as the next one runs them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_that_is_cut_off_stops_its_actions() {
+    let mut s = Servers::new();
+    // (Long enough to tell apart what stops at once from what only ends with the process.)
+    s.after = "4s";
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let first = s.primary();
+    let file = s.root.path().join("runs");
+    s.mutate(first, keep_on::path(), json!({ "file": file })).await;
+    let lines = || -> Vec<(String, String)> {
+        let lines = std::fs::read_to_string(&file).unwrap_or_default();
+        lines.lines().filter_map(|l| l.split_once(' ')).map(|(name, what)| (name.into(), what.into())).collect()
+    };
+    s.until("it runs", async || lines().len() > 10).await;
+
+    let others = (0..3).filter(|i| *i != first).collect::<Vec<_>>();
+    others.iter().for_each(|i| s.signal(*i, "STOP"));
+    s.until("it steps down", async || s.log(first).contains("this server isn't the primary any more")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let ran = lines();
+    assert!(ran.iter().any(|(_, what)| what == "was told to stop"), "{ran:?}{}", s.logs());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(lines().len(), ran.len(), "it goes on{}", s.logs());
+
+    // It wasn't done: it runs again, by itself.
+    others.iter().for_each(|i| s.signal(*i, "CONT"));
+    s.until("it is done", async || lines().last().is_some_and(|(_, what)| what == "is done")).await;
+    let all = lines();
+    assert!(all[ran.len()..].iter().all(|(name, _)| *name == all.last().unwrap().0 && *name != ran[0].0), "{all:?}");
 }
 
 /// Two more servers, and three fewer: all are stopped, and go on with what the last primary had.

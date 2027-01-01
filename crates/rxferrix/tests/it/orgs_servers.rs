@@ -639,7 +639,8 @@ async fn a_move_that_fails_changes_nothing() {
     acme.ok("mutation", &app::add::path(), json!({ "text": "2" }), &ann).await;
     assert_eq!(notes(p.t.app(), "acme").await, ["1", "2"]);
     assert!(!b.has("acme"));
-    assert_eq!(std::fs::read_dir(b.dir.path().join("orgs-incoming")).unwrap().count(), 0);
+    let incoming = b.dir.path().join("orgs-incoming");
+    until("what came of it is gone", async || std::fs::read_dir(&incoming).unwrap().count() == 0).await;
 
     // It is deleted while it moves.
     let c = p.member("c", "default").await;

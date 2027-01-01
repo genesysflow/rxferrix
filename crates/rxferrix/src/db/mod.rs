@@ -800,6 +800,7 @@ impl Database {
             // Decided here, under the writer lock (the switch only changes under it): all or nothing per transaction.
             journal: self.journal.is_enabled().then(journal::Changes::default),
             force_ts_bump: false,
+            rewrites: false,
             half_written: false,
             recent: Default::default(),
         };
@@ -1431,6 +1432,45 @@ mod tests {
         });
         txn.commit_with(|_, _| Ok(())).await.unwrap();
         assert_eq!(rx.await.unwrap().as_deref(), Some("rxferrix-commit"));
+    }
+
+    /// A write that leaves a document as it is writes nothing: no new ts, which queries would rerun for.
+    #[tokio::test]
+    async fn replacing_a_document_with_itself_writes_nothing() {
+        use serde_json::json;
+        let (_dir, db) = lossy(true).await;
+        let write = async |f: &dyn Fn(query::MutationDb) -> futures::future::BoxFuture<'static, crate::Result<()>>| {
+            let txn = db.begin_write().await.unwrap();
+            f(query::MutationDb::new(txn.clone())).await.unwrap();
+            txn.commit_with(|_, _| Ok(())).await.unwrap()
+        };
+        let txn = db.begin_write().await.unwrap();
+        let doc = json!({ "a": 1, "zero": 0.0, "list": [1, { "b": null }], "text": "é" });
+        let id = query::MutationDb::new(txn.clone()).insert_raw("t", doc.clone()).await.unwrap();
+        let ts = txn.commit_with(|_, _| Ok(())).await.unwrap();
+        let patch = |patch: serde_json::Value| {
+            let id = id.clone();
+            move |db: query::MutationDb| -> futures::future::BoxFuture<'static, crate::Result<()>> {
+                let (id, patch) = (id.clone(), patch.clone());
+                Box::pin(async move { db.patch_raw(&id, patch).await })
+            }
+        };
+        for same in [json!({}), json!({ "a": 1 }), json!({ "text": "é", "zero": 0.0 }), doc.clone()] {
+            assert_eq!(write(&patch(same.clone())).await, ts, "{same}");
+        }
+        let replace = {
+            let (id, doc) = (id.clone(), doc.clone());
+            move |db: query::MutationDb| -> futures::future::BoxFuture<'static, crate::Result<()>> {
+                let (id, doc) = (id.clone(), doc.clone());
+                Box::pin(async move { db.replace_raw(&id, doc).await })
+            }
+        };
+        assert_eq!(write(&replace).await, ts);
+        // Equal as numbers, but stored and sent differently.
+        for (n, other) in [json!({ "zero": -0.0 }), json!({ "a": 1.0 }), json!({ "a": 2 })].into_iter().enumerate() {
+            assert_eq!(write(&patch(other.clone())).await, ts + 1 + n as u64, "{other}");
+        }
+        assert_eq!(write(&replace).await, ts + 4);
     }
 
     /// Where commits are slow, the runtime goes on meanwhile, even with a single thread.

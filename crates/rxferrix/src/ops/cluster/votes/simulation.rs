@@ -1114,13 +1114,17 @@ fn without_a_rule_it_goes_wrong() {
     it_goes_wrong(&[
         (AnsweredAtOnce, 3, 0),
         (AnyLog, 3, 0),
-        (AppliedAfterVoting, 3, 0),
+        (AppliedAfterVoting, 3, 1000),
         (HollowVotes, 3, 0),
         (ShownEarly, 3, 0),
-        (LeaseFromTheStart, 3, 0),
-        (NoLease, 3, 0),
     ]);
 }
+
+#[test]
+fn without_a_lease_it_goes_wrong() {
+    it_goes_wrong(&[(Broken::LeaseFromTheStart, 3, 1000), (Broken::NoLease, 3, 0)]);
+}
+
 #[test]
 fn without_a_commit_of_its_term_it_goes_wrong() {
     it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_000)]);

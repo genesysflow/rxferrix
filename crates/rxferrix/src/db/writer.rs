@@ -19,7 +19,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{
     BATCH_AGE, BATCH_AGE_COMMITS, LINGER_COMMITS, MAX_BATCH, MAX_BATCH_AGE, MAX_LINGER, SLOW_COMMIT, WARN_WRITE,
-    batch_guard, checkpoint, dedup, journal, storage,
+    batch_guard, checkpoint, commit_pool, dedup, journal, storage,
 };
 use crate::writelog::CommitEntry;
 
@@ -36,6 +36,8 @@ pub(crate) struct Writer {
     /// How long the last batch took to commit, for [`BATCH_AGE_COMMITS`].
     pub(super) last_commit: Duration,
     pub(super) linger: Linger,
+    #[cfg(test)]
+    pub(super) pretended: Pretended,
     /// What the connection's WAL hook nudges ([`checkpoint::install_hook`]); dropped after `conn`.
     pub(super) checkpoint: Arc<checkpoint::Signal>,
     /// What the connection's commit and rollback hooks read ([`batch_guard`]): whether `batch` is open, and whether
@@ -43,6 +45,16 @@ pub(crate) struct Writer {
     pub(super) batch_guard: Arc<batch_guard::BatchGuard>,
     /// Dropped last, when `conn` is closed ([`super::Database::closed`]).
     pub(super) open: tokio::sync::watch::Sender<()>,
+}
+
+/// For tests, whose commits are fast.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Pretended {
+    /// A commit counts as having taken this long at least.
+    pub(super) at_least: Duration,
+    /// Commits so far.
+    pub(super) commits: u64,
 }
 
 /// What decides whether a batch lingers ([`LINGER_COMMITS`]).
@@ -232,6 +244,9 @@ pub(crate) struct WriterShared {
     /// Publishes what has committed ([`super::gate`]).
     pub(super) gate: Arc<super::gate::Gate>,
     pub(super) committer: Committer,
+    /// Writes count as quick ones ([`SLOW_WRITE`](super::SLOW_WRITE)), which a test's aren't.
+    #[cfg(test)]
+    pub(super) pretend_quick: std::sync::atomic::AtomicBool,
 }
 
 /// The way to the thread that commits batches left open ([`WriterShared::release_finished`]). It starts with the first
@@ -239,6 +254,40 @@ pub(crate) struct WriterShared {
 pub(super) struct Committer {
     shared: std::sync::Weak<WriterShared>,
     thread: Mutex<Thread>,
+    handed: Arc<Handed>,
+}
+
+/// The commits on threads of the pool ([`WriterShared::commit_elsewhere`]): at most one, as it holds the lock, and for a
+/// moment the one before it.
+#[derive(Default)]
+struct Handed {
+    count: Mutex<usize>,
+    fewer: std::sync::Condvar,
+}
+
+impl Handed {
+    fn count(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(self: &Arc<Self>) -> HandedOver {
+        *self.count() += 1;
+        HandedOver(self.clone())
+    }
+
+    fn wait(&self) {
+        drop(self.fewer.wait_while(self.count(), |count| *count > 0));
+    }
+}
+
+/// One of them, until dropped.
+struct HandedOver(Arc<Handed>);
+
+impl Drop for HandedOver {
+    fn drop(&mut self) {
+        *self.0.count() -= 1;
+        self.0.fewer.notify_all();
+    }
 }
 
 enum Thread {
@@ -254,7 +303,7 @@ type Due = (Instant, Option<tokio::runtime::Handle>);
 
 impl Committer {
     pub(super) fn new(shared: &std::sync::Weak<WriterShared>) -> Committer {
-        Committer { shared: shared.clone(), thread: Mutex::new(Thread::NotYet) }
+        Committer { shared: shared.clone(), thread: Mutex::new(Thread::NotYet), handed: Arc::default() }
     }
 
     fn thread(&self) -> std::sync::MutexGuard<'_, Thread> {
@@ -297,7 +346,8 @@ impl Committer {
     }
 }
 
-/// Stops that thread when dropped: batches are no longer left open then.
+/// Stops that thread when dropped: batches are no longer left open then. Waits for commits on threads of the pool too, so
+/// that nothing holds the file open once the database is gone.
 pub(super) struct CommitThread(pub(super) Arc<WriterShared>);
 
 impl Drop for CommitThread {
@@ -307,17 +357,23 @@ impl Drop for CommitThread {
             drop(tx);
             let _ = handle.join();
         }
+        // (A commit hook may have had the last handle to the database: it can't wait for itself.)
+        if !commit_pool::is_current() {
+            self.0.committer.handed.wait();
+        }
     }
 }
 
 impl WriterShared {
-    /// How long a write transaction labelled `label` is expected to take (zero if never seen).
-    pub(super) fn expected(&self, label: &str) -> Duration {
+    /// How long a write transaction labelled `label` is expected to take (`None` if never seen).
+    pub(super) fn expected(&self, label: &str) -> Option<Duration> {
         let durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
-        Duration::from_secs_f64(durations.get(label).map_or(0.0, |d| d.0) / 1e6)
+        durations.get(label).map(|d| Duration::from_secs_f64(d.0 / 1e6))
     }
 
     fn record_duration(&self, label: &str, took: Duration) {
+        #[cfg(test)]
+        let took = if self.pretend_quick.load(Ordering::Relaxed) { Duration::from_micros(50) } else { took };
         let mut durations = self.durations.lock().unwrap_or_else(|e| e.into_inner());
         let micros = took.as_secs_f64() * 1e6;
         let entry = match durations.get_mut(label) {
@@ -361,24 +417,20 @@ impl WriterShared {
         guard
     }
 
+    /// Whether the open batch is left to a waiting write, to continue it. (Not one whose transaction SQLite ended: that
+    /// fails in `commit_batch`, not in the hands of the next write.)
+    fn is_continued(&self, writer: &Writer) -> bool {
+        let age = (writer.last_commit * BATCH_AGE_COMMITS).clamp(BATCH_AGE, MAX_BATCH_AGE);
+        let young = |b: &Batch| b.members.len() < MAX_BATCH && b.started.elapsed() < age;
+        writer.batch.as_ref().is_some_and(young) && self.waiting.load(Ordering::SeqCst) > 0 && !writer.batch_lost()
+    }
+
     /// End a turn at the writer: commit the batch, or leave it open for a waiting write to continue.
     pub(super) fn release(&self, mut guard: OwnedMutexGuard<Writer>) {
-        let age = (guard.last_commit * BATCH_AGE_COMMITS).clamp(BATCH_AGE, MAX_BATCH_AGE);
-        let young = |b: &Batch| b.members.len() < MAX_BATCH && b.started.elapsed() < age;
-        let continue_batch = guard.batch.as_ref().is_some_and(young) && self.waiting.load(Ordering::SeqCst) > 0;
-        // A batch whose transaction SQLite ended fails here (`commit_batch`), not in the hands of the next write.
-        if !continue_batch || guard.batch_lost() {
+        if !self.is_continued(&guard) {
             let finished = self.commit_batch(&mut guard);
-            let slow = guard.last_commit >= SLOW_COMMIT && finished.len() > 1;
             drop(guard);
             finish_members(finished);
-            if slow && let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                // The caller woken last waits in a slot of this worker thread that no other thread takes tasks from,
-                // until this task gives way. That may be many commits later, each on this thread: with 2 writers
-                // on a disk that syncs in 1.2 ms, one of them waited 86 ms for the other's 60. This pushes it out.
-                // (How tokio 1.x schedules, not something it promises: if that changes, this is a wasted task, no more.)
-                runtime.spawn(std::future::ready(()));
-            }
             return;
         }
         drop(guard);
@@ -387,8 +439,9 @@ impl WriterShared {
     }
 
     /// [`WriterShared::release`] for a transaction that joined the batch. Where commits are slow, a batch that nobody
-    /// waits to continue stays open a little longer if it is smaller than the last two were: [`LINGER_COMMITS`].
-    fn release_finished(&self, mut guard: OwnedMutexGuard<Writer>) {
+    /// waits to continue stays open a little longer if it is smaller than the last two were ([`LINGER_COMMITS`]), and the
+    /// commit happens on another thread.
+    fn release_finished(self: &Arc<Self>, mut guard: OwnedMutexGuard<Writer>) {
         let writer = &mut *guard;
         if writer.last_commit >= SLOW_COMMIT
             && writer.linger.skip == 0
@@ -413,7 +466,32 @@ impl WriterShared {
                 return;
             }
         }
-        self.release(guard);
+        if guard.last_commit >= SLOW_COMMIT && !self.is_continued(&guard) {
+            self.commit_elsewhere(guard);
+        } else {
+            self.release(guard);
+        }
+    }
+
+    /// Commit the open batch on a thread of the pool ([`commit_pool`]), where the disk keeps none of the runtime's
+    /// waiting, and let go of the lock there. Its members wait for their result anyway.
+    ///
+    /// It is also fairer to them. Of the callers that a thread of the runtime wakes, the last one waits in a slot that no
+    /// other thread takes tasks from, until the task that woke it gives way: with 2 writers in a loop on a disk that
+    /// syncs in 1.2 ms, each committing on the thread it ran on, one waited 86 ms for the other's 60 commits.
+    fn commit_elsewhere(self: &Arc<Self>, mut guard: OwnedMutexGuard<Writer>) {
+        let (shared, handed) = (self.clone(), self.committer.handed.add());
+        // For `on_commit` hooks, as in [`Due`].
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        commit_pool::run(Box::new(move || {
+            let _runtime = runtime.as_ref().map(|r| r.enter());
+            let finished = shared.commit_batch(&mut guard);
+            drop(guard);
+            // Before the callers hear of it, who may close the database and expect its file to be closed.
+            drop(shared);
+            drop(handed);
+            finish_members(finished);
+        }));
     }
 
     /// Commit the open batch if it was left open until now at most and nobody has continued it.
@@ -466,6 +544,11 @@ impl WriterShared {
         match committed {
             Ok(responses) => {
                 writer.last_commit = started.elapsed();
+                #[cfg(test)]
+                {
+                    writer.last_commit = writer.last_commit.max(writer.pretended.at_least);
+                    writer.pretended.commits += 1;
+                }
                 writer.responses.committed(responses);
                 writer.committed_meta = Some((batch.ts, batch.time, batch.last_creation_time));
                 for member in &mut batch.members {

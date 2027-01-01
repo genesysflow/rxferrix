@@ -12,7 +12,8 @@
 //!   gets its result only after the batch commits, and every mutation still gets its own ts; the commit, the `_meta`
 //!   update and the page writes to the WAL are paid once per batch instead of once per mutation. A mutation known to
 //!   be slow (over [`SLOW_WRITE`] lately, per path) commits the batch before it starts instead of joining it, so it
-//!   doesn't hold the others' results back. See [`WriterShared`].
+//!   doesn't hold the others' results back. Where commits are slow ([`SLOW_COMMIT`]), they happen on a thread of their
+//!   own instead of one of the runtime's, which goes on with other requests. See [`WriterShared`].
 //! * **Reads** use read-only connections. A [`Snapshot`] is a read transaction: `BEGIN` followed by a read of
 //!   `_meta.ts`. The first read pins the WAL snapshot, and because the writer updates `_meta.ts` in the same transaction
 //!   as the data, the value read is exactly the commit ts the snapshot reflects. One snapshot can serve several
@@ -27,6 +28,7 @@ mod allocator;
 mod batch_guard;
 pub mod catalog;
 pub mod checkpoint;
+mod commit_pool;
 pub mod dedup;
 pub mod floats;
 pub(crate) mod gate;
@@ -115,7 +117,9 @@ pub const BATCH_AGE_COMMITS: u32 = 4;
 /// Group commit: the longest a batch stays open, however slow commits are. Like [`BATCH_AGE`], it is checked when a
 /// mutation finishes: one that runs long keeps the batch open until it ends.
 pub const MAX_BATCH_AGE: Duration = Duration::from_millis(32);
-/// Group commit: commits that take at least this long are worth sparing: batches linger ([`LINGER_COMMITS`]).
+/// Group commit: commits that take at least this long are worth sparing: batches linger ([`LINGER_COMMITS`]). And worth
+/// handing to another thread, which takes some 20 µs: one of the runtime's would wait for the disk instead of reading
+/// what clients send.
 pub const SLOW_COMMIT: Duration = Duration::from_micros(200);
 /// Group commit: a batch that nobody is waiting to continue, but smaller than the last two were, stays open for the
 /// last commit's time divided by this (at most [`MAX_LINGER`]), or until it is as large.
@@ -125,7 +129,7 @@ pub const SLOW_COMMIT: Duration = Duration::from_micros(200);
 /// that commit and then for their own: two commits for each round. Measured with `bench_writes` and `bench_transfer`
 /// (2026-12-30, medians of five runs, in memory with 1.2 ms added to each sync, as this machine's disk takes about that
 /// but not steadily): 2 writers in a loop went from 750 mutations/s at p99 86 ms to 1,446/s at 1.5 ms (see also
-/// [`WriterShared::release`]), 16 from 7,400/s at p99 3.4 ms to 9,426/s at 2.4 ms, 64 from 25.9k/s to 29.6k/s; sockets
+/// [`WriterShared`]'s `commit_elsewhere`), 16 from 7,400/s at p99 3.4 ms to 9,426/s at 2.4 ms, 64 from 25.9k/s to 29.6k/s; sockets
 /// with one call in flight 4% to 20% more (2 to 64 of them), and nothing changed for sockets with 40, or where commits
 /// are fast.
 ///
@@ -295,6 +299,8 @@ impl Database {
                 responses,
                 last_commit: Duration::ZERO,
                 linger: Default::default(),
+                #[cfg(test)]
+                pretended: Default::default(),
                 checkpoint: checkpointer.signal().clone(),
                 batch_guard,
                 open: Default::default(),
@@ -306,6 +312,8 @@ impl Database {
             following: std::sync::atomic::AtomicBool::new(false),
             gate: Arc::new(gate::Gate::new(write_log.clone())),
             committer: writer::Committer::new(shared),
+            #[cfg(test)]
+            pretend_quick: Default::default(),
         });
         Ok(Database {
             _commit_thread: CommitThread(writer.clone()),
@@ -695,6 +703,23 @@ impl Database {
         })
     }
 
+    /// Have commits count as slow, if `at_least` says so, and writes as quick. Returns how many commits there were so far.
+    #[cfg(test)]
+    pub(crate) async fn pretend_commits_take(&self, at_least: Duration) -> u64 {
+        let mut writer = self.writer.lock().await;
+        self.writer.pretend_quick.store(true, Ordering::Relaxed);
+        writer.pretended.at_least = at_least;
+        writer.last_commit = at_least;
+        let commits = writer.pretended.commits;
+        self.writer.release(writer);
+        commits
+    }
+
+    /// How long a mutation has lately held the writer, by its path; `None` if it hasn't run yet.
+    pub(crate) fn expected_write(&self, path: &str) -> Option<Duration> {
+        self.writer.expected(path)
+    }
+
     /// Lock the writer and begin a write transaction: a savepoint in the open batch, or in a new one (group commit).
     pub async fn begin_write(&self) -> anyhow::Result<Arc<WriteTxn>> {
         self.begin_write_as("").await
@@ -734,7 +759,9 @@ impl Database {
         };
         // (A batch that lost its transaction isn't left open for a waiter, see `release`; checked here all the same,
         // since joining one would begin a transaction of this write's own.)
-        if conn.writer().batch.is_some() && (self.writer.expected(label) > SLOW_WRITE || conn.writer().batch_lost()) {
+        if conn.writer().batch.is_some()
+            && (self.writer.expected(label).is_some_and(|e| e > SLOW_WRITE) || conn.writer().batch_lost())
+        {
             let finished = self.writer.commit_batch(conn.writer_mut());
             finish_members(finished);
         }
@@ -1404,6 +1431,60 @@ mod tests {
         });
         txn.commit_with(|_, _| Ok(())).await.unwrap();
         assert_eq!(rx.await.unwrap().as_deref(), Some("rxferrix-commit"));
+    }
+
+    /// Where commits are slow, the runtime goes on meanwhile, even with a single thread.
+    #[tokio::test]
+    async fn a_slow_commit_keeps_no_thread_of_the_runtime() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // (Commits are as fast as a test's are: the hook is what takes long here.)
+        txn.on_commit(move || {
+            let on = std::thread::current().name().map(str::to_owned);
+            let waited = wait.recv_timeout(Duration::from_secs(20));
+            tokio::spawn(async move { tx.send((on, waited)).unwrap() });
+        });
+        let committed = tokio::join!(txn.commit_with(|_, _| Ok(())), async { go.send(()) });
+        assert_eq!(committed.0.unwrap(), before.3 + 1);
+        assert_eq!(rx.await.unwrap(), (Some("rxferrix-commit".into()), Ok(())));
+        assert_eq!(durable(dir.path()), one_more(before, false));
+        // After a fast one, the next commits right here.
+        db.writer.lock.lock().await.last_commit = Duration::ZERO;
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        let here = std::thread::current().id();
+        txn.on_commit(move || assert_eq!(std::thread::current().id(), here));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+    }
+
+    /// The same as below for a commit on another thread.
+    #[tokio::test]
+    async fn a_slow_commit_ends_before_the_database_is_closed() {
+        for _ in 0..20 {
+            let (dir, db) = lossy(false).await;
+            let before = durable(dir.path());
+            let txn = db.begin_write().await.unwrap();
+            insert(&txn).await.unwrap();
+            let (go, wait) = std::sync::mpsc::channel();
+            txn.on_commit(move || wait.recv_timeout(Duration::from_secs(20)).unwrap());
+            let mut commit = Box::pin(txn.commit_with(|_, _| Ok(())));
+            assert!(futures::poll!(&mut commit).is_pending());
+            drop(commit);
+            drop(txn);
+            // While the database closes, most likely.
+            let end = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                go.send(()).unwrap();
+            });
+            assert!(Arc::into_inner(db).is_some());
+            assert!(!dir.path().join("data.db-wal").exists(), "the last connection closed");
+            assert_eq!(durable(dir.path()), one_more(before, false));
+            end.join().unwrap();
+        }
     }
 
     /// The caller of a batch left open is gone, and so is the database right after: its write is kept, and nothing

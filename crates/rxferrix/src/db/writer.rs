@@ -202,11 +202,23 @@ pub(super) enum Lost {
 impl From<Lost> for anyhow::Error {
     fn from(lost: Lost) -> Self {
         match lost {
-            Lost::Failed(e) => anyhow::anyhow!("{e}"),
+            Lost::Failed(e) => NotCommitted(e).into(),
             Lost::Unconfirmed => crate::error::Unconfirmed.into(),
         }
     }
 }
+
+/// The batch that a mutation shared with others didn't commit, for a reason that needn't be its own.
+#[derive(Debug)]
+pub(crate) struct NotCommitted(String);
+
+impl std::fmt::Display for NotCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotCommitted {}
 
 /// A mutation waiting for its batch to commit.
 pub(super) struct Member {

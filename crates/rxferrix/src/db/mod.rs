@@ -61,6 +61,7 @@ use crate::writelog::WriteLog;
 
 pub(crate) use txn::WriteState;
 pub use txn::WriteTxn;
+pub(crate) use writer::NotCommitted;
 use writer::{CommitThread, Undo, Writer, WriterGuard, WriterShared, finish_members};
 
 /// Default number of reader connections: one and a half per core (as `std::thread::available_parallelism`, which

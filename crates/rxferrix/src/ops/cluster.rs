@@ -685,6 +685,8 @@ impl Cluster {
     async fn tick(self: Arc<Self>) {
         let every = (self.options.after / 50).clamp(Duration::from_millis(5), Duration::from_millis(100));
         let (mut since, mut again) = (None, WAITING);
+        // At most one.
+        let mut looking = JoinSet::new();
         loop {
             tokio::time::sleep(every).await;
             if self.view.borrow().role != Role::Waiting {
@@ -701,11 +703,12 @@ impl Cluster {
                 }
                 node.tick(now, last, out);
             });
+            while looking.try_join_next().is_some() {}
             let gate = lock(&self.state).leading.as_ref().map(|leading| leading.gate.clone());
-            if gate.is_some_and(|gate| gate.take_trouble()) {
+            if looking.is_empty() && gate.is_some_and(|gate| gate.take_trouble()) {
                 // (Not waited for: a disk that fails may take its time, and the others hear nothing meanwhile.)
                 let cluster = self.clone();
-                lock(&self.tasks).spawn(async move { cluster.look_at_the_disk().await });
+                looking.spawn(async move { cluster.look_at_the_disk().await });
             }
         }
     }

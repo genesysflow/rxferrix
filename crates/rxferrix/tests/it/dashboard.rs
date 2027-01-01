@@ -138,7 +138,7 @@ fn page(table: &str) -> Value {
 
 #[tokio::test]
 async fn system_functions_and_admin_endpoints_are_admin_only() {
-    let (_t, http, admin, user, user_id) = setup().await;
+    let (t, http, admin, user, user_id) = setup().await;
     let calls = [
         ("query", "tables", json!({})),
         ("query", "migrations", json!({})),
@@ -185,6 +185,7 @@ async fn system_functions_and_admin_endpoints_are_admin_only() {
         let (s, b) = http.get(endpoint, Some("not.a.token")).await;
         assert_eq!((s, code_of(&b)), (401, "invalid_token"), "{endpoint}");
     }
+    t.app().logs().flush().await.unwrap();
     let (s, b) = http.get("/api/admin/stats", Some(&admin)).await;
     assert_eq!(s, 200, "{b}");
     let o = &b["overview"];

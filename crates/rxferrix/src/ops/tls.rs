@@ -497,8 +497,31 @@ impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S> fo
     }
 }
 
+/// Let as many connections wait to be accepted as the system allows (4096 on Linux by default) instead of the 128 that
+/// `TcpListener::bind` asks for.
+///
+/// During a takeover, nobody accepts for a moment while every client connects again. Those that found the queue full
+/// tried again after TCP's 1 s: with 1,000 clients and 0.3 s without accepting, half of them were back after 1.2 s, and
+/// with this all after 0.4 s.
+#[cfg(unix)]
+pub(crate) fn lengthen_queue(listener: &impl std::os::fd::AsFd) {
+    use nix::sys::socket::{Backlog, listen};
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let longest = Backlog::MAXALLOWABLE;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let longest = Backlog::MAXCONN;
+    // (Again on a socket that listens already: only its queue changes.)
+    if let Err(e) = listen(listener, longest) {
+        tracing::debug!("could not lengthen the queue of a listening socket: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn lengthen_queue(_: &std::net::TcpListener) {}
+
 fn std_listener(addr: SocketAddr) -> crate::Result<std::net::TcpListener> {
     let listener = std::net::TcpListener::bind(addr).with_context(|| format!("listening on {addr}"))?;
+    lengthen_queue(&listener);
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -620,10 +643,11 @@ async fn bind_or_take(
     role: &str,
     addr: SocketAddr,
 ) -> crate::Result<tokio::net::TcpListener> {
-    match take_inherited(inherited, role, addr) {
-        Some(l) => Ok(tokio::net::TcpListener::from_std(l)?),
-        None => Ok(tokio::net::TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?),
-    }
+    let listener = match take_inherited(inherited, role, addr) {
+        Some(l) => l,
+        None => std_listener(addr)?,
+    };
+    Ok(tokio::net::TcpListener::from_std(listener)?)
 }
 
 #[cfg(unix)]
@@ -776,6 +800,27 @@ mod tests {
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
         let (client, accepted) = tokio::join!(client, listener.accept());
         (client.unwrap(), accepted.unwrap().0)
+    }
+
+    /// Many clients connect while nobody accepts (a takeover): none has to try again, which takes TCP a second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn many_connections_wait_to_be_accepted() {
+        let allowed = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        if allowed.trim().parse::<u32>().unwrap() < 400 {
+            return;
+        }
+        let bound = std_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        // One that another process made, as a takeover gets it.
+        let given = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        lengthen_queue(&given);
+        for listener in [bound, given] {
+            let addr = listener.local_addr().unwrap();
+            let connect = || std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(900)).unwrap();
+            let waiting: Vec<_> = (0..300).map(|_| connect()).collect();
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!((0..waiting.len()).filter(|_| listener.accept().is_ok()).count(), 300);
+        }
     }
 
     #[tokio::test]

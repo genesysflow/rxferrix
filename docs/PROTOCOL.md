@@ -106,6 +106,9 @@ code **1012** ("service restart"). The client reconnects right away (within 250 
 instead of backing off: during a takeover the listening socket stays open, so the connection waits for the new
 process rather than being refused.
 
+A mutation that arrives too late to run on that server gets no `MutationResponse`. The client sends it again on the
+next socket, as it does every mutation without a response (guarantee 7).
+
 ## Server guarantees
 
 1. **Atomic, consistent transitions.** After a Transition, every query the client has subscribed to has a result

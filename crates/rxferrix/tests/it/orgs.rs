@@ -99,6 +99,12 @@ pub mod app {
     }
 
     #[internal_query]
+    pub async fn row(ctx: &QueryCtx, org: String) -> Result<rxferrix::orgs::Org> {
+        let all = ctx.db.query::<rxferrix::orgs::Org>().collect().await?;
+        Ok(all.into_iter().find(|o| o.name == org).expect("no such org").value)
+    }
+
+    #[internal_query]
     pub async fn usage(ctx: &QueryCtx) -> Result<Vec<String>> {
         Ok(ctx.db.query::<Usage>().collect().await?.into_iter().map(|u| u.value.org).collect())
     }
@@ -964,6 +970,9 @@ async fn a_lost_database_isnt_replaced_by_an_empty_one() {
     for _ in 0..2 {
         let refused = t.app().org_app("acme").await.map(|_| ()).unwrap_err();
         assert!(format!("{refused:#}").contains("its database is gone"), "{refused:#}");
+        // What it has to do by itself doesn't wait for the next request: it is tried again.
+        let row = t.query::<app::row>(("acme".to_string(),)).await.unwrap();
+        assert!(!row.open && row.next_wake.is_some(), "{row:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(t.dir().join("elsewhere"), &dir).unwrap();

@@ -829,7 +829,12 @@ impl Registry {
                 self.opened.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err(e) => Err(Refusal::Failed(e.context(format!("org `{}`", slot.name)))),
+            Err(e) => {
+                // The main database has it as open, with nothing to do: its jobs would wait for the next request.
+                let retry = main.db().clock().now_ms() + RETRY_WAKE_MS;
+                self.note_closed(&main, &name, org.epoch, Some(retry)).await;
+                Err(Refusal::Failed(e.context(format!("org `{}`", slot.name))))
+            }
         }
     }
 
@@ -1104,6 +1109,8 @@ impl Registry {
         })
         .await??;
         servers::book(main).purged(&org.name, keep::remains(main, &org.dir)).await?;
+        // (Its files, if they are in a directory of this server's.)
+        *self.next_sweep.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::info!(org = &*slot.name, "deleted an org");
         Ok(())
     }
@@ -1231,7 +1238,8 @@ impl Registry {
         let done = async {
             cleaned??;
             moving::put_strays_away(self, main).await?;
-            standby::clean_up(self, main).await
+            standby::clean_up(self, main).await?;
+            keep::delete_own_files(main).await
         };
         if let Err(e) = done.await {
             tracing::warn!("cleaning up after orgs that have moved, again in a minute: {e:#}");

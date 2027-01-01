@@ -359,6 +359,8 @@ pub(super) async fn finish(shipper: Option<Shipper>, app: &App) {
         app.db().gate().fail();
     }
     shipper.task.shutdown().await;
+    // (What is still read here to close the org would wait for ever, with the org's lock.)
+    app.db().shared_gate().last_lease();
 }
 
 /// The org is sealed, and another server is to have it: which servers have copies of it, and the names of those, once they

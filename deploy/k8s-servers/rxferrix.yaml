@@ -3,7 +3,7 @@
 #
 #   # Once: the key that all of them have. Keep a copy, it also signs sessions and encrypts stored secrets.
 #   # (For an app that has data already: its `auth_secret.key`.)
-#   openssl rand -hex 64 > auth_secret.key
+#   (umask 077; openssl rand -hex 64 > auth_secret.key)
 #   kubectl create secret generic rxferrix-key --from-file=auth_secret.key
 #   $EDITOR deploy/k8s-servers/kustomization.yaml     # your app's image
 #   kubectl apply -k deploy/k8s-servers

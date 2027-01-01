@@ -189,10 +189,12 @@ Pass this configuration to `.auth(auth)`. RxFerrix discovers the issuer's JWKS a
 Give the core client a token getter from your provider:
 
 ```ts
-client.setAuth(({ forceRefresh }) =>
-  clerk.session!.getToken({ skipCache: forceRefresh })
+client.setAuth(async ({ forceRefresh }) =>
+  (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null
 );
 ```
+
+Return `null` once the user is signed out there, as this does: that signs them out here too. A getter that throws says only that there is no token *yet*.
 
 The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff, and right away when the connection comes back. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
 

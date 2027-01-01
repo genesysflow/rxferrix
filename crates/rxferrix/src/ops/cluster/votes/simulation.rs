@@ -1,5 +1,5 @@
 //! Servers that crash, stand still, lose their disks and hear each other late, twice, in one direction or not at all,
-//! with the time running at another speed on each: what was answered must stay. The same with one of the rules left out
+//! with the time running at another speed on each, and another `--primary-after`: what was answered must stay. The same with one of the rules left out
 //! must go wrong ([`Broken`]), or this proves nothing. Meanwhile servers join and leave. When the clocks run nearly alike, what a primary may answer from
 //! what it has must also be the latest.
 
@@ -31,6 +31,8 @@ enum Broken {
     LeaseFromTheStart,
     /// A primary answers reads as long as it doesn't know of another.
     NoLease,
+    /// A primary counts on the others' waiting for as long as it would itself.
+    LeaseOfItsOwn,
     /// The list changes again before the last change is settled.
     ChangesAtOnce,
     /// The primary counts by the new list alone, and changes it before it knows that an earlier primary's changes are
@@ -110,6 +112,8 @@ struct Server {
     /// How fast its clock runs, and what it shows.
     pace: f64,
     clock: Duration,
+    /// Its `--primary-after`.
+    after: Duration,
     frozen_until: u64,
     /// As the primary: of which term, its first commit, and who follows.
     leads: Option<(u64, u64, BTreeMap<String, Peer>)>,
@@ -187,6 +191,8 @@ impl Sim {
         // (With some that may join later. What takes many runs to go wrong takes even more with them.)
         let changes = !matches!(broken, Broken::NoCommitOfItsTerm | Broken::ForgetsVotes | Broken::LeaseFromTheStart);
         let servers = begin + if changes { 3 } else { 0 };
+        // (In half of the runs. What is known to go wrong with certain seeds goes on doing so.)
+        let differ = seed % 2 == 1 && !matches!(broken, Broken::ForgetsVotes | Broken::LeaseFromTheStart);
         let names: Vec<String> = (0..servers).map(|i| format!("s{i}")).collect();
         let list = ServerList::begin(names[..begin].iter().map(|name| (name.as_str(), "")));
         let mut sim = Sim {
@@ -216,6 +222,7 @@ impl Sim {
         for i in 0..servers {
             let pace = sim.pace();
             let clock = Duration::from_millis(sim.below(1 << 20));
+            let after = if differ { AFTER.mul_f64([0.5, 1.0, 1.5][sim.below(3) as usize]) } else { AFTER };
             // The first one had a database before there were others.
             let log = (i == 0).then(|| vec![Entry { term: 0, value: 0, list: None }; 3]);
             sim.servers.push(Server {
@@ -223,6 +230,7 @@ impl Sim {
                 node: None,
                 pace,
                 clock,
+                after,
                 frozen_until: 0,
                 leads: None,
                 follows: None,
@@ -302,7 +310,7 @@ impl Sim {
         (me.leads, me.follows, me.shown, me.changing, me.unsure) = (None, None, 0, None, false);
         let list = self.list(i);
         let me = &mut self.servers[i];
-        me.node = Some(Node::new(&self.names[i], list, AFTER, me.disk.ballot.clone(), me.clock, seed));
+        me.node = Some(Node::new(&self.names[i], list, me.after, me.disk.ballot.clone(), me.clock, seed));
     }
 
     fn crash(&mut self, i: usize) {
@@ -627,6 +635,12 @@ impl Sim {
                 }
                 self.step(to, |node, now, last, out| node.tick(now, last, out));
                 let from = self.names[from].clone();
+                let message = match message {
+                    Message::Beaten { term, at, .. } if self.broken == Broken::LeaseOfItsOwn => {
+                        Message::Beaten { term, at, after: self.servers[to].after }
+                    }
+                    as_it_is => as_it_is,
+                };
                 self.step(to, |node, now, last, out| node.hear(now, last, &from, message, out));
             }
             Packet::Hello { term, n, last: theirs } => {
@@ -906,7 +920,7 @@ impl Sim {
         }
         let until = match self.broken {
             Broken::NoLease => Some(Duration::MAX),
-            Broken::LeaseFromTheStart => Some(node.lease().unwrap_or(me.elected + AFTER.mul_f64(0.9))),
+            Broken::LeaseFromTheStart => Some(node.lease().unwrap_or(me.elected + me.after.mul_f64(0.9))),
             _ => node.lease(),
         };
         if until.is_some_and(|until| me.clock < until) {
@@ -1123,7 +1137,11 @@ fn without_a_rule_it_goes_wrong() {
 
 #[test]
 fn without_a_lease_it_goes_wrong() {
-    it_goes_wrong(&[(Broken::LeaseFromTheStart, 3, 1_300), (Broken::NoLease, 3, 400)]);
+    it_goes_wrong(&[
+        (Broken::LeaseFromTheStart, 3, 1_300),
+        (Broken::NoLease, 3, 400),
+        (Broken::LeaseOfItsOwn, 3, 1_500),
+    ]);
 }
 
 #[test]
@@ -1153,7 +1171,7 @@ fn it_goes_wrong(without: &[(Broken, usize, u64)]) {
         let begin = from.unwrap_or(begin);
         let wrong = (0..500).find_map(|i| {
             let from = begin + i * AT_ONCE;
-            let even = matches!(broken, Broken::LeaseFromTheStart | Broken::NoLease);
+            let even = matches!(broken, Broken::LeaseFromTheStart | Broken::NoLease | Broken::LeaseOfItsOwn);
             let all = runs(servers, from..from + AT_ONCE, broken, even);
             let wrong: Vec<_> = all.into_iter().filter_map(Result::err).filter(noticed).collect();
             wrong.first().map(|first| format!("from {from}, {} of {AT_ONCE}, {first}", wrong.len()))

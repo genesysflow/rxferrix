@@ -165,6 +165,7 @@
         {/if}
         Links to files that were made before stop working at the end.
       </p>
+      <p>RxFerrix 0.28 and older can't read the new key: you can't go back to them after this.</p>
       <label>Your password <input type="password" autocomplete="current-password" bind:value={password} required /></label>
       {#if refused}<p class="error-text" role="alert">{refused}</p>{/if}
     </form>

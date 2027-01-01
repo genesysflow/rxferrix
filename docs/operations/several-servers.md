@@ -37,12 +37,13 @@ If this shows several, take the last one of the server that `servers list` calls
 
 - **A write that was answered is kept** as long as fewer than half of the servers lose their disk: one of three, two of five. The primary answers a write, and shows it to anyone, only when more than half of the servers have it on disk. That costs a trip to the nearest of them.
 - **There is one primary at a time.** One that is cut off from the others, or stood still for a while, answers neither writes nor queries from what it has once another may have taken its place.
-- **Other servers may be a moment behind.** A query on a server that isn't the primary shows the data after some commit, usually milliseconds old. A client always sees its own writes. While a server can't reach a primary, it goes on answering queries from what it has, and `/api/health` turns 503 after `--follow-stale-after`.
+- **Other servers may be a moment behind.** A query on a server that isn't the primary shows the data after some commit, usually milliseconds old. A client sees its own writes on the server it is connected to, as the client library always does. One that makes separate HTTP requests needs a load balancer that keeps sending it to the same server. While a server can't reach a primary, it goes on answering queries from what it has, and `/api/health` turns 503 after `--follow-stale-after`.
+- **A full disk** on the primary counts as a failure: another server takes its place, and it stops. It can't take part again before there is space.
 - **More than half of the servers must be there** for writes. With three, one can be away; with five, two. Two servers can't do this: neither could tell whether the other one is gone or only can't be reached.
 
 These rest on disks that keep what they were told to keep, and on not putting an old copy of a server's data directory (a machine snapshot) back into use. To go back in time, [restore a backup](#restore-a-backup). Queries on the primary also rest on clocks that run at about the same speed, to within a few percent, and that go on while a machine is paused: a virtual machine whose clock stands still during a pause can answer a query from old data in the moment it wakes up.
 
-`--primary-after` (default 5 seconds) is how long a primary may be silent before the others elect another one. Too short a time loses nothing, but makes the primary change when it was only slow.
+`--primary-after` (default 5 seconds) is how long a primary may be silent before the others elect another one. Give all servers the same. Too short a time loses nothing, but makes the primary change when it was only slow.
 
 ## What happens when
 
@@ -51,7 +52,7 @@ These rest on disks that keep what they were told to keep, and on not putting an
 | **The primary stops as usual** | It hands over its last commits, and another is elected at once. |
 | **The primary crashes** | Another one is elected after `--primary-after`. Writes through the client library wait and then run once. Other requests wait up to 5 seconds and then fail with `primary_unavailable`, or with `primary_lost` at once if they may have run. |
 | **A server was away for a while** | It gets the commits it lacks. After more than `--follower-grace` (1 hour), or when it lacks more than `--follower-max-pending` (1 GB), it copies the whole database again. Both happen by themselves. |
-| **A server lost its disk** | Give it an empty data directory with `auth_secret.key` and start it under the same name. It copies everything, and doesn't vote until it has. |
+| **A server lost its disk** | Give it an empty data directory with `auth_secret.key` and start it under the same name. It copies everything, and doesn't vote until it has. If there is no primary just then, it also waits until every other server has been there once, because it can't know what they have. |
 | **More than half are away** | Nothing is written until enough are back. Nothing is lost. |
 | **More than half lost their disks** | [Say which one counts.](#when-most-of-them-are-lost) |
 
@@ -64,11 +65,13 @@ If more than half of the servers lost their disks, or aren't coming back, the re
 # This server's last commit is 48210, from 20261230T091244.120Z (term 7). A later term is newer, then a later commit.
 ```
 
-On the one with the latest, run it again with `--yes`, and start all of them:
+On the one with the latest, run it again with `--yes`, and start all of them, with the same arguments as before:
 
 ```sh
 ./my-app servers begin --dir /var/lib/my-app --yes
 ```
+
+They go on with the servers there were last, which it prints, whatever `--servers` said when they first began. Those with a new disk keep their names. If you want to go on with others instead, start this one with a `--servers` that lists them.
 
 The others copy it. Writes that only the lost servers had are gone. Don't do this while more than half still work: they go on without help.
 
@@ -127,7 +130,7 @@ In an app where [each organization has a database of its own](/guide/organizatio
 [`deploy/k8s-servers`](https://github.com/genesysflow/rxferrix/tree/master/deploy/k8s-servers) runs three servers as a StatefulSet, each with a volume of its own, on different nodes. They share no storage. Set your image in `kustomization.yaml` and your address in `rxferrix.yaml`, then make the key once and apply:
 
 ```sh
-openssl rand -hex 64 > auth_secret.key
+(umask 077; openssl rand -hex 64 > auth_secret.key)
 kubectl create secret generic rxferrix-key --from-file=auth_secret.key
 kubectl apply -k deploy/k8s-servers
 kubectl exec rxferrix-0 -- /app servers list --dir /data
@@ -174,7 +177,7 @@ If only functions changed, writes pause for a moment when the primary changes. I
 
 Choose it in the dashboard, as [with one server](/operations/backups), and then **Restore now**. The primary puts it in place and the others copy it, whatever they had. It is refused while too few of the others are up to date, because if it went wrong they would need to have everything.
 
-With all servers stopped, `./my-app restore <archive>` on any one of them does the same: start them all afterwards, and they go on with that one.
+With all servers stopped, `./my-app restore <archive>` on any one of them does the same. Start that one first, then the others: they go on with what it has. (Without it, they would go on with what they had.)
 
 In an app with a database per organization, this is refused for the main database: an old one says of each organization that it is where it was back then.
 

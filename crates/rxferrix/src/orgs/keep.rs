@@ -8,8 +8,9 @@
 //! - **Backups.** A backup of the main database is followed by one of every org that has changed since its last, open
 //!   or not (nothing is opened for it).
 //! - **Deleted orgs.** Files in a bucket and the replica stay for `--replicate-keep`, so that the main database can
-//!   still be restored to a time when the org existed; without replication they go at once. Its backups go once the
-//!   main database has no scheduled backup left from before.
+//!   still be restored to a time when the org existed; without replication they go at once. With a directory for
+//!   `--storage`, each server deletes those that it has ([`delete_own_files`]). Its backups go once the main database has
+//!   no scheduled backup left from before.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::ops::follow::Role;
 use crate::ops::replicate::{self, PointInTime, ReplicationOptions, Replicator};
 use crate::prelude::*;
 use crate::runtime::App;
+use crate::storage::StorageBackend;
 
 /// How many orgs are backed up at once.
 const BACKUPS: usize = 4;
@@ -200,12 +202,14 @@ async fn forget_deleted(main: &App, target: &BackupTarget) -> crate::Result<()> 
         return Ok(());
     };
     let deleted = main.read(|db| async move { db.query::<OrgRemains>().collect().await }).await?;
+    // (Each server has looked by then for files of its own.)
+    let looked = main.db().clock().now_ms() - 2.0 * super::SWEEP_EVERY.as_secs_f64() * 1000.0;
     for remains in deleted.into_iter().filter(|r| r.deleted_at < oldest) {
         let of_org = target.child(&under(&remains.dir));
         for b in of_org.list().await?.into_iter().filter(|b| b.scheduled) {
             of_org.delete(&b.name).await?;
         }
-        if remains.at.is_none() {
+        if remains.at.is_none() && remains.deleted_at < looked {
             main.write(|db| async move { db.delete(remains.id).await }).await?;
         }
     }
@@ -253,6 +257,37 @@ pub(super) async fn delete_remains(main: &App) -> crate::Result<Option<f64>> {
         Ok(next.first().await?.and_then(|r| r.at))
     })
     .await
+}
+
+/// With `--storage <dir>`, an org has its files on each server that it was ever on (unless they share the directory):
+/// delete here what is due of deleted orgs.
+pub(super) async fn delete_own_files(main: &App) -> crate::Result<()> {
+    let StorageBackend::Local(Some(path)) = &main.options().storage.backend else { return Ok(()) };
+    let root = path.join("orgs");
+    let Ok(entries) = std::fs::read_dir(&root) else { return Ok(()) };
+    let mut here: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    if here.is_empty() {
+        return Ok(());
+    }
+    let now = main.db().clock().now_ms();
+    let deleted = main.read(|db| async move { db.query::<OrgRemains>().collect().await }).await?;
+    // (Not those that the main database knows nothing of: it may be one from before they were made.)
+    let due: std::collections::HashSet<String> =
+        deleted.into_iter().filter(|r| r.at.is_none_or(|at| at <= now)).map(|r| r.value.dir).collect();
+    here.retain(|dir| due.contains(dir));
+    tokio::task::spawn_blocking(move || {
+        for dir in here {
+            let path = root.join(dir);
+            match std::fs::remove_dir_all(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(anyhow::Error::from(e).context(format!("deleting {}", path.display())));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// Every org of the data directory `dir` that has a database: its name and directory name. Read from the main

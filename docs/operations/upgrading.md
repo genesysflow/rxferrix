@@ -45,6 +45,8 @@ Upgrades that change the data but leave it readable by earlier versions are not 
 
 Over a version that isn't one-way, stop the new server and start the old binary on the same data directory.
 
+If you have [replaced the server key](/operations/server-key) since the upgrade, 0.28 and older don't start: they can't read the new `auth_secret.key`. Go back as over a one-way version, with a backup from before that was made with `--include-secret`, into an empty data directory.
+
 Over a one-way version, restore the pre-upgrade backup with the old binary:
 
 ```sh

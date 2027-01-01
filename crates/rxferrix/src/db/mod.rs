@@ -61,6 +61,7 @@ use crate::writelog::WriteLog;
 
 pub(crate) use txn::WriteState;
 pub use txn::WriteTxn;
+pub(crate) use writer::NotCommitted;
 use writer::{CommitThread, Undo, Writer, WriterGuard, WriterShared, finish_members};
 
 /// Default number of reader connections: one and a half per core (as `std::thread::available_parallelism`, which
@@ -219,6 +220,28 @@ impl Default for OpenOptions {
         }
     }
 }
+
+/// A journal entry is of a database whose tables have other numbers than this one's.
+#[derive(Debug)]
+pub(crate) struct OtherTables {
+    ts: u64,
+    number: u32,
+    there: String,
+    here: Option<String>,
+}
+
+impl std::fmt::Display for OtherTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let OtherTables { ts, number, there, here } = self;
+        write!(f, "journal entry ts {ts}: table number {number} is `{there}` in the journal, but here ")?;
+        match here {
+            Some(here) => write!(f, "`{here}`"),
+            None => write!(f, "there is none"),
+        }
+    }
+}
+
+impl std::error::Error for OtherTables {}
 
 impl Database {
     /// Open `<dir>/data.db`, creating it if needed, and reconcile the catalog with `tables`.
@@ -571,21 +594,14 @@ impl Database {
         s.now = entry.time;
         s.force_ts_bump = true;
         for change in changes {
-            let table = self
-                .catalog
-                .table_by_number(change.id.table_number())
-                .with_context(|| {
-                    format!("journal entry ts {}: no table number {}", entry.ts, change.id.table_number())
-                })?
-                .clone();
-            anyhow::ensure!(
-                table.name == change.table,
-                "journal entry ts {}: table number {} is `{}` here but `{}` in the journal",
-                entry.ts,
-                table.number,
-                table.name,
-                change.table
-            );
+            let number = change.id.table_number();
+            let table = self.catalog.table_by_number(number).filter(|table| table.name == change.table).cloned();
+            let table = table.ok_or_else(|| OtherTables {
+                ts: entry.ts,
+                number,
+                there: change.table.clone(),
+                here: self.catalog.table_by_number(number).map(|table| table.name.clone()),
+            })?;
             if validate
                 && let (Some(doc), Some(def)) = (change.doc.as_ref(), table.def.as_ref())
                 && !self.catalog.is_migrating(&table.name)
@@ -774,7 +790,7 @@ impl Database {
                 }
                 writer.responses.resync(&writer.conn).context("loading the recorded mutation responses")?;
             }
-            let batch = conn.writer().begin_batch()?;
+            let batch = conn.writer().begin_batch().inspect_err(|_| self.gate().commit_failed())?;
             conn.writer_mut().open_batch(batch);
             // Nothing else is in the batch yet: undoing this transaction is rolling back the whole SQLite transaction,
             // which spares the savepoint's two statements when there is no queue to batch with.

@@ -73,6 +73,9 @@ pub(crate) enum Reply {
     },
     /// To one that wants to join: with that id it was one of them, and was removed. Another id is another server.
     Removed,
+    /// To one that wants to join, without a primary: they begin anew with the server that says this, it is one of them, and
+    /// its vote may be needed.
+    Begins(ServerList),
     Key(Own),
     Done,
     Refused(String),
@@ -198,6 +201,12 @@ pub(crate) async fn join(dir: &Path, options: &Options) -> crate::Result<()> {
                 kept.list = Some(list);
                 return write(dir, &kept);
             }
+            // (As if it had been started with this list: it asks the others what they know, and votes for that one.)
+            Ok(Reply::Begins(list)) => {
+                tracing::info!(servers = list.names(), "one of the servers, which begin anew");
+                kept.list = Some(list);
+                return write(dir, &kept);
+            }
             // (It had lost its disk, asked, and was removed before it heard the answer.)
             Ok(Reply::Removed) => {
                 kept = Kept::new(false);
@@ -227,6 +236,11 @@ pub(super) async fn elsewhere(cluster: &Cluster, stream: TlsStream<TcpStream>) -
         let request: Request = read.next_json().await?;
         if let Request::Key | Request::KeyStep { .. } | Request::KeyRestart = request {
             return answer(read, tx, &cluster.about_key(&request)?).await;
+        }
+        if let Request::Join { name, .. } = &request
+            && let Some(list) = cluster.begins_with(name)
+        {
+            return answer(read, tx, &Reply::Begins(list)).await;
         }
         let known = matches!(cluster.view.borrow().role, Role::Following(_));
         let primary = if known { Some(cluster.primary().await.0) } else { None };
@@ -407,6 +421,14 @@ impl Cluster {
             }
             _ => anyhow::bail!("not about a key"),
         }
+    }
+
+    /// A person chose this server to begin with, it isn't the primary yet, and `name` is one of those that vote on that.
+    fn begins_with(&self, name: &str) -> Option<ServerList> {
+        let state = lock(&self.state);
+        let chosen = state.node.ballot().is_some_and(|b| matches!(b.standing, Standing::Chosen { .. }));
+        let list = state.node.list();
+        (chosen && state.node.role() == Role::Waiting && list.votes(name)).then(|| list.clone())
     }
 
     /// Which data directory is connected as the server `name`.

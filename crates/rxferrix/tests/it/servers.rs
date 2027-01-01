@@ -971,11 +971,14 @@ async fn an_administrator_has_servers_leave() {
     }
     let (status, refused) = ask(&s, others[0], "DELETE", &format!("/{}", NAMES[others[2]])).await;
     assert_eq!((status, code_of(&refused)), (400, "server_change_refused"), "three have to stay: {refused}");
-    let primary = s.primary();
-    let db = rusqlite::Connection::open(s.dir(primary).join("data.db")).unwrap();
     let removed = "SELECT count(*) FROM documents WHERE json LIKE '%server_remove%' AND table_number = \
                    (SELECT table_number FROM _tables WHERE name = '_audit_log')";
-    assert_eq!(db.query_row(removed, [], |r| r.get::<_, u32>(0)).unwrap(), 2, "in the audit log");
+    // (Whoever said last that it is the primary may be another one's follower by now, and a moment behind.)
+    s.until("both are in the audit log", async || {
+        let db = rusqlite::Connection::open(s.dir(s.primary()).join("data.db")).unwrap();
+        db.query_row(removed, [], |r| r.get::<_, u32>(0)).unwrap() == 2
+    })
+    .await;
 }
 
 /// `servers remove`, asked in the data directory `dir`.
@@ -1323,7 +1326,10 @@ async fn a_restored_backup_is_every_servers_database() {
     (0..3).for_each(|i| s.kill(i));
     let args = ["server".into(), "restore".into(), copied.into_os_string(), "--dir".into(), s.dir(other).into()];
     tokio::task::spawn_blocking(move || RxFerrix::new().run_args(args)).await.unwrap().unwrap();
-    (0..3).for_each(|i| s.start(i));
+    // First, or the other two would go on with what they have.
+    s.start(other);
+    s.until("it is there", async || tokio::net::TcpStream::connect(s.peers[other]).await.is_ok()).await;
+    (0..3).filter(|i| *i != other).for_each(|i| s.start(i));
     for i in 0..3 {
         s.until("it has the backup", async || s.has_notes(i, 9, &[1]).await).await;
     }

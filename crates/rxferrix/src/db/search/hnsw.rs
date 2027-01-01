@@ -112,7 +112,7 @@ impl Graph {
                 }
                 self.link(i as u32);
             }
-            return true;
+            return !stopped();
         }
         // The first node of an empty graph becomes the entry point; the others need one to start from.
         self.link(from as u32);

@@ -448,6 +448,7 @@ impl AnnIndex {
         // A snapshot can see a commit a moment before its log entry is appended.
         let deadline = Instant::now() + Duration::from_secs(1);
         while log.latest() < ts && Instant::now() < deadline {
+            self.go_on()?;
             std::thread::sleep(Duration::from_micros(200));
         }
         let ops: Vec<Op> = match log.entries_between(applied, ts) {
@@ -460,6 +461,7 @@ impl AnnIndex {
                     .collect();
                 let mut ops = Vec::with_capacity(docs.len());
                 for doc in docs {
+                    self.go_on()?;
                     let doc = DocId(doc);
                     ops.push(match read_row(conn, self, doc)? {
                         Some(row) => Op::Upsert(row),

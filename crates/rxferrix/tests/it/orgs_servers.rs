@@ -47,8 +47,7 @@ pub(crate) fn server(name: &str, group: &str) -> ServerOptions {
 
 pub(crate) struct Primary {
     pub(crate) t: TestApp,
-    _feed: rxferrix::ops::follow::Feed,
-    feed: SocketAddr,
+    feed: rxferrix::ops::follow::Feed,
     pub(crate) addr: SocketAddr,
     pub(crate) http: Http,
     pub(crate) orgs: OrgsConfig,
@@ -57,7 +56,7 @@ pub(crate) struct Primary {
 pub(crate) struct Member {
     pub(crate) f: Following,
     pub(crate) dir: tempfile::TempDir,
-    _listener: Listener,
+    listener: Listener,
 }
 
 impl Primary {
@@ -68,7 +67,7 @@ impl Primary {
         t.start_scheduler().await.unwrap();
         let addr = t.serve().await.unwrap();
         let feed = feed_at(&t, local()).await;
-        Primary { feed: feed.addr, _feed: feed, addr, http: Http::new(addr), t, orgs }
+        Primary { feed, addr, http: Http::new(addr), t, orgs }
     }
 
     pub(crate) async fn member(&self, name: &str, group: &str) -> Member {
@@ -81,8 +80,8 @@ impl Primary {
         let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
         server.address = Some(listener.local_addr().unwrap().to_string());
         let options = AppOptions { role: Role::Follower, org_server: Some(server), ..options(self.orgs.clone()) };
-        let f = follower_opened(following(dir.path(), self.feed), dir.path(), options).await;
-        Member { _listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
+        let f = follower_opened(following(dir.path(), self.feed.addr), dir.path(), options).await;
+        Member { listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
     }
 
     /// Wait until the server `name` can have orgs.
@@ -466,6 +465,88 @@ async fn orgs_follow_their_group_and_leave_a_drained_server() {
 }
 
 /// A member that is stopped and started again has its orgs, their jobs, and nothing else.
+/// An upload to `org` through the server at `addr` that goes on until the sender is dropped, and its answer.
+async fn upload(
+    addr: SocketAddr,
+    org: &str,
+    user: &str,
+) -> (futures::channel::mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>, tokio::task::JoinHandle<(u16, Value)>) {
+    let url = at(addr, org).ok("mutation", &app::upload_url::path(), json!({}), user).await;
+    let url = url.as_str().unwrap();
+    let url = format!("http://{addr}{}", &url[url.find("/api/orgs/").unwrap()..]);
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    tx.unbounded_send(Ok(vec![1; 1000])).unwrap();
+    let sent = reqwest::Client::new().post(url).body(reqwest::Body::wrap_stream(rx)).send();
+    let answer = tokio::spawn(async move {
+        let response = sent.await.unwrap();
+        (response.status().as_u16(), response.json().await.unwrap())
+    });
+    // (Until it is under way on the other server.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (tx, answer)
+}
+
+/// A server that stops answers what others have passed on to it, and is then gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closing_server_finishes_the_requests_of_others() {
+    let p = Primary::start(config()).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    for (org, server) in [("acme", "b"), ("globex", servers::PRIMARY)] {
+        p.http.ok("mutation", &app::create::path(), json!({ "org": org }), &ann).await;
+        if p.row(org).await.server != server {
+            p.moved(org, server).await;
+        }
+    }
+    let finishes = async |app: &App, org: &str, through: SocketAddr, stops: futures::future::BoxFuture<'static, ()>| {
+        let (body, answer) = upload(through, org, &ann).await;
+        app.begin_close();
+        let stopping = tokio::spawn(stops);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!stopping.is_finished(), "{org}");
+        body.unbounded_send(Ok(vec![2; 1000])).unwrap();
+        drop(body);
+        let (status, file) = answer.await.unwrap();
+        assert_eq!(status, 200, "{file}");
+        // Without waiting for connections that have nothing to do.
+        tokio::time::timeout(Duration::from_secs(3), stopping).await.unwrap().unwrap();
+    };
+    let (app, listener) = (b.f.app.clone(), b.listener);
+    let stops = async move {
+        rxferrix::orgs::proxy::answered(&app, Duration::from_secs(10)).await;
+        drop(listener);
+    };
+    finishes(&b.f.app, "acme", p.addr, Box::pin(stops)).await;
+    let (main, feed) = (p.t.app().clone(), p.feed);
+    finishes(&main, "globex", c.f.addr, Box::pin(feed.stop())).await;
+}
+
+/// Who may ask again is told apart from who may have been heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_answer_says_that_the_request_may_have_run() {
+    let p = Primary::start(config()).await;
+    let b = p.member("b", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "acme" }), &ann).await;
+    if p.row("acme").await.server != "b" {
+        p.moved("acme", "b").await;
+    }
+    let (_body, answer) = upload(p.addr, "acme", &ann).await;
+    // Gone without a word.
+    drop(b.listener);
+    let (status, body) = answer.await.unwrap();
+    assert_eq!((status, code_of(&body)), (503, "org_lost"), "{body}");
+    // By now nothing gets there.
+    for (kind, path, args) in
+        [("query", app::notes::path(), json!({})), ("mutation", app::add::path(), json!({ "text": "never" }))]
+    {
+        let (status, body) = at(p.addr, "acme").call(kind, &path, args, Some(&ann)).await;
+        assert_eq!((status, code_of(&body)), (503, "org_unavailable"), "{body}");
+    }
+    assert_eq!(notes(&b.f.app, "acme").await, Vec::<String>::new());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_comes_back_to_its_orgs() {
     let p = Primary::start(config().idle(Duration::from_millis(200))).await;
@@ -537,8 +618,8 @@ async fn a_move_that_fails_changes_nothing() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         options.storage.backend = rxferrix::storage::StorageBackend::Custom { store, prefix: String::new() };
         let dir = follower_dir(&p.t);
-        let f = follower_opened(following(dir.path(), p.feed), dir.path(), options).await;
-        Member { _listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
+        let f = follower_opened(following(dir.path(), p.feed.addr), dir.path(), options).await;
+        Member { listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
     };
     p.knows("b").await;
     p.begin_move("acme", "b").await.unwrap();
@@ -592,8 +673,8 @@ async fn orgs_are_backed_up_and_replicated_where_they_are() {
         options.ops.replication = replication();
         options.ops.backup_target = Some(to("backups"));
         let dir = follower_dir(&p.t);
-        let f = follower_opened(following(dir.path(), p.feed), dir.path(), options).await;
-        Member { _listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
+        let f = follower_opened(following(dir.path(), p.feed.addr), dir.path(), options).await;
+        Member { listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
     };
     p.knows("b").await;
     let (ann, _) = p.user("ann").await;
@@ -622,7 +703,7 @@ async fn orgs_are_backed_up_and_replicated_where_they_are() {
     again.address = Some(listener.local_addr().unwrap().to_string());
     let mut options = AppOptions { role: Role::Follower, org_server: Some(again), ..options(p.orgs.clone()) };
     options.ops.replication = replication();
-    let f = follower_opened(following(b.path(), p.feed), b.path(), options).await;
+    let f = follower_opened(following(b.path(), p.feed.addr), b.path(), options).await;
     let _listener = Listener::serve(&f.app, listener).unwrap();
     until("the org is back", async || {
         let (status, body) = at(p.addr, "acme").call("query", &app::notes::path(), json!({}), Some(&ann)).await;

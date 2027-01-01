@@ -697,8 +697,9 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
         s.until("a note in an org", async || {
             let asked = (0..5).rev().find(|i| s.children[*i].is_some()).unwrap();
             let add = crate::orgs::app::add::path();
-            let (status, _) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
-            if status != 200 {
+            let (status, body) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
+            // (These two say that it didn't.)
+            if status != 200 && !["org_unavailable", "primary_unavailable"].contains(&code_of(&body)) {
                 again.lock().unwrap().push((name.to_string(), text.to_string()));
             }
             status == 200
@@ -856,10 +857,11 @@ async fn a_server_leaves_every_org_with_two_copies() {
     assert!(removed || lost == asked, "{said}{}", s.logs());
     let left = (0..5).find(|i| *i != goes && *i != lost).unwrap();
     for n in 0..ORGS {
-        let path = crate::orgs::app::notes::path();
+        let ask = json!({ "path": crate::orgs::app::notes::path(), "args": {} });
         s.until("the org has all", async || {
-            let asked = org(&s, left, &format!("org{n}")).call("query", &path, json!({}), Some(&user)).await;
-            asked.1["value"] == json!(["first"])
+            // (While it becomes the primary, in place of the one that is lost, it takes no connections.)
+            let asked = org(&s, left, &format!("org{n}")).try_post("/api/query", Some(&user), ask.clone()).await;
+            asked.is_ok_and(|(_, said)| said["value"] == json!(["first"]))
         })
         .await;
     }

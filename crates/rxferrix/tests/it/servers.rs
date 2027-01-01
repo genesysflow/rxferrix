@@ -690,11 +690,17 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
         http.base = format!("{}/api/orgs/{name}", http.base);
         http
     };
+    // What was asked for more than once: over HTTP, a call whose answer got lost with the server that it was passed on
+    // to may have run, and runs again.
+    let again = std::sync::Mutex::new(Vec::<(String, String)>::new());
     let add = async |s: &Servers, name: &str, text: &str| {
         s.until("a note in an org", async || {
             let asked = (0..5).rev().find(|i| s.children[*i].is_some()).unwrap();
             let add = crate::orgs::app::add::path();
             let (status, _) = org(s, asked, name).call("mutation", &add, json!({ "text": text }), Some(&user)).await;
+            if status != 200 {
+                again.lock().unwrap().push((name.to_string(), text.to_string()));
+            }
             status == 200
         })
         .await;
@@ -764,10 +770,18 @@ async fn a_server_with_orgs_leaves_once_they_have_moved() {
     assert!(mine(&s, first) > 0, "it got some of them");
     for (name, texts) in &notes {
         let path = crate::orgs::app::notes::path();
-        s.until("the org has all", async || {
-            org(&s, left[0], name).call("query", &path, json!({}), Some(&user)).await.1["value"] == json!(texts)
-        })
-        .await;
+        let started = Instant::now();
+        loop {
+            let there = org(&s, left[0], name).call("query", &path, json!({}), Some(&user)).await.1["value"].take();
+            let mut once: Vec<String> = serde_json::from_value(there.clone()).unwrap_or_default();
+            once.dedup_by(|a, b| a == b && again.lock().unwrap().contains(&(name.clone(), a.clone())));
+            if once == *texts {
+                break;
+            }
+            let late = started.elapsed() > Duration::from_secs(30);
+            assert!(!late, "{name} has {there}, not {texts:?} (asked for again: {again:?}){}", s.logs());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let on = left.iter().filter(|i| org_dirs(s.dir(**i)).iter().any(|dir| dir.starts_with(&format!("{name}."))));
         assert_eq!(on.count(), 1, "{name}");
     }

@@ -110,6 +110,7 @@ impl Clients {
             query_id: first + i as u64,
             udf_path: path.clone(),
             args: args.clone(),
+            have: None,
         };
         let started = Instant::now();
         for input in &self.inputs {

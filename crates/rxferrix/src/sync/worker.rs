@@ -24,7 +24,8 @@ use crate::db::dedup::IdempotencyKey;
 use crate::error::ClientError;
 use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::sync::protocol::{
-    ClientMessage, QueryId, QuerySetModification, QueryValue, RequestId, ServerMessage, StateModification, StateVersion,
+    ClientMessage, QueryId, QuerySetModification, QueryValue, RequestId, ServerMessage, StateModification,
+    StateVersion, WireHash,
 };
 use crate::sync::subscriptions::{Connection, Mailbox, Update};
 
@@ -150,6 +151,11 @@ pub struct SyncWorker {
     /// With `diffs`: the result each live query last got on this connection, i.e. what the client has. Updates are
     /// diffed against it ([`StateModification::QueryUpdated`]'s `base`).
     bases: std::collections::HashMap<QueryId, QueryValue>,
+    /// The client takes results' hashes (`Connect` with `features: ["hashes"]`).
+    hashes: bool,
+    /// With `hashes`: the hash of the result that the client has from an earlier socket, for the queries it hasn't been
+    /// sent anything for on this one.
+    have: std::collections::HashMap<QueryId, String>,
     conn: Connection,
     mailbox: Arc<Mailbox>,
     /// The mailbox has updates the worker hasn't taken (its doorbell rang since it was last emptied).
@@ -299,6 +305,8 @@ async fn run_from(
         session_id: None,
         diffs: false,
         bases: std::collections::HashMap::new(),
+        hashes: false,
+        have: std::collections::HashMap::new(),
         conn,
         mailbox,
         undelivered: false,
@@ -434,17 +442,22 @@ impl SyncWorker {
             let answered = self.refused.iter().take_while(|(version, _)| *version <= end.query_set).count();
             modifications.extend(self.refused.drain(..answered).map(|(_, m)| m));
         }
-        if self.diffs {
-            // Every modification reaches the client in order on this connection, so after this Transition the client
-            // has exactly the values recorded here.
-            for m in &mut modifications {
-                match m {
-                    StateModification::QueryUpdated { query_id, value, base, .. } => {
+        for m in &mut modifications {
+            let have = self.have.remove(&m.query_id());
+            match m {
+                StateModification::QueryUpdated { query_id, value, base, hash, .. } => {
+                    if self.hashes {
+                        let same = have.is_some() && have == value.wire_hash();
+                        *hash = if same { WireHash::Unchanged } else { WireHash::Yes };
+                    }
+                    // Every modification reaches the client in order on this connection, so after this Transition the
+                    // client has exactly the values recorded here.
+                    if self.diffs {
                         *base = self.bases.insert(*query_id, value.clone());
                     }
-                    StateModification::QueryFailed { query_id, .. } | StateModification::QueryRemoved { query_id } => {
-                        self.bases.remove(query_id);
-                    }
+                }
+                StateModification::QueryFailed { query_id, .. } | StateModification::QueryRemoved { query_id } => {
+                    self.bases.remove(query_id);
                 }
             }
         }
@@ -462,6 +475,7 @@ impl SyncWorker {
                 tracing::debug!(%session_id, connection_count, ?features, "sync client connected");
                 self.session_id = Some(session_id);
                 self.diffs = features.iter().any(|f| f == "diffs");
+                self.hashes = features.iter().any(|f| f == "hashes");
                 self.mailbox.set_accepts_diffs(self.diffs);
             }
             ClientMessage::ModifyQuerySet { base_version, new_version, modifications } => {
@@ -477,9 +491,9 @@ impl SyncWorker {
                 // About what the forwarded modifications hold, for the manager's queue (`MAX_QUEUED_MODIFY_BYTES`).
                 const ENTRY_BYTES: usize = 32;
                 let mut bytes = 0;
-                for m in modifications {
-                    match &m {
-                        QuerySetModification::Add { query_id, args, udf_path } => {
+                for mut m in modifications {
+                    match &mut m {
+                        QuerySetModification::Add { query_id, args, udf_path, have } => {
                             check_path(udf_path)?;
                             if self.live.contains_key(query_id) {
                                 return Err(Fatal(format!("duplicate queryId {query_id}")));
@@ -498,6 +512,10 @@ impl SyncWorker {
                             }
                             self.live.insert(*query_id, size);
                             self.live_args_bytes += size;
+                            // (A longer one is none of the server's.)
+                            if let Some(have) = have.take().filter(|h| self.hashes && h.len() <= 16) {
+                                self.have.insert(*query_id, have);
+                            }
                             if !allowed {
                                 let error = ClientError::from_anyhow(&crate::orgs::denied(), self.app.options().dev);
                                 let failed = StateModification::QueryFailed {
@@ -514,6 +532,7 @@ impl SyncWorker {
                         QuerySetModification::Remove { query_id } => {
                             // Removing an id that isn't live is harmless (e.g. a client racing a reconnect); ignore it.
                             if let Some(size) = self.live.remove(query_id) {
+                                self.have.remove(query_id);
                                 self.live_args_bytes -= size;
                                 if !allowed {
                                     let removed = StateModification::QueryRemoved { query_id: *query_id };

@@ -23,6 +23,7 @@ async fn queries_added_and_removed_leave_no_queued_runs() {
             query_id: i,
             udf_path: fns::slow_count::path(),
             args: json!({ "ms": 500 + i }),
+            have: None,
         };
         c.modify(vec![add, QuerySetModification::Remove { query_id: i }]).await;
     }
@@ -37,7 +38,12 @@ async fn a_connection_has_at_most_1024_queries() {
     let t = TestApp::new().await.unwrap();
     let mut c = Client::new(t.app()).await;
     let modifications = (0..=worker::MAX_QUERIES as u64)
-        .map(|i| QuerySetModification::Add { query_id: i, udf_path: fns::everyone::path(), args: json!({}) })
+        .map(|i| QuerySetModification::Add {
+            query_id: i,
+            udf_path: fns::everyone::path(),
+            args: json!({}),
+            have: None,
+        })
         .collect();
     c.send(ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications }).await;
     loop {
@@ -61,8 +67,12 @@ async fn queued_modifications_count_towards_the_argument_cap() {
     let t = TestApp::new().await.unwrap();
     let mut c = Client::new(t.app()).await;
     // Its first query takes a while: everything after it waits.
-    let slow =
-        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 30_000 }) };
+    let slow = QuerySetModification::Add {
+        query_id: 0,
+        udf_path: fns::slow_count::path(),
+        args: json!({ "ms": 30_000 }),
+        have: None,
+    };
     c.send(ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![slow] }).await;
     // Twenty megabytes of arguments, one megabyte live at a time.
     let megabyte = "x".repeat(1 << 20);
@@ -72,7 +82,12 @@ async fn queued_modifications_count_towards_the_argument_cap() {
             modifications.push(QuerySetModification::Remove { query_id: i - 1 });
         }
         let args = json!({ "ms": 1, "padding": megabyte });
-        modifications.push(QuerySetModification::Add { query_id: i, udf_path: fns::slow_count::path(), args });
+        modifications.push(QuerySetModification::Add {
+            query_id: i,
+            udf_path: fns::slow_count::path(),
+            args,
+            have: None,
+        });
         c.send(ClientMessage::ModifyQuerySet { base_version: i, new_version: i + 1, modifications }).await;
     }
     let dropped = async {
@@ -100,8 +115,12 @@ async fn covers_while_waiting_for_a_query_never_pile_up() {
     let t = TestApp::new().await.unwrap();
     let app = t.app().clone();
     let (conn, mailbox, mut doorbell) = app.subscriptions().connect().await.unwrap();
-    let slow =
-        QuerySetModification::Add { query_id: 0, udf_path: fns::slow_count::path(), args: json!({ "ms": 1500 }) };
+    let slow = QuerySetModification::Add {
+        query_id: 0,
+        udf_path: fns::slow_count::path(),
+        args: json!({ "ms": 1500 }),
+        have: None,
+    };
     conn.modify(1, vec![slow], 0).await.unwrap();
     let (identity, add) = (Identity::default(), crate::common::todos::add::path());
     let mut last = 0;
@@ -445,7 +464,7 @@ async fn a_long_session_id_is_refused() {
 async fn a_long_function_path_is_refused() {
     let t = TestApp::new().await.unwrap();
     let long = format!("common/todos:{}", "x".repeat(worker::MAX_UDF_PATH_BYTES));
-    let add = QuerySetModification::Add { query_id: 1, udf_path: long.clone(), args: json!({}) };
+    let add = QuerySetModification::Add { query_id: 1, udf_path: long.clone(), args: json!({}), have: None };
     let modify = ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications: vec![add] };
     let mutation = ClientMessage::Mutation { request_id: 1, udf_path: long.clone(), args: json!({}) };
     let action = ClientMessage::Action { request_id: 1, udf_path: long, args: json!({}) };

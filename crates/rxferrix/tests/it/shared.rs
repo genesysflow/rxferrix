@@ -164,7 +164,7 @@ impl Client {
     }
 
     pub async fn subscribe(&mut self, query_id: u64, path: &str, args: Value) -> Result<Value, String> {
-        self.modify(vec![QuerySetModification::Add { query_id, udf_path: path.into(), args }]).await;
+        self.modify(vec![QuerySetModification::Add { query_id, udf_path: path.into(), args, have: None }]).await;
         self.results[&query_id].clone()
     }
 
@@ -485,7 +485,12 @@ async fn unsubscribe_and_resubscribe() {
     // Add and remove in one ModifyQuerySet: the query never reaches the client, and nothing leaks.
     let mods = a
         .modify(vec![
-            QuerySetModification::Add { query_id: 3, udf_path: todos::latest::path(), args: json!({ "n": 1 }) },
+            QuerySetModification::Add {
+                query_id: 3,
+                udf_path: todos::latest::path(),
+                args: json!({ "n": 1 }),
+                have: None,
+            },
             QuerySetModification::Remove { query_id: 3 },
         ])
         .await;
@@ -511,7 +516,8 @@ async fn churn_and_disconnect_leave_the_manager_empty() {
                 let qid = i * 1000 + step;
                 let path = &paths[((i + step) % paths.len() as u64) as usize];
                 let args = if path.ends_with("latest") { json!({ "n": 1 + step % 3 }) } else { json!({}) };
-                let mut mods = vec![QuerySetModification::Add { query_id: qid, udf_path: path.clone(), args }];
+                let mut mods =
+                    vec![QuerySetModification::Add { query_id: qid, udf_path: path.clone(), args, have: None }];
                 if step % 3 == 2 && !live.is_empty() {
                     mods.push(QuerySetModification::Remove { query_id: live.remove(0) });
                 }

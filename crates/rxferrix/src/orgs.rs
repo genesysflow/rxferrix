@@ -1673,7 +1673,7 @@ impl Access {
         let (main, path, args) = question(main.clone(), name);
         let (Ok(args), Ok(mut watch)) = (args, main.subscriptions().connect().await) else { return None };
         let bytes = 64 + path.len();
-        let add = QuerySetModification::Add { query_id: 0, udf_path: path, args };
+        let add = QuerySetModification::Add { query_id: 0, udf_path: path, args, have: None };
         if watch.0.authenticate(1, identity.clone()).await.is_err()
             || watch.0.modify(1, vec![add], bytes).await.is_err()
         {

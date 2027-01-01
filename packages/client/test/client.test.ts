@@ -81,7 +81,7 @@ describe("connection", () => {
         connectionCount: 0,
         lastCloseReason: null,
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       },
       {
         type: "ModifyQuerySet",
@@ -739,6 +739,86 @@ describe("actions", () => {
 });
 
 describe("reconnect", () => {
+  /** What the `Add`s sent on the current socket say the client has. */
+  const have = () => server.sentOfType("ModifyQuerySet").flatMap((m) => m.modifications.map((a) => a.type === "Add" && a.have));
+  const reopen = async () => {
+    server.close(1012, "service restart");
+    vi.advanceTimersByTime(20_000);
+    server.open();
+    await flushMicrotasks();
+  };
+
+  it("keeps results that the server says haven't changed", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    const updated = vi.fn();
+    watch.onUpdate(updated);
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    const [a, b, c] = ["a", "b", "c"].map((id) => ({ _id: id, text: id }));
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryUpdated", queryId: 0, value: [a], hash: "h1" },
+      { type: "QueryUpdated", queryId: 1, value: 1 },
+    ]);
+    server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 0, diff: { $a: [1, [b]] }, hash: "h2" }]);
+    const before = watch.localQueryResult();
+    expect(before).toEqual([a, b]);
+    updated.mockClear();
+
+    await reopen();
+    expect(have()).toEqual(["h2", undefined]);
+    server.transition({ querySet: 1, ts: 3 }, [
+      { type: "QueryUpdated", queryId: 0, unchanged: true },
+      { type: "QueryUpdated", queryId: 1, value: 2 },
+    ]);
+    expect(watch.localQueryResult()).toBe(before);
+    expect(updated).not.toHaveBeenCalled();
+
+    // Again, without an update in between; and what follows is a change to the result kept.
+    await reopen();
+    expect(have()).toEqual(["h2", undefined]);
+    server.transition({ querySet: 1, ts: 3 }, [{ type: "QueryUpdated", queryId: 0, unchanged: true }]);
+    server.transition({ ts: 4 }, [{ type: "QueryUpdated", queryId: 0, diff: { $a: [2, [c]] }, hash: "h3" }]);
+    expect(watch.localQueryResult()).toEqual([a, b, c]);
+    await reopen();
+    expect(have()).toEqual(["h3", undefined]);
+  });
+
+  it("forgets the hash of a result that failed, or that came without one", async () => {
+    client.watchQuery(api.todos.list, {}).onUpdate(() => {});
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryUpdated", queryId: 0, value: [], hash: "h1" },
+      { type: "QueryUpdated", queryId: 1, value: 1, hash: "h2" },
+    ]);
+    server.transition({ ts: 2 }, [
+      { type: "QueryFailed", queryId: 0, errorMessage: "no" },
+      // An older server, after a rollback.
+      { type: "QueryUpdated", queryId: 1, value: 2 },
+    ]);
+    await reopen();
+    expect(have()).toEqual([undefined, undefined]);
+  });
+
+  it("asks for whole results after one that doesn't fit what it has", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    watch.onUpdate(() => {});
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [], hash: "h1" }]);
+    // Nothing is held for the count that could be unchanged.
+    server.transition({ ts: 2 }, [
+      { type: "QueryUpdated", queryId: 0, value: [{ _id: "a", text: "a" }], hash: "h2" },
+      { type: "QueryUpdated", queryId: 1, unchanged: true },
+    ]);
+    expect(watch.localQueryResult()).toEqual([]);
+    expect(server.sockets[0]!.closedByClient).toBe(true);
+    vi.advanceTimersByTime(20_000);
+    server.open();
+    await flushMicrotasks();
+    expect(have()).toEqual([undefined, undefined]);
+  });
+
   it("re-adds live queries, resends unacknowledged mutations and rejects in-flight actions", async () => {
     const watch = client.watchQuery(api.todos.list, {});
     watch.onUpdate(() => {});
@@ -777,7 +857,7 @@ describe("reconnect", () => {
         connectionCount: 1,
         lastCloseReason: "1006: network",
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       },
       {
         type: "ModifyQuerySet",

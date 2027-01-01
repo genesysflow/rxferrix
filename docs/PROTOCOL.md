@@ -33,14 +33,17 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 ```jsonc
 // First message on every socket. sessionId is a UUID that stays stable for the life of the client object across
 // reconnects. connectionCount is 0 for the first socket and incremented on each reconnect. features (optional)
-// lists protocol features the client supports: "diffs" (results may arrive as diffs, see "Result diffs").
+// lists protocol features the client supports: "diffs" (results may arrive as diffs, see "Result diffs") and "hashes"
+// (see "Results the client still has").
 { "type": "Connect", "sessionId": "8f1c…", "connectionCount": 0, "lastCloseReason": null, "clientVersion": "0.9.0",
-  "features": ["diffs"] }
+  "features": ["diffs", "hashes"] }
 
 // Add or remove subscriptions. baseVersion must equal the server's current querySet version for this socket, and
-// newVersion = baseVersion + 1. queryId is chosen by the client, is unique per client, and is never reused.
+// newVersion = baseVersion + 1. queryId is chosen by the client, is unique per client, and is never reused. have
+// (optional) is the hash of the result that the client still has for the query, from an earlier socket.
 { "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
     { "type": "Add", "queryId": 0, "udfPath": "todos:list", "args": {} },
+    { "type": "Add", "queryId": 1, "udfPath": "todos:archive", "args": {}, "have": "kq3P0cT1mXb_9ZaY" },
     { "type": "Remove", "queryId": 3 }
 ] }
 
@@ -74,6 +77,7 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
   "modifications": [
     { "type": "QueryUpdated", "queryId": 0, "value": [/* fn result */], "logLines": [] },
     { "type": "QueryUpdated", "queryId": 2, "diff": {"$a": [[/* new doc */], 19, -1]}, "logLines": [] },
+    { "type": "QueryUpdated", "queryId": 4, "unchanged": true, "logLines": [] },
     { "type": "QueryFailed",  "queryId": 1, "errorMessage": "…", "errorData": null, "logLines": [] },
     { "type": "QueryRemoved", "queryId": 3 }
   ] }
@@ -163,7 +167,8 @@ the new result as a change to **the result this socket last received for that qu
 value or a diff). The server tracks exactly that per socket, so the client stays in sync with nothing more than
 applying each diff to its copy of the server's result (not to an optimistically updated view). The server sends
 `value` instead whenever the diff wouldn't be clearly smaller, and always for a query's first result on a socket and
-after a `QueryFailed`. A new socket starts over: every first result is a `value`.
+after a `QueryFailed`. A new socket starts over: every first result is a `value`, or the one the client
+[still has](#results-the-client-still-has).
 
 A diff is a JSON object, applied to the previous result:
 
@@ -176,8 +181,26 @@ A diff is a JSON object, applied to the previous result:
 
 A diff that doesn't fit (an op past the end, a missing key, an array diff for a non-array) means the client's copy
 isn't what the server diffed against: the client drops the whole Transition (nothing applied) and reconnects, which
-starts over from full values. The reference implementations are `sync::diff::apply` (in the `rxferrix` crate, internal) and
+starts over from full values (without `have`). The reference implementations are `sync::diff::apply` (in the `rxferrix` crate, internal) and
 `packages/client/src/diff.ts`; `crates/rxferrix/tests/it/diff_fixtures.rs` checks they agree.
+
+## Results the client still has
+
+To a client that sends the feature `"hashes"`, a `QueryUpdated` with a `value` or a `diff` also carries `hash`, a string
+that stands for the whole new result: equal results have the same one, on every server and after a restart, and results
+that differ have different ones. It is left out for results that are hardly longer than a hash (under 256 bytes of JSON).
+
+A client that connects again can send the hash of a result it still has as `have` of the query's `Add`. If that is the
+query's result, its first `QueryUpdated` says `"unchanged": true`, without a value or a hash: the client goes on with the
+result and the hash it has, and later diffs apply to them. In any other case it gets a `value` as usual. The query runs
+either way.
+
+- The hash belongs to the result **as the server sent it**. A client drops it with the result, when the query fails, and
+  when an update comes without one (an older server).
+- After a diff that doesn't fit, or `unchanged` for a query it has no result for, the client's results may not be what
+  the server takes them for: it connects again without `have`.
+- `have` says nothing about who may see the result: the query runs as the socket's identity, and only a result equal to
+  the one that gives is confirmed.
 
 ## Versioning and reconnect details
 
@@ -259,7 +282,8 @@ after any failed connection. It bounds per-socket resource use with these limits
 These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP mutations are not deduplicated.
 
 - **On reconnect**, the client creates a fresh server state (versions start at 0). It sends `Connect`, then
-  `Authenticate` if it has a token, then one `ModifyQuerySet` adding every live query (new queryIds are fine), then
+  `Authenticate` if it has a token, then one `ModifyQuerySet` adding every live query (new queryIds are fine; with
+  `have` where it holds a result's hash), then
   re-sends every mutation that does not yet have a `MutationResponse`, with its original `requestId` (see guarantee
   7: the server runs each `(sessionId, requestId)` at most once). Actions in flight when the socket drops are
   rejected with a "connection lost" error, because actions are not idempotent. A mutation is not re-sent, and its

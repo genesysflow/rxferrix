@@ -305,7 +305,7 @@ impl Client {
         self.next_query_id += 1 + (query_id % 3);
         let (udf_path, args) = q.call();
         self.queries.insert(query_id, q);
-        QuerySetModification::Add { query_id, udf_path, args }
+        QuerySetModification::Add { query_id, udf_path, args, have: None }
     }
 
     async fn step(&mut self, rng: &mut StdRng) {

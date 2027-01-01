@@ -274,6 +274,7 @@ async fn sockets_that_start_the_same_queries_at_once_only_get_their_own_results(
                         query_id: 0,
                         udf_path: fns::by_round::path(),
                         args: json!({ "round": round + 1 }),
+                        have: None,
                     };
                     gone.send(rxferrix::sync::protocol::ClientMessage::ModifyQuerySet {
                         base_version: 0,

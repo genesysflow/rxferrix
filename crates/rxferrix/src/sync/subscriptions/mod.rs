@@ -133,7 +133,7 @@ use crate::db::catalog::IndexId;
 use crate::error::ClientError;
 use crate::runtime::{App, Identity, Metrics, QueryRun, WeakApp};
 use crate::sync::interval::{Interval, IntervalIndex};
-use crate::sync::protocol::{QueryId, QuerySetModification, QueryValue, StateModification};
+use crate::sync::protocol::{QueryId, QuerySetModification, QueryValue, StateModification, WireHash};
 use crate::writelog::WriteLog;
 
 mod cache;
@@ -474,7 +474,13 @@ impl CachedResult {
     fn modification(&self, query_id: QueryId) -> StateModification {
         let log_lines = self.log_lines.clone();
         match &self.outcome {
-            Ok(value) => StateModification::QueryUpdated { query_id, value: value.clone(), base: None, log_lines },
+            Ok(value) => StateModification::QueryUpdated {
+                query_id,
+                value: value.clone(),
+                base: None,
+                hash: WireHash::No,
+                log_lines,
+            },
             Err(error) => StateModification::QueryFailed { query_id, error: error.clone(), log_lines },
         }
     }

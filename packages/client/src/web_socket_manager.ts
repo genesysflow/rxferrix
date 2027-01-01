@@ -241,7 +241,7 @@ export class WebSocketManager {
         connectionCount: this._connectionCount,
         lastCloseReason: this.lastCloseReason,
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       });
       this.callbacks.onConnected();
       if (!this.paused) {

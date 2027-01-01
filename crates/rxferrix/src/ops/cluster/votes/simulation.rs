@@ -1118,10 +1118,14 @@ fn without_a_rule_it_goes_wrong() {
         (AppliedAfterVoting, 3, 1_200),
         (HollowVotes, 3, 0),
         (ShownEarly, 3, 0),
-        (LeaseFromTheStart, 3, 1_300),
-        (NoLease, 3, 400),
     ]);
 }
+
+#[test]
+fn without_a_lease_it_goes_wrong() {
+    it_goes_wrong(&[(Broken::LeaseFromTheStart, 3, 1_300), (Broken::NoLease, 3, 400)]);
+}
+
 #[test]
 fn without_a_commit_of_its_term_it_goes_wrong() {
     it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_200)]);

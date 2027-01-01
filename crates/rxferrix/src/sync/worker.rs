@@ -634,8 +634,10 @@ impl SyncWorker {
                         Ok(()) => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
                         Err(e) => MutationRun { result: Err(e), log_lines: Vec::new() },
                     };
-                    if run.result.as_ref().is_err_and(|e| e.is::<crate::error::Unconfirmed>()) {
-                        // Not known here. This socket is about to end, and the client sends it again then.
+                    let unknown = |e: &crate::Error| e.is::<crate::error::Unconfirmed>() || app.db().is_sealed();
+                    if run.result.as_ref().is_err_and(unknown) {
+                        // Not known here, or it came too late: this server has closed the database. This socket is
+                        // about to end (`App::begin_close` comes before a seal), and the client sends it again then.
                         return;
                     }
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));

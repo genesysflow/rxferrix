@@ -10,6 +10,7 @@
  *   A pinned page covers a fixed span of the index, so inserts and deletes make it grow or shrink instead of
  *   shifting documents into (or out of) its neighbours: no duplicates or gaps between pages. The unpinned
  *   subscription stays visible until the pinned one has a result, so the swap does not flash a loading state.
+ *   Both hold the same items at first, so the server is told which result the client has and doesn't send it again.
  *
  * Only the last page is unpinned; it grows up to its `numItems` when documents are added after it.
  */
@@ -249,7 +250,7 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
     const shown = last.pending && last.pending.watch.localQueryState().status !== "loading" ? last.pending : last.current;
     if (shown.opts.endCursor == null) {
       if (last.pending) this.deactivate(last.pending);
-      last.pending = this.makeSub({ ...shown.opts, endCursor: cursor });
+      last.pending = this.makeSub({ ...shown.opts, endCursor: cursor }, shown.opts);
       if (this.listeners.size > 0) this.activate(last.pending);
     }
     const next = this.newPage(this.makeSub({ numItems, cursor }), numItems);
@@ -285,9 +286,11 @@ export class PaginatedQueryImpl<Item> implements PaginatedQuery<Item> {
     return this.displayedSub(page).watch.localQueryState();
   }
 
-  private makeSub(opts: PaginationOpts): PageSub<Item> {
+  /** `like`: the page that holds the same items right now, which then aren't downloaded again. */
+  private makeSub(opts: PaginationOpts, like?: PaginationOpts): PageSub<Item> {
     const args = { ...this.args, paginationOpts: opts };
-    const watch = this.client.watchQuery(this.ref, args as never) as QueryWatch<PaginationResult<Item>>;
+    const likeArgs = like && { ...this.args, paginationOpts: like };
+    const watch = this.client._watchLike(this.ref, args, likeArgs) as QueryWatch<PaginationResult<Item>>;
     return { opts, watch, unsubscribe: null };
   }
 

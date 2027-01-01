@@ -304,6 +304,104 @@ describe("paginatedQuery", () => {
   });
 });
 
+describe("paginatedQuery downloads", () => {
+  const hashed = (queryId: number, value: unknown, hash: string) => ({ ...update(queryId, value), hash });
+  const unchanged = (queryId: number) => ({ type: "QueryUpdated" as const, queryId, unchanged: true as const });
+  const have = async () => (await sentModifications()).map((a) => (a as { have?: string }).have);
+
+  /** Page 0 (query 0) came with the hash `h0`, then `loadMore`: 1 = pinned page 0, 2 = page 1. */
+  async function loadingMore() {
+    const q = client.paginatedQuery(api.messages.list, { channel: "a" }, { initialNumItems: 2 });
+    q.subscribe(() => {});
+    await sentModifications();
+    server.transition({ querySet: 1, ts: 1 }, [hashed(0, page(["m1", "m2"], "c1"), "h0")]);
+    q.getCurrent().loadMore(2);
+    return q;
+  }
+
+  it("says which result the pinned page probably has, and takes it from there", async () => {
+    const q = await loadingMore();
+    expect(await have()).toEqual(["h0", undefined]);
+    const shown = q.getCurrent();
+    // Only the server can say that it is the result: until then, nothing is shown for the pinned page.
+    server.transition({ querySet: 2, ts: 1 }, [unchanged(1)]);
+    expect(q.getCurrent()).toBe(shown);
+    expect(await sentModifications()).toEqual([{ type: "Remove", queryId: 0 }]);
+    server.transition({ querySet: 3, ts: 1 }, [hashed(2, page(["m3", "m4"], "c2"), "h2")]);
+    expect(ids(q)).toEqual(["m1", "m2", "m3", "m4"]);
+    expect(q.getCurrent().results[0]).toBe(shown.results[0]);
+
+    // What follows is a change to it.
+    server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 1, diff: { $o: { p: { page: { $a: [1, -1] } } } }, hash: "h3" }]);
+    expect(ids(q)).toEqual(["m1", "m3", "m4"]);
+    q.getCurrent().loadMore(2);
+    expect(await have()).toEqual(["h2", undefined]);
+  });
+
+  it("takes the page as it was when it said so, whatever became of it since", async () => {
+    const q = await loadingMore();
+    expect(await have()).toEqual(["h0", undefined]);
+    server.transition({ ts: 2 }, [hashed(0, page(["m0", "m1"], "c0"), "h9")]);
+    expect(ids(q)).toEqual(["m0", "m1"]);
+    server.transition({ querySet: 2, ts: 3 }, [unchanged(1), update(2, page(["m3"], "c2"))]);
+    expect(ids(q)).toEqual(["m1", "m2", "m3"]);
+  });
+
+  it("gets the pinned page if it isn't the same", async () => {
+    const q = await loadingMore();
+    const first = q.getCurrent().results[0];
+    await sentModifications();
+    server.transition({ querySet: 2, ts: 2 }, [
+      hashed(1, page(["m1", "m1b", "m2"], "c1"), "h1"),
+      update(2, page(["m3"], "c2")),
+    ]);
+    expect(ids(q)).toEqual(["m1", "m1b", "m2", "m3"]);
+    expect(q.getCurrent().results[0]).toBe(first);
+  });
+
+  it("says so again on a new connection, unless the client's results may be wrong", async () => {
+    const q = await loadingMore();
+    const reopen = async () => {
+      vi.advanceTimersByTime(20_000);
+      server.open();
+      return have();
+    };
+    await sentModifications();
+    server.close(1012, "service restart");
+    expect(await reopen()).toEqual(["h0", "h0", undefined]);
+    // Nothing is known of page 1 that could be unchanged.
+    server.transition({ querySet: 1, ts: 2 }, [unchanged(0), unchanged(2)]);
+    expect(await reopen()).toEqual([undefined, undefined, undefined]);
+    server.transition({ querySet: 1, ts: 3 }, [
+      update(0, page(["m1", "m2"], "c1")),
+      update(1, page(["m1", "m2"], "c1")),
+      update(2, page(["m3"], "c2")),
+    ]);
+    expect(ids(q)).toEqual(["m1", "m2", "m3"]);
+  });
+
+  it("doesn't take an optimistic update for the page", async () => {
+    const q = client.paginatedQuery(api.messages.list, { channel: "a" }, { initialNumItems: 2 });
+    q.subscribe(() => {});
+    await sentModifications();
+    server.transition({ querySet: 1, ts: 1 }, [hashed(0, page(["m1", "m2"], "c1"), "h0")]);
+    void client
+      .mutation(api.messages.send, { channel: "a", body: "new" }, {
+        optimisticUpdate: (store) =>
+          insertAtTop({ paginatedQuery: api.messages.list, argsToMatch: { channel: "a" }, localQueryStore: store, item: m("new") }),
+      })
+      .catch(() => {});
+    expect(ids(q)).toEqual(["new", "m1", "m2"]);
+    q.getCurrent().loadMore(2);
+    await flushMicrotasks();
+    const sent = server.drain().find((msg) => msg.type === "Mutation");
+    server.transition({ querySet: 2, ts: 1 }, [unchanged(1), update(2, page(["m3"], "c2"))]);
+    expect(ids(q)).toEqual(["new", "m1", "m2", "m3"]);
+    server.push({ type: "MutationResponse", requestId: sent!.requestId, success: false, errorMessage: "no", logLines: [] });
+    expect(ids(q)).toEqual(["m1", "m2", "m3"]);
+  });
+});
+
 describe("paginatedQuery resets", () => {
   /** Page 0 pinned (query 1, ["m1", "m2"] up to c1) and page 1 (query 2, ["m3"] up to c2), both loaded. */
   async function twoPages() {

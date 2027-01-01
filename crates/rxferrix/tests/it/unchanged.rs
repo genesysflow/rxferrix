@@ -215,6 +215,50 @@ async fn a_hash_is_only_good_for_its_result() {
     assert_eq!(held.results[&1].as_array().unwrap().len(), 7);
 }
 
+/// "Load more" subscribes to the page on screen again, up to where the next one starts: the same result, which the
+/// client has under the other id.
+#[tokio::test]
+async fn the_page_that_load_more_pins_is_not_sent_again() {
+    use crate::{pagination, search_pages};
+    let t = TestApp::new().await.unwrap();
+    let app = t.app();
+    let seed = json!({ "group": 1, "start": 0, "n": 60 });
+    app.run_mutation(&pagination::pages::seed::path(), seed, &Default::default()).await.unwrap();
+    let bodies: Vec<String> = (0..60).map(|i| format!("lamp {}{i}", "and a lamp ".repeat(i % 7))).collect();
+    let add = json!({ "channel": "c", "bodies": bodies });
+    app.run_mutation(&search_pages::pages::add_many::path(), add, &Default::default()).await.unwrap();
+    let lists = [
+        (pagination::pages::by_score::path(), json!({ "group": 1, "desc": false })),
+        (pagination::pages::by_score::path(), json!({ "group": 1, "desc": true })),
+        (pagination::pages::by_score::path(), json!({ "group": 1, "desc": true, "minScore": 17 })),
+        (pagination::pages::newest::path(), json!({})),
+        (search_pages::pages::page::path(), json!({ "text": "lamp" })),
+        (search_pages::pages::page::path(), json!({ "text": "lamp", "channel": "c", "minLen": 20 })),
+    ];
+    for (path, args) in lists {
+        let mut held = Held::default();
+        let mut s = Socket::open(app, FEATURES).await;
+        let page = |id: u64, opts: Value| {
+            let mut args = args.clone();
+            args["paginationOpts"] = opts;
+            (id, path.clone(), args)
+        };
+        let mut cursor = Value::Null;
+        for i in 0..3 {
+            let (open, pinned) = (2 * i, 2 * i + 1);
+            s.add(&[page(open, json!({ "numItems": 10, "cursor": cursor }))], &mut held).await;
+            assert_eq!(s.came(), ["value"], "{path} {args}");
+            let end = held.results[&open]["continueCursor"].clone();
+            held.hashes.insert(pinned, held.hashes[&open].clone());
+            held.results.insert(pinned, held.results[&open].clone());
+            s.add(&[page(pinned, json!({ "numItems": 10, "cursor": cursor, "endCursor": end }))], &mut held).await;
+            assert_eq!(s.came(), ["unchanged"], "{path} {args}");
+            assert_eq!(held.results[&pinned]["page"].as_array().unwrap().len(), 10);
+            cursor = end;
+        }
+    }
+}
+
 /// A query that is removed before its first result, or subscribed to under another identity before it, doesn't leave its
 /// hash to a later result.
 #[tokio::test]

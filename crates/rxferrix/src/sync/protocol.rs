@@ -28,7 +28,7 @@ pub enum ClientMessage {
         #[serde(default)]
         client_version: Option<String>,
         /// Optional protocol features the client supports: `"diffs"` (result diffs, see [`QueryValue::diff_from`]) and
-        /// `"hashes"` (results come with a hash, [`QueryValue::wire_hash`], for the `have` of its next socket).
+        /// `"hashes"` (results come with a hash, [`QueryValue::wire_hash`], for the `have` of a later `Add`).
         #[serde(default)]
         features: Vec<String>,
     },
@@ -65,7 +65,8 @@ pub enum QuerySetModification {
         udf_path: String,
         #[serde(default = "empty_object")]
         args: Value,
-        /// The hash of the result that the client still has for this query, from an earlier socket.
+        /// The hash of a result that the client has and that this query's may be equal to: from an earlier socket, or another
+        /// query's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         have: Option<String>,
     },

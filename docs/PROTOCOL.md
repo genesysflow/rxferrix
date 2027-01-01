@@ -40,7 +40,7 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 
 // Add or remove subscriptions. baseVersion must equal the server's current querySet version for this socket, and
 // newVersion = baseVersion + 1. queryId is chosen by the client, is unique per client, and is never reused. have
-// (optional) is the hash of the result that the client still has for the query, from an earlier socket.
+// (optional) is the hash of a result that the client has and that the query's may be equal to ("Results the client still has").
 { "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
     { "type": "Add", "queryId": 0, "udfPath": "todos:list", "args": {} },
     { "type": "Add", "queryId": 1, "udfPath": "todos:archive", "args": {}, "have": "kq3P0cT1mXb_9ZaY" },
@@ -201,6 +201,12 @@ either way.
   the server takes them for: it connects again without `have`.
 - `have` says nothing about who may see the result: the query runs as the socket's identity, and only a result equal to
   the one that gives is confirmed.
+
+`have` can also be the hash of **another query's** result, on any `Add`, where the two are probably the same. The
+reference client does so in paginated lists: to load more, it subscribes to the last page again with an `endCursor`, and
+says that it has that page already. On `unchanged`, the result is the one the client named, **as it was when it sent the
+`Add`**: the other query may have changed or been removed since, so the client keeps a copy (with its hash) until the
+first `QueryUpdated` or `QueryFailed`. It doesn't show that copy as the query's result before.
 
 ## Versioning and reconnect details
 

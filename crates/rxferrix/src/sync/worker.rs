@@ -153,8 +153,8 @@ pub struct SyncWorker {
     bases: std::collections::HashMap<QueryId, QueryValue>,
     /// The client takes results' hashes (`Connect` with `features: ["hashes"]`).
     hashes: bool,
-    /// With `hashes`: the hash of the result that the client has from an earlier socket, for the queries it hasn't been
-    /// sent anything for on this one.
+    /// With `hashes`: the hash of a result that the client has already ([`QuerySetModification::Add`]), for the queries
+    /// it hasn't been sent anything for on this socket.
     have: std::collections::HashMap<QueryId, String>,
     conn: Connection,
     mailbox: Arc<Mailbox>,

@@ -31,13 +31,16 @@ export interface ConnectMessage {
   clientVersion: string;
   /**
    * Optional protocol features this client supports: `"diffs"` (results may arrive as diffs, see `diff.ts`) and
-   * `"hashes"` (they come with a hash, by which the next socket can tell that one hasn't changed).
+   * `"hashes"` (they come with a hash, by which the server can tell later that the client has one already).
    */
   features?: string[];
 }
 
 export type QuerySetModification =
-  /** `have`: the hash of the result the client still holds for the query, from an earlier socket. */
+  /**
+   * `have`: the hash of a result the client holds that the query's may be equal to: from an earlier socket, or
+   * another query's.
+   */
   | { type: "Add"; queryId: QueryId; udfPath: string; args: Record<string, unknown>; have?: string }
   | { type: "Remove"; queryId: QueryId };
 

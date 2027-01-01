@@ -636,9 +636,6 @@ async fn a_move_that_fails_changes_nothing() {
     let row = p.row("acme").await;
     assert!(row.move_error.as_ref().unwrap().contains("--storage"), "{row:?}");
     assert_eq!((row.server.as_str(), row.moving_to), ("main", None));
-    let org = p.t.app().org_app("acme").await.unwrap();
-    until("its commits aren't kept any more", async || !org.db().journal().is_enabled()).await;
-    drop(org);
     acme.ok("mutation", &app::add::path(), json!({ "text": "2" }), &ann).await;
     assert_eq!(notes(p.t.app(), "acme").await, ["1", "2"]);
     assert!(!b.has("acme"));
@@ -663,6 +660,72 @@ async fn a_move_that_fails_changes_nothing() {
     .await;
     c.stop().await;
     b.stop().await;
+}
+
+/// The connection breaks while an org is sent: the org doesn't keep its commits for the other server for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_cut_off_during_the_copy_leaves_nothing_on() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let p = Primary::start(config()).await;
+    let (ann, _) = p.user("ann").await;
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "acme" }), &ann).await;
+    let acme = at(p.addr, "acme");
+    // (More than fits in the buffers in between.)
+    for n in 0..48 {
+        let text = format!("{n}{}", "x".repeat(900_000));
+        acme.ok("mutation", &app::add::path(), json!({ "text": text }), &ann).await;
+    }
+
+    // In between, a connection that has brought much stands still, until all of them break.
+    let (feed, between) = (p.feed.addr, tokio::net::TcpListener::bind(local()).await.unwrap());
+    let through = between.local_addr().unwrap();
+    let (full, mut is_full) = tokio::sync::mpsc::unbounded_channel();
+    let wires = tokio::spawn(async move {
+        let mut wires = tokio::task::JoinSet::new();
+        loop {
+            let (mut c, _) = between.accept().await.unwrap();
+            let full = full.clone();
+            wires.spawn(async move {
+                let mut main = tokio::net::TcpStream::connect(feed).await.unwrap();
+                let ((mut from_c, mut to_c), (mut from_main, mut to_main)) = (c.split(), main.split());
+                let there = async {
+                    let (mut buf, mut brought) = (vec![0; 64 << 10], 0);
+                    while brought < 8_000_000 {
+                        let Ok(n @ 1..) = from_main.read(&mut buf).await else { return };
+                        brought += n;
+                        if to_c.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                    full.send(()).unwrap();
+                    std::future::pending().await
+                };
+                tokio::select! {
+                    _ = there => {}
+                    _ = tokio::io::copy(&mut from_c, &mut to_main) => {}
+                }
+            });
+        }
+    });
+    let dir = follower_dir(&p.t);
+    let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
+    let c = ServerOptions { address: Some(listener.local_addr().unwrap().to_string()), ..server("c", "default") };
+    let options = AppOptions { role: Role::Follower, org_server: Some(c), ..options(p.orgs.clone()) };
+    let f = follower_opened(following(dir.path(), through), dir.path(), options).await;
+    let c = Member { listener: Listener::serve(&f.app, listener).unwrap(), f, dir };
+    p.knows("c").await;
+
+    let org = p.t.app().org_app("acme").await.unwrap();
+    p.begin_move("acme", "c").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), is_full.recv()).await.expect("it is sent");
+    assert!(org.db().journal().is_enabled());
+    // (Until nothing more fits.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    wires.abort();
+    until("its commits aren't kept any more", async || !org.db().journal().is_enabled()).await;
+    acme.ok("mutation", &app::add::path(), json!({ "text": "still here" }), &ann).await;
+    assert_eq!(p.row("acme").await.server, "main");
+    c.stop().await;
 }
 
 /// With `--storage <dir>` and no directory that they share, an org leaves its files on each server that it was on: they

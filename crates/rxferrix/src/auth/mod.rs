@@ -41,6 +41,7 @@ pub mod rate_limit;
 pub mod tokens;
 
 pub(crate) mod apple;
+pub(crate) mod client;
 pub(crate) mod effective;
 pub(crate) mod external_cache;
 pub(crate) mod hashing;

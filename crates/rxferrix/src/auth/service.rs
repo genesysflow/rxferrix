@@ -315,15 +315,34 @@ impl AuthService {
 
     /// Load the server secret from `dir` and set up mail, OAuth and limits from `config`.
     pub fn new(dir: &Path, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
-        Self::with_keys(Keys::load_or_create(dir)?, config, dev)
+        let keys = Keys::load_or_create(dir)?;
+        let jwt = JwtVerifier::new(&config.jwt)?;
+        let oauth = OAuthFlows::new(keys.oauth_box());
+        if config.oauth.iter().any(|p| p.is_configured()) {
+            // Now rather than when the first user signs in.
+            oauth.http.get();
+        }
+        let mailer = super::effective::config_mailer(&config)?;
+        Self::with_parts(keys, config, dev, jwt, oauth, mailer)
     }
 
-    /// [`AuthService::new`] for the org whose directory is `dir`: it has no secret of its own ([`Keys::of_org`]).
+    /// [`AuthService::new`] for the org whose directory is `dir`: it has no secret of its own ([`Keys::of_org`]), and
+    /// shares this one's HTTP clients and mailer (`config` is this one's, but for the URL).
     pub(crate) fn for_org(&self, dir: &str, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
-        Self::with_keys(self.keys.of_org(dir), config, dev)
+        let keys = self.keys.of_org(dir);
+        let jwt = JwtVerifier::with_client(&config.jwt, self.jwt.http.clone())?;
+        let oauth = OAuthFlows::with_client(keys.oauth_box(), self.oauth.http.clone());
+        Self::with_parts(keys, config, dev, jwt, oauth, self.config_mailer.clone())
     }
 
-    fn with_keys(keys: Keys, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
+    fn with_parts(
+        keys: Keys,
+        config: AuthConfig,
+        dev: bool,
+        jwt: JwtVerifier,
+        oauth: OAuthFlows,
+        config_mailer: Option<Arc<dyn Mailer>>,
+    ) -> crate::Result<AuthService> {
         for p in config.oauth.iter().filter(|p| !p.is_configured()) {
             tracing::warn!("auth: OAuth provider `{}` has no client id/secret configured; it is disabled", p.id);
         }
@@ -332,12 +351,9 @@ impl AuthService {
                 tracing::error!("auth: OAuth provider `{}` can't sign anyone in: {problem}", p.id);
             }
         }
-        let config_mailer = super::effective::config_mailer(&config)?;
         // Settings are loaded once the database is open (`start`); until then the configuration alone applies.
         let effective = Effective::build(&config, dev, config_mailer.clone(), &StoredSettings::default(), 0)?;
         effective.proxy.warn_if_open();
-        let jwt = JwtVerifier::new(&config.jwt)?;
-        let oauth = OAuthFlows::new(keys.oauth_box());
         let hashing = Hashing::new(config.password_hash_memory, config.rate_limits.is_some());
         Ok(AuthService {
             config,

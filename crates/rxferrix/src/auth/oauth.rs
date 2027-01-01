@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::client::LazyClient;
 use super::config::{OAuthProvider, OidcEndpoints, ProviderKind};
 use super::service::{AuthFailure, AuthResult};
 use super::store::ExternalProfile;
@@ -115,7 +116,7 @@ pub(crate) struct OAuthFlows {
     spent: Mutex<Spent>,
     /// Discovered endpoints by discovery URL.
     discovered: tokio::sync::Mutex<HashMap<String, OidcEndpoints>>,
-    http: reqwest::Client,
+    pub(super) http: LazyClient,
 }
 
 /// Where a flow goes: the authorization and token endpoints, and how the profile is read.
@@ -152,12 +153,17 @@ fn now_s() -> u64 {
 
 impl OAuthFlows {
     pub fn new(cookies: super::secretbox::SecretBox) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("building the HTTP client");
+        let http = LazyClient::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
+        });
+        Self::with_client(cookies, http)
+    }
+
+    /// [`OAuthFlows::new`] with the client of another one.
+    pub(super) fn with_client(cookies: super::secretbox::SecretBox, http: LazyClient) -> Self {
         OAuthFlows { cookies, recent: Mutex::default(), spent: Mutex::default(), discovered: Default::default(), http }
     }
 
@@ -174,6 +180,7 @@ impl OAuthFlows {
                 }
                 let endpoints: OidcEndpoints = self
                     .http
+                    .get()
                     .get(discovery_url)
                     .send()
                     .await
@@ -292,6 +299,7 @@ impl OAuthFlows {
         };
         let response: Value = self
             .http
+            .get()
             .post(endpoints.token())
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[
@@ -348,6 +356,7 @@ impl OAuthFlows {
         token: &str,
     ) -> AuthResult<T> {
         self.http
+            .get()
             .get(url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")

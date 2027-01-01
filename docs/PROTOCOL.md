@@ -320,7 +320,8 @@ valid). Branch on `errorData.code`, not the status.
   the issuer's verifier: RS256, ES256 or EdDSA against the issuer's JWKS (by `kid`), then `exp` (required) and `nbf`
   with a leeway (60s), and `aud`. Its subject maps to a rxferrix user (created on first sight), so the identity is an
   ordinary user without a session id. The client simply passes the provider's token getter:
-  `client.setAuth(({ forceRefresh }) => clerk.session.getToken({ skipCache: forceRefresh }))`.
+  `client.setAuth(async ({ forceRefresh }) => (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null)`
+  (`null`, not an exception, once the user is signed out there).
 
 ### Endpoints
 

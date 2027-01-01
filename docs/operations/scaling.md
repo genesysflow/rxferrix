@@ -21,7 +21,7 @@ On the dashboard:
 
 ## More queries
 
-First a bigger machine: it needs no other setup, and queries use all its processors. Then, two ways to have more servers answer. Any of them takes any request, so a plain load balancer in front is enough:
+First a bigger machine: it needs no other setup, and queries use all its processors. Then, two ways to have more servers answer. Any of them takes any request, so a plain load balancer in front is enough (for clients that make separate HTTP requests instead of using the client library, [with sticky sessions](/operations/followers#what-the-primary-does), if they have to see their own writes at once):
 
 - **[Read-only followers](/operations/followers):** one server writes, and others have a copy and answer queries and subscriptions. Two machines are enough. If the one that writes fails, you decide what happens.
 - **[Several servers that elect their primary](/operations/several-servers):** the same, and they go on by themselves when one fails. It takes three or more.

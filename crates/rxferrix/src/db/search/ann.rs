@@ -404,6 +404,7 @@ impl AnnIndex {
             let mut seen: HashSet<DocId> = HashSet::new();
             let mut ops = Vec::new();
             for row in rows {
+                self.go_on()?;
                 seen.insert(row.doc);
                 if !state.has(&row) {
                     ops.push(Op::Upsert(row));
@@ -543,18 +544,23 @@ impl AnnIndex {
             };
             let mut live: Vec<(&DocId, &u32)> = state.by_doc.iter().collect();
             live.sort_by_key(|(_, n)| **n);
-            let rows = live
+            let rows: Result<_, Stopped> = live
                 .into_iter()
                 .map(|(doc, &n)| {
+                    self.go_on()?;
                     let meta = &state.nodes[n as usize];
-                    Row {
+                    Ok(Row {
                         doc: *doc,
                         vector: state.graph.vector(n).to_vec(),
                         filters: meta.filters.clone(),
                         hash: meta.hash,
-                    }
+                    })
                 })
                 .collect();
+            let Ok(rows) = rows else {
+                self.rebuilding.store(false, Ordering::SeqCst);
+                return;
+            };
             *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
             rows
         };
@@ -689,7 +695,7 @@ impl AnnIndex {
             ensure!(live[0] <= 1, "bad node flag");
             nodes.push(NodeMeta { doc: DocId(doc), filters, hash, live: live[0] == 1 });
         }
-        let graph = Graph::read_from(&mut r)?;
+        let graph = Graph::read_from_unless(&mut r, &self.stopping)?;
         ensure!(graph.params() == self.build_params(), "saved with other HNSW parameters (m, ef_construction)");
         let digest = r.hasher.finalize();
         let mut stored = [0u8; 32];
@@ -706,6 +712,7 @@ impl AnnIndex {
             tombstones: 0,
         };
         for (i, meta) in nodes.iter().enumerate() {
+            self.go_on()?;
             if meta.live {
                 ensure!(state.by_doc.insert(meta.doc, i as u32).is_none(), "duplicate document");
                 for (col, v) in meta.filters.iter().enumerate() {
@@ -957,7 +964,9 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
             seen = seen.max(ts);
             Ok(())
         });
-        if let Err(e) = result {
+        if let Err(e) = result
+            && !e.is::<Stopped>()
+        {
             tracing::warn!("vector index thread: {e:#}");
         }
         for index in &indexes {

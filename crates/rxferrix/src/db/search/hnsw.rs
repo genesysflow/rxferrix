@@ -541,6 +541,11 @@ impl Graph {
 
     /// Read a graph written by [`Graph::write_to`], checking its structure (an error for anything malformed).
     pub fn read_from(r: &mut impl Read) -> anyhow::Result<Graph> {
+        Graph::read_from_unless(r, &AtomicBool::new(false))
+    }
+
+    /// As [`read_from`](Self::read_from); an error soon after `stop` is set.
+    pub(crate) fn read_from_unless(r: &mut impl Read, stop: &AtomicBool) -> anyhow::Result<Graph> {
         let dims = read_u32(r)? as usize;
         let m = read_u32(r)? as usize;
         let ef_construction = read_u32(r)? as usize;
@@ -574,6 +579,7 @@ impl Graph {
         }
         // Links must point at existing nodes that live on that layer.
         for layers in &links {
+            ensure!(!stop.load(Relaxed), "stopped");
             for (layer, list) in layers.iter().enumerate() {
                 for &l in list {
                     ensure!((l as usize) < n && levels[l as usize] as usize >= layer, "dangling link");
@@ -595,13 +601,14 @@ impl Graph {
         let mut vectors = vec![0f32; n * dims];
         let mut buf = vec![0u8; 4 * 4096];
         for chunk in vectors.chunks_mut(4096) {
+            ensure!(!stop.load(Relaxed), "stopped");
             let bytes = &mut buf[..chunk.len() * 4];
             r.read_exact(bytes).context("truncated vectors")?;
             for (f, b) in chunk.iter_mut().zip(bytes.as_chunks::<4>().0) {
                 *f = f32::from_le_bytes(*b);
             }
+            ensure!(chunk.iter().all(|f| f.is_finite()), "non-finite vector");
         }
-        ensure!(vectors.iter().all(|f| f.is_finite()), "non-finite vector");
         g.vectors = vectors;
         g.levels = levels;
         g.links = links.into_iter().map(RwLock::new).collect();
@@ -878,6 +885,7 @@ mod tests {
         let mut bytes = Vec::new();
         g.write_to(&mut bytes).unwrap();
         let back = Graph::read_from(&mut bytes.as_slice()).unwrap();
+        assert!(Graph::read_from_unless(&mut bytes.as_slice(), &AtomicBool::new(true)).is_err());
         assert_eq!(back.len(), g.len());
         assert_eq!(back.params(), g.params());
         let q = &vectors[3];

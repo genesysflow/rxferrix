@@ -508,6 +508,60 @@ async fn calls_through_a_follower_survive_a_lost_primary() {
     feed.unwrap().stop().await;
 }
 
+/// A request whose client has gone away while it waited for the primary isn't sent any more: nobody would know that it
+/// ran after all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_nobody_waits_for_isnt_sent_later() {
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
+    let feed_addr = feed.addr;
+    let dir = follower_dir(&t);
+    let f = follower(dir.path(), feed_addr).await;
+    t.mutation::<fns::follow_write>((0,)).await.unwrap();
+    f.reaches(t.app().db().write_log().latest()).await;
+    feed.stop().await;
+    // (The follower knows by then.)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let http = Http::new(f.addr);
+    for (kind, path) in [("mutation", fns::follow_write::path()), ("action", fns::follow_act::path())] {
+        let call = http.call(kind, &path, json!({ "n": 1 }), None);
+        assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err(), "it waits");
+    }
+    let waits =
+        tokio::spawn(async move { http.call("mutation", &fns::follow_write::path(), json!({ "n": 2 }), None).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let feed = feed_at(&t, feed_addr).await;
+    assert_eq!(waits.await.unwrap().0, 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(notes(&t).await, [0, 2]);
+    f.stop().await;
+    feed.stop().await;
+}
+
+/// The tables have other numbers in the follower's database, which is part of every id: only a new copy helps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_with_other_table_numbers_gets_a_new_copy() {
+    let t = primary().await;
+    let feed = feed_at(&t, local()).await;
+    let dir = follower_dir(&t);
+    let options = options(dir.path(), feed.addr);
+    follow::copy_database(dir.path(), &options).await.unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("data.db")).unwrap();
+    let name = <Note as rxferrix::schema::Table>::NAME;
+    let other = "SELECT max(table_number) FROM _tables WHERE name != ?1";
+    let other: i64 = conn.query_row(other, [name], |r| r.get(0)).unwrap();
+    conn.execute("DELETE FROM _tables WHERE table_number = ?1", [other]).unwrap();
+    conn.execute("DELETE FROM _indexes WHERE table_number = ?1", [other]).unwrap();
+    conn.execute("UPDATE _tables SET table_number = ?1 WHERE name = ?2", rusqlite::params![other, name]).unwrap();
+    drop(conn);
+    let app = App::open(dir.path(), follower_app(true)).await.unwrap();
+    let following = tokio::spawn(follow::follow(app, options, Default::default()));
+    t.mutation::<fns::follow_write>((1,)).await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(20), following).await.unwrap().unwrap().unwrap_err();
+    assert!(e.downcast_ref::<NeedsCopy>().is_some_and(|e| e.0.contains("table number")), "{e:#}");
+    feed.stop().await;
+}
+
 /// A follower the primary can't continue is told so: one whose commits are not the primary's, and one that has
 /// commits the primary doesn't (a primary restored to an earlier point looks like both).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

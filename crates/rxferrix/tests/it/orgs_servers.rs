@@ -47,7 +47,7 @@ pub(crate) fn server(name: &str, group: &str) -> ServerOptions {
 
 pub(crate) struct Primary {
     pub(crate) t: TestApp,
-    feed: rxferrix::ops::follow::Feed,
+    pub(crate) feed: rxferrix::ops::follow::Feed,
     pub(crate) addr: SocketAddr,
     pub(crate) http: Http,
     pub(crate) orgs: OrgsConfig,
@@ -56,13 +56,18 @@ pub(crate) struct Primary {
 pub(crate) struct Member {
     pub(crate) f: Following,
     pub(crate) dir: tempfile::TempDir,
-    listener: Listener,
+    pub(crate) listener: Listener,
 }
 
 impl Primary {
     pub(crate) async fn start(orgs: OrgsConfig) -> Primary {
+        Primary::start_with(options(orgs)).await
+    }
+
+    async fn start_with(options: AppOptions) -> Primary {
+        let orgs = options.orgs.clone().unwrap();
         let main = server(servers::PRIMARY, servers::DEFAULT_GROUP);
-        let options = AppOptions { role: Role::Primary, org_server: Some(main), ..options(orgs.clone()) };
+        let options = AppOptions { role: Role::Primary, org_server: Some(main), ..options };
         let t = TestApp::with_options(options).await.unwrap();
         t.start_scheduler().await.unwrap();
         let addr = t.serve().await.unwrap();
@@ -76,10 +81,14 @@ impl Primary {
         member
     }
 
-    pub(crate) async fn member_in(&self, dir: tempfile::TempDir, mut server: ServerOptions) -> Member {
+    pub(crate) async fn member_in(&self, dir: tempfile::TempDir, server: ServerOptions) -> Member {
+        self.member_with(dir, server, options(self.orgs.clone())).await
+    }
+
+    async fn member_with(&self, dir: tempfile::TempDir, mut server: ServerOptions, options: AppOptions) -> Member {
         let listener = tokio::net::TcpListener::bind(local()).await.unwrap();
         server.address = Some(listener.local_addr().unwrap().to_string());
-        let options = AppOptions { role: Role::Follower, org_server: Some(server), ..options(self.orgs.clone()) };
+        let options = AppOptions { role: Role::Follower, org_server: Some(server), ..options };
         let f = follower_opened(following(dir.path(), self.feed.addr), dir.path(), options).await;
         Member { listener: Listener::serve(&f.app, listener).unwrap(), f, dir }
     }
@@ -627,6 +636,9 @@ async fn a_move_that_fails_changes_nothing() {
     let row = p.row("acme").await;
     assert!(row.move_error.as_ref().unwrap().contains("--storage"), "{row:?}");
     assert_eq!((row.server.as_str(), row.moving_to), ("main", None));
+    let org = p.t.app().org_app("acme").await.unwrap();
+    until("its commits aren't kept any more", async || !org.db().journal().is_enabled()).await;
+    drop(org);
     acme.ok("mutation", &app::add::path(), json!({ "text": "2" }), &ann).await;
     assert_eq!(notes(p.t.app(), "acme").await, ["1", "2"]);
     assert!(!b.has("acme"));
@@ -650,6 +662,42 @@ async fn a_move_that_fails_changes_nothing() {
     })
     .await;
     c.stop().await;
+    b.stop().await;
+}
+
+/// With `--storage <dir>` and no directory that they share, an org leaves its files on each server that it was on: they
+/// go when it is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_orgs_files_go_on_every_server() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let stored = |dir: &tempfile::TempDir| {
+        let mut options = options(config());
+        options.storage.backend = rxferrix::storage::StorageBackend::Local(Some(dir.path().to_path_buf()));
+        options
+    };
+    let p = Primary::start_with(stored(&here)).await;
+    let b = p.member_with(follower_dir(&p.t), server("b", "default"), stored(&there)).await;
+    p.knows("b").await;
+    let (ann, _) = p.user("ann").await;
+    for org in ["acme", "globex"] {
+        p.http.ok("mutation", &app::create::path(), json!({ "org": org }), &ann).await;
+        at(p.addr, org).ok("mutation", &app::add::path(), json!({ "text": "1" }), &ann).await;
+        for to in ["b", servers::PRIMARY, "b"] {
+            if p.row(org).await.server != to {
+                p.moved(org, to).await;
+            }
+            let on = if to == "b" { &b.f.app } else { p.t.app() };
+            on.org_app(org).await.unwrap().action::<app::save>(()).await.unwrap();
+        }
+    }
+    let (acme, globex) = (p.row("acme").await.dir, p.row("globex").await.dir);
+    let files = |dir: &tempfile::TempDir, org: &str| {
+        std::fs::read_dir(dir.path().join("orgs").join(org)).map_or(0, |entries| entries.count())
+    };
+    assert!(files(&here, &acme) > 0 && files(&there, &acme) > 0);
+    p.t.mutation::<app::delete>(("acme".to_string(),)).await.unwrap();
+    until("its files are gone", async || files(&here, &acme) == 0 && files(&there, &acme) == 0).await;
+    assert!(files(&here, &globex) > 0 && files(&there, &globex) > 0);
     b.stop().await;
 }
 

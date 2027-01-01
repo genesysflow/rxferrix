@@ -68,6 +68,7 @@ Three rollouts. The first command prints the next version of the file, which goe
 ```sh
 (
   set -e
+  umask 077
   for step in new use finish; do
     kubectl exec rxferrix-0 -- /app key $step --dir /data --print > auth_secret.key
     kubectl create secret generic rxferrix-key --from-file=auth_secret.key \
@@ -100,4 +101,4 @@ A backup from before opens with the new file: it keeps what is needed to read ol
 
 To restore on a new machine, copy the current `auth_secret.key` into the data directory first. Replace the copy that you keep in a safe place after each change.
 
-An older version of RxFerrix can't read a file that has more than one line, so finish an [upgrade](/operations/upgrading) before you replace the key.
+**RxFerrix 0.28 and older can't read the new file** (it has more than one line) and won't start with it, so you can't go back to them after this. Finish an [upgrade](/operations/upgrading) first, and be sure that you want to keep it. To be able to go back all the same, make a backup with `--include-secret` before you replace the key: [restoring it](/operations/upgrading#go-back-to-an-earlier-version) with the old version brings back the old key too, and what has been written since is lost.

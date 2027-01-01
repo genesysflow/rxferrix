@@ -901,6 +901,14 @@ fn queries_that_leave_the_signed_in_user_unused() {
     assert!(!shared(FnKind::Query, quote!(user), ok()));
     assert!(!shared(FnKind::Query, quote!(SignedIn(user)), ok()));
     assert!(!shared(FnKind::Query, quote!(_all @ SignedIn(_)), ok()));
+    // Attributes can use it too. Docs only write about it.
+    let unread = |attr: TokenStream| {
+        let f = quote! { #attr pub async fn f(ctx: &QueryCtx, _user: SignedIn) -> Result<()> { Ok(()) } };
+        func(FnKind::Query, false, f).contains("::unread(")
+    };
+    assert!(!unread(quote!(#[instrument(skip(_user))])));
+    assert!(unread(quote!(#[instrument(skip(ctx))])));
+    assert!(unread(quote!(#[doc = "For every _user."])));
 }
 
 /// `ctx.auth.require_user()?;` at the start of a query, whose result is dropped.

@@ -153,9 +153,9 @@ fn is_lint_attr(a: &syn::Attribute) -> bool {
     ["allow", "expect", "warn", "deny"].iter().any(|lint| a.path().is_ident(lint))
 }
 
-/// Whether a parameter's pattern binds nothing that `body` uses: `_`, `_user` that isn't mentioned again, or
-/// `SignedIn(..)` around those.
-fn is_unread(pat: &syn::Pat, body: &syn::Block) -> bool {
+/// Whether a parameter's pattern binds nothing that `func` uses, in its body or its attributes
+/// (`#[instrument(skip(_user))]`): `_`, `_user` that isn't mentioned again, or `SignedIn(..)` around those.
+fn is_unread(pat: &syn::Pat, func: &syn::ItemFn) -> bool {
     match pat {
         syn::Pat::Wild(_) | syn::Pat::Rest(_) => true,
         syn::Pat::Ident(pi) => {
@@ -164,9 +164,14 @@ fn is_unread(pat: &syn::Pat, body: &syn::Block) -> bool {
             name.starts_with('_')
                 && pi.by_ref.is_none()
                 && pi.subpat.is_none()
-                && !may_mention(body.to_token_stream(), &name)
+                && !may_mention(func.block.to_token_stream(), &name)
+                && !func
+                    .attrs
+                    .iter()
+                    .filter(|attr| !attr.path().is_ident("doc"))
+                    .any(|attr| may_mention(attr.to_token_stream(), &name))
         }
-        syn::Pat::TupleStruct(ts) => ts.elems.iter().all(|p| is_unread(p, body)),
+        syn::Pat::TupleStruct(ts) => ts.elems.iter().all(|p| is_unread(p, func)),
         _ => false,
     }
 }
@@ -423,7 +428,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes except lints");
             }
             // Which user it is decides who shares a query's result, so a query that leaves it unused says so.
-            let unread = kind == FnKind::Query && is_unread(&pt.pat, &func.block);
+            let unread = kind == FnKind::Query && is_unread(&pt.pat, &func);
             params.push(Param::Injected { ty: pt.ty.clone(), unread });
             continue;
         }

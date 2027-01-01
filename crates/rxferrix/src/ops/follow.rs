@@ -62,6 +62,8 @@ pub use link::{Timing, WrongKey};
 /// The most entries and bytes of changes per frame, and per transaction on the follower.
 const BATCH: usize = 4096;
 const BATCH_BYTES: usize = 8 << 20;
+/// A follower reads this much ahead of what it has replayed.
+const AHEAD_BYTES: usize = 4 * BATCH_BYTES;
 /// What a server gets that elects its primary, besides the journal rows. The recorded responses (JSON) of the mutations in
 /// the next ones ([`dedup`]).
 const ANSWERS: u8 = b'a';
@@ -280,7 +282,7 @@ struct Shared {
     followers: Mutex<HashMap<String, Follower>>,
     connections: AtomicU64,
     /// One copy at a time: each reads the whole database and needs room for another one.
-    copying: Semaphore,
+    copying: Arc<Semaphore>,
     /// A permit for each connection with requests ([`http`]), so that [`Feed::stop`] can wait for them.
     requests: Semaphore,
 }
@@ -348,7 +350,7 @@ impl Feed {
                     .collect(),
             ),
             connections: AtomicU64::new(0),
-            copying: Semaphore::new(1),
+            copying: Arc::new(Semaphore::new(1)),
             elected,
             floor: AtomicU64::new(0),
             requests: Semaphore::new(REQUEST_CONNECTIONS as usize),
@@ -820,7 +822,7 @@ pub(crate) fn read_only(path: &Path) -> crate::Result<rusqlite::Connection> {
 
 /// Send a copy of the database.
 async fn copy(shared: &Shared, name: &str, tx: &mpsc::Sender<Vec<u8>>) -> crate::Result<()> {
-    let _one = shared.copying.acquire().await?;
+    let one = shared.copying.clone().acquire_owned().await?;
     let started = Instant::now();
     // First, so that no commit made after the copy is let go of. (Until the follower has the feed, it holds back rows
     // like one that is away.)
@@ -836,10 +838,11 @@ async fn copy(shared: &Shared, name: &str, tx: &mpsc::Sender<Vec<u8>>) -> crate:
         let conn = rusqlite::Connection::open(&copy)?;
         journal::scrub(&conn)?;
         conn.close().map_err(|(_, e)| e)?;
-        Ok((std::fs::File::open(&copy)?, dir))
+        // (`one` too: should the follower be gone meanwhile, another copy is made only after this one.)
+        Ok((std::fs::File::open(&copy)?, dir, one))
     })
     .await??;
-    let (file, _dir) = copied;
+    let (file, _dir, _one) = copied;
     let mut file = tokio::fs::File::from_std(file);
     let bytes = file.metadata().await?.len();
     send(tx, &Welcome::Copy(bytes)).await?;
@@ -1372,7 +1375,9 @@ async fn follow_once(
         progress.connections.fetch_add(1, Ordering::Relaxed);
         tracing::info!(primary = address, "following the primary");
         // Read ahead while a batch is replayed: the frames that arrive meanwhile make up the next one.
-        let (batches, mut rx) = mpsc::channel::<Batch>(64);
+        // (Each frame may be megabytes.)
+        let ahead = Semaphore::new(AHEAD_BYTES);
+        let (batches, mut rx) = mpsc::channel::<Batch<'_>>(64);
         let floor = AtomicU64::new(0);
         let (answers, mut answered) = mpsc::channel::<u64>(1);
         let reader = async {
@@ -1402,34 +1407,37 @@ async fn follow_once(
                     let _ = answers.try_send(u64::from_be_bytes(ts.try_into().context("a malformed answer")?));
                     continue;
                 }
-                if batches.send((decode(&frame)?, std::mem::take(&mut responses))).await.is_err() {
+                let room = ahead.acquire_many(frame.len().min(AHEAD_BYTES) as u32).await?;
+                if batches.send((decode(&frame)?, std::mem::take(&mut responses), room)).await.is_err() {
                     return Ok::<_, crate::Error>(());
                 }
             }
         };
         let replayer = async {
-            let mut next: Option<Batch> = None;
+            let mut next: Option<Batch<'_>> = None;
             loop {
-                let Some((mut batch, mut responses)) = (match next.take() {
+                let Some((mut batch, mut responses, mut room)) = (match next.take() {
                     Some(b) => Some(b),
                     None => rx.recv().await,
                 }) else {
                     return Ok(());
                 };
                 let mut bytes: usize = batch.iter().map(|e| e.changes.len()).sum();
-                while let Ok((more, answers)) = rx.try_recv() {
+                while let Ok((more, answers, its_room)) = rx.try_recv() {
                     let more_bytes: usize = more.iter().map(|e| e.changes.len()).sum();
                     if batch.len() + more.len() > BATCH || bytes + more_bytes > BATCH_BYTES {
-                        next = Some((more, answers));
+                        next = Some((more, answers, its_room));
                         break;
                     }
                     bytes += more_bytes;
                     batch.extend(more);
                     responses.extend(answers);
+                    room.merge(its_room);
                 }
-                if let Some(files) = files {
-                    files.have(&batch).await?;
-                }
+                let deleted = match files {
+                    Some(files) => files.have(&batch).await?,
+                    None => Vec::new(),
+                };
                 progress.commits.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 progress.batches.fetch_add(1, Ordering::Relaxed);
                 let (app, runtime) = (app.clone(), tokio::runtime::Handle::current());
@@ -1470,8 +1478,14 @@ async fn follow_once(
                         Ok::<_, crate::Error>(ts)
                     })
                     .await?
-                    .context(ReplayFailed)?
+                    .map_err(|e| match e.is::<crate::db::OtherTables>() {
+                        true => NeedsCopy(format!("{e:#}")).into(),
+                        false => e.context(ReplayFailed),
+                    })?
                 };
+                if let Some(files) = files {
+                    files.were_deleted(deleted);
+                }
                 let mut ack = Vec::new();
                 link::frame(&mut ack, |out| {
                     out.extend(ts.to_be_bytes());
@@ -1529,7 +1543,8 @@ async fn follow_once(
 }
 
 /// Commits, and the recorded responses that go with them.
-type Batch = (Vec<JournalEntry>, Vec<dedup::Record>);
+/// Commits, what was answered with them, and their part of [`AHEAD_BYTES`].
+type Batch<'a> = (Vec<JournalEntry>, Vec<dedup::Record>, tokio::sync::SemaphorePermit<'a>);
 
 pub(crate) fn decode(frame: &[u8]) -> crate::Result<Vec<JournalEntry>> {
     let text = std::str::from_utf8(frame)?;

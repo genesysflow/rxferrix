@@ -1121,14 +1121,15 @@ fn nothing_goes_wrong(even: bool) {
     }
 }
 
-/// Each rule is needed, and this would show it. (With where to begin: some take thousands of runs to go wrong.)
+/// Each rule is needed, and this would show it. (With where to begin, which is where it went wrong when this was written:
+/// some take thousands of runs. After a change to the simulation it may be somewhere else, and is looked for from there.)
 #[test]
 fn without_a_rule_it_goes_wrong() {
     use Broken::*;
     it_goes_wrong(&[
         (AnsweredAtOnce, 3, 0),
         (AnyLog, 3, 0),
-        (AppliedAfterVoting, 3, 1000),
+        (AppliedAfterVoting, 3, 1_200),
         (HollowVotes, 3, 0),
         (ShownEarly, 3, 0),
     ]);
@@ -1136,34 +1137,39 @@ fn without_a_rule_it_goes_wrong() {
 
 #[test]
 fn without_a_lease_it_goes_wrong() {
-    it_goes_wrong(&[(Broken::LeaseFromTheStart, 3, 1000), (Broken::NoLease, 3, 0), (Broken::LeaseOfItsOwn, 3, 1500)]);
+    it_goes_wrong(&[
+        (Broken::LeaseFromTheStart, 3, 1_300),
+        (Broken::NoLease, 3, 400),
+        (Broken::LeaseOfItsOwn, 3, 1_500),
+    ]);
 }
 
 #[test]
 fn without_a_commit_of_its_term_it_goes_wrong() {
-    it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_000)]);
+    it_goes_wrong(&[(Broken::NoCommitOfItsTerm, 5, 16_200)]);
 }
 
 #[test]
 fn when_votes_are_forgotten_it_goes_wrong() {
-    it_goes_wrong(&[(Broken::ForgetsVotes, 3, 34_000)]);
+    it_goes_wrong(&[(Broken::ForgetsVotes, 3, 34_300)]);
 }
 
 #[test]
 fn without_a_rule_for_changes_it_goes_wrong() {
     use Broken::*;
-    it_goes_wrong(&[(ChangesUnsettled, 4, 0), (ChangesAtOnce, 3, 0)]);
+    it_goes_wrong(&[(ChangesUnsettled, 4, 200), (ChangesAtOnce, 3, 700)]);
 }
 
 fn it_goes_wrong(without: &[(Broken, usize, u64)]) {
     std::panic::set_hook(Box::new(|_| {}));
-    const AT_ONCE: u64 = 500;
+    // Few, as all of them run, also when the first one goes wrong.
+    const AT_ONCE: u64 = 100;
     let noticed = |e: &String| ["shown before", "two primaries", "answers without"].iter().any(|what| e.contains(what));
     // `VOTES_FROM`: to look for where to begin.
     let from: Option<u64> = std::env::var("VOTES_FROM").ok().and_then(|n| n.parse().ok());
     for (broken, servers, begin) in without.iter().copied() {
         let begin = from.unwrap_or(begin);
-        let wrong = (0..100).find_map(|i| {
+        let wrong = (0..500).find_map(|i| {
             let from = begin + i * AT_ONCE;
             let even = matches!(broken, Broken::LeaseFromTheStart | Broken::NoLease | Broken::LeaseOfItsOwn);
             let all = runs(servers, from..from + AT_ONCE, broken, even);

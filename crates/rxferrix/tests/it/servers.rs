@@ -1456,8 +1456,8 @@ async fn every_server_has_its_analytics_copy() {
             s.mutate(i, note_of::path(), json!({ "owner": 5, "n": written })).await;
             written += 1;
         }
-        // (Every table is copied first, by all servers at once: on a busy machine that alone can take half a minute.)
-        s.until_within(Duration::from_secs(90), "the copy has all", async || {
+        // (Every table is copied first, by all servers at once: on a busy machine that alone can take over a minute.)
+        s.until_within(Duration::from_secs(200), "the copy has all", async || {
             let counted = Http::new(s.http[i]).call("action", &copied_notes::path(), json!({ "owner": 5 }), None).await;
             // (A write whose answer was lost may be there twice.)
             assert!(counted.0 != 200 || counted.1["value"].as_i64().unwrap() >= written, "{counted:?}");

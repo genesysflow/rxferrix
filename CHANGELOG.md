@@ -47,6 +47,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Fixed
 
 - A request whose access token couldn't be checked because the database failed was answered with 401 `invalid_token`, as if its session had ended. It is 503 `primary_unavailable` now, and a socket connects again with the same token.
+- A mutation that arrived at the very end of a shutdown, a takeover or a move of an organization, once the database was closed, could fail with "Server Error". It gets no answer now, so the client sends it again and the next server runs it.
 - A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
 - A client whose access token the server refused stays signed in while fetching another one fails, as it does when the token has expired. It sent the refused token again, and the second refusal signed the user out.
 - A query that formatted `ctx.auth` with `{:?}` could share a result with that text in it with other users.

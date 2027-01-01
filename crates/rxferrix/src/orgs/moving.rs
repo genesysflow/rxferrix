@@ -134,21 +134,62 @@ pub(crate) async fn send(main: &App, name: &str, read: Frames, tx: Out) -> crate
     if slot.leaving.swap(true, Ordering::SeqCst) {
         return follow::hang_up(read, tx, &Welcome::Refused("another server is fetching it".into())).await;
     }
-    let sending = Sending { registry, main: main.clone(), slot, tx };
+    let leaving = Arc::new(Leaving(slot.clone()));
+    let sending = Sending { registry, main: main.clone(), slot, leaving, tx };
     sending.run(org, read).await.with_context(|| format!("sending the org `{name}` to another server"))
 }
 
 struct Sending {
     registry: Arc<Registry>,
     main: App,
-    /// ([`Slot::leaving`] is set.)
     slot: Arc<Slot>,
+    leaving: Arc<Leaving>,
     tx: Out,
 }
 
-impl Drop for Sending {
+/// [`Slot::leaving`] is set, for as long as anyone has this.
+struct Leaving(Arc<Slot>);
+
+impl Drop for Leaving {
     fn drop(&mut self) {
-        self.slot.leaving.store(false, Ordering::SeqCst);
+        self.0.leaving.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The org keeps every commit in its journal, for the other server. However the sending ends: when this is dropped, as
+/// with the connection, it lets go of them, unless the org [`goes`](Self::goes).
+struct Journaled {
+    app: Option<App>,
+    was_enabled: bool,
+    leaving: Arc<Leaving>,
+}
+
+impl Journaled {
+    /// Returns the ts before the first of them, too.
+    async fn start(app: &App, leaving: Arc<Leaving>) -> crate::Result<(Journaled, u64)> {
+        // (Before it begins: this may be dropped halfway.)
+        let was_enabled = app.db().journal().is_enabled();
+        let journaled = Journaled { app: Some(app.clone()), was_enabled, leaving };
+        let (from, _) = takeover::keep_journal(app).await?;
+        Ok((journaled, from))
+    }
+
+    fn goes(mut self) {
+        self.app = None;
+    }
+}
+
+impl Drop for Journaled {
+    fn drop(&mut self) {
+        let (Some(app), Ok(runtime)) = (self.app.take(), tokio::runtime::Handle::try_current()) else { return };
+        let (was_enabled, leaving) = (self.was_enabled, self.leaving.clone());
+        runtime.spawn(async move {
+            if let Err(e) = takeover::drop_journal(&app, was_enabled).await {
+                tracing::warn!(org = app.org(), "letting go of the commits kept for another server: {e:#}");
+            }
+            // Until now, no other server begins.
+            drop(leaving);
+        });
     }
 }
 
@@ -179,23 +220,21 @@ impl Sending {
             }
         });
 
-        let (from, was_enabled) = takeover::keep_journal(&app).await?;
-        let fed = tokio::select! {
-            r = self.feed_until_nearly_there(&app, from, hearing.clone()) => r,
-            _ = app.closed() => Err(anyhow::anyhow!("it was closed")),
+        let (journaled, from) = Journaled::start(&app, self.leaving.clone()).await?;
+        let feed = tokio::select! {
+            r = self.feed_until_nearly_there(&app, from, hearing.clone()) => r?,
+            _ = app.closed() => anyhow::bail!("it was closed"),
         };
-        let feed = match fed {
-            Ok(feed) => feed,
-            Err(e) => {
-                let _ = takeover::drop_journal(&app, was_enabled).await;
-                return Err(e);
-            }
-        };
+        journaled.goes();
         drop(app);
         // To its end, whatever happens to the connection: the org has to be open again somewhere.
         let (registry, main, tx) = (self.registry.clone(), self.main.clone(), self.tx.clone());
-        let slot = self.slot.clone();
-        tokio::spawn(async move { registry.hand_over_org(&main, slot, org, epoch, feed, hearing, tx).await }).await?
+        let (slot, leaving) = (self.slot.clone(), self.leaving.clone());
+        tokio::spawn(async move {
+            let _leaving = leaving;
+            registry.hand_over_org(&main, slot, org, epoch, feed, hearing, tx).await
+        })
+        .await?
     }
 
     /// Send the copy, then commits, until the other server has nearly all.
@@ -592,6 +631,12 @@ impl Registry {
                 tracing::warn!(org = org.name, from = org.server, "moving an org here failed: {e:#}");
                 if let Err(e) = servers::book(main).gave_up(&org.name, &self.me, format!("{e:#}")).await {
                     tracing::warn!(org = org.name, "{e:#}");
+                }
+                // It failed after the org had become this server's, if so: what it has to do by itself is done here.
+                let lookup = org.name.clone();
+                let row = main.read(|db| async move { super::row(&db, &lookup).await }).await;
+                if row.is_ok_and(|row| row.is_some_and(|org| org.server == self.me)) {
+                    self.wake_up(main, &org.name).await;
                 }
             }
         }

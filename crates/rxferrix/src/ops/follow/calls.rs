@@ -10,7 +10,7 @@
 //! ([`dedup`]). That ends well before those responses expire ([`RESEND_FOR`]). Actions, and mutations over HTTP, have
 //! no such key: one the primary may have received is answered with `primary_lost`, as unknown to have run or not. One
 //! that wasn't sent waits for a primary, but not for long ([`RECONNECT`]): then it is answered with
-//! `primary_unavailable`, and never sent.
+//! `primary_unavailable`, and never sent. Nor is one whose caller is gone: nobody would know that it ran after all.
 //!
 //! **Read-your-writes.** Each reply names a ts whose commits include the call's. The follower holds the reply until it
 //! has replayed them, at most [`CATCH_UP`]: the call succeeded either way, and saying otherwise would make clients
@@ -239,8 +239,13 @@ impl Pending {
     fn may_wait(&self) -> bool {
         match self.repeats_for() {
             Some(most) => self.since.elapsed() < most,
-            None => self.way.is(Way::HERE),
+            None => self.way.is(Way::HERE) && !self.reply.is_closed(),
         }
+    }
+
+    /// Whether to send it now. From here on, the primary may have it.
+    fn goes(&self) -> bool {
+        (self.repeats_for().is_some() || !self.reply.is_closed()) && self.way.goes(Way::SENT)
     }
 
     fn fail(self) {
@@ -440,7 +445,7 @@ async fn connected(
         let mut out = Vec::new();
         // (Connecting took a while, too.)
         fail_expired(unanswered);
-        lock(unanswered).retain(|_, call| call.way.goes(Way::SENT));
+        lock(unanswered).retain(|_, call| call.goes());
         for (id, call) in lock(unanswered).iter() {
             frame(*id, &call.request, &mut out)?;
         }
@@ -451,7 +456,7 @@ async fn connected(
                 }
                 let mut next = rx.recv().await;
                 while let Some(call) = next {
-                    if call.way.goes(Way::SENT) {
+                    if call.goes() {
                         *next_id += 1;
                         let framed = frame(*next_id, &call.request, &mut out);
                         // Before it is written: its reply finds it.

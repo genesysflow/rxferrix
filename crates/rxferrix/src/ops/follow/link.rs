@@ -282,6 +282,7 @@ impl Tls {
         let connecting = async {
             let stream = TcpStream::connect(address).await.with_context(|| format!("connecting to {address}"))?;
             stream.set_nodelay(true)?;
+            notice_when_gone(&stream)?;
             // Any name: it is neither sent nor checked, the key is.
             let name = ServerName::try_from("primary").expect("a valid name");
             tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, stream).await.map_err(|e| {
@@ -298,6 +299,24 @@ impl Tls {
             timeout(timing.connect, connecting).await.with_context(|| format!("no answer from {address}"))??;
         Ok(stream.into())
     }
+}
+
+/// An HTTP connection has no heartbeats: without this, a request to a machine that lost its power, or the network, would
+/// wait for many minutes.
+fn notice_when_gone(stream: &TcpStream) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (idle, every) = (Duration::from_secs(15), Duration::from_secs(5));
+        let keepalive = socket2::TcpKeepalive::new().with_time(idle).with_interval(every).with_retries(3);
+        let socket = socket2::SockRef::from(stream);
+        socket.set_tcp_keepalive(&keepalive)?;
+        // (What was sent and isn't acknowledged: there are no keepalives then.)
+        #[cfg(target_os = "linux")]
+        socket.set_tcp_user_timeout(Some(idle + 3 * every))?;
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+    Ok(())
 }
 
 /// The frames that come in.

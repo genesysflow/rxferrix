@@ -399,6 +399,11 @@ fn a_server() {
         std::process::exit(0);
     }
     let Ok(args) = std::env::var("SERVER_ARGS") else { return };
+    // (So that a write beyond `prlimit --fsize` fails, like one to a full disk.)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let started = |app: App| async move { app.mutation::<note_of>((STARTED, 0)).await };
     let args = ["server", "serve"].into_iter().map(String::from).chain(args);
@@ -1059,6 +1064,9 @@ async fn a_database_of_its_own_is_never_replaced() {
     // The first one's is what they start with; another one with data was started with the wrong list, or directory.
     open(s.dir(0)).await.unwrap();
     open(s.dir(1)).await.unwrap();
+    // (It was a follower once, and serves on its own since.)
+    let marker = s.dir(0).join(rxferrix::ops::follow::MARKER);
+    std::fs::write(&marker, "{}").unwrap();
     (0..3).for_each(|i| s.start(i));
     assert!(!s.ends(1).await);
     assert!(s.log(1).contains("isn't a copy of the others'"), "{}", s.logs());
@@ -1068,6 +1076,7 @@ async fn a_database_of_its_own_is_never_replaced() {
     s.start(1);
     s.all_answer().await;
     assert_eq!(s.notes(2, 1).await, [7]);
+    assert!(!marker.exists(), "its database is no copy, whatever it is started with from here on");
 
     // Two are enough from then on. The third isn't opened by anything else: what that wrote, the others wouldn't have.
     s.kill(2);
@@ -1148,6 +1157,83 @@ async fn they_begin_without_all_and_go_on_with_what_is_left() {
     for i in 0..3 {
         s.until("nothing is lost", async || s.notes(i, 9).await == [1, 2, 3, 4]).await;
     }
+}
+
+/// Two of the first three were replaced, and the new ones then lose their disks: it goes on with those, whatever the
+/// command lines say.
+#[tokio::test(flavor = "multi_thread")]
+async fn they_begin_with_the_servers_there_were_last() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    s.mutate(0, fns::follow_write::path(), json!({ "n": 1 })).await;
+    (s.join, s.n) = (true, 5);
+    (3..5).for_each(|i| s.start(i));
+    s.all_answer().await;
+    s.are(&["a", "b", "c", "d", "e"]).await;
+    for gone in ["b", "c"] {
+        let (removed, said) = s.command(0, &["remove", gone]).await;
+        assert!(removed, "{said}{}", s.logs());
+    }
+    for i in 1..3 {
+        assert!(s.ends(i).await);
+    }
+    s.are(&["a", "d", "e"]).await;
+    [0, 3, 4].iter().for_each(|i| s.kill(*i));
+    (3..5).for_each(|i| s.empty(i));
+    begin(s.dir(0));
+    [0, 3, 4].iter().for_each(|i| s.start(*i));
+    for i in [0, 3, 4] {
+        s.until("it answers", async || s.answers(i).await).await;
+    }
+    s.mutate(0, fns::follow_write::path(), json!({ "n": 2 })).await;
+    for i in [0, 3, 4] {
+        s.until("all have it", async || s.notes(i, 9).await == [1, 2]).await;
+    }
+    s.are(&["a", "d", "e"]).await;
+}
+
+/// The primary's disk is full: it can't write, but it runs, and the others hear from it. Another one takes its place.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_that_cant_write_makes_way() {
+    let mut s = Servers::new();
+    (0..3).for_each(|i| s.start(i));
+    s.all_answer().await;
+    let full = s.primary();
+    let pid = s.children[full].as_ref().unwrap().id().to_string();
+    // No file of its grows beyond this: as on a full disk, for what is large.
+    let limited = Command::new("prlimit").args(["--pid", &pid, "--fsize=400000"]).status().unwrap();
+    assert!(limited.success());
+    let other = (0..3).find(|i| *i != full).unwrap();
+    let large = json!({ "op": "insert", "id": null, "owner": 5, "body": "x".repeat(700_000), "n": 1 });
+    let call = Http::new(s.http[full]).call("mutation", &crate::replication::pitr::pitr_op::path(), large, None).await;
+    assert_ne!(call.0, 200, "{call:?}");
+    s.until("another one is the primary", async || {
+        let (_, said) = s.command(other, &["list"]).await;
+        said.lines().any(|l| l.ends_with(" primary") && !l.starts_with(NAMES[full]))
+    })
+    .await;
+    s.mutate(other, fns::follow_write::path(), json!({ "n": 1 })).await;
+    assert!(s.log(full).contains("another server is to be the primary"), "{}", s.log(full));
+}
+
+/// A new process that can't go on must not have the one that runs stop for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_that_cant_read_the_key_changes_nothing() {
+    let mut s = Servers::new();
+    let (dir, at) = (s.dir(0).display().to_string(), s.http[0].to_string());
+    let args = ["--dir", &dir, "--http", &at].map(String::from).to_vec();
+    s.start_as(0, args.clone());
+    s.until("it answers", async || s.answers(0).await).await;
+    let key = s.dir(0).join("auth_secret.key");
+    let good = std::fs::read(&key).unwrap();
+    std::fs::write(&key, "not a key\n").unwrap();
+    s.start_as(1, [args, vec!["--takeover".into()]].concat());
+    assert!(!s.ends(1).await);
+    assert!(s.log(1).contains("can't read the key"), "{}", s.log(1));
+    assert!(s.answers(0).await, "{}", s.log(0));
+    std::fs::write(&key, good).unwrap();
 }
 
 /// A backup is restored on one of them, from the dashboard and by the command: all go on with it.

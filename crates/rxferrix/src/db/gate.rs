@@ -49,6 +49,8 @@ pub(crate) struct Gate {
     lease: watch::Sender<Option<Instant>>,
     /// The last commit made here, published or not.
     committed: watch::Sender<u64>,
+    /// SQLite couldn't commit a batch: [`take_trouble`](Self::take_trouble).
+    trouble: AtomicBool,
     write_log: Arc<WriteLog>,
 }
 
@@ -61,6 +63,7 @@ impl Gate {
             state: Mutex::default(),
             lease: watch::Sender::new(None),
             committed,
+            trouble: AtomicBool::new(false),
             write_log,
         }
     }
@@ -71,6 +74,16 @@ impl Gate {
 
     pub(crate) fn is_shut(&self) -> bool {
         self.shut.load(Ordering::SeqCst)
+    }
+
+    /// A commit failed: the disk may be full, or broken.
+    pub(super) fn commit_failed(&self) {
+        self.trouble.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a commit has failed since this was asked last.
+    pub(crate) fn take_trouble(&self) -> bool {
+        self.trouble.swap(false, Ordering::SeqCst)
     }
 
     /// Commits as they are made here, before they are published.
@@ -145,6 +158,17 @@ impl Gate {
             let new = *lease != until;
             *lease = until;
             new
+        });
+    }
+
+    /// Nobody makes the lease longer any more: once it is over, whoever waits for a later one is told that there is
+    /// none.
+    pub(crate) fn last_lease(self: &Arc<Self>) {
+        let Some(until) = *self.lease.borrow() else { return };
+        let gate = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            gate.fail();
         });
     }
 
@@ -291,6 +315,18 @@ mod tests {
         assert!(!late.is_finished(), "it is over");
         db.gate().fail();
         assert!(late.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_lease_that_nobody_renews() {
+        let (_dir, db) = db();
+        shut(&db, 0).await.unwrap();
+        db.gate().lease(Some(Instant::now() + Duration::from_millis(100)));
+        db.shared_gate().last_lease();
+        db.settled(0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let late = tokio::time::timeout(Duration::from_secs(5), db.settled(0)).await;
+        assert!(late.expect("it waits for good").is_err());
     }
 
     async fn shut(db: &Database, has: u64) -> anyhow::Result<()> {

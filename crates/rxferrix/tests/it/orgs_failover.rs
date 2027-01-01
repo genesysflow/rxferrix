@@ -170,6 +170,26 @@ async fn a_server_that_lost_an_org_unawares_answers_nothing() {
     }
 }
 
+/// A server that reaches neither the org's standby nor the primary can't tell whether the org is still its own: it
+/// closes it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_cut_off_can_close_its_orgs() {
+    let p = Primary::start(covered(NEVER)).await;
+    let b = p.member("b", "default").await;
+    let c = p.member("c", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.create_on("acme", "b", &ann).await;
+    p.in_sync("acme").await;
+    let Primary { t, feed, .. } = p;
+    feed.stop().await;
+    drop(c.listener);
+    c.f.app.close_orgs().await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let closing = tokio::time::timeout(Duration::from_secs(30), b.f.app.close_orgs()).await;
+    assert!(closing.is_ok(), "it waits for good");
+    drop(t);
+}
+
 /// Without its standby an org goes on, and isn't given to a copy that lacks something; the copy is brought up to date
 /// once the standby is back.
 #[tokio::test(flavor = "multi_thread")]

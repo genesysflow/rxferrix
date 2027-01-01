@@ -483,6 +483,7 @@ impl WriterShared {
             }
             Err(e) => {
                 tracing::error!("commit failed: {e:#}");
+                self.gate.commit_failed();
                 writer.committed_meta = None;
                 writer.responses.rolled_back();
                 if !writer.conn.is_autocommit()
@@ -555,6 +556,9 @@ impl WriterGuard {
 
     /// Undo this transaction's writes (only them: earlier mutations in the batch stay).
     pub(super) fn rollback_savepoint(&mut self) {
+        if self.undo != Undo::Nothing && self.writer().batch_lost() {
+            self.gate().commit_failed();
+        }
         match std::mem::replace(&mut self.undo, Undo::Nothing) {
             Undo::Nothing => {}
             Undo::Transaction => {

@@ -121,6 +121,9 @@ struct Kept {
     /// It isn't one of the servers any more.
     #[serde(default)]
     removed: bool,
+    /// What `--servers` said when it was last started ([`Options::servers`]).
+    #[serde(default)]
+    flag: Vec<(String, String)>,
 }
 
 impl Kept {
@@ -133,6 +136,7 @@ impl Kept {
             restoring: false,
             list: None,
             removed: false,
+            flag: Vec::new(),
         }
     }
 }
@@ -166,15 +170,17 @@ pub(crate) fn what_it_has(dir: &Path) -> crate::Result<(u64, f64, u64)> {
     Ok((ts, storage::read_meta_f64(&conn, storage::META_TIME)?, term_at(&terms, ts)))
 }
 
-/// The servers go on with the database in `dir`, whatever the others have or had. While nothing runs there.
-pub(crate) fn begin_with(dir: &Path) -> crate::Result<()> {
+/// The servers go on with the database in `dir`, whatever the others have or had. While nothing runs there. Returns which
+/// servers those are, if it knows.
+pub(crate) fn begin_with(dir: &Path) -> crate::Result<Option<ServerList>> {
     let (_, terms, list) = read_log(dir)?.with_context(|| format!("there is no database in {}", dir.display()))?;
     let known = read(dir)?.unwrap_or_else(|| Kept::new(false));
     let ballot = known.ballot.as_ref().map_or(0, |ballot| ballot.term);
     let after = terms.iter().map(|(term, _)| *term).max().unwrap_or(0).max(ballot);
     let list = list.or(known.list);
     let ballot = Some(chosen(after, false));
-    write(dir, &Kept { ballot, list, own: false, restoring: false, removed: false, ..known })
+    write(dir, &Kept { ballot, list: list.clone(), own: false, restoring: false, removed: false, ..known })?;
+    Ok(list)
 }
 
 /// A ballot of a later term than any that the others may have come to in the meantime, or another person's choice.
@@ -241,6 +247,9 @@ pub(crate) fn begin_with_restored(dir: &Path) -> crate::Result<()> {
 pub(crate) fn is_one(dir: &Path) -> bool {
     dir.join(FILE).exists()
 }
+
+/// Less space than this is none.
+const DISK_CHECK_BYTES: usize = 1 << 20;
 
 /// After that long without a primary, a server says what is missing.
 const WAITING: Duration = Duration::from_secs(10);
@@ -413,8 +422,9 @@ fn read_log(dir: &Path) -> crate::Result<Option<Log>> {
     Ok(Some((storage::read_meta_u64(&conn, storage::META_TS)?, storage::read_terms(&conn)?, read_list(&conn)?)))
 }
 
-/// The list that a server goes by when it starts: `in_log` is what its database has, and `flag` what it is started with.
-fn begin_list(kept: &Kept, in_log: Option<ServerList>, flag: Option<ServerList>) -> Option<ServerList> {
+/// The list that a server goes by when it starts: `in_log` is what its database has, and `flag` what it is started with,
+/// which is `new` if that was something else the last time.
+fn begin_list(kept: &Kept, in_log: Option<ServerList>, flag: Option<ServerList>, new: bool) -> Option<ServerList> {
     let standing = kept.ballot.as_ref().map(|ballot| ballot.standing);
     let known = match standing {
         Some(Standing::Whole | Standing::Founder) => in_log.or_else(|| kept.list.clone()),
@@ -422,9 +432,11 @@ fn begin_list(kept: &Kept, in_log: Option<ServerList>, flag: Option<ServerList>)
         _ => kept.list.clone(),
     };
     match (standing, known, flag) {
-        // A person began with this server: with whom, `--servers` says.
+        // A person began with this server: with whom, `--servers` says, if they changed it for that. Else it may be from
+        // before servers joined and left.
         (Some(Standing::Chosen { restored: false, .. }), Some(known), Some(flag)) => {
-            Some(ServerList { version: known.version + 1, removed: known.removed, ..flag })
+            let servers = if new { flag.servers } else { known.servers };
+            Some(ServerList { version: known.version + 1, removed: known.removed, servers })
         }
         // They haven't begun yet.
         (None | Some(Standing::Founder | Standing::New), Some(known), Some(flag)) if known.version == 0 => Some(flag),
@@ -445,7 +457,10 @@ impl Cluster {
         let founder = options.servers.first().is_some_and(|(name, _)| *name == options.name);
         let log = read_log(dir)?;
         let known = read(dir)?;
-        let was_follower = dir.join(follow::MARKER).exists();
+        // (One that has had a part in this since has a database that counts, whatever it was before.)
+        let marker = dir.join(follow::MARKER);
+        let had_part = known.as_ref().is_some_and(|kept| kept.ballot.as_ref().is_some_and(whole));
+        let was_follower = marker.exists() && !had_part;
         if known.is_none() && log.is_some() && !founder && !was_follower {
             anyhow::bail!(
                 "{} holds a database that isn't a copy of the others': it would be replaced. The first server of \
@@ -461,8 +476,9 @@ impl Cluster {
         }
         // (A copy of another server's: it counts for nothing here.)
         let (ts, terms, in_log) = log.filter(|_| !was_follower || founder).unwrap_or_default();
+        let new = kept.flag != options.servers;
         let list =
-            begin_list(&kept, in_log, options.list()).context("--servers or --join: which servers are there?")?;
+            begin_list(&kept, in_log, options.list(), new).context("--servers or --join: which servers are there?")?;
         if let Some(flag) = options.list().filter(|flag| flag.names() != list.names()) {
             tracing::info!(
                 servers = list.names(),
@@ -471,7 +487,13 @@ impl Cluster {
             );
         }
         kept.list = Some(list.clone());
+        kept.flag = options.servers.clone();
         write(dir, &kept)?;
+        if (founder || had_part) && marker.exists() {
+            // What it has isn't another server's copy from here on.
+            std::fs::remove_file(&marker)?;
+            super::backup::sync_dir(dir)?;
+        }
         let (seed, after) = (rand::random(), options.after);
         let mut node = Node::new(&options.name, list, after, kept.ballot.clone(), Duration::ZERO, seed);
         node.seen(terms.iter().map(|(term, _)| *term).max().unwrap_or(0));
@@ -679,6 +701,28 @@ impl Cluster {
                 }
                 node.tick(now, last, out);
             });
+            let gate = lock(&self.state).leading.as_ref().map(|leading| leading.gate.clone());
+            if gate.is_some_and(|gate| gate.take_trouble()) {
+                // (Not waited for: a disk that fails may take its time, and the others hear nothing meanwhile.)
+                let cluster = self.clone();
+                lock(&self.tasks).spawn(async move { cluster.look_at_the_disk().await });
+            }
+        }
+    }
+
+    /// As the primary, after a commit failed: if nothing more can be written here, another one is to be it. (It may have
+    /// been that commit alone, for which there wasn't the space.)
+    async fn look_at_the_disk(&self) {
+        let dir = self.dir.clone();
+        let look = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = tempfile::Builder::new().prefix("disk-check-").tempfile_in(&dir)?;
+            file.write_all(&vec![0; DISK_CHECK_BYTES])?;
+            file.as_file().sync_all()
+        });
+        if let Ok(Err(e)) = look.await {
+            tracing::error!("writing to {} fails: another server is to be the primary: {e}", self.dir.display());
+            self.resign();
         }
     }
 

@@ -1246,7 +1246,13 @@ try {
     const goes = primary === "b" ? "c" : primary;
     await shot(p, "servers");
     await row(goes).getByRole("button", { name: "Remove" }).click();
-    await row(goes).waitFor({ state: "detached", timeout: 30_000 });
+    // (A primary steps down only once it has been the primary for 15 s, and again so long if it is elected again.)
+    await row(goes)
+      .waitFor({ state: "detached", timeout: 60_000 })
+      .catch((e) => {
+        for (const [i, server] of all.entries()) console.log(`--- ${"abc"[i]}\n${server.output()}`);
+        throw e;
+      });
     if ((await all[["a", "b", "c"].indexOf(goes)]!.exited) !== 0) throw new Error(`${goes} didn't stop by itself`);
     await p.getByText("3 servers count for writes").waitFor({ timeout: 10_000 });
     const left = (await servers()).map((server) => server.name).join();

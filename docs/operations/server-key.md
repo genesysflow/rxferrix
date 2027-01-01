@@ -57,7 +57,7 @@ If a server was stolen, first [remove it](/operations/several-servers#add-or-rem
 
 Once the last server has restarted, the old key is of no use. **Until then it still works**, so don't wait between the steps after a theft.
 
-`key status --dir DIR` says which step a file is at, and what comes next. With `--servers`, `key` asks the servers first, and refuses a step while one of them isn't as far as it has to be. `servers list` shows which keys each of them uses. Followers aren't checked: make sure that each has restarted with the file.
+`key status --dir DIR` says which step a file is at, and what comes next. With `--servers`, `key` asks the servers first, and refuses a step while one of them isn't as far as it has to be. `servers list` shows which keys each of them uses. `key replace` refuses on a server that has followers. Whether they have the file isn't checked: make sure that each has restarted with the file.
 
 If a server is away and you go on with `--force`, it can't connect when it comes back. Copy the file of another server to it, and restart it.
 

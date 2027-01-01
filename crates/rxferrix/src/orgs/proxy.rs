@@ -464,7 +464,12 @@ async fn from_another_server(State(app): State<App>, mut request: Request, next:
     }
     request.extensions_mut().insert(Hops(hops));
     if tokio::time::timeout(CATCH_UP, app.db().write_log().wait_for(seen)).await.is_err() {
-        tracing::warn!(ts = seen, "answering another server's request without the main database's latest commits");
+        // The session may have ended since, or whoever asks may have no access any more.
+        tracing::warn!(
+            ts = seen,
+            "another server's request refused: the main database's latest commits aren't here yet"
+        );
+        return unavailable(true);
     }
     next.run(request).await
 }

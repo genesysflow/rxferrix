@@ -556,6 +556,27 @@ async fn a_lost_answer_says_that_the_request_may_have_run() {
     assert_eq!(notes(&b.f.app, "acme").await, Vec::<String>::new());
 }
 
+/// A server that lacks commits of the main database that the asking one has doesn't know who may still do what.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_behind_refuses_the_requests_of_others() {
+    let p = Primary::start(config()).await;
+    let b = p.member("b", "default").await;
+    let (ann, _) = p.user("ann").await;
+    p.http.ok("mutation", &app::create::path(), json!({ "org": "acme" }), &ann).await;
+    if p.row("acme").await.server != "b" {
+        p.moved("acme", "b").await;
+    }
+    let (acme, notes) = (at(p.addr, "acme"), app::notes::path());
+    acme.ok("query", &notes, json!({}), &ann).await;
+    // It gets no more commits.
+    let Primary { t, feed, http, .. } = p;
+    feed.stop().await;
+    http.sign_up("bob@example.com", "a long enough password").await;
+    let (status, body) = acme.call("query", &notes, json!({}), Some(&ann)).await;
+    assert_eq!((status, code_of(&body)), (503, "org_unavailable"), "{body}");
+    drop((b, t));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_comes_back_to_its_orgs() {
     let p = Primary::start(config().idle(Duration::from_millis(200))).await;

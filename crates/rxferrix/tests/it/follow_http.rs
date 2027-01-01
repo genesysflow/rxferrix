@@ -568,6 +568,19 @@ async fn the_key_of_a_server_with_followers_is_replaced_by_hand() {
         let (status, e) = server.post("/api/admin/key", Some(&admin), json!({ "password": PASSWORD })).await;
         assert_eq!((status, code_of(&e)), (409, "key_not_ready"), "{e}");
     }
+    // Nor does the command do it at once. (Once the server has noted which followers there are.)
+    let dir = two.t.dir().to_path_buf();
+    let refused = async |args: &[&str]| {
+        let (done, said) = crate::servers::command(dir.clone(), args).await.unwrap();
+        !done && said.contains("this server has followers")
+    };
+    let noted = async {
+        while !refused(&["key", "replace", "--print"]).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), noted).await.expect("it is refused");
+    assert!(refused(&["key", "replace"]).await);
     assert_eq!(file(), before);
     two.f.stop().await;
 }

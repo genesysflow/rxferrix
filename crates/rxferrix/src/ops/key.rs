@@ -106,6 +106,15 @@ fn check(command: &KeyCommand, dir: &Path, file: &KeyFile) -> crate::Result<()> 
             !follows || !matches!(command, KeyCommand::Replace(_)),
             "this server follows another one: use `key new`, `key use` and `key finish`"
         );
+        if matches!(command, KeyCommand::Replace(_)) {
+            let followers = super::follow::known(dir)
+                .context("whether this server has followers can't be told (--force: go on anyway)")?;
+            ensure!(
+                followers.is_empty(),
+                "this server has followers ({}), which would lose it: use `key new`, `key use` and `key finish`",
+                followers.join(", ")
+            );
+        }
         return Ok(());
     }
     ensure!(

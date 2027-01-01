@@ -619,6 +619,16 @@ fn read_meta<T: serde::de::DeserializeOwned>(c: &rusqlite::Connection, key: &str
     Ok(stored.map(|s| serde_json::from_str(&s)).transpose()?)
 }
 
+/// The followers that the server with this data directory keeps commits for. It may run.
+pub(crate) fn known(dir: &Path) -> crate::Result<Vec<String>> {
+    let path = dir.join("data.db");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let names: Option<BTreeMap<String, u64>> = read_meta(&storage::open_reader(&path)?, META_NAMES)?;
+    Ok(names.unwrap_or_default().into_keys().collect())
+}
+
 fn write_meta(c: &rusqlite::Connection, key: &str, value: &impl Serialize) -> crate::Result<()> {
     storage::write_meta(c, key, rusqlite::types::Value::Text(serde_json::to_string(value)?))
 }

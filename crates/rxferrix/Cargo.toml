@@ -147,6 +147,7 @@ features = ["chrono", "uuid"]
 # `resource`: `serve` raises its open file limit. `mman`: the memory of a password hash (`auth::password`).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["mman", "resource", "socket", "uio"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [dev-dependencies]
 # Paused time in tests (`#[tokio::test(start_paused = true)]`).

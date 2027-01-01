@@ -277,30 +277,38 @@ impl Files {
         (files, work)
     }
 
-    /// Before the commits are replayed: have their files.
-    pub(super) async fn have(&self, entries: &[JournalEntry]) -> crate::Result<()> {
-        let mut ids = BTreeSet::new();
+    /// Before the commits are replayed: have their files. Returns those that they delete, for
+    /// [`were_deleted`](Self::were_deleted).
+    pub(super) async fn have(&self, entries: &[JournalEntry]) -> crate::Result<Vec<(u64, String)>> {
+        let (mut ids, mut deleted) = (BTreeSet::new(), Vec::new());
         for entry in entries {
             for (id, there) in stored_files(entry)? {
                 match there {
                     true => drop(ids.insert(id)),
                     false => {
                         ids.remove(&id);
-                        self.deleted().push((entry.ts, id));
+                        deleted.push((entry.ts, id));
                     }
                 }
             }
         }
         if ids.is_empty() {
-            return Ok(());
+            return Ok(deleted);
         }
         let ids = missing(&self.place, ids).await?;
         if ids.is_empty() {
-            return Ok(());
+            return Ok(deleted);
         }
         let (tx, rx) = oneshot::channel();
         self.ask.send((ids, tx)).await.ok().context("the server stops")?;
-        rx.await?.context("getting the files of the primary's commits")
+        rx.await?.context("getting the files of the primary's commits")?;
+        Ok(deleted)
+    }
+
+    /// The commits have been replayed. (Not before: this server may not take them, and another primary have other ones
+    /// with their ts.)
+    pub(super) fn were_deleted(&self, files: Vec<(u64, String)>) {
+        self.deleted().extend(files);
     }
 
     fn deleted(&self) -> MutexGuard<'_, Vec<(u64, String)>> {
@@ -490,5 +498,24 @@ impl Spread {
             anyhow::ensure!(has == *id, "out of order");
             ticket.0.state.send_modify(|(have, _)| *have += 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This server may not take the commits after all, and the next primary have others with their ts.
+    #[tokio::test]
+    async fn files_go_only_once_the_commit_is_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ask, _asked) = mpsc::channel(1);
+        let files = Files { place: dir.path().to_path_buf(), ask, deleted: Mutex::default() };
+        let id = DocId::new_random(1).encode();
+        let changes = serde_json::json!([[StoredFile::NAME, id, null]]).to_string();
+        let deleted = files.have(&[JournalEntry { ts: 7, time: 0.0, changes }]).await.unwrap();
+        assert!(files.deleted().is_empty());
+        files.were_deleted(deleted);
+        assert_eq!(*files.deleted(), [(7, id)]);
     }
 }

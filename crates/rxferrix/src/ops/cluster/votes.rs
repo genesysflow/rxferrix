@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use super::list::{Part, ServerList};
 
-/// The part of `after` for which a primary counts on not being replaced: another server's clock may run faster.
+/// The part of a server's `after` for which a primary that it answered counts on its not voting: its clock may run
+/// faster.
 const LEASE: f64 = 0.9;
 
 /// The last commit that a server has. The later one is the greater.
@@ -98,9 +99,11 @@ pub(crate) enum Message {
         term: u64,
         at: Duration,
     },
+    /// `after`: for how long I vote for no other one.
     Beaten {
         term: u64,
         at: Duration,
+        after: Duration,
     },
     /// I'm not the primary of this term any more: don't wait for me.
     Bye {
@@ -139,9 +142,10 @@ enum State {
         term: u64,
         yes: BTreeSet<String>,
     },
-    /// When each of the others was last heard of (as the time of what it answered), and whether it has been at all.
+    /// When each of the others was last heard of (as the time of what it answered), and until when it votes for no
+    /// other, if it has been at all.
     Primary {
-        heard: BTreeMap<String, (Duration, bool)>,
+        heard: BTreeMap<String, (Duration, Option<Duration>)>,
     },
 }
 
@@ -224,7 +228,7 @@ impl Node {
         if let State::Primary { heard } = &mut self.state {
             heard.retain(|name, _| others.contains(name));
             for name in others {
-                heard.entry(name).or_insert((now, false));
+                heard.entry(name).or_insert((now, None));
             }
         }
     }
@@ -292,10 +296,10 @@ impl Node {
         let State::Primary { heard } = &self.state else { return None };
         let answered = |name: &str| match name == self.me {
             true => Some(Duration::MAX),
-            false => heard.get(name).filter(|(_, there)| *there).map(|(at, _)| *at),
+            false => heard.get(name).and_then(|(_, until)| *until),
         };
         let all: Option<Vec<Duration>> = self.lists().map(|list| list.reached(answered)).collect();
-        all?.into_iter().min().map(|at| at.saturating_add(self.after.mul_f64(LEASE)))
+        all?.into_iter().min()
     }
 
     /// Whether it takes commits from the primary of `term`.
@@ -412,7 +416,7 @@ impl Node {
     }
 
     fn lead(&mut self, now: Duration, out: &mut Out) {
-        self.state = State::Primary { heard: self.others().into_iter().map(|name| (name, (now, false))).collect() };
+        self.state = State::Primary { heard: self.others().into_iter().map(|name| (name, (now, None))).collect() };
         self.beat(now, out);
     }
 
@@ -580,7 +584,7 @@ impl Node {
                 let Some(ballot) = &self.ballot else { return };
                 if term < ballot.term {
                     // (By that it knows.)
-                    tell(Message::Beaten { term: ballot.term, at });
+                    tell(Message::Beaten { term: ballot.term, at, after: Duration::ZERO });
                     if let Standing::Chosen { after, .. } = ballot.standing
                         && term > after
                         && !matches!(self.state, State::Primary { .. })
@@ -596,9 +600,9 @@ impl Node {
                 let spread = self.spread();
                 self.next = self.bound + spread;
                 self.state = State::Following(from.to_string());
-                out.push((from.to_string(), Message::Beaten { term, at }));
+                out.push((from.to_string(), Message::Beaten { term, at, after: self.after }));
             }
-            Message::Beaten { term, at } => {
+            Message::Beaten { term, at, after } => {
                 if term > self.term() {
                     return self.reached(now, term);
                 }
@@ -606,7 +610,9 @@ impl Node {
                     && self.ballot.as_ref().is_some_and(|b| b.term == term)
                     && let Some(heard) = heard.get_mut(from)
                 {
-                    *heard = (at.max(heard.0), true);
+                    // (Theirs, which may be another `--primary-after` than this one's.)
+                    let until = at.saturating_add(after.mul_f64(LEASE));
+                    *heard = (at.max(heard.0), heard.1.max(Some(until)));
                 }
             }
             Message::Bye { term } => {

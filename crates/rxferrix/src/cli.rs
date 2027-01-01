@@ -914,8 +914,14 @@ fn begin_with(dir: PathBuf, yes: bool) -> crate::Result<()> {
         println!("Nothing changed. With --yes, the servers go on with this database once this one is started.");
         return Ok(());
     }
-    crate::ops::cluster::begin_with(&dir)?;
-    println!("The servers go on with this database: start this one, and the others.");
+    match crate::ops::cluster::begin_with(&dir)?.filter(|list| list.version > 0) {
+        Some(list) => println!(
+            "The servers go on with this database: start this one, and the others. They are {}. (If they are to be \
+             others: start this one with another --servers than the last time.)",
+            list.names()
+        ),
+        None => println!("The servers go on with this database: start this one, and the others."),
+    }
     Ok(())
 }
 
@@ -1475,6 +1481,9 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
             if let Some(replication) = &options.ops.replication {
                 replication.build_target(&args.dir).context("--takeover: --replicate-to")?;
             }
+            // (A file that only the other version can read, or that someone has edited.)
+            let key = args.dir.join(crate::auth::tokens::SECRET_FILE);
+            crate::auth::keyfile::KeyFile::read(&key).context("--takeover: this server can't read the key")?;
             if let Some(addr) = args.ops.followers {
                 // (The running server has the port.)
                 let any_port = SocketAddr::new(addr.ip(), 0);

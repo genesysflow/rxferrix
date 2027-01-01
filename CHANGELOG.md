@@ -19,6 +19,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 ### Changed
 
 - The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
+- **A `patch` or `replace` that leaves the document as it is writes nothing:** the queries that read it don't run again for it, and the commit gets no new timestamp. It is still validated. An app that did this to make a query run again must change a field.
+- A scheduled mutation that fails is recorded as failed a moment later than before: due jobs that were queued behind it may run first. Jobs still run one at a time and in order, and see what the ones before them wrote.
 - A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
 - A cleanup of old jobs that fails at startup is logged and tried again later, instead of failing the start.
 - The app's frontend: `Accept-Encoding: gzip;q=0, *` no longer gets gzip. The dashboard's files have `ETag`s, so a browser that has them gets a 304.
@@ -30,6 +32,11 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - **Cheaper document writes.** Mutations that insert 10 documents run 47% faster where the disk isn't the limit, and those that write one 10% to 13%.
 - **Queries that return lists run 7% to 10% faster**, as documents are decoded without being copied out of the database first.
 - **Changes of long lists reach live queries sooner:** 6.1 instead of 6.9 ms with 1,000 sockets watching 10 lists of 500 documents.
+- **Scheduled mutations share commits.** Each used to wait for the disk before the next one started. On a laptop's disk, 1,500 due jobs ran at 580 a second and now run at 9,500. While they run, other writes wait a little longer (p50 5.9 instead of 3.9 ms), for a twentieth of the time.
+- **Reads don't wait for writes' disk syncs:** commits that take 0.2 ms or more happen on a thread of their own, so the server goes on reading requests meanwhile. Next to 300 writes a second with 1.5 ms per sync, queries took 1.3 ms at p90 and now take 0.5 (p99 2.4 and 0.9). Mutations in a loop run 2% to 4% slower for it on a disk as steady as that.
+- **Servers start and organizations open without reading the system's CA certificates** unless an identity provider is configured: a server answers 7 ms sooner (24 instead of 31), and an organization that was closed opens in 8 instead of 14 ms.
+- **An open organization takes 1 MB less memory** (3.2 instead of 4.2 MB for a small one).
+- After a `--takeover`, a few of many clients (up to 50 of 1,000) connected again a second later than the others, as only 128 connections could wait for the new server.
 - HTTP calls do a little less work, and in `--dev`, functions that return many numbers or strings are checked for integers past 2^53 much faster.
 - **Live queries that only check that someone is signed in run once for all signed-in users**, not once per user: those with an unused `SignedIn` parameter (`_: SignedIn`, `_user: SignedIn`) or that start with `ctx.auth.require_user()?;`. Queries that read who the user is are kept apart as before. With 500 users watching 10 such queries over 100 documents, a change reached them in 0.8 ms instead of 21 or more, and 20 changes a second took 0.1 instead of 7 cores.
 - **Reconnecting after a deploy takes fewer query runs.** When many sessions start the same query at once, the first result answers everyone it is valid for, instead of each session running it. 500 sessions that subscribe at once to a query of 20 ms are all answered after 23 ms instead of 1.3 s.

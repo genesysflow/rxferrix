@@ -101,7 +101,7 @@ ctx.db.query::<Task>()                                             // a range: w
 
 Every ordinary index ends with `_creationTime` and `_id`. Equal declared fields therefore sort by creation time. After constraining all declared fields with `eq`, you can bound creation time with a handle such as `Task::_creation_time`.
 
-Use `.count()` when you only need a count. Without a filter it counts the index range without deserializing the documents. For frequently displayed grouped counts or sums, use [aggregates](/guide/aggregates).
+Use `.count()` when you only need a count. Without a filter it counts the index range without deserializing the documents, and a subscribed count reruns only when a document enters or leaves the range (or moves within it), not on other edits. For frequently displayed grouped counts or sums, use [aggregates](/guide/aggregates).
 
 ### Read only the index
 

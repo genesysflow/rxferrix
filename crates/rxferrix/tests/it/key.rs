@@ -491,7 +491,7 @@ async fn several_servers_go_on_meanwhile() {
     }
     let mut written = Vec::new();
     for (i, writer) in writers.into_iter().enumerate() {
-        let (done, longest) = writer.await.unwrap();
+        let (done, longest) = writer.await.unwrap_or_else(|e| panic!("{e:?}{}", s.logs()));
         assert!(longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
         written.extend((0..done).map(|n| i as i64 * 1_000_000 + n));
     }
@@ -673,7 +673,7 @@ async fn several_servers_from_the_dashboard() {
     }
     assert_eq!(refused, 1, "the token from before is of the old key: the dashboard gets itself another one");
     stop.store(true, Ordering::SeqCst);
-    let (done, longest) = writer.await.unwrap();
+    let (done, longest) = writer.await.unwrap_or_else(|e| panic!("{e:?}{}", s.logs()));
     assert!(done > 0 && longest < Duration::from_secs(20), "{longest:?}{}", s.logs());
     s.are(&["a", "b", "c"]).await;
     assert_eq!(file(&s.dir(0)), file(&s.dir(1)));

@@ -203,9 +203,11 @@ Nothing here changes the messages or the guarantees above; it describes how the 
 
 - The server runs each distinct query once per invalidation and sends the result to every socket subscribed to it.
   Queries are shared by `(udfPath, canonical args, identity scope)`, where the scope is what the query's last run
-  read of `ctx.auth`: nothing (shared by every socket), the user or admin id (shared by that principal's sockets;
-  all anonymous sockets share one), or the session id (one session). Tokens and session ids never key a query
-  that doesn't read the session id.
+  read of `ctx.auth`: nothing (shared by every socket), only whether a user or an admin is signed in (shared by all
+  who are; anonymous sockets share one), the user or admin id (shared by that principal's sockets), or the session id
+  (one session). Tokens and session ids never key a query that doesn't read the session id.
+- When many sockets subscribe to a query that nobody has run yet, their sessions' first runs are queued side by side,
+  and the first to finish answers all those its result is valid for, whose own runs are dropped.
 - The server brings every shared query to one snapshot ts per round, so a Transition's results are valid at its
   `endVersion.ts` even when they come from queries shared with other sockets (guarantee 1). A `ModifyQuerySet` whose
   queries are already live elsewhere is answered from their current results, without running them.
@@ -318,7 +320,8 @@ valid). Branch on `errorData.code`, not the status.
   the issuer's verifier: RS256, ES256 or EdDSA against the issuer's JWKS (by `kid`), then `exp` (required) and `nbf`
   with a leeway (60s), and `aud`. Its subject maps to a rxferrix user (created on first sight), so the identity is an
   ordinary user without a session id. The client simply passes the provider's token getter:
-  `client.setAuth(({ forceRefresh }) => clerk.session.getToken({ skipCache: forceRefresh }))`.
+  `client.setAuth(async ({ forceRefresh }) => (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null)`
+  (`null`, not an exception, once the user is signed out there).
 
 ### Endpoints
 
@@ -523,7 +526,7 @@ same caching and security headers. Generated once, then cached on the server (at
   bombs cost nothing), or a file over 32 MiB; `invalid_image`: the bytes can't be decoded.
 - **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }`: variants not yet cached are limited per client IP (default burst 100, 120
   per minute; `StorageConfig::thumbnail_rate_limit`), so a loop over sizes can't spend the server's CPU and disk.
-  Cached variants are served regardless.
+  Cached variants are served regardless, and so are those that another request is having generated at that moment.
 
 **Content-Disposition and active content.** Images (png, jpeg, gif, webp, avif, bmp, ico), audio, video,
 `text/plain`, `text/csv`, `application/json` and `application/pdf` are `inline`; everything else, in particular

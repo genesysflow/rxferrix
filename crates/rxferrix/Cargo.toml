@@ -78,6 +78,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 # Operations (`ops`): backup archives (.tar.zst), static frontend serving, TLS (certificate files and Let's Encrypt).
 tar = "0.4.46"
 zstd = { version = "0.14.3", default-features = false }
+# Compressing the frontend's and the dashboard's files; already in the tree through `image`.
+flate2 = "1.1.10"
 mime_guess = "2.0.5"
 axum-server = { version = "0.9.2", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }

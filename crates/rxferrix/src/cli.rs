@@ -1268,8 +1268,17 @@ fn storage_config(
 
 /// How long a stopping server keeps serving with `Connection: close` before it stops accepting.
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
+/// The same for `serve --dev`, which `rxferrix dev` restarts on every save. Not zero: connections that had queued get
+/// accepted, and the scheduler sees that nothing more may start.
+const DEV_DRAIN_GRACE: Duration = Duration::from_millis(20);
 /// How long a stopping server waits for the tasks of `App::spawn` to end before it drops them.
 const SERVICES_GRACE: Duration = Duration::from_secs(10);
+
+/// How long to drain. In `dev`, nobody answers until the next server is there, so the sooner this one is gone the
+/// better; but a handover drains in full, since the new process answers meanwhile and no request may fail.
+fn drain_grace(dev: bool, handed_over: bool) -> Duration {
+    if dev && !handed_over { DEV_DRAIN_GRACE } else { DRAIN_GRACE }
+}
 
 /// Resolves when the process is told to stop.
 type StopSignal = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -1629,7 +1638,8 @@ fn serve(args: ServeArgs, app: RxFerrix) -> crate::Result<()> {
                 } else {
                     pauser.close();
                 }
-                tokio::time::sleep(DRAIN_GRACE).await;
+                let handed_over = handed_over.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(drain_grace(args.dev, handed_over)).await;
                 app.begin_close();
                 app.close_orgs().await;
                 // A backup or replication snapshot still copying the database would hold it open long after this.
@@ -1896,6 +1906,14 @@ mod tests {
         assert_eq!(health_url(" http://127.0.0.1:8080/api/health "), "http://127.0.0.1:8080/api/health");
         let cli = parse(&["health"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Health(ref a)) if health_url(&a.url) == DEFAULT_HEALTH_URL));
+    }
+
+    #[test]
+    fn only_a_plain_stop_in_dev_drains_for_less() {
+        assert_eq!(drain_grace(true, false), DEV_DRAIN_GRACE);
+        for (dev, handed_over) in [(true, true), (false, false), (false, true)] {
+            assert_eq!(drain_grace(dev, handed_over), DRAIN_GRACE, "dev: {dev}, handed over: {handed_over}");
+        }
     }
 
     #[test]

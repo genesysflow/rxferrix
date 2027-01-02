@@ -450,7 +450,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), applied(1)).await.unwrap();
 
         shut(&db, 1).await.unwrap();
-        let (second, third) = (write(), write());
+        // One after the other: at once, they could share a commit, which is published as a whole.
+        let second = write();
+        committed(&db, 2).await;
+        let third = write();
         committed(&db, 3).await;
         db.gate().has(2);
         tokio::time::timeout(Duration::from_secs(10), applied(2)).await.unwrap();

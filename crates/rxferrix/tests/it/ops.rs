@@ -883,6 +883,171 @@ async fn static_files_spa_fallback_caching_and_precompressed() {
     assert_eq!(r.status(), 304);
 }
 
+/// A file last changed `age` seconds ago: one changed just now is sent uncompressed.
+fn write_file(path: &Path, content: impl AsRef<[u8]>, age: u64) {
+    std::fs::write(path, content).unwrap();
+    let modified = std::time::SystemTime::now() - Duration::from_secs(age);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+}
+
+fn gunzip(data: &[u8]) -> String {
+    std::io::read_to_string(flate2::read::GzDecoder::new(data)).unwrap()
+}
+
+fn header<'a>(r: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    r.headers().get(name).map(|v| v.to_str().unwrap())
+}
+
+/// Also when other headers vary (CORS adds its own on the dashboard's files).
+fn varies(r: &reqwest::Response) -> bool {
+    r.headers().get_all("vary").iter().any(|v| v.to_str().unwrap().contains("Accept-Encoding"))
+}
+
+#[tokio::test]
+async fn web_files_are_compressed() {
+    let t = TestApp::new().await.unwrap();
+    let web = tempfile::tempdir().unwrap();
+    let root = web.path();
+    let script = "export const value = 'the same again';\n".repeat(200);
+    write_file(&root.join("index.html"), "<html>app index</html>", 60);
+    write_file(&root.join("app.js"), &script, 60);
+    write_file(&root.join("tiny.js"), "1", 60);
+    write_file(&root.join("photo.png"), &script, 60);
+    write_file(&root.join("lib.js"), &script, 60);
+    write_file(&root.join("lib.js.gz"), "GZIP", 60);
+    let body = script.clone();
+    let big = axum::Router::new().route("/big", axum::routing::get(move || async move { body }));
+    let options = WebOptions { static_files: Some(StaticFiles::Dir(root.to_path_buf())), routes: Some(big) };
+    let addr = serve(t.app(), &options).await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("http://{addr}{path}"));
+    let get_gzip = |path: &str| get(path).header("accept-encoding", "gzip, deflate, br");
+
+    // Compressed for a client that accepts it, also for many at once.
+    let mut etags = std::collections::HashSet::new();
+    for r in futures::future::join_all((0..8).map(|_| get_gzip("/app.js").send())).await {
+        let r = r.unwrap();
+        assert_eq!((r.status().as_u16(), header(&r, "content-encoding")), (200, Some("gzip")));
+        assert_eq!(header(&r, "content-type"), Some("text/javascript; charset=utf-8"));
+        assert_eq!(header(&r, "cache-control"), Some("no-cache"));
+        assert!(varies(&r));
+        etags.insert(header(&r, "etag").unwrap().to_string());
+        let len: usize = header(&r, "content-length").unwrap().parse().unwrap();
+        let data = r.bytes().await.unwrap();
+        assert!(data.len() == len && len < script.len() / 2, "{len}");
+        assert_eq!(gunzip(&data), script);
+    }
+    assert_eq!(etags.len(), 1);
+    let gzip_etag = etags.into_iter().next().unwrap();
+
+    // As it is for one that doesn't, or asks for a part.
+    let r = get("/app.js").send().await.unwrap();
+    let plain_etag = header(&r, "etag").unwrap().to_string();
+    assert_ne!(plain_etag, gzip_etag);
+    for request in [
+        get("/app.js"),
+        get("/app.js").header("accept-encoding", "gzip;q=0"),
+        get("/app.js").header("accept-encoding", "gzip;q=0, *"),
+        get("/app.js").header("accept-encoding", "br"),
+        get_gzip("/app.js").header("range", "bytes=0-9"),
+    ] {
+        let r = request.send().await.unwrap();
+        assert_eq!((r.status().as_u16(), header(&r, "content-encoding")), (200, None));
+        assert_eq!(header(&r, "etag"), Some(plain_etag.as_str()));
+        assert_eq!(header(&r, "content-length"), Some(script.len().to_string().as_str()));
+        assert!(varies(&r));
+        assert_eq!(r.text().await.unwrap(), script);
+    }
+
+    // Each form has its own ETag.
+    let r = get_gzip("/app.js").header("if-none-match", &gzip_etag).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), header(&r, "etag")), (304, Some(gzip_etag.as_str())));
+    assert!(varies(&r));
+    let r = get("/app.js").header("if-none-match", &plain_etag).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), header(&r, "etag")), (304, Some(plain_etag.as_str())));
+    assert!(varies(&r));
+    let r = get("/app.js").header("if-none-match", &gzip_etag).send().await.unwrap();
+    assert_eq!(r.status(), 200, "it can't read the form it names");
+    assert_eq!(r.text().await.unwrap(), script);
+    // The file as it is will do for a client that has it already.
+    let r = get_gzip("/app.js").header("if-none-match", &plain_etag).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), header(&r, "etag")), (304, Some(plain_etag.as_str())));
+
+    // HEAD: the headers of GET.
+    for coding in ["gzip", "identity"] {
+        let request =
+            |method| client.request(method, format!("http://{addr}/app.js")).header("accept-encoding", coding).send();
+        let (get, head) = (request(reqwest::Method::GET).await.unwrap(), request(reqwest::Method::HEAD).await.unwrap());
+        assert_eq!(head.status(), 200);
+        for name in ["content-length", "content-encoding", "content-type", "cache-control", "etag", "vary"] {
+            assert_eq!(header(&head, name), header(&get, name), "{coding} {name}");
+        }
+        assert!(head.bytes().await.unwrap().is_empty());
+    }
+
+    // Not worth it, or not text.
+    let r = get_gzip("/tiny.js").send().await.unwrap();
+    assert!(header(&r, "content-encoding").is_none() && varies(&r));
+    assert_eq!(r.text().await.unwrap(), "1");
+    let r = get_gzip("/photo.png").send().await.unwrap();
+    assert!(header(&r, "content-encoding").is_none() && !varies(&r));
+    assert_eq!(r.text().await.unwrap(), script);
+    // The app's own variant wins.
+    let r = get_gzip("/lib.js").send().await.unwrap();
+    assert_eq!(header(&r, "content-encoding"), Some("gzip"));
+    assert_eq!(r.text().await.unwrap(), "GZIP");
+    // Nothing but files.
+    let r = get_gzip("/big").send().await.unwrap();
+    assert!(header(&r, "content-encoding").is_none());
+    assert_eq!(r.text().await.unwrap(), script);
+
+    // A file that changes is never sent from the old copy.
+    let edited = script.replace("again", "but edited");
+    write_file(&root.join("app.js"), &edited, 30);
+    let r = get_gzip("/app.js").header("if-none-match", &gzip_etag).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), header(&r, "content-encoding")), (200, Some("gzip")));
+    assert_ne!(header(&r, "etag"), Some(gzip_etag.as_str()));
+    assert_eq!(gunzip(&r.bytes().await.unwrap()), edited);
+}
+
+/// The dashboard's own files are compressed like the app's.
+#[cfg(feature = "dashboard")]
+#[tokio::test]
+async fn the_dashboard_is_compressed() {
+    let t = TestApp::new().await.unwrap();
+    let addr = serve(t.app(), &WebOptions::default()).await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("http://{addr}{path}"));
+    let index = get("/_/").send().await.unwrap();
+    assert!(varies(&index) && header(&index, "content-security-policy").is_some());
+    let etag = header(&index, "etag").unwrap().to_string();
+    let r = get("/_/data/todos").header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r.status(), 304);
+    let index = index.text().await.unwrap();
+    let script = index.split('"').find(|s| s.ends_with(".js")).unwrap();
+    assert!(script.starts_with("/_/assets/"), "{script}");
+
+    let plain = get(script).send().await.unwrap();
+    assert!(header(&plain, "content-encoding").is_none() && varies(&plain));
+    let plain_etag = header(&plain, "etag").unwrap().to_string();
+    let plain = plain.text().await.unwrap();
+    let r = get(script).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(header(&r, "content-encoding"), Some("gzip"));
+    assert_eq!(header(&r, "content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(header(&r, "cache-control"), Some("public, max-age=31536000, immutable"));
+    assert!(varies(&r));
+    let etag = header(&r, "etag").unwrap().to_string();
+    assert_ne!(etag, plain_etag);
+    let len = header(&r, "content-length").unwrap().to_string();
+    let data = r.bytes().await.unwrap();
+    assert!(data.len().to_string() == len && data.len() < plain.len() / 2);
+    assert_eq!(gunzip(&data), plain);
+    let r = get(script).header("accept-encoding", "gzip").header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r.status(), 304);
+    let r = client.head(format!("http://{addr}{script}")).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!((header(&r, "content-length"), header(&r, "etag")), (Some(len.as_str()), Some(etag.as_str())));
+}
+
 #[tokio::test]
 async fn import_leaves_out_fields_the_table_does_not_define() {
     let t = TestApp::new().await.unwrap();

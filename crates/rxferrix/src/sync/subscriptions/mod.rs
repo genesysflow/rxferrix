@@ -8,12 +8,20 @@
 //! ## Shared queries
 //!
 //! A shared query is identified by `(udfPath, canonical args JSON, scope)`. The scope is the part of the caller's
-//! identity the query's last run read through `ctx.auth`: nothing (every caller shares it), the principal (user or
-//! admin id: every socket of that user shares it, anonymous sockets share theirs), or the full identity including
-//! the session id (only used by queries that read `ctx.auth.session_id()` or the raw identity). A query nobody has
-//! run yet is keyed by the full identity and re-keyed after its first run. When a rerun reads more of the identity
-//! than before, the subscribers that no longer match are split off to (new or existing) shared queries for their own
-//! identity, which are queued at once.
+//! identity the query's last run read through `ctx.auth`: nothing (every caller shares it), the role (whether a user or
+//! an admin is signed in: every signed-in user shares it, anonymous sockets share theirs), the principal (user or
+//! admin id: every socket of that user shares it), or the full identity including the session id (only used by
+//! queries that read `ctx.auth.session_id()` or the raw identity). A query nobody has run yet is keyed by the full
+//! identity and re-keyed after its first run. When a rerun reads more of the identity than before, the subscribers
+//! that no longer match are split off to (new or existing) shared queries for their own identity, which are queued at
+//! once.
+//!
+//! So when many sockets connect at once (after a deploy), each session queues a first run of its own of the same
+//! query. The first of them that finishes tells what the query reads, and its result, if current, goes at once to
+//! every other session it is valid for, going by what that run did read: their own first runs are dropped, wherever
+//! they are in the queue. Nobody waits for another's run: a query that turns out to be per user or per session runs
+//! for all of them in parallel, and a run that fails, times out or loses its subscribers holds up no one. The price is
+//! that as many of them as there are runners may run before the first is done.
 //!
 //! ## Versions
 //!
@@ -415,10 +423,11 @@ pub struct SubscriptionStats {
 // Shared queries: keys and results
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// How much of the identity a shared query's result may depend on.
+/// How much of the identity a shared query's result may depend on (`Role`: [`Identity::role`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Scope {
     Any,
+    Role { user: bool, admin: bool },
     Principal { user: Option<String>, admin: Option<String> },
     Session { user: Option<String>, admin: Option<String>, session: Option<String> },
 }
@@ -428,6 +437,10 @@ impl Scope {
         let (user, admin) = (|| identity.user_id.clone(), || identity.admin_id.clone());
         match deps {
             AuthDeps::None => Scope::Any,
+            AuthDeps::Role => {
+                let (user, admin) = identity.role();
+                Scope::Role { user, admin }
+            }
             AuthDeps::Principal => Scope::Principal { user: user(), admin: admin() },
             AuthDeps::Session => Scope::Session { user: user(), admin: admin(), session: identity.session_id.clone() },
         }
@@ -436,6 +449,7 @@ impl Scope {
     fn deps(&self) -> AuthDeps {
         match self {
             Scope::Any => AuthDeps::None,
+            Scope::Role { .. } => AuthDeps::Role,
             Scope::Principal { .. } => AuthDeps::Principal,
             Scope::Session { .. } => AuthDeps::Session,
         }

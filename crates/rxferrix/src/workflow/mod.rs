@@ -259,9 +259,12 @@ pub(crate) async fn cleanup(app: &App, cutoff: f64) -> crate::Result<usize> {
             })
             .await?;
         total += deleted;
-        if deleted < BATCH {
+        // Once the server stops, the next one goes on with the rest.
+        if deleted < BATCH || app.is_draining() {
             return Ok(total);
         }
+        // Jobs and mutations get their turn.
+        tokio::task::yield_now().await;
     }
 }
 

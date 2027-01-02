@@ -789,6 +789,7 @@ impl Database {
             journal: self.journal.is_enabled().then(journal::Changes::default),
             force_ts_bump: false,
             half_written: false,
+            recent: Default::default(),
         };
         Ok(Arc::new(WriteTxn {
             state: Mutex::new(Some(state)),
@@ -817,8 +818,9 @@ fn check_sqlite_build() {
             tracing::warn!(
                 "SQLite was built with SQLITE_ENABLE_MEMORY_MANAGEMENT: its reader connections share one page cache behind \
                  a global mutex, so queries won't run faster in parallel. Build with \
-                 LIBSQLITE3_FLAGS=\"-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0\": apps created with \
-                 `rxferrix new` set it in their .cargo/config.toml; copy that file into this app's directory."
+                 LIBSQLITE3_FLAGS=\"-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC=1\": \
+                 apps created with `rxferrix new` set it in their .cargo/config.toml; copy that file into this app's \
+                 directory."
             );
         }
     });

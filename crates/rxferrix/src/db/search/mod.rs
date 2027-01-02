@@ -448,7 +448,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
 pub(crate) fn load(conn: &Connection) -> anyhow::Result<BTreeMap<u32, Vec<SearchIndexInfo>>> {
     let mut out: BTreeMap<u32, Vec<SearchIndexInfo>> = BTreeMap::new();
     let mut stmt =
-        conn.prepare("SELECT index_id, table_number, name, definition FROM _search_indexes ORDER BY index_id")?;
+        conn.prepare_cached("SELECT index_id, table_number, name, definition FROM _search_indexes ORDER BY index_id")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let definition: String = r.get(3)?;

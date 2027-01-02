@@ -51,12 +51,15 @@ describe("useAuth / useCurrentUser", () => {
     target.querySelectorAll("button")[0]!.click();
     await settle();
     expect(text()).toBe("loading / ?");
-    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 0, token: "a.b.c" }]);
+    // useCurrentUser subscribes to _system/auth:me right behind the token.
+    expect(server.drain()).toMatchObject([
+      { type: "Authenticate", baseVersion: 0, token: "a.b.c" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "_system/auth:me" }] },
+    ]);
     server.transition({ identity: 1, ts: 1 });
     await settle();
     expect(text()).toBe("in / ?");
-    const add = server.drain().find((m) => m.type === "ModifyQuerySet");
-    expect(add).toMatchObject({ modifications: [{ type: "Add", udfPath: "_system/auth:me" }] });
+    expect(server.drain()).toEqual([]);
     server.transition({ querySet: 1, ts: 2 }, [
       { type: "QueryUpdated", queryId: 0, value: { _id: "u1", email: "a@b.co", name: null } },
     ]);
@@ -66,6 +69,47 @@ describe("useAuth / useCurrentUser", () => {
     target.querySelectorAll("button")[1]!.click();
     await settle();
     expect(text()).toBe("out / none");
+  });
+
+  it("loads the user of a stored session in one round trip, without showing it as signed out", async () => {
+    const storage = new MemoryAuthStorage();
+    const session = { accessToken: "stored.token.x", refreshToken: "r0", expiresAt: Date.now() + 600_000, userId: "u1" };
+    storage.setItem("rxferrix.auth:http://localhost:3213", JSON.stringify(session));
+    const fresh = new RxFerrixClient("http://localhost:3213", {
+      webSocketConstructor: server.WebSocket,
+      unsavedChangesWarning: false,
+    });
+    const fetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    mounted = mount(Root, {
+      target,
+      props: {
+        client: fresh,
+        child: AuthView,
+        options: { auth: { storage, fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false } },
+      },
+    });
+    expect(text()).toBe("loading / ?");
+    server.open();
+    await settle();
+    expect(text()).toBe("loading / ?");
+    expect(server.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "Authenticate", token: "stored.token.x" },
+      { type: "ModifyQuerySet", newVersion: 1, modifications: [{ type: "Add", udfPath: "_system/auth:me" }] },
+    ]);
+    server.transition({ identity: 1, ts: 1 });
+    flushSync();
+    expect(text()).toBe("in / ?");
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryUpdated", queryId: 0, value: { _id: "u1", email: "a@b.co", name: null } },
+    ]);
+    flushSync();
+    expect(text()).toBe("in / a@b.co");
+    await settle();
+    expect(server.drain()).toEqual([]);
+    unmount(mounted);
+    mounted = null;
+    fresh.close();
   });
 
   it("lists the server's sign-in methods", async () => {

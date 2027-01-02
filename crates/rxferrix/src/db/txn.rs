@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use super::catalog::{Catalog, IndexId, TableInfo};
+use super::readset::SAME_KEY;
 use super::writer::{Member, WriterGuard};
 use super::{
     Deadline, aggregate, check_imported_creation_time, check_table, dedup, journal, reject_system_fields, search,
@@ -49,6 +50,41 @@ pub(crate) struct WriteState {
     pub(super) force_ts_bump: bool,
     /// A write failed part way ([`WriteState::check_whole`]).
     pub(super) half_written: bool,
+    pub(super) recent: RecentRows,
+}
+
+/// The rows this transaction read last by id, as `documents` has them now: a mutation mostly reads a document right
+/// before it writes it, and the write needs the row again. Part of the [`WriteState`], so gone with the transaction,
+/// whichever way it ends (the next mutation of the batch starts without any).
+///
+/// Every write to `documents` goes through [`WriteState::write`], which forgets the row it writes, or through
+/// [`WriteState::conn`], which forgets all. A transaction undoes nothing but itself as a whole.
+#[derive(Default)]
+pub(super) struct RecentRows(Vec<(DocId, i64, Arc<str>)>);
+
+impl RecentRows {
+    const MAX: usize = 8;
+    /// Longer documents aren't kept.
+    const MAX_BYTES: usize = 256 << 10;
+
+    fn get(&self, id: DocId) -> Option<(i64, Arc<str>)> {
+        self.0.iter().find(|row| row.0 == id).map(|(_, rid, json)| (*rid, json.clone()))
+    }
+
+    /// Keep a row that isn't here, in the place of the oldest if there is no room.
+    fn keep(&mut self, id: DocId, rid: i64, json: &Arc<str>) {
+        if json.len() > Self::MAX_BYTES {
+            return;
+        }
+        if self.0.len() == Self::MAX {
+            self.0.remove(0);
+        }
+        self.0.push((id, rid, json.clone()));
+    }
+
+    fn forget(&mut self, id: DocId) {
+        self.0.retain(|row| row.0 != id);
+    }
 }
 
 /// One commit of several in a transaction ([`WriteState::end_commit`]).
@@ -229,8 +265,26 @@ struct Stored {
 }
 
 impl WriteState {
-    pub(crate) fn conn(&self) -> &Connection {
+    /// The connection, for any use. What is written to `documents` through it isn't known here, so no row read before
+    /// is relied on after it ([`RecentRows`]).
+    pub(crate) fn conn(&mut self) -> &Connection {
+        self.recent.0.clear();
         &self.conn
+    }
+
+    /// The connection, to read only.
+    pub(super) fn reads(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// The stored JSON of the document `id`, its row kept for a write that may follow ([`RecentRows`]).
+    pub(super) fn stored_json(&mut self, id: DocId) -> anyhow::Result<Option<Arc<str>>> {
+        if let Some((_, json)) = self.recent.get(id) {
+            return Ok(Some(json));
+        }
+        let Some((rid, json)) = storage::get_row(&self.conn, &id.0)? else { return Ok(None) };
+        self.recent.keep(id, rid, &json);
+        Ok(Some(json))
     }
 
     /// The response on record for `key` ([`dedup`]), from a batch that committed or from the open one.
@@ -260,7 +314,11 @@ impl WriteState {
     /// The stored document, if there is one.
     fn load_opt(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Option<Stored>> {
         check_table(table, id)?;
-        let Some((rid, json)) = storage::get_row(&self.conn, &id.0)? else { return Ok(None) };
+        let row = match self.recent.get(id) {
+            Some(row) => Some(row),
+            None => storage::get_row(&self.conn, &id.0)?,
+        };
+        let Some((rid, json)) = row else { return Ok(None) };
         match serde_json::from_str(&json)? {
             Value::Object(doc) => Ok(Some(Stored { rid, doc })),
             _ => bail!("stored document {id} is not an object"),
@@ -283,6 +341,8 @@ impl WriteState {
         new: Option<&Map<String, Value>>,
     ) -> anyhow::Result<()> {
         self.check_whole()?;
+        // Whatever becomes of this write, also if it fails.
+        self.recent.forget(id);
         let ts = self.prev_ts + 1;
         // Validated before anything is written (e.g. a vector of the wrong dimension).
         let rid = old.map(|o| o.rid);
@@ -318,10 +378,10 @@ impl WriteState {
                     storage::insert_index_entry(&self.conn, index.id, k, rid)?;
                 }
             }
-            // Record the key even when it didn't change: the document's content did, and a query that read this key
-            // through this index must be invalidated.
+            // Record the key even when it didn't change: the document's content did, and a query that read the document
+            // through this index must be invalidated. (Not one that read only the key: hence the mark.)
             match (old_key, new_key) {
-                (Some(o), Some(n)) if o == n => self.writes.push((index.id, o)),
+                (Some(o), Some(n)) if o == n => self.writes.push((index.id | SAME_KEY, o)),
                 (o, n) => self.writes.extend(o.into_iter().chain(n).map(|k| (index.id, k))),
             }
         }
@@ -546,5 +606,191 @@ impl WriteState {
         validate(&doc)?;
         self.write(table, id, old.as_ref(), doc.as_object())?;
         Ok(old.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::db::query::MutationDb;
+    use crate::db::{Database, OpenOptions};
+    use crate::schema::{IndexDef, TableDef};
+
+    /// A database whose table `t` has an index on `n` and takes only documents with an integer there.
+    fn open() -> (tempfile::TempDir, Arc<Database>) {
+        let def = TableDef {
+            name: "t",
+            indexes: vec![IndexDef { name: "by_n", fields: vec!["n"] }],
+            search_indexes: vec![],
+            vector_indexes: vec![],
+            ts: || "{ }".into(),
+            validate: |doc| if doc["n"].is_i64() { Ok(()) } else { Err("`n` must be an integer".into()) },
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with(dir.path(), &[def], &OpenOptions::default()).unwrap();
+        (dir, Arc::new(db))
+    }
+
+    async fn insert(db: &Database, doc: Value) -> String {
+        let txn = db.begin_write().await.unwrap();
+        let id = MutationDb::new(txn.clone()).insert_raw("t", doc).await.unwrap();
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        id
+    }
+
+    /// The document's fields `n` and `s`.
+    async fn read(db: &MutationDb, id: &str) -> Option<(Value, Value)> {
+        db.get_raw(id).await.unwrap().map(|(_, doc)| (doc["n"].clone(), doc["s"].clone()))
+    }
+
+    fn kept(txn: &WriteTxn) -> Vec<String> {
+        txn.with_state(|s| Ok(s.recent.0.iter().map(|(id, ..)| id.encode()).collect())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_write_uses_the_row_read_before_it() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+        read(&ctx, &id).await.unwrap();
+        assert_eq!(kept(&txn), std::slice::from_ref(&id));
+        // Changed behind its back, which nothing does, to see which one the patch starts from.
+        let behind = "UPDATE documents SET json = json_set(json, '$.s', 'behind')";
+        txn.with_state(|s| Ok(s.reads().execute(behind, [])?)).unwrap();
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        assert!(kept(&txn).is_empty(), "written: not what is stored any more");
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        // What may write goes through `conn`, after which everything is read again.
+        assert_eq!(kept(&txn), std::slice::from_ref(&id));
+        txn.with_state(|s| Ok(s.conn().execute(behind, [])?)).unwrap();
+        ctx.patch_raw(&id, json!({ "n": 3 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("behind"))));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn few_rows_are_kept_and_no_large_ones() {
+        let (_dir, db) = open();
+        let mut ids = Vec::new();
+        for n in 0..RecentRows::MAX + 2 {
+            ids.push(insert(&db, json!({ "n": n })).await);
+        }
+        let large = insert(&db, json!({ "n": 0, "s": "x".repeat(RecentRows::MAX_BYTES) })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+        for id in ids.iter().chain([&large, ids.last().unwrap()]) {
+            read(&ctx, id).await.unwrap();
+        }
+        assert_eq!(kept(&txn), ids[2..], "the last ones read, each once");
+        // Those that aren't kept are written all the same.
+        ctx.patch_raw(&large, json!({ "s": "small" })).await.unwrap();
+        ctx.patch_raw(&ids[0], json!({ "n": 100 })).await.unwrap();
+        assert_eq!(read(&ctx, &large).await, Some((json!(0), json!("small"))));
+        assert_eq!(read(&ctx, &ids[0]).await, Some((json!(100), Value::Null)));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn reads_and_writes_of_one_document_see_each_other() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+
+        // Read, patch, read, patch.
+        assert_eq!(read(&ctx, &id).await, Some((json!(1), json!("a"))));
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "s": "b" })).await.unwrap();
+        // Two patches in a row, and a replace.
+        ctx.patch_raw(&id, json!({ "n": 3 })).await.unwrap();
+        ctx.patch_raw(&id, json!({ "s": "c" })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("c"))));
+        ctx.replace_raw(&id, json!({ "n": 4 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), Value::Null)));
+
+        // An error that is caught: nothing was written, before or after the row was read.
+        let refused = ctx.patch_raw(&id, json!({ "n": "text" })).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("must be an integer"), "{refused:#}");
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), Value::Null)));
+        ctx.patch_raw(&id, json!({ "s": "d" })).await.unwrap();
+        ctx.patch_raw(&id, json!({ "n": "text" })).await.unwrap_err();
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), json!("d"))));
+
+        // Deleted, then inserted again under the same id, with another row.
+        ctx.delete_raw(&id).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, None);
+        assert!(ctx.patch_raw(&id, json!({ "n": 5 })).await.is_err());
+        let other = ctx.insert_raw("t", json!({ "n": 6 })).await.unwrap();
+        let table = db.catalog().table("t").unwrap().clone();
+        let Value::Object(fields) = json!({ "n": 7, "s": "again" }) else { unreachable!() };
+        txn.with_state(|s| s.insert_with_id(&table, DocId::decode(&id).unwrap(), fields, |_| Ok(()))).unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(7), json!("again"))));
+        ctx.patch_raw(&id, json!({ "n": 8 })).await.unwrap();
+        assert_eq!(read(&ctx, &other).await, Some((json!(6), Value::Null)));
+
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+        let txn = db.begin_write().await.unwrap();
+        assert_eq!(read(&MutationDb::new(txn.clone()), &id).await, Some((json!(8), json!("again"))));
+    }
+
+    /// Two mutations of one batch, the first of which is undone after it read and wrote the document.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mutation_does_not_see_the_rows_of_the_one_before_it() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        // Begins a transaction while `current` has the writer, so that it continues the batch. (The task is awaited later.)
+        #[allow(clippy::async_yields_async)]
+        let next = async || {
+            let next = tokio::spawn({
+                let db = db.clone();
+                async move { db.begin_write().await.unwrap() }
+            });
+            while db.writer.waiting.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            next
+        };
+
+        let first = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(first.clone());
+        read(&ctx, &id).await.unwrap();
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        read(&ctx, &id).await.unwrap();
+        let second = next().await;
+        let first = tokio::spawn(async move { first.commit_with(|_, _| Ok(())).await });
+
+        let second = second.await.unwrap();
+        assert!(kept(&second).is_empty());
+        let ctx = MutationDb::new(second.clone());
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "n": 3, "s": "undone" })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("undone"))));
+        let third = next().await;
+        second.rollback();
+
+        let third = third.await.unwrap();
+        assert!(kept(&third).is_empty());
+        let ctx = MutationDb::new(third.clone());
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "s": "c" })).await.unwrap();
+        third.commit_with(|_, _| Ok(())).await.unwrap();
+        first.await.unwrap().unwrap();
+
+        let txn = db.begin_write().await.unwrap();
+        assert_eq!(read(&MutationDb::new(txn.clone()), &id).await, Some((json!(2), json!("c"))));
+        drop(txn);
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
     }
 }

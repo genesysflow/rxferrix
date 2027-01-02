@@ -149,7 +149,8 @@ async function callAs(page: Page, kind: "query" | "mutation" | "action", path: s
   const token = await page.evaluate(() => {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)!;
-      if (key.startsWith("rxferrix.auth:")) return JSON.parse(localStorage.getItem(key)!).accessToken as string;
+      // (Not the token that remembers the device, under the same prefix. Which comes first depends on the port.)
+      if (key.startsWith("rxferrix.auth:") && !key.endsWith(":device")) return JSON.parse(localStorage.getItem(key)!).accessToken as string;
     }
     return null;
   });

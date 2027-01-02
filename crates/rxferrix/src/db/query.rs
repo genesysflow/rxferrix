@@ -22,7 +22,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::db::catalog::{Catalog, IndexInfo, TableInfo};
+use crate::db::catalog::{Catalog, IndexId, IndexInfo, TableInfo};
 use crate::db::pagination::{PaginationOpts, PaginationResult};
 use crate::db::patch::IntoPatch;
 use crate::db::readset::{KeyRange, ReadSet};
@@ -91,19 +91,40 @@ impl QueryDb {
             }
             Source::Write(t) => {
                 t.check_deadline()?;
-                crate::log::timed_db(|| t.with_state(|s| f(s.conn())))
+                crate::log::timed_db(|| t.with_state(|s| f(s.reads())))
             }
         }
     }
 
-    pub(super) fn record(&self, index_id: crate::db::catalog::IndexId, range: KeyRange) {
+    /// The stored JSON of the document `id`; in a mutation, kept for a write to the same document that follows.
+    fn stored_json(&self, id: DocId) -> anyhow::Result<Option<Arc<str>>> {
+        match &self.source {
+            Source::Snapshot(_) => self.with_conn(|c| Ok(storage::get_row(c, &id.0)?.map(|(_, json)| json))),
+            Source::Write(t) => {
+                t.check_deadline()?;
+                crate::log::timed_db(|| t.with_state(|s| s.stored_json(id)))
+            }
+        }
+    }
+
+    /// Record keys as read, and nothing else of their documents ([`ReadSet::record`]).
+    pub(super) fn record(&self, index_id: IndexId, range: KeyRange) {
+        self.record_with(|read_set| read_set.record(index_id, range));
+    }
+
+    /// Record the documents in a range of an ordinary index as read ([`ReadSet::record_documents`]).
+    pub(super) fn record_documents(&self, index_id: IndexId, range: KeyRange) {
+        self.record_with(|read_set| read_set.record_documents(index_id, range));
+    }
+
+    fn record_with(&self, f: impl FnOnce(&mut ReadSet)) {
         // Only a query run at a snapshot has its read set read (to know when its result goes stale); inside the
         // write transaction (a mutation, or a query it runs) recording would only cost a lock and an allocation on
         // the single writer's critical path.
         if matches!(self.source, Source::Write(_)) {
             return;
         }
-        self.read_set.lock().unwrap_or_else(|e| e.into_inner()).record(index_id, range);
+        f(&mut self.read_set.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// The time (ms since the epoch) this context reads at: the snapshot's commit time (queries), or the time the
@@ -130,11 +151,11 @@ impl QueryDb {
     }
 
     /// The stored JSON of the document `id` of the table named `table`.
-    fn get_json(&self, table: &str, id: DocId) -> anyhow::Result<Option<String>> {
+    fn get_json(&self, table: &str, id: DocId) -> anyhow::Result<Option<Arc<str>>> {
         let table = self.catalog.table(table)?;
         self.check_id(table, id)?;
         self.record(table.by_id().id, KeyRange::point(&id.0));
-        self.with_conn(|c| storage::get_document(c, &id.0))
+        self.stored_json(id)
     }
 
     /// Start a query over table `T` (default: `by_creation_time`, full range, ascending).
@@ -147,7 +168,7 @@ impl QueryDb {
     pub async fn get_raw(&self, id: &str) -> crate::Result<Option<(Arc<TableInfo>, Value)>> {
         let (table, id) = self.resolve_raw_id(id)?;
         self.record(table.by_id().id, KeyRange::point(&id.0));
-        let json = self.with_conn(|c| storage::get_document(c, &id.0))?;
+        let json = self.stored_json(id)?;
         Ok(json.map(|j| parse_value(&table, &j)).transpose()?.map(|v| (table, v)))
     }
 
@@ -164,8 +185,8 @@ impl QueryDb {
         }
     }
 
-    /// The number of documents in `table`. Recorded as a read of the whole table (its `by_creation_time` index),
-    /// so a query using it reruns after every write to the table.
+    /// The number of documents in `table`. Recorded as a read of all keys of its `by_creation_time` index, so a query
+    /// using it reruns after every insert into the table and every delete, and not when a document changes.
     pub async fn count(&self, table: &str) -> crate::Result<u64> {
         let table = self.catalog.table(table)?.clone();
         let index = table.index(BY_CREATION_TIME).context("table has no by_creation_time index")?;
@@ -713,13 +734,20 @@ impl<'a> ScanPlan<'a> {
 /// guard and records its own, possibly narrower, range. Also runs if the scan's future is dropped mid-await.
 pub(super) struct RecordOnUnwind<'a> {
     db: &'a QueryDb,
-    index_id: crate::db::catalog::IndexId,
+    index_id: IndexId,
     range: Option<&'a KeyRange>,
+    record: fn(&QueryDb, IndexId, KeyRange),
 }
 
 impl<'a> RecordOnUnwind<'a> {
-    pub(super) fn new(db: &'a QueryDb, index_id: crate::db::catalog::IndexId, range: &'a KeyRange) -> Self {
-        RecordOnUnwind { db, index_id, range: Some(range) }
+    /// `record`: [`QueryDb::record`] or [`QueryDb::record_documents`], as the scan itself records.
+    pub(super) fn new(
+        db: &'a QueryDb,
+        index_id: IndexId,
+        range: &'a KeyRange,
+        record: fn(&QueryDb, IndexId, KeyRange),
+    ) -> Self {
+        RecordOnUnwind { db, index_id, range: Some(range), record }
     }
 
     /// The scan returned: it records what it read itself.
@@ -731,7 +759,7 @@ impl<'a> RecordOnUnwind<'a> {
 impl Drop for RecordOnUnwind<'_> {
     fn drop(&mut self) {
         if let Some(range) = self.range.take() {
-            self.db.record(self.index_id, range.clone());
+            (self.record)(self.db, self.index_id, range.clone());
         }
     }
 }
@@ -786,7 +814,7 @@ async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sin
     // With a filter and a limit, how many rows it takes is unknown: start with a few (each row fetched is copied out
     // of SQLite), and double up to `SCAN_BATCH`.
     let mut filtered_batch = limit.map_or(SCAN_BATCH, |n| n.saturating_mul(2).clamp(8, SCAN_BATCH));
-    let guard = RecordOnUnwind::new(db, index.id, &range);
+    let guard = RecordOnUnwind::new(db, index.id, &range, QueryDb::record_documents);
     let result: anyhow::Result<()> = async {
         loop {
             if !filtered {
@@ -852,7 +880,7 @@ async fn scan_rows(plan: ScanPlan<'_>, limit: Option<usize>, filtered: bool, sin
         (true, Some(last), Order::Desc) => KeyRange { start: last.clone(), end: range.end },
         _ => range,
     };
-    db.record(index.id, recorded);
+    db.record_documents(index.id, recorded);
     result
 }
 
@@ -872,7 +900,8 @@ async fn count_matching<D: Send>(
     Ok(n)
 }
 
-/// Count the index entries of `plan`'s range, recording the whole range as read.
+/// Count the index entries of `plan`'s range, recording the keys of the whole range as read: a write that leaves a
+/// document in the range at the same key can't change how many there are.
 async fn count_range(plan: ScanPlan<'_>) -> crate::Result<u64> {
     let ScanPlan { db, index, range, .. } = plan;
     let result = db.with_conn(|c| storage::count_index_range(c, index.id, &range));
@@ -1006,7 +1035,7 @@ impl<'a, T: Table> Query<'a, T> {
     /// The number of matching documents. Without a `filter`, it counts index entries in the range (documents are
     /// not read, so it stays cheap on large ranges); with one, it scans and counts the matches. Either way the
     /// whole range is recorded in the read set: any insert, delete or change of an indexed value inside it reruns
-    /// the query.
+    /// the query. A change to other fields of a document in the range does so only with a `filter`.
     ///
     /// ```ignore
     /// let unread = ctx.db.query::<Message>()

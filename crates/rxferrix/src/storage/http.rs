@@ -11,6 +11,7 @@
 //! PDF are served inline.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -20,12 +21,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use data_encoding::HEXLOWER;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::StoredFile;
-use super::service::{StorageService, TokenProblem, WriteError, check_upload_rate};
+use super::service::{Rendered, StorageService, TokenProblem, WriteError, check_thumbnail_rate, check_upload_rate};
 use super::thumbs::{self, ThumbError, ThumbSpec};
 use crate::auth::AuthFailure;
 use crate::auth::http::Caller;
@@ -537,7 +538,7 @@ fn serve_multipart(
 }
 
 /// Serve (generating and caching it if needed) a thumbnail of `file`. Generating one is rate limited per client IP
-/// (`StorageConfig::thumbnail_rate_limit`); serving a cached variant is not.
+/// (`StorageConfig::thumbnail_rate_limit`); serving a cached variant, or one that another request is generating, is not.
 #[allow(clippy::too_many_arguments)]
 async fn serve_thumbnail(
     app: &App,
@@ -568,29 +569,35 @@ async fn serve_thumbnail(
         return respond(StatusCode::NOT_MODIFIED, h, Body::empty());
     }
     let id = file.id.as_str();
-    let variant = spec.variant();
-    let bytes = match service.cached_thumbnail(&id, &variant).await {
+    let wanted = service.want_thumbnail(file.id.doc_id(), spec);
+    let bytes = match service.cached_thumbnail(&id, &spec.variant()).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
-            if let Err(retry) = super::service::check_thumbnail_rate(&service, &caller.rate_limit_key()) {
-                let failure = AuthFailure {
-                    status: 429,
-                    error: crate::UserError::new("rate_limited", "Too many thumbnails requested; try again later"),
-                    retry_after: Some(retry),
-                };
-                return failure.into_response();
-            }
-            match generate_thumbnail(&service, &id, spec).await {
-                Ok(bytes) => {
-                    service.cache_thumbnail(&id, &variant, bytes.clone()).await;
-                    bytes
+            let render = wanted.render(|| {
+                check_thumbnail_rate(&service, &caller.rate_limit_key())?;
+                Ok(render_and_cache(service.clone(), id, spec).boxed())
+            });
+            let render = match render {
+                Ok(render) => render,
+                Err(retry) => {
+                    let failure = AuthFailure {
+                        status: 429,
+                        error: crate::UserError::new("rate_limited", "Too many thumbnails requested; try again later"),
+                        retry_after: Some(retry),
+                    };
+                    return failure.into_response();
                 }
-                Err(Ok(ThumbError::Unsupported)) => {
-                    return failure(415, "unsupported_image", ThumbError::Unsupported.to_string());
+            };
+            match render.await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return match &*e {
+                        Ok(e @ ThumbError::Unsupported) => failure(415, "unsupported_image", e.to_string()),
+                        Ok(e @ ThumbError::TooLarge { .. }) => failure(422, "image_too_large", e.to_string()),
+                        Ok(e @ ThumbError::Invalid(_)) => failure(422, "invalid_image", e.to_string()),
+                        Err(e) => internal(anyhow::anyhow!("{e:#}")),
+                    };
                 }
-                Err(Ok(e @ ThumbError::TooLarge { .. })) => return failure(422, "image_too_large", e.to_string()),
-                Err(Ok(e @ ThumbError::Invalid(_))) => return failure(422, "invalid_image", e.to_string()),
-                Err(Err(e)) => return internal(e),
             }
         }
         Err(e) => return internal(e),
@@ -601,6 +608,13 @@ async fn serve_thumbnail(
     set(&mut h, header::CONTENT_LENGTH, &bytes.len().to_string());
     let body = if method == Method::HEAD { Body::empty() } else { Body::from(bytes) };
     respond(StatusCode::OK, h, body)
+}
+
+/// Generate a thumbnail and cache it, for every request that waits for it.
+async fn render_and_cache(service: Arc<StorageService>, id: String, spec: ThumbSpec) -> Rendered {
+    let bytes = generate_thumbnail(&service, &id, spec).await.map_err(Arc::new)?;
+    service.cache_thumbnail(&id, &spec.variant(), bytes.clone()).await;
+    Ok(bytes)
 }
 
 /// Read the source and render the thumbnail on a blocking thread, holding one of the thumbnail permits.

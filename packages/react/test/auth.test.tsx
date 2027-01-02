@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RxFerrixClient, MemoryAuthStorage, getAuth, makeFunctionReference } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
-import { useEffect, useState } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import {
   RxFerrixProvider,
   useQuery,
@@ -68,13 +68,17 @@ describe("auth hooks", () => {
     fireEvent.click(screen.getByText("in"));
     await settle();
     expect(screen.getByTestId("status").textContent).toBe("loading");
-    expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 0, token: "a.b.c" }]);
+    // useCurrentUser subscribes to _system/auth:me right behind the token.
+    expect(server.drain()).toMatchObject([
+      { type: "Authenticate", baseVersion: 0, token: "a.b.c" },
+      { type: "ModifyQuerySet", modifications: [{ type: "Add", udfPath: "_system/auth:me" }] },
+    ]);
+    expect(screen.getByTestId("user").textContent).toBe("?");
     act(() => server.transition({ identity: 1, ts: 1 }));
     await settle();
     expect(screen.getByTestId("status").textContent).toBe("in");
-    // useCurrentUser subscribes to _system/auth:me once authenticated.
-    const add = server.drain().find((m) => m.type === "ModifyQuerySet");
-    expect(add).toMatchObject({ modifications: [{ type: "Add", udfPath: "_system/auth:me" }] });
+    expect(screen.getByTestId("user").textContent).toBe("?");
+    expect(server.drain()).toEqual([]);
     act(() =>
       server.transition({ querySet: 1, ts: 2 }, [
         { type: "QueryUpdated", queryId: 0, value: { _id: "u1", email: "a@b.co", name: null } },
@@ -86,6 +90,98 @@ describe("auth hooks", () => {
     await settle();
     expect(screen.getByTestId("status").textContent).toBe("out");
     expect(screen.getByTestId("user").textContent).toBe("none");
+  });
+
+  it("load the user of a stored session in one round trip, without showing it as signed out", async () => {
+    const storage = new MemoryAuthStorage();
+    const session = { accessToken: "stored.token.x", refreshToken: "r0", expiresAt: Date.now() + 600_000, userId: "u1" };
+    storage.setItem("rxferrix.auth:http://localhost:3213", JSON.stringify(session));
+    const fresh = new RxFerrixClient("http://localhost:3213", {
+      webSocketConstructor: server.WebSocket,
+      unsavedChangesWarning: false,
+    });
+    const fetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    const shown = new Set<string>();
+    function Me() {
+      const user = useCurrentUser();
+      shown.add(user === undefined ? "?" : user === null ? "none" : (user.email ?? ""));
+      return null;
+    }
+    render(
+      <StrictMode>
+        <RxFerrixProvider client={fresh} auth={{ storage, fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false }}>
+          <Me />
+        </RxFerrixProvider>
+      </StrictMode>,
+    );
+    server.open();
+    await settle();
+    await settle();
+    expect(server.drain()).toMatchObject([
+      { type: "Connect" },
+      { type: "Authenticate", token: "stored.token.x" },
+      { type: "ModifyQuerySet", newVersion: 1, modifications: [{ type: "Add", udfPath: "_system/auth:me" }] },
+    ]);
+    act(() => server.transition({ identity: 1, ts: 1 }));
+    act(() =>
+      server.transition({ querySet: 1, ts: 1 }, [
+        { type: "QueryUpdated", queryId: 0, value: { _id: "u1", email: "a@b.co", name: null } },
+      ]),
+    );
+    await settle();
+    expect([...shown]).toEqual(["?", "a@b.co"]);
+    expect(server.drain()).toEqual([]);
+    fresh.close();
+  });
+
+  it("never show the previous user after signing in as another", async () => {
+    let current = { ...tokens };
+    const other = new RxFerrixClient("http://localhost:3214", {
+      webSocketConstructor: server.WebSocket,
+      unsavedChangesWarning: false,
+    });
+    const fetch = vi.fn(async () => new Response(JSON.stringify(current), { status: 200 }));
+    getAuth(other, { storage: new MemoryAuthStorage(), fetch: fetch as unknown as typeof globalThis.fetch, syncTabs: false });
+    render(
+      <RxFerrixProvider client={other}>
+        <Status />
+      </RxFerrixProvider>,
+    );
+    server.open();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "in" }));
+    await settle();
+    await settle();
+    act(() =>
+      server.transition({ identity: 1, querySet: 1, ts: 1 }, [
+        { type: "QueryUpdated", queryId: 0, value: { _id: "u1", email: "a@b.co", name: null } },
+      ]),
+    );
+    expect(screen.getByTestId("user").textContent).toBe("a@b.co");
+    server.drain();
+
+    current = { accessToken: "d.e.f", refreshToken: "r2", expiresIn: 900, userId: "u2" };
+    fireEvent.click(screen.getByRole("button", { name: "in" }));
+    await settle();
+    await settle();
+    expect(screen.getByTestId("user").textContent).toBe("?");
+    // The first user's subscription ends; the next one starts from nothing once the server has confirmed who it is.
+    const switched = server.drain();
+    expect(switched.find((m) => m.type === "Authenticate")).toMatchObject({ baseVersion: 1, token: "d.e.f" });
+    expect(switched.find((m) => m.type === "ModifyQuerySet")).toMatchObject({ modifications: [{ type: "Remove", queryId: 0 }] });
+    act(() => server.transition({ identity: 2, querySet: 2, ts: 2 }));
+    await settle();
+    await settle();
+    expect(screen.getByTestId("status").textContent).toBe("in");
+    expect(screen.getByTestId("user").textContent).toBe("?");
+    expect(server.drain()).toMatchObject([{ type: "ModifyQuerySet", modifications: [{ type: "Add", queryId: 1 }] }]);
+    act(() =>
+      server.transition({ querySet: 3, ts: 2 }, [
+        { type: "QueryUpdated", queryId: 1, value: { _id: "u2", email: "b@b.co", name: null } },
+      ]),
+    );
+    expect(screen.getByTestId("user").textContent).toBe("b@b.co");
+    other.close();
   });
 
   it("list the server's sign-in methods", async () => {

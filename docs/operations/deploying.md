@@ -59,10 +59,10 @@ Generated projects include this `.cargo/config.toml` setting:
 
 ```toml
 [env]
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC=1"
 ```
 
-Keep it in your app. It removes SQLite build-time bottlenecks that can serialize concurrent reads. A dependency cannot set this Cargo environment option on behalf of the consuming app. The server warns at startup if SQLite was built with the shared page cache; the SQLite bundled since rxferrix moved to rusqlite 0.41 no longer enables it by default.
+Keep it in your app. It removes SQLite build-time bottlenecks that can serialize concurrent reads. A dependency cannot set this Cargo environment option on behalf of the consuming app. With `HAVE_FDATASYNC`, commits on Linux wait only for the data to reach the disk, not for the file's timestamps: faster on ext4 and xfs, and just as safe. Add it if your app was created by an older `rxferrix new`, without it; it does nothing on macOS and Windows. The server warns at startup if SQLite was built with the shared page cache; the SQLite bundled since rxferrix moved to rusqlite 0.41 no longer enables it by default.
 
 ## Start with a persistent data directory
 
@@ -102,7 +102,7 @@ fn main() -> rxferrix::Result<()> {
 
 Adjust the folder when the backend Cargo package is in a subdirectory; the repository todo example uses `../web/dist/`.
 
-Unknown navigation paths can fall back to `index.html` for client routing. Static assets never shadow `/api` or `/_`. Missing assets such as `/logo.png` return 404 unless HTML was requested. HTML is served with revalidation; hashed assets get long-lived caching. Adjacent `.br` and `.gz` variants can be served when accepted by the client.
+Unknown navigation paths can fall back to `index.html` for client routing. Static assets never shadow `/api` or `/_`. Missing assets such as `/logo.png` return 404 unless HTML was requested. HTML is served with revalidation; hashed assets get long-lived caching. Text files such as scripts, styles, HTML and SVG are compressed with gzip for clients that accept it: once per file, with the result kept in memory. You need no proxy or build step for that. If your build does write `.br` or `.gz` variants next to the files, those are served instead, and Brotli ones are smaller still.
 
 ## Put HTTPS in front of the server
 

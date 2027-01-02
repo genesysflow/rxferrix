@@ -329,8 +329,10 @@ impl Auth {
     pub fn identity(&self) -> &Identity;
 }
 // What a query reads of `ctx.auth` decides who shares its subscription (docs/PROTOCOL.md "Shared subscriptions"):
-// nothing → every socket; user/admin id (user_id, require_user, user, is_admin, admin_id, require_admin) → every
-// socket of that principal (all anonymous sockets share one); session_id or identity → that session only.
+// nothing → every socket; whether someone is signed in (is_admin, a `SignedIn` parameter bound to `_` or to a `_name`
+// that isn't used, or `ctx.auth.require_user()?;` as the first statement, its result dropped) → every socket of a
+// signed-in user; user/admin id (user_id, require_user, user, admin_id, require_admin) → every socket of that principal
+// (all anonymous sockets share one); session_id, identity or `{:?}` → that session only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Identity {                                   // rxferrix::Identity = rxferrix::auth::Identity
     pub user_id: Option<String>, pub admin_id: Option<String>, pub session_id: Option<String>,  // string ids, no tokens
@@ -387,11 +389,13 @@ impl<'a, T: Table> Query<'a, T> {
     pub async fn unique(self) -> Result<Option<Doc<T>>>;                       // Err if > 1 match
     pub async fn count(self) -> Result<u64>;   // without a filter: an index range count (SQL COUNT over index_entries,
                                                // no documents read); with one: a scan counting matches. Read set: the
-                                               // whole range either way (also RawQuery::count)
+                                               // whole range either way (also RawQuery::count), without a filter only
+                                               // its keys: an edit that leaves a document's key as it was doesn't rerun it
     pub async fn paginate(self, opts: PaginationOpts) -> Result<PaginationResult<Doc<T>>>;   // see §1.2.1
     pub async fn scan_keys(self, f: impl FnMut(IndexKey<'_, T>) -> Result<ControlFlow<()>> + Send) -> Result<()>;
                                                // every index entry in the query's order until `f` breaks, no documents
-                                               // read. Read set: as a scan of the documents: the range up to the break.
+                                               // read. Read set: the keys of the range up to the break: an edit that
+                                               // leaves a document's key in the index as it was doesn't rerun the query.
                                                // An error after `filter`
     pub fn with_search_index(self, index: SearchIndex<T>, f: impl FnOnce(SearchFilter<T>) -> SearchFilter<T>)
         -> SearchQuery<'a, T>;                                                  // full-text search, see §1.8
@@ -406,7 +410,7 @@ impl<T> IndexRange<T> {   // fields must follow the index field order: eq* then 
 impl QueryDb {
     pub fn query_table(&self, table: &str) -> RawQuery<'_>;                 // unknown tables/indexes fail when it runs
     pub async fn get_raw(&self, id: &str) -> Result<Option<(Arc<TableInfo>, Value)>>;  // any table (from the id)
-    pub async fn count(&self, table: &str) -> Result<u64>;                  // read set: the whole table
+    pub async fn count(&self, table: &str) -> Result<u64>;                  // read set: the whole table's keys (inserts, deletes)
     pub fn catalog(&self) -> &Arc<Catalog>;
 }
 impl RawQuery<'_> {   // with_index(name, |r| r.eq("field", json).gte(..)), order, filter(Fn(&Value) -> bool),
@@ -1210,9 +1214,10 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   image has alpha, else JPEG (quality 85). Each variant is cached at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>` and has
   the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. A file keeps at most `thumbnail_max_variants` (16) cached variants: caching
   another deletes the oldest (by last write) first, so asking for every size of a public image can't fill the store;
-  an evicted size is generated again when asked for. At most min(cores, 4) thumbnails are generated at once, on blocking
-  threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail requests get 501
-  `thumbnails_unavailable`.
+  an evicted size is generated again when asked for. Requests for the same variant at the same time share one rendering,
+  which counts against `thumbnail_rate_limit` only for the one that started it. At most min(cores, 4) thumbnails are
+  generated at once, on blocking threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail
+  requests get 501 `thumbnails_unavailable`.
 - **Configuration.**
   ```rust
   pub struct StorageConfig {
@@ -1439,8 +1444,9 @@ snapshots don't grow with the number of jobs run. Each batch is committed to the
 `_scheduled_jobs` (a crash in between writes the same row again next time). The last job of every cron stays in
 `_scheduled_jobs` (the Scheduler page shows its state). Jobs, in either place, are deleted `retention` (7 days;
 `None` keeps them) after they finished, as are finished workflows (with their steps). `history_after: None` keeps
-finished jobs in `_scheduled_jobs` until `retention`. A built-in cleanup does all this at startup and every
-`cleanup_interval` (1h); `App::cleanup_scheduled_jobs()` runs it now. The history is read with
+finished jobs in `_scheduled_jobs` until `retention`. A built-in cleanup does all this from startup on, every
+`cleanup_interval` (1h), in the background: neither the start nor due jobs wait for it.
+`App::cleanup_scheduled_jobs()` runs it now, and returns when it is done. The history is read with
 `App::job_history(HistoryFilter { state, path, limit, before_completed_at, before_id })` (most recently finished
 first; pass the `completedAt` and id of a page's last job for the next one) and `App::job_history_get(id)`, and over
 HTTP (§4.2). It is not reactive, and it is in a backup only with `--with-aux`.
@@ -2087,7 +2093,8 @@ pub struct MigrationReport {   // camelCase JSON
   `{"done": null}` and one sending `{}` get separate entries.
 - **Invalidation is by index range, so writes are coarse.** Any write to a document (even one that leaves it
   unchanged) invalidates every query that read it through any index, and an insert invalidates every query whose
-  range covers its keys. Tips: skip no-op writes (check first; `mark_read` only patches when something is new, since
+  range covers its keys. A query that read only keys (`count` without a filter, `scan_keys`) is invalidated when an entry
+  enters, leaves or moves within its range, not by other edits. Tips: skip no-op writes (check first; `mark_read` only patches when something is new, since
   each membership write reruns the channel header for all its viewers); keep frequently changing fields (presence,
   typing, counters, `lastSeen`) in their own small table rather than on a widely read document; read narrow ranges
   (an `eq` prefix plus a `_creationTime` bound, `take(n)`: a limited scan records only what it scanned); prefer
@@ -2391,7 +2398,9 @@ pub fn function_path(module_path: &str, name: &str) -> String;
 pub fn is_system_path(path: &str) -> bool;
 
 /// A parameter filled from the context (`SignedIn`), implemented for QueryCtx, MutationCtx and ActionCtx.
-pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; }
+/// `unread` is for a query's parameter that binds nothing: a stand-in, not the user, and the query depends on the
+/// role only.
+pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; fn unread(ctx: &C) -> Result<Self>; }
 
 /// `#[validate(..)]` (§1, function declaration rules). Each check takes the value through a trait implemented for
 /// the types the rule applies to and `Option` of them; a failure is a `UserError` built from the `Rule`.
@@ -2749,6 +2758,7 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
   the args struct and its `From` impls; the handler resolves it first and passes it in signature order:
   `let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<QueryCtx>>::from_ctx(&ctx)?;` then
   `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
+  In a query whose parameter binds nothing that the body uses, it is `unread` instead of `from_ctx`.
   An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
   of `assert_wire_arg`, whose hint names the two spellings.
 - `#[validate(..)]` attributes are removed from the fn (and not moved to the args struct). Right after `decode_args`
@@ -3337,7 +3347,7 @@ Any failure before the handover: it closes the socket, the running server disabl
 nothing else needs it, trimming the rows), and the new process exits non-zero. `{"op":"handover"}` returns the
 listening sockets with `SCM_RIGHTS` (roles `main`, `redirect`) and, under systemd, the new process sends
 `MAINPID=<pid>`. The running server stops accepting (`RunningServer::pauser`), sets `Connection: close` on responses
-for 100 ms (`App::begin_drain`), closes WebSockets with 1012 and ends admin log streams (`App::begin_close`), stops
+for 100 ms (20 ms on a normal stop with `--dev`; `App::begin_drain`), closes WebSockets with 1012 and ends admin log streams (`App::begin_close`), stops
 gracefully (up to 10 s for open requests), flushes the execution log, seals its database (`Database::seal`: no write
 transaction can begin) and exits. The new process waits for the socket to close, takes `rxferrix.lock`, replays the last
 rows, checks that the copy's ts equals the database's, copies the recorded mutation responses
@@ -3615,5 +3625,6 @@ min(cores, n) worker threads, unless `TOKIO_WORKER_THREADS` is set. `RxFerrix::l
 holds it (default 0: fails at once); SIGTERM or SIGINT meanwhile exits 0.
 Routing and caching rules are in `crates/rxferrix/src/ops/web.rs`: RxFerrix's routes and the app's routes first, static
 files as the fallback (never under `/api` or `/_`), SPA fallback to `index.html`, `no-cache` HTML, immutable hashed
-assets, precompressed `.br`/`.gz`, ETags.
+assets, precompressed `.br`/`.gz`, ETags. Other text files of 1 KiB to 8 MiB, and the dashboard's, are compressed with
+gzip once and the copy kept in memory (32 MiB for all). Nothing else is compressed.
 

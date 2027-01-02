@@ -3489,6 +3489,7 @@ dependencies = [
  "cron",
  "data-encoding",
  "duckdb",
+ "flate2",
  "futures",
  "hmac",
  "http-body",

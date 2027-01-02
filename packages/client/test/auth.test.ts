@@ -665,6 +665,61 @@ describe("RxFerrixAuth", () => {
     expect(auth.state()).toEqual({ isLoading: false, isAuthenticated: true, userId: null, isAdmin: true });
   });
 
+  it("has the user loaded before the confirmation only for a session that began signed out", async () => {
+    storage.setItem(KEY, stored("a", Date.now() + 600_000));
+    const { fetch } = mockFetch({
+      "/api/auth/signin": () => ({ status: 200, body: { ...tokens("b"), userId: "user2" } }),
+      "/api/auth/signout": () => ({ status: 200, body: {} }),
+    });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    const seen: boolean[] = [];
+    auth._subscribeLoadsUser(() => {
+      if (seen[seen.length - 1] !== auth._loadsUser) seen.push(auth._loadsUser);
+    });
+    const changes = vi.fn();
+    auth.subscribe(changes);
+    expect(auth._loadsUser).toBe(false); // no token yet
+    await openAndDrain();
+    expect(auth.state().isLoading).toBe(true);
+    expect(auth._loadsUser).toBe(true);
+    expect(changes).toHaveBeenCalledTimes(1); // the state's own listeners hear of the state only
+    server.transition({ identity: 1, ts: 1 });
+
+    // As someone else: not until the server has confirmed it, or the previous user could be shown.
+    await auth.signIn({ email: "b@b.co", password: "pw" });
+    await settle();
+    expect(auth.state()).toMatchObject({ isLoading: true, userId: "user2" });
+    expect(auth._loadsUser).toBe(false);
+    server.transition({ identity: 2, ts: 1 });
+    expect(auth._loadsUser).toBe(true);
+
+    await auth.signOut();
+    expect(auth._loadsUser).toBe(false);
+    await auth.signIn({ email: "b@b.co", password: "pw" });
+    await settle();
+    expect(auth.state().isLoading).toBe(true);
+    expect(auth._loadsUser).toBe(true);
+    expect(seen).toEqual([false, true, false, true, false, true]);
+  });
+
+  it("doesn't have the user loaded while the session waits for a token", async () => {
+    // Queries run anonymously meanwhile: the user would be null.
+    storage.setItem(KEY, stored("a", Date.now() - 1000));
+    let refreshes = 0;
+    const { fetch } = mockFetch({
+      "/api/auth/refresh": () => (++refreshes === 1 ? authError(429, "rate_limited") : { status: 200, body: tokens("b") }),
+    });
+    const auth = new RxFerrixAuth(client, { storage, fetch, syncTabs: false });
+    await openAndDrain();
+    expect(refreshes).toBe(1);
+    expect(auth.state().isLoading).toBe(true);
+    expect(auth._loadsUser).toBe(false);
+    vi.advanceTimersByTime(2_500); // the retry's backoff
+    await settle();
+    expect(server.drain().map((m) => m.type)).toEqual(["Authenticate"]);
+    expect(auth._loadsUser).toBe(true);
+  });
+
   it("warns when auth with a stored session is attached after queries went out anonymously", async () => {
     storage.setItem(KEY, stored("a", Date.now() + 600_000));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

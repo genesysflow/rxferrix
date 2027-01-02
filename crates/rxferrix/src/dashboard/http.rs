@@ -664,6 +664,7 @@ struct RerunsQuery {
 async fn reruns(State(app): State<App>, _: AsAdmin, Params(q): Params<RerunsQuery>) -> AuthResult<Response> {
     let catalog = app.db().catalog();
     let index_name = |id| {
+        let id = crate::db::readset::index_of(id);
         catalog.tables().find_map(|t| t.indexes.iter().find(|i| i.id == id).map(|i| format!("{}.{}", t.name, i.name)))
     };
     let reruns = app.subscriptions().reruns().of_commit(q.ts, index_name);

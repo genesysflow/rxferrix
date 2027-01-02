@@ -64,6 +64,7 @@ export async function check(client: RxFerrixClient, taskId: Id<"tasks">, noteId:
       | "items"
       | "key_coded"
       | "key_notes"
+      | "key_read_tasks"
       | "lossy"
       | "mig_counted"
       | "mig_deps"

@@ -140,6 +140,8 @@ A `SignedIn` parameter is the signed-in user's `Id<User>`. It is not an argument
 
 Scheduled jobs and crons run with no identity, so a function taking `SignedIn` fails there; pass the user as an argument instead (see [scheduler](/guide/scheduler)). A `#[workflow]` can't take one.
 
+A query that shows everyone the same, as long as they are signed in, can take `_: SignedIn` or start with `ctx.auth.require_user()?;`. It then runs once for all signed-in users who watch it, rather than once per user.
+
 Authorization reads are tracked along with a subscribed query's other reads, so changing access data can invalidate the result. Use internal functions for operations that only trusted server code should call.
 
 ## Apply an app-wide guard
@@ -187,12 +189,14 @@ Pass this configuration to `.auth(auth)`. RxFerrix discovers the issuer's JWKS a
 Give the core client a token getter from your provider:
 
 ```ts
-client.setAuth(({ forceRefresh }) =>
-  clerk.session!.getToken({ skipCache: forceRefresh })
+client.setAuth(async ({ forceRefresh }) =>
+  (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null
 );
 ```
 
-The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
+Return `null` once the user is signed out there, as this does: that signs them out here too. A getter that throws says only that there is no token *yet*.
+
+The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff, and right away when the connection comes back. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
 
 ## Call the app from another server
 

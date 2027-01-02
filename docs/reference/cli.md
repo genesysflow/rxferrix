@@ -40,6 +40,15 @@ Only `.rs` files and `Cargo.toml` changes trigger rebuilds. Tests, benches, and 
 | `--release` | Build with optimizations. |
 | `-- SERVE_ARGS` | Pass further options to `serve --dev`. |
 
+Apps from `rxferrix new` compile SQLite with some optimization in debug builds too, which makes tests and `rxferrix dev` faster. If your app was created before that, add this to its `Cargo.toml` (in a workspace, the one at its root):
+
+```toml
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1
+```
+
+It costs a few seconds, once per clean build.
+
 ## Read the documentation offline
 
 ```sh

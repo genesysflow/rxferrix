@@ -4,6 +4,8 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ## Unreleased
 
+## 0.29.0 - 2027-01-02
+
 ### Added
 
 - **Read-only followers:** servers on other machines that answer queries and live subscriptions from their own copy of the data, for apps whose subscriptions need more CPU than one machine has. Start the main server with `serve --followers 0.0.0.0:8091` and others with `serve --follow main:8091`. A follower copies the database, then gets every commit as it happens; it sends its clients' mutations and actions to the main server and answers once it has their commits, so clients read their own writes there. The connection between the servers is encrypted, and only servers with the same `auth_secret.key` get anything. Clients can use any server for everything: signing in, uploads, files, and the dashboard's API are passed on to the main server too. [Guide](docs/operations/followers.md).
@@ -16,10 +18,14 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - How long, and how much, changes are kept for a follower that is away: `--follower-grace` and `--follower-max-pending`.
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
 
+### Changed: check these when upgrading
+
+- **A `patch` or `replace` that leaves the document as it is writes nothing:** the queries that read it don't run again for it, and the commit gets no new timestamp. It is still validated. An app that did this to make a query run again must change a field.
+- **`RestartHandle` and `SchedulerState` are no longer `UnwindSafe`** (nor `RestartHandle` `RefUnwindSafe`). Code that takes one into `std::panic::catch_unwind` doesn't compile any more: wrap the closure in `std::panic::AssertUnwindSafe`.
+
 ### Changed
 
 - The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
-- **A `patch` or `replace` that leaves the document as it is writes nothing:** the queries that read it don't run again for it, and the commit gets no new timestamp. It is still validated. An app that did this to make a query run again must change a field.
 - A scheduled mutation that fails is recorded as failed a moment later than before: due jobs that were queued behind it may run first. So may they when a commit that jobs shared fails (a full disk): each of these runs again by itself, up to three times in all. Jobs still run one at a time and in order, and see what the ones before them wrote.
 - A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
 - A scheduled action that still runs when a server that is stopping has waited 5 seconds for it is told so (`ctx.is_canceled()` becomes true, `ctx.canceled()` resolves), and aborted a second later if the process still runs then. As before, it runs again if it has retries left.

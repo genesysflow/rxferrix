@@ -324,13 +324,26 @@ export class RxFerrixClient {
    * same `(udfPath, canonicalJSON(args))` share one server subscription.
    */
   watchQuery<Q extends FunctionReference<"query">>(ref: Q, ...args: OptionalArgs<Q>): QueryWatch<OutputOf<Q>> {
+    return this._watchLike(ref, args[0]);
+  }
+
+  /**
+   * @internal {@link watchQuery} for a query whose first result is probably the one held for the same function with
+   * the arguments `like`: the server is told so, and then needn't send it.
+   */
+  _watchLike<Q extends FunctionReference<"query">>(
+    ref: Q,
+    args: Record<string, unknown> | undefined,
+    like?: Record<string, unknown>,
+  ): QueryWatch<OutputOf<Q>> {
     const udfPath = ref._path;
-    const json = canonicalJSON(normalizeArgs(args[0]));
+    const json = canonicalJSON(normalizeArgs(args));
+    const likeToken: QueryToken | undefined = like && udfPath + canonicalJSON(normalizeArgs(like));
     const token: QueryToken = udfPath + json;
     // Copied now, not when subscribing: the caller's object may change in between (a render, then an effect).
     const copy = frozenArgs(json);
     return {
-      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback),
+      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback, likeToken),
       localQueryResult: () => {
         const state = this.optimistic.get(token) as QueryState<OutputOf<Q>>;
         if (state.status === "error") throw state.error;
@@ -394,6 +407,7 @@ export class RxFerrixClient {
     udfPath: string,
     args: Record<string, unknown>,
     callback: () => void,
+    like?: QueryToken,
   ): () => void {
     if (this.closed) return () => {};
     if (!this.localQueries.get(token) && this.localQueries.size >= MAX_LIVE_QUERIES) {
@@ -420,8 +434,12 @@ export class RxFerrixClient {
     // Wrap so the same callback can be registered twice and removed independently.
     const entry = () => callback();
     set.add(entry);
-    const { needsFlush } = this.localQueries.addRef(token, udfPath, args);
-    if (needsFlush) this.scheduleFlush();
+    const { query, needsFlush } = this.localQueries.addRef(token, udfPath, args);
+    if (needsFlush) {
+      const held = like === undefined ? undefined : this.localQueries.get(like);
+      if (held) this.remoteQueries.expect(query.queryId, held.queryId);
+      this.scheduleFlush();
+    }
     let active = true;
     return () => {
       if (!active) return;

@@ -47,6 +47,7 @@ pub mod log;
 pub mod migrations;
 pub mod olap;
 pub mod ops;
+pub mod orgs;
 pub mod precision;
 pub mod scheduler;
 pub mod schema;
@@ -111,6 +112,7 @@ pub use exec_log::{
 };
 pub use guard::{Guard, GuardCtx, GuardedFunction};
 pub use id::Id;
+pub use orgs::{OrgApp, OrgsConfig};
 pub use precision::{I64String, U64String};
 pub use private::FunctionKind;
 pub use runtime::{

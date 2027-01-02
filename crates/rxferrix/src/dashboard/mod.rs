@@ -447,7 +447,7 @@ async fn write_existing(ctx: &MutationCtx, id: &str, document: Value, replace: b
     let admin = ctx.auth.require_admin()?;
     let table = table_of(&ctx.db, id)?;
     let action = if replace { "replace" } else { "patch" };
-    if table.name != USERS {
+    if table.name != USERS || ctx.org().is_some() {
         secrets::forbid_system_write(&table.name, if replace { "replace" } else { "update" })?;
     }
     let Some((_, old)) = ctx.db.get_raw(id).await? else {
@@ -576,6 +576,25 @@ pub struct RunResult {
     pub identity: Option<String>,
 }
 
+/// The session [`run_function`] runs as a user with. On the primary, wherever the org is.
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn begin_run_as(
+    ctx: &MutationCtx,
+    admin: Id<Admin>,
+    user: Id<User>,
+    path: String,
+) -> Result<Option<Id<Session>>> {
+    let purpose = json!({ "purpose": "run_function", "path": path });
+    store::session_for_run_in(&ctx.db, admin, user, crate::auth::service::now_ms(), purpose).await
+}
+
+#[internal_mutation]
+#[doc(hidden)]
+pub async fn end_run_as(ctx: &MutationCtx, session: Id<Session>) -> Result<()> {
+    store::delete_session_in(&ctx.db, session).await
+}
+
 /// Run any registered function (public, internal or system) by path with JSON `args`. Runs as the calling admin, or
 /// with `as_user` as that user through a real, short-lived session (marked `impersonatedBy`, audited as
 /// `impersonate`, deleted when the run ends), so `ctx.auth.session_id()` works and shared queries are keyed exactly
@@ -590,6 +609,7 @@ pub async fn run_function(
 ) -> Result<RunResult> {
     let admin = ctx.auth.require_admin()?;
     let app = &ctx.app;
+    let accounts = app.main_app();
     let Some(def) = app.registry().get(&path) else {
         return Err(user_error("not_found", format!("No function is registered at `{path}`")));
     };
@@ -600,18 +620,17 @@ pub async fn run_function(
         None => (ctx.auth.identity().clone(), None),
         Some(user) => {
             // Acting as a user is impersonation, whichever way it is asked for: the app's switch covers it.
-            if !app.auth().config().impersonation {
+            if !accounts.auth().config().impersonation {
                 return Err(user_error("impersonation_disabled", "Impersonation is disabled on this server"));
             }
             let id: Id<User> = parse_id(user, "user")?;
-            let purpose = json!({ "purpose": "run_function", "path": path });
-            let ttl = std::time::Duration::from_secs(300);
-            let Some((_, session, _)) =
-                app.auth().impersonate(app, admin, id, ttl, purpose, Default::default()).await?
-            else {
+            // (An org's server needn't be the one that may write to the main database.)
+            let Some(session) = accounts.mutation::<begin_run_as>((admin, id, path.clone())).await? else {
                 return Err(user_error("not_found", format!("User {user} does not exist")));
             };
-            (Identity::user(id, Some(session)), Some(session))
+            let identity = Identity::user(id, Some(session));
+            crate::orgs::welcome(app, &identity).await?;
+            (identity, Some(session))
         }
     };
     let details = json!({
@@ -655,7 +674,7 @@ pub async fn run_function(
         }
     };
     if let Some(session) = impersonation
-        && let Err(e) = store::delete_session(app, session).await
+        && let Err(e) = accounts.mutation::<end_run_as>((session,)).await
     {
         tracing::warn!("dashboard: could not end impersonation session {session}: {e:#}");
     }

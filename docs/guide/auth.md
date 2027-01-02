@@ -140,6 +140,8 @@ A `SignedIn` parameter is the signed-in user's `Id<User>`. It is not an argument
 
 Scheduled jobs and crons run with no identity, so a function taking `SignedIn` fails there; pass the user as an argument instead (see [scheduler](/guide/scheduler)). A `#[workflow]` can't take one.
 
+A query that shows everyone the same, as long as they are signed in, can take `_: SignedIn` or start with `ctx.auth.require_user()?;`. It then runs once for all signed-in users who watch it, rather than once per user.
+
 Authorization reads are tracked along with a subscribed query's other reads, so changing access data can invalidate the result. Use internal functions for operations that only trusted server code should call.
 
 ## Apply an app-wide guard
@@ -187,12 +189,14 @@ Pass this configuration to `.auth(auth)`. RxFerrix discovers the issuer's JWKS a
 Give the core client a token getter from your provider:
 
 ```ts
-client.setAuth(({ forceRefresh }) =>
-  clerk.session!.getToken({ skipCache: forceRefresh })
+client.setAuth(async ({ forceRefresh }) =>
+  (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null
 );
 ```
 
-The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
+Return `null` once the user is signed out there, as this does: that signs them out here too. A getter that throws says only that there is no token *yet*.
+
+The client refreshes before token expiry and after rejection. A getter that throws is retried with backoff, and right away when the connection comes back. If your issuer does not use an audience claim, configure `.any_audience()` explicitly.
 
 ## Call the app from another server
 
@@ -261,7 +265,7 @@ The sign-in endpoints are rate limited per client IP: 10 credential checks (sign
 
 Checking a password takes about 19 MiB of memory and a core for tens of milliseconds, so the server bounds how much of it goes on at once: together, password hashes take at most a quarter of the memory of the machine or container, and there is at most one per core. Change the memory with `--password-hash-memory 128MB` or `AuthConfig::password_hash_memory(bytes)`; more of it never runs more than one per core. An imported argon2 hash made with more memory than all of that still runs, by itself, so its user can sign in: leave room for it. Further sign-ins wait their turn for up to 5 seconds, then get 503 `busy` with `Retry-After`: the password was not checked, so tell the user to try again. One client IP gets a quarter of the waiting line, and 429 `rate_limited` past it.
 
-The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app.
+The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app. If someone else gets it, [replace it](/operations/server-key): nobody is signed out.
 
 Dashboard administrators can update providers, SMTP, redirects, sign-up settings, token lifetimes, and CORS without restarting. Values explicitly fixed in code, flags, or environment take precedence. Admin changes and impersonation sessions are audited.
 

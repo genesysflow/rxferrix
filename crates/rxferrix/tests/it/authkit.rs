@@ -24,13 +24,18 @@ impl Http {
     }
 
     pub async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+        self.try_post(path, token, body).await.unwrap()
+    }
+
+    /// An error if the server can't be reached.
+    pub async fn try_post(&self, path: &str, token: Option<&str>, body: Value) -> reqwest::Result<(u16, Value)> {
         let mut req = self.client.post(format!("{}{path}", self.base)).json(&body);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
-        let res = req.send().await.unwrap();
+        let res = req.send().await?;
         let status = res.status().as_u16();
-        (status, res.json().await.unwrap_or(Value::Null))
+        Ok((status, res.json().await.unwrap_or(Value::Null)))
     }
 
     pub async fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
@@ -92,7 +97,12 @@ pub struct Ws {
 
 impl Ws {
     pub async fn connect(addr: SocketAddr) -> Ws {
-        let (stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/sync")).await.unwrap();
+        Self::connect_to(&format!("ws://{addr}")).await
+    }
+
+    /// [`Ws::connect`] to the server (or org) at `base`.
+    pub async fn connect_to(base: &str) -> Ws {
+        let (stream, _) = tokio_tungstenite::connect_async(format!("{base}/api/sync")).await.unwrap();
         let mut ws = Ws { stream, next_query: 0, query_set: 0, identity: 0 };
         let session = format!("s-{}", rand::random::<u64>());
         ws.send(json!({ "type": "Connect", "sessionId": session, "connectionCount": 0, "lastCloseReason": null }))

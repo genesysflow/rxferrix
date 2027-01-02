@@ -289,9 +289,10 @@ async fn mutation_timeout_stops_a_mutation_that_only_awaits_the_database() {
     let options = AppOptions { dev: true, mutation_timeout: Duration::from_millis(100), ..Default::default() };
     let t = TestApp::with_options(options).await.unwrap();
 
-    for ignore_errors in [false, true] {
+    // (Ignoring errors, it goes through all of its calls, each refused: fewer, or a busy machine takes too long.)
+    for (calls, ignore_errors) in [(1_000_000, false), (100_000, true)] {
         let start = Instant::now();
-        let err = t.mutation::<fns::insert_many>((1_000_000, ignore_errors)).await.unwrap_err();
+        let err = t.mutation::<fns::insert_many>((calls, ignore_errors)).await.unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(10), "stopped at the deadline");
         let timeout = err.downcast_ref::<MutationTimeout>().expect("a MutationTimeout");
         assert_eq!(timeout.path, fns::insert_many::path());

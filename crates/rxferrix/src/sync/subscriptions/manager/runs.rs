@@ -30,7 +30,7 @@ impl Prepared {
         }
         // Log lines don't count towards the hash: a rerun with the same result sends nothing.
         let hash = match &outcome {
-            Ok(value) => hash_bytes(b"ok", value.json().as_bytes()),
+            Ok(value) => *value.hash(),
             Err(e) => {
                 let error = serde_json::to_vec(&serde_json::json!([e.message, e.data])).unwrap_or_default();
                 hash_bytes(b"err", &error)
@@ -201,7 +201,13 @@ impl Manager {
                     };
                     // The fast lane's first runner uses the generation's snapshot; other runners an idle reader's.
                     let shared = if lane == FAST && self.runners[FAST] == 0 { self.gen_snapshot.clone() } else { None };
-                    let may_advance = lane == FAST && self.runners[FAST] * 2 <= wanted && !advanced;
+                    // Without a generation's snapshot nothing runs, and the slow lane has none to share (below): it
+                    // moves on too, rather than leave its queries waiting while a commit lands (or for a whole hold).
+                    let may_advance = !advanced
+                        && match lane {
+                            FAST => self.runners[FAST] * 2 <= wanted,
+                            _ => self.gen_snapshot.is_none(),
+                        };
                     // Opening a snapshot that can only be newer than the frontier is wasted unless it starts the next
                     // generation.
                     let stale_frontier = self.write_log.latest() > self.ts && !may_advance;
@@ -358,6 +364,7 @@ impl Manager {
             self.retries.remove(&id);
         }
         let failed = run.result.outcome.is_err();
+        self.first_run_over(id);
         let Applied { changed, invalidated_by } = self.apply_run(id, run);
         let stale = self.queries.get(&id).is_some_and(|q| !q.is_current());
         self.record_rerun(id, changed, failed, stale, started, ended);
@@ -371,6 +378,7 @@ impl Manager {
         let mut split = Vec::new();
         self.settle_key(id, &mut split);
         self.sync_published(id);
+        let answered = self.share_first_run(id);
         self.launch(split);
         let at_frontier = s == self.ts;
         let candidates = if at_frontier { &[self.ts][..] } else { &[self.ts, s] };
@@ -405,6 +413,9 @@ impl Manager {
                     self.starving.insert(c);
                 }
             }
+        }
+        for c in answered {
+            self.try_flush(c, &[self.ts]);
         }
         if let Some(q) = self.queries.get(&id)
             && !q.is_current()
@@ -592,9 +603,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sync::interval::End;
+    use crate::testing::TestApp;
+    use crate::writelog::CommitEntry;
 
     fn ok(n: i64) -> Arc<CachedResult> {
-        let value = QueryValue::new(json!(n));
+        result(json!(n))
+    }
+
+    fn result(value: Value) -> Arc<CachedResult> {
+        let value = QueryValue::new(value);
         Arc::new(CachedResult {
             hash: hash_bytes(b"ok", value.json().as_bytes()),
             outcome: Ok(value),
@@ -667,6 +685,38 @@ mod tests {
         );
     }
 
+    /// The only query to run is a slow one, and a commit has landed that the manager hasn't been told of yet: no
+    /// generation's snapshot is there to share, and one of its own would be newer than the frontier. It runs there,
+    /// and doesn't wait for something else to happen (its connection may be holding new generations).
+    #[tokio::test]
+    async fn a_slow_query_queued_as_a_commit_lands_gets_a_runner() {
+        for holding in [false, true] {
+            let t = crate::testing::TestApp::new().await.unwrap();
+            let (_commands, rx) = mpsc::channel(1);
+            let (cache, reruns) = (Arc::new(QueryCache::new(false)), Arc::new(Reruns::default()));
+            let mut m = Manager::new(t.app(), Arc::new(Metrics::default()), rx, cache, reruns);
+            let key = QueryKey { path: "q:slow".into(), args: "{}".into(), scope: Scope::Any };
+            let id = m.create(key, json!({}), Identity::default());
+            m.queries.get_mut(&id).unwrap().cost_us = SLOW_RUN_US;
+            let (mailbox, _doorbell) = Mailbox::new();
+            let mut conn = Conn::new(mailbox);
+            (conn.waiting, conn.starving) = (true, holding);
+            conn.subs.insert(5, Sub { shared: id, sent: None, runs: (0, 0) });
+            m.queries.get_mut(&id).unwrap().subscribers.insert((1, 5));
+            m.conns.insert(1, conn);
+            m.starving.extend(holding.then_some(1));
+            m.subscriptions = 1;
+            m.launch([id]);
+            t.create_user("ann@example.com", None).await.unwrap();
+            let ts = t.app().db().write_log().latest();
+            assert!(ts > m.ts);
+            m.pump(t.app()).await;
+            assert_eq!((m.holding, m.runners[SLOW], m.ts), (holding, 1, ts));
+            #[cfg(debug_assertions)]
+            m.check_invariants();
+        }
+    }
+
     /// Queries invalidated together finish one by one, in any order: a connection watching all of them gets one
     /// update, when the last finishes, and one watching some of them when those have. In between, the manager knows
     /// which query a connection waits for, and doesn't check it when another finishes.
@@ -727,6 +777,206 @@ mod tests {
                 #[cfg(debug_assertions)]
                 m.check_invariants();
             }
+        }
+    }
+
+    // ---- first runs, shared between sessions ----
+
+    /// The query that every caller below watches.
+    const QID: QueryId = 7;
+
+    /// Ann on two devices, Bob, and two anonymous clients.
+    fn callers() -> Vec<Identity> {
+        let user = || Identity::user(crate::Id::from_doc_id(crate::id::DocId::new_random(1)), None);
+        let on = |user: &Identity, session: &str| Identity { session_id: Some(session.into()), ..user.clone() };
+        let (ann, bob) = (user(), user());
+        vec![on(&ann, "a1"), on(&ann, "a2"), on(&bob, "b"), Identity::anonymous(), Identity::anonymous()]
+    }
+
+    /// A manager that `callers` (connections 0, 1, ..) have just subscribed with, all to the same query: one first run
+    /// is queued per session. Runs finish when the test says so ([`finish`]).
+    fn subscribed(t: &TestApp, callers: &[Identity]) -> (Manager, Vec<Arc<Mailbox>>) {
+        let (_commands, rx) = mpsc::channel(1);
+        let (cache, reruns) = (Arc::new(QueryCache::new(true)), Arc::new(Reruns::default()));
+        let mut m = Manager::new(t.app(), Arc::new(Metrics::default()), rx, cache, reruns);
+        // Commits only as the test makes them. No runner is ever started, as after a failed snapshot.
+        m.write_log = Arc::new(WriteLog::new(m.ts));
+        m.retry = true;
+        let mut mailboxes = Vec::new();
+        for (conn, identity) in (0..).zip(callers) {
+            let (mailbox, _doorbell) = Mailbox::new();
+            m.handle(Command::Connect { conn, mailbox: mailbox.clone() });
+            m.handle(Command::Authenticate { conn, version: 1, identity: identity.clone() });
+            mailbox.take();
+            let add = QuerySetModification::Add { query_id: QID, udf_path: "q:f".into(), args: json!({}), have: None };
+            m.handle(Command::Modify { conn, query_set: 1, modifications: vec![add], bytes: 0 });
+            mailboxes.push(mailbox);
+        }
+        check(&m);
+        (m, mailboxes)
+    }
+
+    fn check(m: &Manager) {
+        #[cfg(debug_assertions)]
+        m.check_invariants();
+        assert_eq!(m.in_flight.len(), due(m).len(), "a job of a dropped query counts as in flight");
+    }
+
+    /// The query that connection `c` watches now.
+    fn watched(m: &Manager, c: ConnId) -> SharedId {
+        m.conns[&c].subs[&QID].shared
+    }
+
+    /// The queries that are queued or running, oldest first.
+    fn due(m: &Manager) -> Vec<SharedId> {
+        let mut ids: Vec<SharedId> =
+            m.queries.iter().filter(|(_, q)| q.in_flight.is_some()).map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn finish(m: &mut Manager, id: SharedId, run: Prepared) {
+        let seq = m.queries[&id].job.expect("in flight");
+        m.event(Event::Ran { id, seq, run, started: Instant::now(), elapsed: Duration::ZERO });
+        check(m);
+    }
+
+    /// The results a connection was sent since the last call, each with the identity version it came at.
+    fn received(mailbox: &Mailbox) -> Vec<(u64, Value)> {
+        let mut results = Vec::new();
+        for update in mailbox.take().0 {
+            for change in update.changed.values() {
+                let result = match change {
+                    StateModification::QueryUpdated { value, .. } => value.value().clone(),
+                    _ => json!("failed"),
+                };
+                results.push((update.identity, result));
+            }
+        }
+        results
+    }
+
+    /// Whichever session's first run finishes first, everyone gets one result, the one that a run of their own would
+    /// have given; and the query ran once for all those it is the same for.
+    #[tokio::test]
+    async fn a_first_run_answers_those_it_is_valid_for_and_no_one_else() {
+        let t = TestApp::new().await.unwrap();
+        let callers = callers();
+        // What a query reads of the caller, and for how many of them it differs.
+        type Reads = fn(&Identity) -> AuthDeps;
+        let queries: [(&str, Reads, usize); 5] = [
+            ("nothing", |_| AuthDeps::None, 1),
+            ("whether they are signed in", |_| AuthDeps::Role, 2),
+            ("the same, and then the id", |i| if i.is_anonymous() { AuthDeps::Role } else { AuthDeps::Principal }, 3),
+            ("the id", |_| AuthDeps::Principal, 3),
+            ("the session", |_| AuthDeps::Session, 4),
+        ];
+        for (reads, deps, runs) in queries {
+            let result_for = |identity: &Identity| json!(format!("{:?}", Scope::of(deps(identity), identity)));
+            for first in 0..callers.len() as ConnId {
+                let (mut m, mailboxes) = subscribed(&t, &callers);
+                assert_eq!(due(&m).len(), 4, "one per session, and one for the anonymous");
+                let (mut next, mut ran) = (Some(watched(&m, first)), 0);
+                while let Some(id) = next {
+                    let identity = m.queries[&id].identity.clone();
+                    let run = run(m.ts, result(result_for(&identity)));
+                    finish(&mut m, id, Prepared { auth_deps: deps(&identity), ..run });
+                    ran += 1;
+                    next = due(&m).last().copied();
+                }
+                assert_eq!(ran, runs, "runs of a query that reads {reads}; {first} first");
+                assert_eq!((m.queries.len(), m.first_runs.len()), (runs, 0));
+                for (c, (mailbox, identity)) in mailboxes.iter().zip(&callers).enumerate() {
+                    let got = received(mailbox);
+                    assert_eq!(got, [(1, result_for(identity))], "{c} of a query that reads {reads}; {first} first");
+                }
+            }
+        }
+    }
+
+    /// A first run's error may be its alone, and a result that a commit has made out of date is no answer to a query
+    /// subscribed at the frontier: the others run themselves.
+    #[tokio::test]
+    async fn a_first_run_that_failed_or_is_out_of_date_answers_no_one_else() {
+        let t = TestApp::new().await.unwrap();
+        for what in ["failed", "timed out", "out of date"] {
+            let (mut m, mailboxes) = subscribed(&t, &callers());
+            let first = watched(&m, 0);
+            let stale = what == "out of date";
+            let run_of_first = if stale {
+                let ts = m.ts;
+                m.write_log.append(CommitEntry { ts: ts + 1, writes: vec![(3, vec![5])] });
+                m.ts = ts + 1;
+                Prepared { ranges: vec![(3, Interval { start: vec![], end: End::Unbounded })], ..run(ts, ok(1)) }
+            } else {
+                let kind = crate::error::ErrorKind::Server;
+                let outcome = Err(ClientError { kind, message: what.into(), data: None });
+                let failure = Arc::new(CachedResult { hash: hash_bytes(b"err", b"x"), outcome, log_lines: vec![] });
+                Prepared { timed_out: what == "timed out", ..run(m.ts, failure) }
+            };
+            finish(&mut m, first, run_of_first);
+            assert_eq!(received(&mailboxes[0]), [(1, if stale { json!(1) } else { json!("failed") })], "{what}");
+            assert!(mailboxes[1..].iter().all(|mailbox| mailbox.is_empty()), "{what}");
+            // One each for Ann's other session, Bob and the anonymous; and the first again, if it is out of date.
+            assert_eq!(due(&m).len(), 3 + usize::from(stale), "{what}");
+            if stale {
+                let again = run(m.ts, ok(2));
+                finish(&mut m, first, again);
+                assert!(due(&m).is_empty(), "up to date now, it answers everyone");
+                assert!(mailboxes.iter().all(|mailbox| received(mailbox) == [(1, json!(2))]));
+            }
+        }
+    }
+
+    /// The only connection behind a first run closes while it runs: nothing comes of it, and nobody waited for it.
+    #[tokio::test]
+    async fn a_connection_that_closes_during_its_first_run_holds_up_no_one() {
+        let t = TestApp::new().await.unwrap();
+        let (mut m, mailboxes) = subscribed(&t, &callers());
+        let first = watched(&m, 0);
+        let seq = m.queries[&first].job.unwrap();
+        m.queue.lock().unwrap().lanes[FAST].retain(|(_, queued, _)| *queued != seq); // a runner took it
+        m.handle(Command::Disconnect { conn: 0 });
+        check(&m);
+        assert_eq!(due(&m).len(), 3);
+        let late = run(m.ts, ok(1));
+        m.event(Event::Ran { id: first, seq, run: late, started: Instant::now(), elapsed: Duration::ZERO });
+        check(&m);
+        assert!(m.queue.lock().unwrap().cancelled.is_empty());
+        assert!(mailboxes.iter().all(|mailbox| mailbox.is_empty()));
+
+        let (next, now) = (watched(&m, 2), run(m.ts, ok(1)));
+        finish(&mut m, next, now);
+        assert!(due(&m).is_empty());
+        assert!(mailboxes[1..].iter().all(|mailbox| received(mailbox) == [(1, json!(1))]));
+    }
+
+    /// A socket changes its user while its query's first run is due: it is answered as the user it subscribed as, then
+    /// as the new one, and never gets one's result as the other.
+    #[tokio::test]
+    async fn switching_users_while_a_first_run_is_due_keeps_their_results_apart() {
+        let t = TestApp::new().await.unwrap();
+        let everyone = callers();
+        let (ann, bob) = (everyone[0].clone(), everyone[2].clone());
+        for (to, deps) in [
+            (Identity { session_id: bob.session_id.clone(), ..ann.clone() }, AuthDeps::Principal),
+            (Identity::anonymous(), AuthDeps::Principal),
+            (Identity::anonymous(), AuthDeps::Role),
+            (Identity::anonymous(), AuthDeps::None),
+        ] {
+            let result_for = |identity: &Identity| json!(format!("{:?}", Scope::of(deps, identity)));
+            let (mut m, mailboxes) = subscribed(&t, &[ann.clone(), bob.clone()]);
+            m.handle(Command::Authenticate { conn: 1, version: 2, identity: to.clone() });
+            while let Some(&id) = due(&m).first() {
+                let run = run(m.ts, result(result_for(&m.queries[&id].identity)));
+                finish(&mut m, id, Prepared { auth_deps: deps, ..run });
+            }
+            assert_eq!(received(&mailboxes[0]), [(1, result_for(&ann))]);
+            assert_eq!(m.conns[&1].sent.1, 2, "answered as the new user too");
+            // Told again only if it differs.
+            let mut expected = vec![(1, result_for(&bob)), (2, result_for(&to))];
+            expected.dedup_by(|b, a| a.1 == b.1);
+            assert_eq!(received(&mailboxes[1]), expected, "{deps:?}");
         }
     }
 }

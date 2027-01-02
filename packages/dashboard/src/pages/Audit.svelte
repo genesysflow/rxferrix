@@ -4,7 +4,7 @@
   import { dashboardContext } from "../lib/context.js";
   import { diffFields, omitted, summarize } from "../lib/diff.js";
   import { formatBytes, formatRelative, formatTime, pretty } from "../lib/format.js";
-  import { href, router, type Route } from "../lib/router.svelte.js";
+  import { href, ORG, router, type Route } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
   import IdLink from "../components/IdLink.svelte";
@@ -17,7 +17,8 @@
    */
   let { route }: { route: Route } = $props();
   const ctx = dashboardContext();
-  const me = useQuery(dashboard.me, () => ({}));
+  // An org's database has no administrators of its own.
+  const me = useQuery(dashboard.me, () => (ORG ? "skip" : {}));
 
   const PRESETS = [
     { id: "1h", label: "Last hour", ms: 3_600_000 },
@@ -117,6 +118,12 @@
     impersonate: "impersonate",
     run_function: "run function",
     logs_clear: "clear logs",
+    server_remove: "server: remove",
+    server_keep: "server: keep",
+    key_replace: "key: replace",
+    key_use: "key: use new",
+    key_finish: "key: drop old",
+    key_restart: "key: restart",
   };
 
   /** Inserts and deletes record the table and id only (earlier entries have the whole document). */
@@ -129,6 +136,9 @@
     if (!d || typeof d !== "object" || Array.isArray(d)) return "";
     if (e.action === "run_function") return `${d.path ?? ""}${d.asUser ? ` as ${d.asUser}` : ""} · ${d.outcome ?? ""}`;
     if (e.action === "settings_update" && Array.isArray(d.keys)) return (d.keys as string[]).join(", ");
+    if (e.action === "key_replace") return `${d.from ?? ""} → ${d.to ?? ""}`;
+    if (Array.isArray(d.servers) && e.action.startsWith("key_")) return (d.servers as string[]).join(", ");
+    if (/^(server|key)_/.test(e.action) && typeof d.server === "string") return d.server;
     if (e.action.startsWith("env_") && typeof d.name === "string") return d.name;
     if (e.action === "logs_clear") return `${d.path ?? "all functions"} · ${d.deleted ?? 0} deleted`;
     if (e.action === "impersonate") return `${d.purpose ?? ""}${d.expiresAt ? ` · until ${formatTime(d.expiresAt as number)}` : ""}`;

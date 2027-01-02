@@ -141,6 +141,9 @@ impl Counters {
 
 /// Count a finished execution (called by the runtime for every execution it logs).
 pub(crate) fn record_execution(app: &App, path: &str, kind: FunctionKind, outcome: LogOutcome, duration: Duration) {
+    if let Some(org) = &app.options().org {
+        org.busy.fetch_add(duration.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if app.options().ops.metrics.enabled {
         app.metrics().ops.record_execution(path, kind, outcome, duration);
     }

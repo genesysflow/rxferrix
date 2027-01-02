@@ -26,6 +26,8 @@ const SETTLE: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(250);
 /// How long a stopping server gets before it is killed (it gives its own background work 10 s).
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often to check whether a stopping server is gone. Short: nothing serves until the next one starts.
+const STOP_POLL: Duration = Duration::from_millis(5);
 
 pub struct Options {
     pub package: Option<String>,
@@ -217,7 +219,7 @@ fn stop_server(server: Option<Child>) {
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
         match child.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(STOP_POLL),
             _ => return,
         }
     }

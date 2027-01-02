@@ -13,7 +13,8 @@ use tokio::sync::watch;
 use crate::db::catalog::IndexId;
 
 /// One committed mutation: its ts and, for every written document, the old and new key in every index of its table
-/// (including `by_id`, whose key is the 16 id bytes, and `by_creation_time`).
+/// (including `by_id`, whose key is the 16 id bytes, and `by_creation_time`). A key that the write left as it was is
+/// there once, under the index's id with [`crate::db::readset::SAME_KEY`] (`by_id`'s always under its own id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitEntry {
     pub ts: u64,

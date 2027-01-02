@@ -7,7 +7,7 @@ pub async fn mine(
     SignedIn(user): SignedIn,
     limit: u32,
     #[allow(unused)]
-    _again: rxferrix::auth::SignedIn,
+    _: rxferrix::auth::SignedIn,
 ) -> Result<Vec<u32>> {
     BODY
 }
@@ -73,6 +73,7 @@ static __RXFERRIX_FN_mine: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
     name: "mine",
     visibility: ::rxferrix::__private::Visibility::Public,
     dev_only: false,
+    org: false,
     docs: "",
     handler: ::rxferrix::__private::Handler::Query(|__rxferrix_ctx, __rxferrix_args| ::std::boxed::Box::pin(async move {
         let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<
@@ -80,7 +81,7 @@ static __RXFERRIX_FN_mine: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
         >>::from_ctx(&__rxferrix_ctx)?;
         let __rxferrix_injected_2 = <rxferrix::auth::SignedIn as ::rxferrix::__private::FromCtx<
             QueryCtx,
-        >>::from_ctx(&__rxferrix_ctx)?;
+        >>::unread(&__rxferrix_ctx)?;
         let __rxferrix_decoded: __rxferrix_args_mine = ::rxferrix::__private::decode_args(
             "mine",
             __rxferrix_args,

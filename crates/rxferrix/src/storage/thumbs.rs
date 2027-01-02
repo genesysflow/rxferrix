@@ -13,7 +13,8 @@
 //! - **Cache**: a generated thumbnail is stored in the blob store at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>`, so each
 //!   variant is generated once. Deleting the file deletes its thumbnails, and the orphan sweep removes thumbnails
 //!   whose file is gone. The ETag of a variant is `"<sha256>.t1.<W>x<H>.<fit>"` (`t1`: the thumbnailer version).
-//! - At most a few thumbnails are generated at once (a semaphore), each on a blocking thread.
+//! - At most a few thumbnails are generated at once (a semaphore), each on a blocking thread. Requests for one variant
+//!   that isn't cached yet share one rendering (`StorageService::want_thumbnail`).
 //! - Built with the crate's `thumbnails` feature (default). Without it, thumbnail requests get a 501
 //!   (`thumbnails_unavailable`).
 
@@ -40,7 +41,7 @@ pub(crate) const VERSION: &str = "t1";
 pub(crate) const THUMBS_DIR: &str = "_thumbs";
 
 /// How a thumbnail fits its box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Fit {
     /// Inside `W×H`, aspect ratio kept, never scaled up.
     Contain,
@@ -58,7 +59,7 @@ impl Fit {
 }
 
 /// A requested thumbnail variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ThumbSpec {
     pub width: u32,
     pub height: u32,

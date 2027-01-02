@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use rxferrix::AppOptions;
 use rxferrix::FunctionRef;
 use rxferrix::testing::TestApp;
+use rxferrix::{App, AppOptions};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -499,6 +499,48 @@ async fn duplicate_mutations_are_applied_once() {
     let (failed_again, _) = b.mutate(7, &todos::add::path(), json!({ "text": "" }), &mut Vec::new()).await;
     assert_eq!(failed["errorData"]["code"], "empty");
     assert_eq!(failed_again, failed);
+}
+
+/// A server closes its database last, when it has told its sockets to connect again. A mutation that still arrives
+/// gets no answer, which the client would take for its failure: it sends it again, to the next server, where it runs.
+#[tokio::test]
+async fn a_mutation_that_comes_as_the_server_stops_runs_on_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = async || {
+        let app = App::open(dir.path(), AppOptions::default()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (app.clone(), addr, tokio::spawn(rxferrix::serve(listener, app)))
+    };
+    let add = |id: u64, text: &str| json!({ "type": "Mutation", "requestId": id, "udfPath": todos::add::path(), "args": { "text": text } });
+
+    let (app, addr, serving) = start().await;
+    let mut ws = Ws::connect_session(addr, "stopping").await;
+    let (first, _) = ws.mutate(0, &todos::add::path(), json!({ "text": "in time" }), &mut Vec::new()).await;
+    app.db().seal().await.unwrap();
+    ws.send(add(1, "late")).await;
+    // Also one that fails whatever the database does: whether it ran before isn't known here.
+    ws.send(json!({ "type": "Mutation", "requestId": 2, "udfPath": "todos:gone", "args": {} })).await;
+    let answer = tokio::time::timeout(Duration::from_millis(500), ws.stream.next()).await;
+    assert!(answer.is_err(), "{answer:?}");
+    app.begin_close();
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.stream.next()).await.expect("socket not closed");
+    let Some(Ok(Message::Close(Some(frame)))) = closed else { panic!("{closed:?}") };
+    assert_eq!(u16::from(frame.code), 1012);
+    serving.abort();
+    drop(app);
+
+    let (_app, addr, _serving) = start().await;
+    let mut ws = Ws::connect_session(addr, "stopping").await;
+    for _ in 0..2 {
+        // (The client wouldn't send the first one again, which was answered: it is for what the server remembers.)
+        let (again, _) = ws.mutate(0, &todos::add::path(), json!({ "text": "in time" }), &mut Vec::new()).await;
+        assert_eq!((&again["success"], &again["ts"]), (&json!(true), &first["ts"]));
+        let (late, _) = ws.mutate(1, &todos::add::path(), json!({ "text": "late" }), &mut Vec::new()).await;
+        assert_eq!(late["success"], true, "{late}");
+    }
+    let t = ws.subscribe(0, 0, &todos::list::path(), json!({})).await;
+    assert_eq!(texts(&t["modifications"][0]["value"]), ["late", "in time"]);
 }
 
 /// Live aggregates over a real socket: a write to one group updates only the subscriptions reading it.

@@ -45,6 +45,8 @@ Upgrades that change the data but leave it readable by earlier versions are not 
 
 Over a version that isn't one-way, stop the new server and start the old binary on the same data directory.
 
+If you have [replaced the server key](/operations/server-key) since the upgrade, 0.28 and older don't start: they can't read the new `auth_secret.key`. Go back as over a one-way version, with a backup from before that was made with `--include-secret`, into an empty data directory.
+
 Over a one-way version, restore the pre-upgrade backup with the old binary:
 
 ```sh
@@ -59,7 +61,7 @@ Everything written since the upgrade is lost: documents, uploads to local storag
 
 The server doesn't check the client's version. `@rxferrix/client` sends its version in the `Connect` message (`clientVersion`), and the server ignores it. What both sides must agree on is:
 
-- **The wire protocol**, version 1 ([wire protocol](/PROTOCOL)). Additions that old clients wouldn't understand are negotiated: a client lists the optional features it supports in `Connect` (`features`, currently `"diffs"`), and the server only uses those. The server ignores fields it doesn't know in client messages. A client message `type` it doesn't know closes the connection with `FatalError`; the client logs and ignores a server message type it doesn't know.
+- **The wire protocol**, version 1 ([wire protocol](/PROTOCOL)). Additions that old clients wouldn't understand are negotiated: a client lists the optional features it supports in `Connect` (`features`, currently `"diffs"` and `"hashes"`), and the server only uses those. The server ignores fields it doesn't know in client messages. A client message `type` it doesn't know closes the connection with `FatalError`; the client logs and ignores a server message type it doesn't know.
 - **Your app's functions and types.** The generated `api.ts` and `dataModel.ts` describe the server they were generated from. A browser tab still running the previous frontend talks to the new server: renamed or removed functions, and changed argument or return types, fail there until the page reloads.
 - **The HTTP endpoints** that `@rxferrix/client` uses for auth and file storage, which can change in a minor version like the rest of the API (the changelog says when).
 

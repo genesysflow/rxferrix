@@ -33,14 +33,17 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 ```jsonc
 // First message on every socket. sessionId is a UUID that stays stable for the life of the client object across
 // reconnects. connectionCount is 0 for the first socket and incremented on each reconnect. features (optional)
-// lists protocol features the client supports: "diffs" (results may arrive as diffs, see "Result diffs").
+// lists protocol features the client supports: "diffs" (results may arrive as diffs, see "Result diffs") and "hashes"
+// (see "Results the client still has").
 { "type": "Connect", "sessionId": "8f1c…", "connectionCount": 0, "lastCloseReason": null, "clientVersion": "0.9.0",
-  "features": ["diffs"] }
+  "features": ["diffs", "hashes"] }
 
 // Add or remove subscriptions. baseVersion must equal the server's current querySet version for this socket, and
-// newVersion = baseVersion + 1. queryId is chosen by the client, is unique per client, and is never reused.
+// newVersion = baseVersion + 1. queryId is chosen by the client, is unique per client, and is never reused. have
+// (optional) is the hash of a result that the client has and that the query's may be equal to ("Results the client still has").
 { "type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
     { "type": "Add", "queryId": 0, "udfPath": "todos:list", "args": {} },
+    { "type": "Add", "queryId": 1, "udfPath": "todos:archive", "args": {}, "have": "kq3P0cT1mXb_9ZaY" },
     { "type": "Remove", "queryId": 3 }
 ] }
 
@@ -54,6 +57,8 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 // the token's user (or admin), every query is re-evaluated for the new identity, and the next Transition carries
 // endVersion.identity = baseVersion + 1 (with the results that changed). Invalid, expired, or its session ended
 // (signed out, revoked): AuthError, then the server closes the socket; the identity is unchanged.
+// Can't be checked right now (the database fails, another server is becoming the primary): FatalError, and the client
+// connects again with the same token.
 { "type": "Authenticate", "baseVersion": 0, "token": "eyJ…" }
 
 // Keepalive answer to a server Ping (optional for the client to send unprompted).
@@ -72,6 +77,7 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
   "modifications": [
     { "type": "QueryUpdated", "queryId": 0, "value": [/* fn result */], "logLines": [] },
     { "type": "QueryUpdated", "queryId": 2, "diff": {"$a": [[/* new doc */], 19, -1]}, "logLines": [] },
+    { "type": "QueryUpdated", "queryId": 4, "unchanged": true, "logLines": [] },
     { "type": "QueryFailed",  "queryId": 1, "errorMessage": "…", "errorData": null, "logLines": [] },
     { "type": "QueryRemoved", "queryId": 3 }
   ] }
@@ -103,6 +109,9 @@ When the server shuts down or hands over to a new process (`serve --takeover`), 
 code **1012** ("service restart"). The client reconnects right away (within 250 ms of jitter, the backoff reset)
 instead of backing off: during a takeover the listening socket stays open, so the connection waits for the new
 process rather than being refused.
+
+A mutation that arrives too late to run on that server gets no `MutationResponse`. The client sends it again on the
+next socket, as it does every mutation without a response (guarantee 7).
 
 ## Server guarantees
 
@@ -158,7 +167,8 @@ the new result as a change to **the result this socket last received for that qu
 value or a diff). The server tracks exactly that per socket, so the client stays in sync with nothing more than
 applying each diff to its copy of the server's result (not to an optimistically updated view). The server sends
 `value` instead whenever the diff wouldn't be clearly smaller, and always for a query's first result on a socket and
-after a `QueryFailed`. A new socket starts over: every first result is a `value`.
+after a `QueryFailed`. A new socket starts over: every first result is a `value`, or the one the client
+[still has](#results-the-client-still-has).
 
 A diff is a JSON object, applied to the previous result:
 
@@ -171,8 +181,32 @@ A diff is a JSON object, applied to the previous result:
 
 A diff that doesn't fit (an op past the end, a missing key, an array diff for a non-array) means the client's copy
 isn't what the server diffed against: the client drops the whole Transition (nothing applied) and reconnects, which
-starts over from full values. The reference implementations are `sync::diff::apply` (in the `rxferrix` crate, internal) and
+starts over from full values (without `have`). The reference implementations are `sync::diff::apply` (in the `rxferrix` crate, internal) and
 `packages/client/src/diff.ts`; `crates/rxferrix/tests/it/diff_fixtures.rs` checks they agree.
+
+## Results the client still has
+
+To a client that sends the feature `"hashes"`, a `QueryUpdated` with a `value` or a `diff` also carries `hash`, a string
+that stands for the whole new result: equal results have the same one, on every server and after a restart, and results
+that differ have different ones. It is left out for results that are hardly longer than a hash (under 256 bytes of JSON).
+
+A client that connects again can send the hash of a result it still has as `have` of the query's `Add`. If that is the
+query's result, its first `QueryUpdated` says `"unchanged": true`, without a value or a hash: the client goes on with the
+result and the hash it has, and later diffs apply to them. In any other case it gets a `value` as usual. The query runs
+either way.
+
+- The hash belongs to the result **as the server sent it**. A client drops it with the result, when the query fails, and
+  when an update comes without one (an older server).
+- After a diff that doesn't fit, or `unchanged` for a query it has no result for, the client's results may not be what
+  the server takes them for: it connects again without `have`.
+- `have` says nothing about who may see the result: the query runs as the socket's identity, and only a result equal to
+  the one that gives is confirmed.
+
+`have` can also be the hash of **another query's** result, on any `Add`, where the two are probably the same. The
+reference client does so in paginated lists: to load more, it subscribes to the last page again with an `endCursor`, and
+says that it has that page already. On `unchanged`, the result is the one the client named, **as it was when it sent the
+`Add`**: the other query may have changed or been removed since, so the client keeps a copy (with its hash) until the
+first `QueryUpdated` or `QueryFailed`. It doesn't show that copy as the query's result before.
 
 ## Versioning and reconnect details
 
@@ -198,9 +232,11 @@ Nothing here changes the messages or the guarantees above; it describes how the 
 
 - The server runs each distinct query once per invalidation and sends the result to every socket subscribed to it.
   Queries are shared by `(udfPath, canonical args, identity scope)`, where the scope is what the query's last run
-  read of `ctx.auth`: nothing (shared by every socket), the user or admin id (shared by that principal's sockets;
-  all anonymous sockets share one), or the session id (one session). Tokens and session ids never key a query
-  that doesn't read the session id.
+  read of `ctx.auth`: nothing (shared by every socket), only whether a user or an admin is signed in (shared by all
+  who are; anonymous sockets share one), the user or admin id (shared by that principal's sockets), or the session id
+  (one session). Tokens and session ids never key a query that doesn't read the session id.
+- When many sockets subscribe to a query that nobody has run yet, their sessions' first runs are queued side by side,
+  and the first to finish answers all those its result is valid for, whose own runs are dropped.
 - The server brings every shared query to one snapshot ts per round, so a Transition's results are valid at its
   `endVersion.ts` even when they come from queries shared with other sockets (guarantee 1). A `ModifyQuerySet` whose
   queries are already live elsewhere is answered from their current results, without running them.
@@ -252,7 +288,8 @@ after any failed connection. It bounds per-socket resource use with these limits
 These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP mutations are not deduplicated.
 
 - **On reconnect**, the client creates a fresh server state (versions start at 0). It sends `Connect`, then
-  `Authenticate` if it has a token, then one `ModifyQuerySet` adding every live query (new queryIds are fine), then
+  `Authenticate` if it has a token, then one `ModifyQuerySet` adding every live query (new queryIds are fine; with
+  `have` where it holds a result's hash), then
   re-sends every mutation that does not yet have a `MutationResponse`, with its original `requestId` (see guarantee
   7: the server runs each `(sessionId, requestId)` at most once). Actions in flight when the socket drops are
   rejected with a "connection lost" error, because actions are not idempotent. A mutation is not re-sent, and its
@@ -269,8 +306,9 @@ These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP muta
 
 `POST /api/query`, `POST /api/mutation`, `POST /api/action` with body `{ "path": "todos:list", "args": {} }` and an
 optional `Authorization: Bearer <access token>`. Without the header the call is anonymous; with an invalid, expired
-or signed-out token it fails with 401 and `errorData.code = "invalid_token"` (never silently anonymous; in the auth
-endpoints' error shape, without `logLines`). A function that needs a signed-in caller, called without a token, fails
+or signed-out token it fails with 401 and `errorData.code = "invalid_token"`, or with 503 and
+`primary_unavailable` while the server can't tell (never silently anonymous; in the auth endpoints' error shape,
+without `logLines`). A function that needs a signed-in caller, called without a token, fails
 like any user error: 400 with `errorData.code = "unauthenticated"` (401 is only for a token that was sent and isn't
 valid). Branch on `errorData.code`, not the status.
 
@@ -294,7 +332,7 @@ valid). Branch on `errorData.code`, not the status.
 - **Access token**: a JWT, `{"alg":"HS256","typ":"JWT"}`, claims `{ iss: "rxferrix", typ: "access", sub, sid, adm?, iat,
   exp }`. `sub` is the `Id<User>` (or the `Id<Admin>` when `adm: true`), `sid` the `Id<Session>`. Lifetime 15 minutes
   by default. Signed with a key derived from `<data dir>/auth_secret.key` (created on first start, mode 0600; deleting
-  it signs everyone out). Validation checks the header, the signature (constant time), `iss`, `typ`, `exp`, and that
+  it signs everyone out, `key replace` puts another in its place without that). Validation checks the header, the signature (constant time), `iss`, `typ`, `exp`, and that
   the session still exists and is unexpired (so sign-out and revocation apply immediately to new sockets and HTTP
   calls; sockets already authenticated with it get `AuthError` right away, guarantee 10). The access token never
   outlives its session (its `exp` is capped at the session's expiry).
@@ -312,7 +350,8 @@ valid). Branch on `errorData.code`, not the status.
   the issuer's verifier: RS256, ES256 or EdDSA against the issuer's JWKS (by `kid`), then `exp` (required) and `nbf`
   with a leeway (60s), and `aud`. Its subject maps to a rxferrix user (created on first sight), so the identity is an
   ordinary user without a session id. The client simply passes the provider's token getter:
-  `client.setAuth(({ forceRefresh }) => clerk.session.getToken({ skipCache: forceRefresh }))`.
+  `client.setAuth(async ({ forceRefresh }) => (await clerk.session?.getToken({ skipCache: forceRefresh })) ?? null)`
+  (`null`, not an exception, once the user is signed out there).
 
 ### Endpoints
 
@@ -517,7 +556,7 @@ same caching and security headers. Generated once, then cached on the server (at
   bombs cost nothing), or a file over 32 MiB; `invalid_image`: the bytes can't be decoded.
 - **429** `rate_limited` with `Retry-After` and `{ "retryAfterSecs": n }`: variants not yet cached are limited per client IP (default burst 100, 120
   per minute; `StorageConfig::thumbnail_rate_limit`), so a loop over sizes can't spend the server's CPU and disk.
-  Cached variants are served regardless.
+  Cached variants are served regardless, and so are those that another request is having generated at that moment.
 
 **Content-Disposition and active content.** Images (png, jpeg, gif, webp, avif, bmp, ico), audio, video,
 `text/plain`, `text/csv`, `application/json` and `application/pdf` are `inline`; everything else, in particular

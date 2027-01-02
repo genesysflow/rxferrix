@@ -12,7 +12,8 @@
 //!   gets its result only after the batch commits, and every mutation still gets its own ts; the commit, the `_meta`
 //!   update and the page writes to the WAL are paid once per batch instead of once per mutation. A mutation known to
 //!   be slow (over [`SLOW_WRITE`] lately, per path) commits the batch before it starts instead of joining it, so it
-//!   doesn't hold the others' results back. See [`WriterShared`].
+//!   doesn't hold the others' results back. Where commits are slow ([`SLOW_COMMIT`]), they happen on a thread of their
+//!   own instead of one of the runtime's, which goes on with other requests. See [`WriterShared`].
 //! * **Reads** use read-only connections. A [`Snapshot`] is a read transaction: `BEGIN` followed by a read of
 //!   `_meta.ts`. The first read pins the WAL snapshot, and because the writer updates `_meta.ts` in the same transaction
 //!   as the data, the value read is exactly the commit ts the snapshot reflects. One snapshot can serve several
@@ -27,8 +28,10 @@ mod allocator;
 mod batch_guard;
 pub mod catalog;
 pub mod checkpoint;
+mod commit_pool;
 pub mod dedup;
 pub mod floats;
+pub(crate) mod gate;
 pub mod index_keys;
 pub mod journal;
 pub mod pagination;
@@ -58,6 +61,7 @@ use crate::writelog::WriteLog;
 
 pub(crate) use txn::WriteState;
 pub use txn::WriteTxn;
+pub(crate) use writer::NotCommitted;
 use writer::{CommitThread, Undo, Writer, WriterGuard, WriterShared, finish_members};
 
 /// Default number of reader connections: one and a half per core (as `std::thread::available_parallelism`, which
@@ -114,7 +118,9 @@ pub const BATCH_AGE_COMMITS: u32 = 4;
 /// Group commit: the longest a batch stays open, however slow commits are. Like [`BATCH_AGE`], it is checked when a
 /// mutation finishes: one that runs long keeps the batch open until it ends.
 pub const MAX_BATCH_AGE: Duration = Duration::from_millis(32);
-/// Group commit: commits that take at least this long are worth sparing: batches linger ([`LINGER_COMMITS`]).
+/// Group commit: commits that take at least this long are worth sparing: batches linger ([`LINGER_COMMITS`]). And worth
+/// handing to another thread, which takes some 20 µs: one of the runtime's would wait for the disk instead of reading
+/// what clients send.
 pub const SLOW_COMMIT: Duration = Duration::from_micros(200);
 /// Group commit: a batch that nobody is waiting to continue, but smaller than the last two were, stays open for the
 /// last commit's time divided by this (at most [`MAX_LINGER`]), or until it is as large.
@@ -124,7 +130,7 @@ pub const SLOW_COMMIT: Duration = Duration::from_micros(200);
 /// that commit and then for their own: two commits for each round. Measured with `bench_writes` and `bench_transfer`
 /// (2026-12-30, medians of five runs, in memory with 1.2 ms added to each sync, as this machine's disk takes about that
 /// but not steadily): 2 writers in a loop went from 750 mutations/s at p99 86 ms to 1,446/s at 1.5 ms (see also
-/// [`WriterShared::release`]), 16 from 7,400/s at p99 3.4 ms to 9,426/s at 2.4 ms, 64 from 25.9k/s to 29.6k/s; sockets
+/// [`WriterShared`]'s `commit_elsewhere`), 16 from 7,400/s at p99 3.4 ms to 9,426/s at 2.4 ms, 64 from 25.9k/s to 29.6k/s; sockets
 /// with one call in flight 4% to 20% more (2 to 64 of them), and nothing changed for sockets with 40, or where commits
 /// are fast.
 ///
@@ -169,6 +175,15 @@ pub struct Database {
     writer: Arc<WriterShared>,
 }
 
+/// Waits for a database file to be closed ([`Database::closed`]).
+pub(crate) struct Closed(pub(crate) tokio::sync::watch::Receiver<()>);
+
+impl Closed {
+    pub(crate) async fn wait(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
 /// Options for [`Database::open_with`].
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -187,6 +202,9 @@ pub struct OpenOptions {
     /// The schema check already ran on this database file (a takeover checked its copy before swapping it in,
     /// `crate::ops::takeover`): skip it, and open these tables as *migrating*.
     pub prechecked: Option<Vec<String>>,
+    /// A copy that is deleted again, never the only one of anything: nothing is synced to the disk (`fsync_commits`
+    /// is then for nothing).
+    pub scratch: bool,
 }
 
 impl Default for OpenOptions {
@@ -198,9 +216,32 @@ impl Default for OpenOptions {
             fsync_commits: true,
             writer_cache_size: DEFAULT_WRITER_CACHE_SIZE,
             prechecked: None,
+            scratch: false,
         }
     }
 }
+
+/// A journal entry is of a database whose tables have other numbers than this one's.
+#[derive(Debug)]
+pub(crate) struct OtherTables {
+    ts: u64,
+    number: u32,
+    there: String,
+    here: Option<String>,
+}
+
+impl std::fmt::Display for OtherTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let OtherTables { ts, number, there, here } = self;
+        write!(f, "journal entry ts {ts}: table number {number} is `{there}` in the journal, but here ")?;
+        match here {
+            Some(here) => write!(f, "`{here}`"),
+            None => write!(f, "there is none"),
+        }
+    }
+}
+
+impl std::error::Error for OtherTables {}
 
 impl Database {
     /// Open `<dir>/data.db`, creating it if needed, and reconcile the catalog with `tables`.
@@ -229,10 +270,7 @@ impl Database {
         search::vector::register_extension();
         let path = dir.join("data.db");
         crate::ops::backup::create_private_file(&path).with_context(|| format!("creating {}", path.display()))?;
-        let mut writer = storage::open_writer(&path)?;
-        if options.fsync_commits {
-            writer.pragma_update(None, "synchronous", "FULL")?;
-        }
+        let mut writer = storage::open_writer_as(&path, options.scratch)?;
         // A negative cache_size is in KiB.
         writer.pragma_update(
             None,
@@ -262,11 +300,21 @@ impl Database {
             // Rows a previous run didn't ship count towards the bound from the start.
             journal.set_pending_bytes(journal::stats(&writer)?.map(|s| s.3).unwrap_or(0));
         }
+        // Only now: what precedes is some 120 commits in a new database (every table and index), and none needs to wait
+        // for the disk by itself. Together they do, once: nothing may be answered or shipped that a power loss undoes.
+        if options.fsync_commits && !options.scratch {
+            writer.pragma_update(None, "synchronous", "FULL")?;
+            let wal = dir.join("data.db-wal");
+            if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+                std::fs::OpenOptions::new().write(true).open(&wal)?.sync_all().context("syncing the database")?;
+                crate::ops::backup::sync_dir(dir)?;
+            }
+        }
         let checkpointer = checkpoint::Checkpointer::start(&path)?;
         checkpoint::install_hook(&writer, checkpointer.signal());
         let batch_guard = Arc::new(batch_guard::BatchGuard::default());
         batch_guard::install(&writer, &batch_guard);
-        let writer = Arc::new(WriterShared {
+        let writer = Arc::new_cyclic(|shared| WriterShared {
             lock: Arc::new(tokio::sync::Mutex::new(Writer {
                 conn: writer,
                 batch: None,
@@ -274,18 +322,24 @@ impl Database {
                 responses,
                 last_commit: Duration::ZERO,
                 linger: Default::default(),
+                #[cfg(test)]
+                pretended: Default::default(),
                 checkpoint: checkpointer.signal().clone(),
                 batch_guard,
+                open: Default::default(),
             })),
             waiting: AtomicUsize::new(0),
             durations: Mutex::new(std::collections::HashMap::new()),
-            write_log: write_log.clone(),
             journal: journal.clone(),
             sealed: std::sync::atomic::AtomicBool::new(false),
-            committer: Default::default(),
+            following: std::sync::atomic::AtomicBool::new(false),
+            gate: Arc::new(gate::Gate::new(write_log.clone())),
+            committer: writer::Committer::new(shared),
+            #[cfg(test)]
+            pretend_quick: Default::default(),
         });
         Ok(Database {
-            _commit_thread: CommitThread::start(&writer)?,
+            _commit_thread: CommitThread(writer.clone()),
             writer,
             journal,
             readers: Arc::new(ReaderPool {
@@ -300,6 +354,17 @@ impl Database {
             ann,
             _checkpointer: checkpointer,
         })
+    }
+
+    /// Told when the database is closed, with everything that writes to its files. That is after the last handle on
+    /// it is gone: dropping it takes a moment, on whichever thread does. SQLite deletes a WAL by its path when the last
+    /// connection closes, so before that nothing else may be put there.
+    pub(crate) async fn closed(&self) -> Closed {
+        let guard = self.writer.lock().await;
+        let closed = Closed(guard.open.subscribe());
+        // (A batch may have been left open for us.)
+        self.writer.release(guard);
+        closed
     }
 
     /// The HNSW vector indexes ([`search::ann`]).
@@ -323,6 +388,43 @@ impl Database {
 
     pub fn write_log(&self) -> &Arc<WriteLog> {
         &self.write_log
+    }
+
+    /// Holds commits back until another server has them ([`gate`]).
+    pub(crate) fn gate(&self) -> &gate::Gate {
+        &self.writer.gate
+    }
+
+    pub(crate) fn shared_gate(&self) -> Arc<gate::Gate> {
+        self.writer.gate.clone()
+    }
+
+    /// What was read at `ts` may be answered: it is published, or nothing waits to be, and it is the latest ([`gate`]).
+    pub(crate) async fn settled(&self, ts: u64) -> anyhow::Result<()> {
+        if !self.gate().is_shut() {
+            return Ok(());
+        }
+        let mut failures = self.gate().failures();
+        tokio::select! {
+            biased;
+            _ = failures.wait_for(|failed| *failed) => return Err(crate::error::Unconfirmed.into()),
+            _ = self.write_log.wait_for(ts) => {}
+        }
+        self.gate().current().await
+    }
+
+    /// The same for what a transaction has read that was then rolled back: also what a batch wrote that hadn't committed
+    /// yet.
+    pub(crate) async fn all_settled(&self) -> anyhow::Result<()> {
+        if !self.gate().is_shut() {
+            return Ok(());
+        }
+        // One that does nothing is answered after everything before it.
+        self.begin_write().await?.commit_with(|_, _| Ok(())).await.map(|_| ())
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.writer.sealed.load(Ordering::SeqCst)
     }
 
     /// Refuse every write from now on, once the ones in flight have committed: what a server does before it lets go
@@ -354,6 +456,12 @@ impl Database {
     /// no mutation is in flight), committed if `f` succeeds. For bookkeeping outside the document model that must
     /// not race with commits (the replicator's trims and `_meta` keys, switching the journal). Doesn't bump the ts.
     pub(crate) async fn with_writer<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        self.ensure_not_following()?;
+        self.keep_books(f).await
+    }
+
+    /// The same, also while this database follows another one: for what isn't part of what it follows.
+    pub(crate) async fn keep_books<R>(&self, f: impl FnOnce(&Connection) -> anyhow::Result<R>) -> anyhow::Result<R> {
         let mut guard = self.writer.lock().await;
         if self.writer.sealed.load(Ordering::SeqCst) {
             self.writer.release(guard);
@@ -410,7 +518,7 @@ impl Database {
 
     async fn replay_with(&self, entry: &journal::JournalEntry, validate: bool) -> anyhow::Result<u64> {
         let changes = entry.parse_changes()?;
-        let txn = self.begin_write().await?;
+        let txn = self.begin_replay_or_write("").await?;
         txn.with_state(|s| self.apply_entry(s, entry, &changes, validate))?;
         let ts = txn.commit_with(|_, _| Ok(())).await?;
         anyhow::ensure!(ts == entry.ts, "replaying journal entry ts {} committed ts {ts}", entry.ts);
@@ -425,24 +533,39 @@ impl Database {
     ///
     /// It holds the writer, and the calling thread, until every entry is applied: the caller bounds `entries`.
     pub async fn replay_batch(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
-        self.replay_batch_with(entries, false).await
+        self.replay_batch_with(entries, Vec::new(), false).await
+    }
+
+    /// Like [`replay_batch`](Self::replay_batch), with the responses of the mutations that made these commits, which are
+    /// recorded in the same transaction ([`dedup`]).
+    pub(crate) async fn replay_batch_recording(
+        &self,
+        entries: &[journal::JournalEntry],
+        responses: Vec<dedup::Record>,
+    ) -> anyhow::Result<u64> {
+        self.replay_batch_with(entries, responses, false).await
     }
 
     /// Like [`replay_batch`](Self::replay_batch), but every document written must match its table's type (unless the
     /// table is migrating): a takeover catching up on what the old server wrote after the copy
     /// (`crate::ops::takeover`).
     pub async fn replay_batch_checked(&self, entries: &[journal::JournalEntry]) -> anyhow::Result<u64> {
-        self.replay_batch_with(entries, true).await
+        self.replay_batch_with(entries, Vec::new(), true).await
     }
 
-    async fn replay_batch_with(&self, entries: &[journal::JournalEntry], validate: bool) -> anyhow::Result<u64> {
+    async fn replay_batch_with(
+        &self,
+        entries: &[journal::JournalEntry],
+        responses: Vec<dedup::Record>,
+        validate: bool,
+    ) -> anyhow::Result<u64> {
         if entries.is_empty() {
             // Not from the writer: it may be at a ts of the open group, which hasn't committed.
             return Ok(self.snapshot().await?.ts);
         }
         // Parsed before the writer is taken.
         let changes = entries.iter().map(|e| e.parse_changes()).collect::<anyhow::Result<Vec<_>>>()?;
-        let txn = self.begin_write().await?;
+        let txn = self.begin_replay_or_write("").await?;
         let mut commits = Vec::with_capacity(entries.len());
         txn.with_state(|s| {
             for (entry, changes) in entries.iter().zip(&changes) {
@@ -451,7 +574,7 @@ impl Database {
             }
             Ok(())
         })?;
-        txn.commit_replayed(commits).await
+        txn.commit_replayed(commits, responses).await
     }
 
     /// Write the changes of `entry`, the commit after the one `s` is at.
@@ -471,21 +594,14 @@ impl Database {
         s.now = entry.time;
         s.force_ts_bump = true;
         for change in changes {
-            let table = self
-                .catalog
-                .table_by_number(change.id.table_number())
-                .with_context(|| {
-                    format!("journal entry ts {}: no table number {}", entry.ts, change.id.table_number())
-                })?
-                .clone();
-            anyhow::ensure!(
-                table.name == change.table,
-                "journal entry ts {}: table number {} is `{}` here but `{}` in the journal",
-                entry.ts,
-                table.number,
-                table.name,
-                change.table
-            );
+            let number = change.id.table_number();
+            let table = self.catalog.table_by_number(number).filter(|table| table.name == change.table).cloned();
+            let table = table.ok_or_else(|| OtherTables {
+                ts: entry.ts,
+                number,
+                there: change.table.clone(),
+                here: self.catalog.table_by_number(number).map(|table| table.name.clone()),
+            })?;
             if validate
                 && let (Some(doc), Some(def)) = (change.doc.as_ref(), table.def.as_ref())
                 && !self.catalog.is_migrating(&table.name)
@@ -500,6 +616,16 @@ impl Database {
             s.apply_change(&table, change.id, change.doc.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Commit nothing: a ts of its own, which followers get like any other. Returns it once it is published.
+    pub(crate) async fn commit_nothing(&self) -> anyhow::Result<u64> {
+        let txn = self.begin_write().await?;
+        txn.with_state(|s| {
+            s.force_ts_bump = true;
+            Ok(())
+        })?;
+        txn.commit_with(|_, _| Ok(())).await
     }
 
     /// Open a read snapshot at the latest committed ts.
@@ -593,6 +719,23 @@ impl Database {
         })
     }
 
+    /// Have commits count as slow, if `at_least` says so, and writes as quick. Returns how many commits there were so far.
+    #[cfg(test)]
+    pub(crate) async fn pretend_commits_take(&self, at_least: Duration) -> u64 {
+        let mut writer = self.writer.lock().await;
+        self.writer.pretend_quick.store(true, Ordering::Relaxed);
+        writer.pretended.at_least = at_least;
+        writer.last_commit = at_least;
+        let commits = writer.pretended.commits;
+        self.writer.release(writer);
+        commits
+    }
+
+    /// How long a mutation has lately held the writer, by its path; `None` if it hasn't run yet.
+    pub(crate) fn expected_write(&self, path: &str) -> Option<Duration> {
+        self.writer.expected(path)
+    }
+
     /// Lock the writer and begin a write transaction: a savepoint in the open batch, or in a new one (group commit).
     pub async fn begin_write(&self) -> anyhow::Result<Arc<WriteTxn>> {
         self.begin_write_as("").await
@@ -601,6 +744,23 @@ impl Database {
     /// [`Database::begin_write`] for a mutation: `label` (its path) keys how long its transactions take, so a slow
     /// one commits the open batch first instead of joining it ([`SLOW_WRITE`]).
     pub async fn begin_write_as(&self, label: &str) -> anyhow::Result<Arc<WriteTxn>> {
+        self.ensure_not_following()?;
+        self.begin_replay_or_write(label).await
+    }
+
+    /// Refuse every write but replayed commits from now on: this database follows another one (`crate::ops::follow`).
+    pub(crate) fn set_following(&self) {
+        self.writer.following.store(true, Ordering::SeqCst);
+    }
+
+    fn ensure_not_following(&self) -> anyhow::Result<()> {
+        if self.writer.following.load(Ordering::SeqCst) {
+            return Err(crate::UserError::new("read_only", "This server is a read-only follower").into());
+        }
+        Ok(())
+    }
+
+    async fn begin_replay_or_write(&self, label: &str) -> anyhow::Result<Arc<WriteTxn>> {
         let guard = self.writer.lock().await;
         if self.writer.sealed.load(Ordering::SeqCst) {
             self.writer.release(guard);
@@ -615,7 +775,9 @@ impl Database {
         };
         // (A batch that lost its transaction isn't left open for a waiter, see `release`; checked here all the same,
         // since joining one would begin a transaction of this write's own.)
-        if conn.writer().batch.is_some() && (self.writer.expected(label) > SLOW_WRITE || conn.writer().batch_lost()) {
+        if conn.writer().batch.is_some()
+            && (self.writer.expected(label).is_some_and(|e| e > SLOW_WRITE) || conn.writer().batch_lost())
+        {
             let finished = self.writer.commit_batch(conn.writer_mut());
             finish_members(finished);
         }
@@ -628,7 +790,7 @@ impl Database {
                 }
                 writer.responses.resync(&writer.conn).context("loading the recorded mutation responses")?;
             }
-            let batch = conn.writer().begin_batch()?;
+            let batch = conn.writer().begin_batch().inspect_err(|_| self.gate().commit_failed())?;
             conn.writer_mut().open_batch(batch);
             // Nothing else is in the batch yet: undoing this transaction is rolling back the whole SQLite transaction,
             // which spares the savepoint's two statements when there is no queue to batch with.
@@ -654,12 +816,15 @@ impl Database {
             // Decided here, under the writer lock (the switch only changes under it): all or nothing per transaction.
             journal: self.journal.is_enabled().then(journal::Changes::default),
             force_ts_bump: false,
+            rewrites: false,
             half_written: false,
+            recent: Default::default(),
         };
         Ok(Arc::new(WriteTxn {
             state: Mutex::new(Some(state)),
             catalog: self.catalog.clone(),
             on_commit: Mutex::new(Vec::new()),
+            on_published: Mutex::new(Vec::new()),
             deadline: Mutex::new(None),
         }))
     }
@@ -682,8 +847,9 @@ fn check_sqlite_build() {
             tracing::warn!(
                 "SQLite was built with SQLITE_ENABLE_MEMORY_MANAGEMENT: its reader connections share one page cache behind \
                  a global mutex, so queries won't run faster in parallel. Build with \
-                 LIBSQLITE3_FLAGS=\"-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0\": apps created with \
-                 `rxferrix new` set it in their .cargo/config.toml; copy that file into this app's directory."
+                 LIBSQLITE3_FLAGS=\"-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC=1\": \
+                 apps created with `rxferrix new` set it in their .cargo/config.toml; copy that file into this app's \
+                 directory."
             );
         }
     });
@@ -970,6 +1136,29 @@ mod tests {
         assert_eq!(v, 599);
     }
 
+    /// Whoever puts another file in its place waits for that ([`Database::closed`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_is_told_when_the_files_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = |file: &str| dir.path().join(format!("{file}-wal")).exists();
+        for _ in 0..20 {
+            let db = Arc::new(Database::open_with(dir.path(), &[], &OpenOptions::default()).unwrap());
+            let logs = crate::exec_log::Logs::open(&dir.path().join("aux.db"), Default::default()).unwrap();
+            db.with_writer(|c| storage::write_meta(c, "probe", 1i64.into())).await.unwrap();
+            assert!(left("data.db") && left("aux.db"));
+            let (data, log) = (db.closed().await, logs.closed());
+            // The last handle is dropped elsewhere.
+            let (other, weak) = (db.clone(), Arc::downgrade(&db));
+            drop((db, logs));
+            let closing = tokio::task::spawn_blocking(move || drop(other));
+            data.wait().await;
+            assert!(weak.upgrade().is_none() && !left("data.db"));
+            log.wait().await;
+            assert!(!left("aux.db"));
+            closing.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn fsync_commits_sets_synchronous_full() {
         for (fsync, expected) in [(false, 1), (true, 2)] {
@@ -1194,10 +1383,12 @@ mod tests {
     #[tokio::test]
     async fn a_batch_left_open_commits_by_itself() {
         let (dir, db) = lossy(false).await;
+        assert!(!db.writer.committer.runs(), "only once it is needed");
         let before = durable(dir.path());
         expect(&db, 3).await;
         let started = Instant::now();
         assert_eq!(write_one(&db).await, before.3 + 1);
+        assert!(db.writer.committer.runs());
         assert!(started.elapsed() >= MAX_LINGER, "it lingered");
         assert_eq!(durable(dir.path()), one_more(before, false));
         // It was in vain: the next one commits at once. (The commit before was as fast as a test's are.)
@@ -1257,6 +1448,99 @@ mod tests {
         });
         txn.commit_with(|_, _| Ok(())).await.unwrap();
         assert_eq!(rx.await.unwrap().as_deref(), Some("rxferrix-commit"));
+    }
+
+    /// A write that leaves a document as it is writes nothing: no new ts, which queries would rerun for.
+    #[tokio::test]
+    async fn replacing_a_document_with_itself_writes_nothing() {
+        use serde_json::json;
+        let (_dir, db) = lossy(true).await;
+        let write = async |f: &dyn Fn(query::MutationDb) -> futures::future::BoxFuture<'static, crate::Result<()>>| {
+            let txn = db.begin_write().await.unwrap();
+            f(query::MutationDb::new(txn.clone())).await.unwrap();
+            txn.commit_with(|_, _| Ok(())).await.unwrap()
+        };
+        let txn = db.begin_write().await.unwrap();
+        let doc = json!({ "a": 1, "zero": 0.0, "list": [1, { "b": null }], "text": "é" });
+        let id = query::MutationDb::new(txn.clone()).insert_raw("t", doc.clone()).await.unwrap();
+        let ts = txn.commit_with(|_, _| Ok(())).await.unwrap();
+        let patch = |patch: serde_json::Value| {
+            let id = id.clone();
+            move |db: query::MutationDb| -> futures::future::BoxFuture<'static, crate::Result<()>> {
+                let (id, patch) = (id.clone(), patch.clone());
+                Box::pin(async move { db.patch_raw(&id, patch).await })
+            }
+        };
+        for same in [json!({}), json!({ "a": 1 }), json!({ "text": "é", "zero": 0.0 }), doc.clone()] {
+            assert_eq!(write(&patch(same.clone())).await, ts, "{same}");
+        }
+        let replace = {
+            let (id, doc) = (id.clone(), doc.clone());
+            move |db: query::MutationDb| -> futures::future::BoxFuture<'static, crate::Result<()>> {
+                let (id, doc) = (id.clone(), doc.clone());
+                Box::pin(async move { db.replace_raw(&id, doc).await })
+            }
+        };
+        assert_eq!(write(&replace).await, ts);
+        // Equal as numbers, but stored and sent differently.
+        for (n, other) in [json!({ "zero": -0.0 }), json!({ "a": 1.0 }), json!({ "a": 2 })].into_iter().enumerate() {
+            assert_eq!(write(&patch(other.clone())).await, ts + 1 + n as u64, "{other}");
+        }
+        assert_eq!(write(&replace).await, ts + 4);
+    }
+
+    /// Where commits are slow, the runtime goes on meanwhile, even with a single thread.
+    #[tokio::test]
+    async fn a_slow_commit_keeps_no_thread_of_the_runtime() {
+        let (dir, db) = lossy(false).await;
+        let before = durable(dir.path());
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // (Commits are as fast as a test's are: the hook is what takes long here.)
+        txn.on_commit(move || {
+            let on = std::thread::current().name().map(str::to_owned);
+            let waited = wait.recv_timeout(Duration::from_secs(20));
+            tokio::spawn(async move { tx.send((on, waited)).unwrap() });
+        });
+        let committed = tokio::join!(txn.commit_with(|_, _| Ok(())), async { go.send(()) });
+        assert_eq!(committed.0.unwrap(), before.3 + 1);
+        assert_eq!(rx.await.unwrap(), (Some("rxferrix-commit".into()), Ok(())));
+        assert_eq!(durable(dir.path()), one_more(before, false));
+        // After a fast one, the next commits right here.
+        db.writer.lock.lock().await.last_commit = Duration::ZERO;
+        let txn = db.begin_write().await.unwrap();
+        insert(&txn).await.unwrap();
+        let here = std::thread::current().id();
+        txn.on_commit(move || assert_eq!(std::thread::current().id(), here));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+    }
+
+    /// The same as below for a commit on another thread.
+    #[tokio::test]
+    async fn a_slow_commit_ends_before_the_database_is_closed() {
+        for _ in 0..20 {
+            let (dir, db) = lossy(false).await;
+            let before = durable(dir.path());
+            let txn = db.begin_write().await.unwrap();
+            insert(&txn).await.unwrap();
+            let (go, wait) = std::sync::mpsc::channel();
+            txn.on_commit(move || wait.recv_timeout(Duration::from_secs(20)).unwrap());
+            let mut commit = Box::pin(txn.commit_with(|_, _| Ok(())));
+            assert!(futures::poll!(&mut commit).is_pending());
+            drop(commit);
+            drop(txn);
+            // While the database closes, most likely.
+            let end = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                go.send(()).unwrap();
+            });
+            assert!(Arc::into_inner(db).is_some());
+            assert!(!dir.path().join("data.db-wal").exists(), "the last connection closed");
+            assert_eq!(durable(dir.path()), one_more(before, false));
+            end.join().unwrap();
+        }
     }
 
     /// The caller of a batch left open is gone, and so is the database right after: its write is kept, and nothing

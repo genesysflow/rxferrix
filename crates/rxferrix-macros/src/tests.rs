@@ -378,7 +378,7 @@ fn dev_only_action() {
 fn dev_only_errors() {
     insta::assert_snapshot!(
         "fn_err_dev_only",
-        [quote!(dev_only, dev_only), quote!(dev_only = true), quote!(internal)]
+        [quote!(dev_only, dev_only), quote!(dev_only = true), quote!(org, org), quote!(org = true), quote!(internal)]
             .into_iter()
             .map(|attr| func_err(
                 FnKind::Mutation,
@@ -864,6 +864,78 @@ fn function_signed_in_parameter() {
             pub async fn mine(ctx: &QueryCtx, SignedIn(user): SignedIn, limit: u32, #[allow(unused)] _again: rxferrix::auth::SignedIn) -> Result<Vec<u32>> { BODY }
         }
     ));
+}
+
+/// Whether the macro lets the signed-in users share a query's result, by its parameter and body.
+#[test]
+fn queries_that_leave_the_signed_in_user_unused() {
+    let shared = |kind, param: TokenStream, body: TokenStream| {
+        let ctx = syn::Ident::new(&format!("{kind:?}Ctx"), proc_macro2::Span::call_site());
+        let out = func(kind, false, quote! { pub async fn f(ctx: &#ctx, #param: SignedIn) -> Result<()> { #body } });
+        let (unread, read) = (out.contains("::unread("), out.contains("::from_ctx("));
+        assert_ne!(unread, read, "{out}");
+        assert!(!unread || out.contains("_: SignedIn"), "an unread parameter binds nothing: {out}");
+        unread
+    };
+    let ok = || quote!(Ok(()));
+    for param in [quote!(_), quote!(_user), quote!(SignedIn(_)), quote!(SignedIn(_user)), quote!(SignedIn(..))] {
+        assert!(shared(FnKind::Query, param.clone(), ok()), "{param}");
+        // Only queries' results are shared.
+        assert!(!shared(FnKind::Mutation, param.clone(), ok()), "{param}");
+    }
+    // Used, or possibly used.
+    for body in [
+        quote!(g(_user)),
+        quote!(b(|| [*_user])),
+        quote!(Ok(format!("{_user:?}"))),
+        quote!(m! { x => { _user } }),
+        quote!(paste! { [<_us er>] }),
+        quote!(include!("f.rs")),
+    ] {
+        assert!(!shared(FnKind::Query, quote!(_user), body.clone()), "{body}");
+        assert!(!shared(FnKind::Query, quote!(SignedIn(_user)), body.clone()), "{body}");
+        assert!(shared(FnKind::Query, quote!(_), body.clone()), "{body}");
+    }
+    // Another name isn't it. And a name without the underscore keeps rustc's warning.
+    assert!(shared(FnKind::Query, quote!(_user), quote!(g(user))));
+    assert!(!shared(FnKind::Query, quote!(user), ok()));
+    assert!(!shared(FnKind::Query, quote!(SignedIn(user)), ok()));
+    assert!(!shared(FnKind::Query, quote!(_all @ SignedIn(_)), ok()));
+    // Attributes can use it too. Docs only write about it.
+    let unread = |attr: TokenStream| {
+        let f = quote! { #attr pub async fn f(ctx: &QueryCtx, _user: SignedIn) -> Result<()> { Ok(()) } };
+        func(FnKind::Query, false, f).contains("::unread(")
+    };
+    assert!(!unread(quote!(#[instrument(skip(_user))])));
+    assert!(unread(quote!(#[instrument(skip(ctx))])));
+    assert!(unread(quote!(#[doc = "For every _user."])));
+}
+
+/// `ctx.auth.require_user()?;` at the start of a query, whose result is dropped.
+#[test]
+fn queries_that_only_check_for_a_user() {
+    let checks = |kind, body: TokenStream| {
+        let ctx = syn::Ident::new(&format!("{kind:?}Ctx"), proc_macro2::Span::call_site());
+        let out = func(kind, false, quote! { pub async fn f(ctx: &#ctx) -> Result<()> { #body } });
+        let check = "::rxferrix::__private::check_signed_in(&ctx.auth)?;";
+        (out.matches(check).count(), out.matches("require_user").count())
+    };
+    assert_eq!(checks(FnKind::Query, quote!(ctx.auth.require_user()?; Ok(()))), (1, 0));
+    assert_eq!(checks(FnKind::Mutation, quote!(ctx.auth.require_user()?; Ok(()))), (0, 1));
+    // The one whose result is used stays.
+    let both = quote!(ctx.auth.require_user()?; let user = ctx.auth.require_user()?; g(user));
+    assert_eq!(checks(FnKind::Query, both), (1, 1));
+    for body in [
+        quote!(let user = ctx.auth.require_user()?; g(user)),
+        quote!(g(ctx.auth.require_user()?)),
+        quote!(ctx.auth.require_user()),
+        quote!(let ctx = other(); ctx.auth.require_user()?; Ok(())),
+        quote!(other.auth.require_user()?; Ok(())),
+        quote!(ctx.other.require_user()?; Ok(())),
+        quote!(if a { ctx.auth.require_user()?; } Ok(())),
+    ] {
+        assert_eq!(checks(FnKind::Query, body.clone()), (0, 1), "{body}");
+    }
 }
 
 #[test]

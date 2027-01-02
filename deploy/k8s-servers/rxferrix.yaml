@@ -1,0 +1,199 @@
+# A RxFerrix app on Kubernetes as several servers that elect their primary: it goes on when a node fails, and servers
+# come and go while it runs. For one server, see ../k8s.
+#
+#   # Once: the key that all of them have. Keep a copy, it also signs sessions and encrypts stored secrets.
+#   # (For an app that has data already: its `auth_secret.key`.)
+#   (umask 077; openssl rand -hex 64 > auth_secret.key)
+#   kubectl create secret generic rxferrix-key --from-file=auth_secret.key
+#   $EDITOR deploy/k8s-servers/kustomization.yaml     # your app's image
+#   kubectl apply -k deploy/k8s-servers
+#   kubectl exec rxferrix-0 -- /app servers list --dir /data
+#
+# More servers (the new ones copy the data and join; use an odd number):
+#
+#   kubectl scale statefulset rxferrix --replicas=5
+#
+# Fewer, one at a time and the last one first. The command waits until the server has given away what only it has:
+#
+#   kubectl exec rxferrix-0 -- /app servers remove rxferrix-4 --dir /data
+#   kubectl scale statefulset rxferrix --replicas=4
+#   kubectl delete pvc data-rxferrix-4
+#
+# A new version replaces one server after another, each once the one before is Ready. If the version has other tables or
+# indexes, servers of both can't work together, and the rollout stops after the first one. Replace all at once then
+# (the app pauses until they are back, about 10 seconds in a small test):
+#
+#   kubectl set image statefulset/rxferrix app=ghcr.io/you/my-app:v2
+#   kubectl delete pod -l app=rxferrix --wait=false
+#
+# Each server has its own volume with everything in it, on a disk of its node: no shared storage. Don't use network
+# storage (NFS, CephFS), SQLite needs a local disk.
+---
+# Where the servers reach each other: a name for each pod (rxferrix-0.rxferrix-servers), also before it is Ready, since
+# none is before they have elected a primary.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rxferrix-servers
+  labels:
+    app: rxferrix
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: rxferrix
+  ports:
+    - name: servers
+      port: 8091
+---
+# Where clients reach them: any server that is Ready answers any request.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rxferrix
+spec:
+  selector:
+    app: rxferrix
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rxferrix
+  labels:
+    app: rxferrix
+spec:
+  serviceName: rxferrix-servers
+  replicas: 3
+  # All at once: the first start needs all three.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: rxferrix
+  template:
+    metadata:
+      labels:
+        app: rxferrix
+    spec:
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        runAsNonRoot: true
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        podAntiAffinity:
+          # One per node: two on the same node would fail together. (To try it on a single node, make this
+          # `preferredDuringSchedulingIgnoredDuringExecution`.)
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: rxferrix
+              topologyKey: kubernetes.io/hostname
+      # Long enough for open requests to finish, and for a primary to hand over, after the wait below.
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: app
+          image: rxferrix-app # the app's image: set in kustomization.yaml
+          args:
+            - serve
+            - --http=0.0.0.0:8090
+            - --dir=/data
+            - --public-url=https://app.example.com
+            # The three that begin. Leave this as it is when you scale: a pod that isn't in the list joins them.
+            - --servers=rxferrix-0=rxferrix-0.rxferrix-servers:8091,rxferrix-1=rxferrix-1.rxferrix-servers:8091,rxferrix-2=rxferrix-2.rxferrix-servers:8091
+            - --server-name=$(POD_NAME)
+            - --server-address=$(POD_NAME).rxferrix-servers:8091
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          # Secrets and settings (RXFERRIX_SMTP_URL, AWS_* for S3, ...):
+          # envFrom:
+          #   - secretRef:
+          #       name: rxferrix-env
+          ports:
+            - name: http
+              containerPort: 8090
+            - name: servers
+              containerPort: 8091
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: key
+              mountPath: /data/auth_secret.key
+              subPath: auth_secret.key
+              readOnly: true
+            # SQLite's temporary files (big sorts); the root filesystem is read-only.
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Kubernetes tells a pod to stop and tells the Services at the same time: go on until no more requests come here,
+          # or some would go to a pod that is gone. (Needs Kubernetes 1.30.)
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          # A server that is new copies the whole database first: up to 30 min.
+          startupProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 1
+            failureThreshold: 1800
+          # Not Ready while it is too far behind the primary (--follow-stale-after).
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 2
+            failureThreshold: 2
+          # No liveness probe: a server that waits for the others isn't helped by a restart, and one that fails exits.
+      volumes:
+        - name: key
+          secret:
+            secretName: rxferrix-key
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 10Gi
+---
+# Draining nodes takes one server at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rxferrix
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: rxferrix
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rxferrix
+spec:
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: rxferrix
+                port:
+                  name: http

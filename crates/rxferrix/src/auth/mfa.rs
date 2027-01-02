@@ -225,11 +225,7 @@ impl AuthService {
         };
         let Some(stored) = stored else { return Ok(()) };
         let Some(password) = password.filter(|p| !p.is_empty()) else {
-            return Err(AuthFailure::new(
-                400,
-                "password_required",
-                "Enter your password to set up two-factor authentication",
-            ));
+            return Err(AuthFailure::new(400, "password_required", "Enter your password"));
         };
         let key = match principal {
             Principal::User(u) => u.to_string(),
@@ -240,6 +236,20 @@ impl AuthService {
             return Err(AuthFailure::new(400, "invalid_current_password", "The password is not correct"));
         }
         Ok(())
+    }
+
+    /// Whether it is the administrator who asks for what someone with only a token mustn't do.
+    pub(crate) async fn confirm_admin(
+        &self,
+        app: &App,
+        admin: Id<super::tables::Admin>,
+        password: String,
+    ) -> AuthResult<()> {
+        // (Without this, one without a password would have nothing to confirm.)
+        if app.read(|db| async move { db.get(admin).await }).await?.is_none_or(|a| a.value.password_hash.is_empty()) {
+            return Err(AuthFailure::new(403, FORBIDDEN, "Only an administrator with a password can do this"));
+        }
+        self.confirm_password(app, Principal::Admin(admin), Some(password)).await
     }
 
     /// The `issuer` of the `otpauth://` URI: [`super::AuthConfig::totp_issuer`], else the public URL's host, else
@@ -376,7 +386,7 @@ impl AuthService {
         now_ms: f64,
     ) -> AuthResult<()> {
         let secret_box = self.keys.secret_box();
-        let recovery_hash = totp::normalize_recovery_code(code).map(|c| self.keys.hash_token(&c));
+        let recovery_hashes = totp::normalize_recovery_code(code).map(|c| self.keys.stored_hashes(&c));
         let code = code.to_string();
         let long_window_ms = MFA_FAILURE_LONG_WINDOW.as_secs_f64() * 1000.0;
         app.write(|db| async move {
@@ -385,9 +395,10 @@ impl AuthService {
             };
             let locked = f.locked_until.filter(|until| *until > now_ms);
             let mut factor = f.value;
-            let recovery_at = recovery_hash
-                .as_deref()
-                .and_then(|h| factor.recovery_code_hashes.iter().position(|stored| ct_eq(stored, h)));
+            let recovery_at = recovery_hashes.as_deref().and_then(|hashes| {
+                let is_it = |stored: &String| hashes.iter().any(|hash| ct_eq(stored, hash));
+                factor.recovery_code_hashes.iter().position(is_it)
+            });
             if let Some(until) = locked {
                 // Locked: only a recovery code is checked (see the module docs). Anything else is refused without
                 // counting, so the lock is neither extended nor a way to learn more.
@@ -397,7 +408,7 @@ impl AuthService {
                     db.replace(f.id, factor).await?;
                     return Ok(Ok(()));
                 }
-                if recovery_hash.is_some() {
+                if recovery_hashes.is_some() {
                     return Ok(Err(invalid_code()));
                 }
                 return Ok(Err(AuthFailure {

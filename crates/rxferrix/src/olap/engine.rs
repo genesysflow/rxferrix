@@ -310,6 +310,13 @@ struct Existing {
     plans: HashMap<String, StoredPlan>,
 }
 
+/// What the copy is made of has to stay: with servers that elect their primary, the last commits may still be lost.
+async fn settled(app: &App) -> crate::Result<Arc<crate::db::Snapshot>> {
+    let snapshot = app.db().snapshot().await?;
+    app.db().settled(snapshot.ts).await?;
+    Ok(snapshot)
+}
+
 impl Engine {
     pub(super) async fn open(app: &App) -> crate::Result<Arc<Engine>> {
         let options = app.options().olap.clone();
@@ -651,9 +658,9 @@ impl Engine {
         };
         // The copy's id goes into the database: a restore removes it, so the next start sees a copy of another one.
         app.db()
-            .with_writer(move |conn| storage::write_meta(conn, journal::META_OLAP_ID, rusqlite::types::Value::Text(id)))
+            .keep_books(move |conn| storage::write_meta(conn, journal::META_OLAP_ID, rusqlite::types::Value::Text(id)))
             .await?;
-        let snapshot = app.db().snapshot().await?;
+        let snapshot = settled(app).await?;
         let (ts, time) = (snapshot.ts, snapshot.time);
         // The lag of the copy queries keep reading, for `status` once the journal is released.
         let live_ts = self.state().live_ts;
@@ -737,7 +744,7 @@ impl Engine {
         if app.db().write_log().latest() <= cursor {
             return Ok(false);
         }
-        let snapshot = app.db().snapshot().await?;
+        let snapshot = settled(app).await?;
         if snapshot.ts <= cursor {
             return Ok(false);
         }
@@ -844,7 +851,7 @@ impl Engine {
             (s.plan.clone(), s.number, s.copied_to)
         };
         let limit = self.options.rebuild_chunk.max(1);
-        let snapshot = app.db().snapshot().await?;
+        let snapshot = settled(app).await?;
         let snapshot_ts = snapshot.ts;
         let chunk = tokio::task::spawn_blocking(move || read_chunk(&snapshot, number, after, limit)).await??;
         let last = chunk.docs.last().map(|d| d.0);
@@ -956,7 +963,7 @@ impl Engine {
         loop {
             let to = (from + RELEASE_CHUNK).min(ts);
             let journal = app.db().journal().clone();
-            app.db().with_writer(move |conn| journal::release(conn, &journal, Consumer::Olap, to)).await?;
+            app.db().keep_books(move |conn| journal::release(conn, &journal, Consumer::Olap, to)).await?;
             from = to;
             self.state().released = to;
             if to >= ts {

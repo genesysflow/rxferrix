@@ -19,6 +19,9 @@
 //!   (`super::replicate`); `POST /api/admin/replication/snapshot` → `SnapshotInfo` (201).
 //! - `POST /api/admin/restore/point-in-time` with `{ toTs?, toTime?, generation? }` → `{ pendingRestore, restart }`:
 //!   a point-in-time restore from the replication target, checked and staged like an archive.
+//! - `GET /api/admin/servers` → `{ enabled: false }`, or with `--servers` `{ enabled: true, fewest, servers }`: which there
+//!   are (`super::cluster`); `DELETE /api/admin/servers/{name}` has one leave, `POST /api/admin/servers/{name}/keep` has it
+//!   stay after all.
 //! - `GET /metrics` → Prometheus text (404 unless enabled; bearer token if configured). See [`super::metrics`].
 
 use std::io::Write;
@@ -35,6 +38,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use super::backup::{self, BackupSpec, BackupTarget};
+use super::cluster::members::{Reply as Asked, Request};
 use super::export::{self, ExportFormat, ImportMode, ImportOptions};
 use super::restore;
 use crate::audit;
@@ -53,6 +57,19 @@ pub fn metrics_routes() -> Router<App> {
 
 /// The administrators' routes, merged into the main router by `server::router`.
 pub fn routes() -> Router<App> {
+    database_routes()
+        .route("/api/admin/servers", get(list_servers))
+        .route("/api/admin/servers/{name}", axum::routing::delete(remove_server))
+        .route("/api/admin/servers/{name}/keep", post(keep_server))
+        .route("/api/admin/key", get(key_standing).post(replace_key))
+        .route("/api/admin/key/next", post(key_next))
+        .route("/api/admin/olap", get(olap_status))
+        .route("/api/admin/olap/rebuild", post(olap_rebuild))
+        .route("/api/admin/olap/query", post(olap_query))
+}
+
+/// Those about one database, which an org's has too (`crate::orgs`).
+pub(crate) fn database_routes() -> Router<App> {
     Router::new()
         .route("/api/admin/backups", get(list_backups).post(create_backup))
         .route("/api/admin/backups/{name}", get(download_backup).delete(delete_backup))
@@ -60,9 +77,6 @@ pub fn routes() -> Router<App> {
         .route("/api/admin/restore", get(get_restore).post(stage_upload).delete(cancel_restore))
         .route("/api/admin/restore/restart", post(restart))
         .route("/api/admin/restore/point-in-time", post(stage_point_in_time))
-        .route("/api/admin/olap", get(olap_status))
-        .route("/api/admin/olap/rebuild", post(olap_rebuild))
-        .route("/api/admin/olap/query", post(olap_query))
         .route("/api/admin/replication", get(replication_status))
         .route("/api/admin/replication/snapshot", post(replication_snapshot))
         .route("/api/admin/export/{table}", get(export_table))
@@ -151,10 +165,15 @@ async fn metrics(State(app): State<App>, headers: HeaderMap) -> Response {
 /// `GET /api/admin/restore` report them.
 fn restore_state(app: &App) -> crate::Result<serde_json::Value> {
     let restart = &app.options().ops.restart;
-    Ok(json!({
+    let mut state = json!({
         "pendingRestore": restore::pending(app.dir())?.map(restore::PendingRestore::public),
         "restart": { "available": restart.exit_code().is_some(), "exitCode": restart.exit_code() },
-    }))
+    });
+    if app.options().elects && app.options().org.is_none() {
+        // It isn't a restart: this one of several servers puts the backup in place, and goes on.
+        state["restart"]["servers"] = json!(true);
+    }
+    Ok(state)
 }
 
 async fn list_backups(State(app): State<App>, _: AsAdmin) -> Reply {
@@ -188,6 +207,7 @@ async fn create_backup(State(app): State<App>, _: AsAdmin, body: Bytes) -> Reply
     }
     let target = BackupTarget::for_app(&app)?;
     let info = backup::create(&app, &spec, &target, false).await?;
+    crate::orgs::keep::back_up(&app, &spec, &target, None).await?;
     Ok((StatusCode::CREATED, no_store(), axum::Json(info)).into_response())
 }
 
@@ -264,6 +284,93 @@ async fn delete_backup(State(app): State<App>, _: AsAdmin, Path(name): Path<Stri
         return Err(not_found(format!("Backup {name} does not exist")).into());
     }
     Ok((no_store(), axum::Json(json!({ "deleted": true }))).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Several servers (`super::cluster`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+async fn list_servers(State(app): State<App>, _: AsAdmin) -> Reply {
+    let Some(leads) = app.leads().get() else {
+        return Ok((no_store(), axum::Json(json!({ "enabled": false }))).into_response());
+    };
+    let Asked::Servers(servers) = leads.ask(&app, Request::List).await? else {
+        return Err(anyhow::anyhow!("an answer to something else").into());
+    };
+    let fewest = super::cluster::members::FEWEST;
+    Ok((no_store(), axum::Json(json!({ "enabled": true, "fewest": fewest, "servers": servers }))).into_response())
+}
+
+async fn change_servers(
+    app: App,
+    admin: Option<Id<Admin>>,
+    action: &'static str,
+    name: &str,
+    request: Request,
+) -> Reply {
+    let Some(leads) = app.leads().get() else {
+        let why = "This is the only server: there are several with `serve --servers`";
+        return Err(AuthFailure::new(404, "servers_off", why).into());
+    };
+    match leads.ask(&app, request).await {
+        Ok(Asked::Done) => {}
+        Ok(Asked::Refused(why)) => return Err(AuthFailure::new(400, "server_change_refused", why).into()),
+        Ok(other) => return Err(anyhow::anyhow!("an answer to something else: {other:?}").into()),
+        // Asking for the same once more changes nothing.
+        Err(e) => {
+            tracing::warn!("a change of the servers: {e:#}");
+            let why = "Another server is becoming the primary, or too few of them are there. Look at the list of \
+                       servers, and try again if it doesn't show the change.";
+            return Err(AuthFailure::new(503, "primary_unavailable", why).into());
+        }
+    }
+    audit_ops(&app, admin, action, json!({ "server": name })).await;
+    Ok((no_store(), axum::Json(json!({ "done": true }))).into_response())
+}
+
+/// `DELETE /api/admin/servers/{name}`: it leaves once its orgs are elsewhere, which the list shows.
+async fn remove_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
+    change_servers(app, admin, "server_remove", &name, Request::Remove { name: name.clone() }).await
+}
+
+async fn keep_server(State(app): State<App>, AsAdmin(admin): AsAdmin, Path(name): Path<String>) -> Reply {
+    change_servers(app, admin, "server_keep", &name, Request::Keep { name: name.clone() }).await
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The server's key (`super::key::online`)
+
+/// `GET /api/admin/key`: which keys the servers go by, and what there is to do next. Only the keys' ids.
+async fn key_standing(State(app): State<App>, _: AsAdmin) -> Reply {
+    Ok((no_store(), axum::Json(super::key::online::standing(&app).await?)).into_response())
+}
+
+#[derive(Deserialize)]
+struct ReplaceKey {
+    #[serde(default)]
+    password: String,
+}
+
+/// `POST /api/admin/key` with `{ password }`: make a new key. (The password: whoever has the old key can make themselves
+/// a token.)
+async fn replace_key(State(app): State<App>, AsAdmin(admin): AsAdmin, body: Bytes) -> Reply {
+    let body: ReplaceKey = serde_json::from_slice(&body)
+        .map_err(|e| AuthFailure::new(400, "invalid_request", format!("Invalid body: {e}")))?;
+    let Some(id) = admin else { return Err(not_found("no such administrator").into()) };
+    app.auth().confirm_admin(&app, id, body.password).await?;
+    let keys = super::key::online::begin(&app).await?;
+    tracing::warn!("an administrator replaces the server's key: {keys}");
+    audit_ops(&app, admin, "key_replace", keys).await;
+    key_standing(State(app), AsAdmin(admin)).await
+}
+
+/// `POST /api/admin/key/next`: do the next thing, if the servers can.
+async fn key_next(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
+    let done = super::key::online::go_on(&app).await?;
+    if let Some((action, details)) = &done {
+        audit_ops(&app, admin, action, details.clone()).await;
+    }
+    Ok((no_store(), axum::Json(json!({ "done": done.is_some() }))).into_response())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -344,6 +451,16 @@ struct UploadQuery {
     name: Option<String>,
 }
 
+/// Which server has an org, and which one its copy, is in the main database: with that of another time, it isn't true.
+fn one_server(app: &App) -> Result<(), Failure> {
+    if app.options().elects && app.org_registry().is_some() {
+        let message = "The main database of several servers (--servers) with organizations can't be restored here: what \
+                       it says about which server has which organization would be out of date";
+        return Err(crate::UserError::new("restore_unavailable", message).into());
+    }
+    Ok(())
+}
+
 /// `POST /api/admin/restore?name=<file name>` with a backup archive as the body: stage it.
 async fn stage_upload(
     State(app): State<App>,
@@ -357,6 +474,7 @@ async fn stage_upload(
     if source.is_empty() {
         source = "uploaded archive".into();
     }
+    one_server(&app)?;
     if restore::pending(app.dir()).ok().flatten().is_some() {
         return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }
@@ -409,6 +527,7 @@ async fn stage_point_in_time(State(app): State<App>, AsAdmin(admin): AsAdmin, bo
             return Err(AuthFailure::new(400, "invalid_request", "toTime must be an RFC 3339 string or ms").into());
         }
     };
+    one_server(&app)?;
     if restore::pending(app.dir()).ok().flatten().is_some() {
         return Err(crate::UserError::new("restore_pending", "A restore is staged already; cancel it first").into());
     }
@@ -580,6 +699,7 @@ async fn restart(State(app): State<App>, AsAdmin(admin): AsAdmin) -> Reply {
         }
         Some(_) => {}
     }
+    handle.check()?;
     audit_ops(&app, admin, "restore_restart", json!({ "exitCode": code })).await;
     tracing::warn!("restart requested by an administrator to apply the staged restore; exiting with code {code}");
     // Answer first; the shutdown lets open requests finish.

@@ -7,10 +7,11 @@
 //!
 //! Routing: a request for an existing file is answered with it (hashed `assets/*` files are cached forever);
 //! anything else under `/_/` gets `index.html`, and the SPA routes on the client (`/_/data/todos`, `/_/setup`, ...).
+//! Compression and `ETag`s are those of the app's own files (`crate::ops::web`).
 
 use axum::Router;
 use axum::extract::Path;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 
@@ -24,8 +25,11 @@ struct Assets;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/_", get(|| async { Redirect::permanent("/_/") }))
-        .route("/_/", get(|| async { serve("index.html") }))
-        .route("/_/{*path}", get(|Path(path): Path<String>| async move { serve(&path) }))
+        .route("/_/", get(|headers: HeaderMap| async move { serve("index.html", &headers).await }))
+        .route(
+            "/_/{*path}",
+            get(|Path(path): Path<String>, headers: HeaderMap| async move { serve(&path, &headers).await }),
+        )
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -49,7 +53,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
                    img-src 'self' data: https: http:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
                    base-uri 'none'; form-action 'self'";
 
-fn serve(path: &str) -> Response {
+async fn serve(path: &str, request: &HeaderMap) -> Response {
     let path = path.trim_start_matches('/');
     let (name, file) = match Assets::get(path) {
         Some(f) if !path.is_empty() => (path, f),
@@ -64,7 +68,7 @@ fn serve(path: &str) -> Response {
         },
     };
     let cache = if name.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-    let mut response = file.data.into_response();
+    let mut response = crate::ops::web::dashboard_file(name, file, request).await;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(name)));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
@@ -143,11 +147,12 @@ mod tests {
         assert!(Assets::get("index.html").is_some());
     }
 
-    #[test]
-    fn spa_fallback_and_assets() {
-        assert_eq!(serve("data/todos").status(), StatusCode::OK);
-        assert_eq!(serve("setup").headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
-        assert_eq!(serve("assets/missing.js").status(), StatusCode::NOT_FOUND);
-        assert!(serve("").headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    #[tokio::test]
+    async fn spa_fallback_and_assets() {
+        let serve = async |path| serve(path, &HeaderMap::new()).await;
+        assert_eq!(serve("data/todos").await.status(), StatusCode::OK);
+        assert_eq!(serve("setup").await.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(serve("assets/missing.js").await.status(), StatusCode::NOT_FOUND);
+        assert!(serve("").await.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     }
 }

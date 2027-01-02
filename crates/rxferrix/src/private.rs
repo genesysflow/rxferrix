@@ -34,12 +34,29 @@ use crate::schema::TableDef;
 )]
 pub trait FromCtx<C>: Sized {
     fn from_ctx(ctx: &C) -> crate::Result<Self>;
+
+    /// [`FromCtx::from_ctx`] for a parameter whose pattern the macro has made sure binds nothing: the function can't
+    /// see the value, so a query doesn't depend on it, only on there being one. What is returned stands in for it.
+    fn unread(ctx: &C) -> crate::Result<Self> {
+        Self::from_ctx(ctx)
+    }
 }
 
 impl FromCtx<QueryCtx> for crate::auth::SignedIn {
     fn from_ctx(ctx: &QueryCtx) -> crate::Result<Self> {
         ctx.auth.require_user().map(crate::auth::SignedIn)
     }
+
+    fn unread(ctx: &QueryCtx) -> crate::Result<Self> {
+        // Not the user's id: the query's result is shared with other users, whoever may have called this.
+        ctx.auth.check_user().map(|()| crate::auth::SignedIn(crate::Id::from_doc_id(crate::id::DocId([0; 16]))))
+    }
+}
+
+/// What `#[query]` makes of a `ctx.auth.require_user()?;` at the start of the function, whose result is dropped: the
+/// same check, without the query depending on who the user is.
+pub fn check_signed_in(auth: &crate::auth::Auth) -> crate::Result<()> {
+    auth.check_user()
 }
 
 impl FromCtx<MutationCtx> for crate::auth::SignedIn {
@@ -401,6 +418,8 @@ pub struct FunctionDef {
     /// `#[query(dev_only)]` (etc.): refused unless the app runs in dev mode (`--dev`), and generated into `devApi`
     /// instead of `api`.
     pub dev_only: bool,
+    /// `#[query(org)]` (etc.): runs in an org's database, not the main one (`crate::orgs`).
+    pub org: bool,
     /// The fn's doc comment (lines joined by `\n`; empty without one): the JSDoc of its entry in the generated `api`.
     pub docs: &'static str,
     pub handler: Handler,
@@ -447,6 +466,20 @@ pub const SYSTEM_PREFIX: &str = "_system";
 /// True for paths of rxferrix's built-in functions (see [`function_path`]).
 pub fn is_system_path(path: &str) -> bool {
     path.split(['/', ':']).next() == Some(SYSTEM_PREFIX)
+}
+
+/// Whether the system function at `path` is about what only the main database of an app with orgs has: accounts,
+/// sessions, settings, environment variables and the list of orgs. The others (documents, jobs, files, migrations, the
+/// audit log, and users, whose documents are copied) work in an org's too.
+pub(crate) fn main_only(path: &str) -> bool {
+    match path.strip_prefix(SYSTEM_PREFIX).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once(':')) {
+        Some(("auth", function)) => function != "me",
+        Some(("settings" | "env" | "orgs" | "orgs/servers", _)) => true,
+        Some(("dashboard", function)) => {
+            matches!(function, "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions")
+        }
+        _ => false,
+    }
 }
 
 /// Deserialize args; on failure the error message starts with `"Invalid args for <name>: "`.

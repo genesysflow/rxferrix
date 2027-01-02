@@ -1,5 +1,5 @@
 import type { QueryToken } from "./canonical.js";
-import { MODIFY_QUERY_SET_CHARS, REMOVE_CHARS, utf8Length } from "./limits.js";
+import { HAVE_CHARS, MODIFY_QUERY_SET_CHARS, REMOVE_CHARS, utf8Length } from "./limits.js";
 import type { ModifyQuerySetMessage, QueryId, QuerySetModification } from "./protocol.js";
 
 export interface LocalQuery {
@@ -115,9 +115,10 @@ export class LocalQuerySet {
 
   /**
    * Drops queries without watchers and, if `canSend`, builds the ModifyQuerySets that bring the server's query set
-   * in line with the local one (bumping the query set version once per message).
+   * in line with the local one (bumping the query set version once per message). `have`: the server's hash of the
+   * result the client holds for a query, if any.
    */
-  flush(canSend: boolean): FlushResult {
+  flush(canSend: boolean, have: (queryId: QueryId) => string | undefined = () => undefined): FlushResult {
     const removed: QueryId[] = [];
     for (const query of [...this.byToken.values()]) {
       if (query.refCount > 0) continue;
@@ -146,14 +147,16 @@ export class LocalQuerySet {
     for (const query of this.byToken.values()) {
       if (query.onServer) continue;
       // The token is the path and the canonical JSON of the arguments: about what the Add takes on the wire.
-      const size = query.token.length;
+      const size = query.token.length + HAVE_CHARS;
       let batch = batches[batches.length - 1]!;
       if (batch.length > 0 && chars + size > MODIFY_QUERY_SET_CHARS) {
         batch = [];
         batches.push(batch);
         chars = 0;
       }
-      batch.push({ type: "Add", queryId: query.queryId, udfPath: query.udfPath, args: query.args });
+      const hash = have(query.queryId);
+      const add = { type: "Add" as const, queryId: query.queryId, udfPath: query.udfPath, args: query.args };
+      batch.push(hash === undefined ? add : { ...add, have: hash });
       chars += size;
       query.onServer = true;
     }

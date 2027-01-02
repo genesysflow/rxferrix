@@ -143,7 +143,7 @@ const ROW_BYTES: usize = 1 << 20;
 const IMPORT_ROW: usize = 256;
 
 /// One recorded response: held in memory until its batch commits, then part of that batch's row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     /// As stored: scoped to the identity ([`IdempotencyKey::scoped_to`]).
     pub session_id: String,
@@ -152,7 +152,7 @@ pub(crate) struct Record {
 }
 
 /// A response as a row holds it (`T` is `String`, or `&str` borrowed from the row).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Response<T> {
     /// What nearly all are: the mutation's value as JSON, and its commit ts.
     Success { value: T, ts: u64 },
@@ -348,7 +348,7 @@ fn has_table(conn: &Connection, name: &str) -> anyhow::Result<bool> {
     )?)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     crate::db::wall_clock_ms() as i64
 }
 
@@ -663,6 +663,56 @@ pub(crate) fn read_all(conn: &Connection) -> anyhow::Result<Vec<(i64, Record)>> 
         all.extend(read_legacy(conn)?);
     }
     Ok(all)
+}
+
+/// Those recorded since `since` (ms since the epoch).
+pub(crate) fn read_since(conn: &Connection, since: i64) -> anyhow::Result<Vec<(i64, Record)>> {
+    let mut stmt =
+        conn.prepare(&format!("SELECT created_ms, records FROM {TABLE} WHERE created_ms >= ?1 ORDER BY id"))?;
+    let mut rows = stmt.query([since])?;
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        let created_ms: i64 = row.get(0)?;
+        for (session_id, request_id, response) in decode(blob(row.get_ref(1)?))? {
+            all.push((created_ms, Record { session_id: session_id.into(), request_id, response: response.to_owned() }));
+        }
+    }
+    Ok(all)
+}
+
+/// The responses in the rows after `row` to mutations that committed after `after` and up to `up_to` (and to those that
+/// failed), and the last row of which nothing is left to read later: a caller that goes on from there, with the next
+/// `after`, gets each mutation's once.
+///
+/// Not of one that succeeded without writing anything, if the other server has the commits it read already: it is at
+/// `after`, like what was read before. Asked again there, it runs again. That is as good as for the first time: it changed
+/// nothing, and whoever has the answer doesn't ask again.
+pub(crate) fn read_between(
+    conn: &Connection,
+    mut row: i64,
+    after: u64,
+    up_to: u64,
+) -> anyhow::Result<(Vec<Record>, i64)> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT id, records FROM {TABLE} WHERE id > ?1 ORDER BY id"))?;
+    let mut rows = stmt.query([row])?;
+    let mut all = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut later = false;
+        for (session_id, request_id, response) in decode(blob(r.get_ref(1)?))? {
+            if let Response::Success { ts, .. } = &response {
+                later |= *ts > up_to;
+                if *ts <= after || *ts > up_to {
+                    continue;
+                }
+            }
+            all.push(Record { session_id: session_id.into(), request_id, response: response.to_owned() });
+        }
+        if later {
+            break;
+        }
+        row = r.get(0)?;
+    }
+    Ok((all, row))
 }
 
 fn read_legacy(conn: &Connection) -> anyhow::Result<Vec<(i64, Record)>> {

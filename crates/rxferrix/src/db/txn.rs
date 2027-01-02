@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use super::catalog::{Catalog, IndexId, TableInfo};
+use super::readset::SAME_KEY;
 use super::writer::{Member, WriterGuard};
 use super::{
     Deadline, aggregate, check_imported_creation_time, check_table, dedup, journal, reject_system_fields, search,
@@ -29,6 +30,7 @@ pub struct WriteTxn {
     /// Run after a successful `COMMIT`, before its write-log entries are published; dropped on rollback (see
     /// [`WriteTxn::on_commit`]).
     pub(super) on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    pub(super) on_published: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
     pub(super) deadline: Mutex<Option<Arc<Deadline>>>,
 }
@@ -46,8 +48,45 @@ pub(crate) struct WriteState {
     pub(super) journal: Option<journal::Changes>,
     /// Commit a new ts even without writes (a replayed journal entry whose writes cancel out here).
     pub(super) force_ts_bump: bool,
+    /// [`WriteState::replace`] writes a document that stays the same too ([`MutationDb::rewrite`](super::query::MutationDb)).
+    pub(super) rewrites: bool,
     /// A write failed part way ([`WriteState::check_whole`]).
     pub(super) half_written: bool,
+    pub(super) recent: RecentRows,
+}
+
+/// The rows this transaction read last by id, as `documents` has them now: a mutation mostly reads a document right
+/// before it writes it, and the write needs the row again. Part of the [`WriteState`], so gone with the transaction,
+/// whichever way it ends (the next mutation of the batch starts without any).
+///
+/// Every write to `documents` goes through [`WriteState::write`], which forgets the row it writes, or through
+/// [`WriteState::conn`], which forgets all. A transaction undoes nothing but itself as a whole.
+#[derive(Default)]
+pub(super) struct RecentRows(Vec<(DocId, i64, Arc<str>)>);
+
+impl RecentRows {
+    const MAX: usize = 8;
+    /// Longer documents aren't kept.
+    const MAX_BYTES: usize = 256 << 10;
+
+    fn get(&self, id: DocId) -> Option<(i64, Arc<str>)> {
+        self.0.iter().find(|row| row.0 == id).map(|(_, rid, json)| (*rid, json.clone()))
+    }
+
+    /// Keep a row that isn't here, in the place of the oldest if there is no room.
+    fn keep(&mut self, id: DocId, rid: i64, json: &Arc<str>) {
+        if json.len() > Self::MAX_BYTES {
+            return;
+        }
+        if self.0.len() == Self::MAX {
+            self.0.remove(0);
+        }
+        self.0.push((id, rid, json.clone()));
+    }
+
+    fn forget(&mut self, id: DocId) {
+        self.0.retain(|row| row.0 != id);
+    }
 }
 
 /// One commit of several in a transaction ([`WriteState::end_commit`]).
@@ -88,12 +127,17 @@ impl WriteTxn {
         self.with_state(|s| Ok(s.now)).unwrap_or(0.0)
     }
 
-    /// Run `f` once this transaction has committed (never if it rolls back). Used for side effects outside the
-    /// database that must follow the commit, e.g. deleting a stored file's blob. `f` runs synchronously right after
+    /// Run `f` once this transaction has committed (never if it rolls back). `f` runs synchronously right after
     /// `COMMIT`, under the writer lock and before the batch's write-log entries are published, so it should only
     /// update in-memory state or hand work off (e.g. `tokio::spawn`), never wait for the writer.
     pub(crate) fn on_commit(&self, f: impl FnOnce() + Send + 'static) {
         self.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    /// The same once the commit can't be lost with this server any more either ([`super::gate`]): for what can't be
+    /// undone, such as deleting a stored file's blob.
+    pub(crate) fn on_published(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_published.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
     /// Commit. Returns the new ts, or the current ts if no document was written (then ts is not bumped), once the
@@ -126,6 +170,7 @@ impl WriteTxn {
         state.check_whole()?;
         let (done, committed) = tokio::sync::oneshot::channel();
         let on_commit = std::mem::take(&mut *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()));
+        let on_published = std::mem::take(&mut *self.on_published.lock().unwrap_or_else(|e| e.into_inner()));
         let writes = !state.writes.is_empty() || state.force_ts_bump;
         let ts = state.prev_ts + u64::from(writes);
         let response = before_commit(&state.conn, ts)?;
@@ -139,19 +184,28 @@ impl WriteTxn {
             _ => 0,
         };
         let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
-        let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
+        let member = Member { entry, journaled, on_commit, on_published, done, result: Ok(()) };
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish([member], meta, response)?;
+        let conn = state.take_conn();
+        let gate = conn.gate().clone();
+        conn.finish([member], meta, response)?;
         match committed.await {
-            Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Ok(())) if writes => Ok(ts),
+            // (It read something, which another server may have changed.)
+            Ok(Ok(())) => gate.current().await.map(|()| ts),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }
 
     /// Commit a transaction that holds several commits, each ended with [`WriteState::end_commit`] (nothing may have
     /// been written after the last one), at least one. Returns the ts of the last, once the batch has committed.
-    pub(super) async fn commit_replayed(&self, commits: Vec<ReplayedCommit>) -> anyhow::Result<u64> {
+    /// `responses` are recorded with them.
+    pub(super) async fn commit_replayed(
+        &self,
+        commits: Vec<ReplayedCommit>,
+        responses: Vec<dedup::Record>,
+    ) -> anyhow::Result<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let state = state.context("the mutation's transaction has already finished")?;
         state.check_whole()?;
@@ -165,14 +219,21 @@ impl WriteTxn {
             .map(|ReplayedCommit { entry, journaled }| {
                 let (done, wait) = tokio::sync::oneshot::channel();
                 committed = Some(wait);
-                Member { entry: Some(entry), journaled, on_commit: Vec::new(), done, result: Ok(()) }
+                Member {
+                    entry: Some(entry),
+                    journaled,
+                    on_commit: Vec::new(),
+                    on_published: Vec::new(),
+                    done,
+                    result: Ok(()),
+                }
             })
             .collect();
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish(members, meta, None)?;
+        state.take_conn().finish(members, meta, responses)?;
         match committed.expect("at least one commit").await {
             Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }
@@ -202,12 +263,39 @@ impl WriteTxn {
 /// A document as stored, and its rid.
 struct Stored {
     rid: i64,
+    json: Arc<str>,
     doc: Map<String, Value>,
 }
 
+impl Stored {
+    /// Whether `new` would be stored as the same text. (Compared as values first, which ends at the first difference and
+    /// doesn't serialize `new`; equal ones can still differ in their text: `0.0` and `-0.0`.)
+    fn is_same(&self, new: &Map<String, Value>) -> anyhow::Result<bool> {
+        Ok(self.doc == *new && *self.json == *serde_json::to_string(new)?)
+    }
+}
+
 impl WriteState {
-    pub(crate) fn conn(&self) -> &Connection {
+    /// The connection, for any use. What is written to `documents` through it isn't known here, so no row read before
+    /// is relied on after it ([`RecentRows`]).
+    pub(crate) fn conn(&mut self) -> &Connection {
+        self.recent.0.clear();
         &self.conn
+    }
+
+    /// The connection, to read only.
+    pub(super) fn reads(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// The stored JSON of the document `id`, its row kept for a write that may follow ([`RecentRows`]).
+    pub(super) fn stored_json(&mut self, id: DocId) -> anyhow::Result<Option<Arc<str>>> {
+        if let Some((_, json)) = self.recent.get(id) {
+            return Ok(Some(json));
+        }
+        let Some((rid, json)) = storage::get_row(&self.conn, &id.0)? else { return Ok(None) };
+        self.recent.keep(id, rid, &json);
+        Ok(Some(json))
     }
 
     /// The response on record for `key` ([`dedup`]), from a batch that committed or from the open one.
@@ -237,9 +325,13 @@ impl WriteState {
     /// The stored document, if there is one.
     fn load_opt(&self, table: &TableInfo, id: DocId) -> anyhow::Result<Option<Stored>> {
         check_table(table, id)?;
-        let Some((rid, json)) = storage::get_row(&self.conn, &id.0)? else { return Ok(None) };
+        let row = match self.recent.get(id) {
+            Some(row) => Some(row),
+            None => storage::get_row(&self.conn, &id.0)?,
+        };
+        let Some((rid, json)) = row else { return Ok(None) };
         match serde_json::from_str(&json)? {
-            Value::Object(doc) => Ok(Some(Stored { rid, doc })),
+            Value::Object(doc) => Ok(Some(Stored { rid, json, doc })),
             _ => bail!("stored document {id} is not an object"),
         }
     }
@@ -260,6 +352,8 @@ impl WriteState {
         new: Option<&Map<String, Value>>,
     ) -> anyhow::Result<()> {
         self.check_whole()?;
+        // Whatever becomes of this write, also if it fails.
+        self.recent.forget(id);
         let ts = self.prev_ts + 1;
         // Validated before anything is written (e.g. a vector of the wrong dimension).
         let rid = old.map(|o| o.rid);
@@ -295,10 +389,10 @@ impl WriteState {
                     storage::insert_index_entry(&self.conn, index.id, k, rid)?;
                 }
             }
-            // Record the key even when it didn't change: the document's content did, and a query that read this key
-            // through this index must be invalidated.
+            // Record the key even when it didn't change: the document's content did, and a query that read the document
+            // through this index must be invalidated. (Not one that read only the key: hence the mark.)
             match (old_key, new_key) {
-                (Some(o), Some(n)) if o == n => self.writes.push((index.id, o)),
+                (Some(o), Some(n)) if o == n => self.writes.push((index.id | SAME_KEY, o)),
                 (o, n) => self.writes.extend(o.into_iter().chain(n).map(|k| (index.id, k))),
             }
         }
@@ -428,7 +522,8 @@ impl WriteState {
         Ok(id)
     }
 
-    /// Replace all user fields of a document, keeping its system fields. `validate` sees the complete new document.
+    /// Replace all user fields of a document, keeping its system fields. `validate` sees the complete new document. Writes
+    /// nothing if that is the document there is: queries that read it don't run again for it.
     pub(crate) fn replace(
         &mut self,
         table: &TableInfo,
@@ -445,10 +540,14 @@ impl WriteState {
         }
         table.floats_as_floats(&mut fields);
         self.validate_update(table, &old.doc, &fields, validate)?;
+        if !self.rewrites && old.is_same(&fields)? {
+            return self.check_whole();
+        }
         self.write(table, id, Some(&old), Some(&fields))
     }
 
-    /// Shallow-merge `patch` into a document. Returns the merged document so the caller can validate it.
+    /// Shallow-merge `patch` into a document. `validate` sees the merged document. Writes nothing if it changes nothing, as
+    /// [`WriteState::replace`].
     pub(crate) fn patch(
         &mut self,
         table: &TableInfo,
@@ -462,6 +561,9 @@ impl WriteState {
         new.extend(patch);
         table.floats_as_floats(&mut new);
         self.validate_update(table, &old.doc, &new, validate)?;
+        if old.is_same(&new)? {
+            return self.check_whole();
+        }
         self.write(table, id, Some(&old), Some(&new))
     }
 
@@ -523,5 +625,191 @@ impl WriteState {
         validate(&doc)?;
         self.write(table, id, old.as_ref(), doc.as_object())?;
         Ok(old.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::db::query::MutationDb;
+    use crate::db::{Database, OpenOptions};
+    use crate::schema::{IndexDef, TableDef};
+
+    /// A database whose table `t` has an index on `n` and takes only documents with an integer there.
+    fn open() -> (tempfile::TempDir, Arc<Database>) {
+        let def = TableDef {
+            name: "t",
+            indexes: vec![IndexDef { name: "by_n", fields: vec!["n"] }],
+            search_indexes: vec![],
+            vector_indexes: vec![],
+            ts: || "{ }".into(),
+            validate: |doc| if doc["n"].is_i64() { Ok(()) } else { Err("`n` must be an integer".into()) },
+            shape: crate::shape::Shape::unknown,
+            aggregates: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with(dir.path(), &[def], &OpenOptions::default()).unwrap();
+        (dir, Arc::new(db))
+    }
+
+    async fn insert(db: &Database, doc: Value) -> String {
+        let txn = db.begin_write().await.unwrap();
+        let id = MutationDb::new(txn.clone()).insert_raw("t", doc).await.unwrap();
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        id
+    }
+
+    /// The document's fields `n` and `s`.
+    async fn read(db: &MutationDb, id: &str) -> Option<(Value, Value)> {
+        db.get_raw(id).await.unwrap().map(|(_, doc)| (doc["n"].clone(), doc["s"].clone()))
+    }
+
+    fn kept(txn: &WriteTxn) -> Vec<String> {
+        txn.with_state(|s| Ok(s.recent.0.iter().map(|(id, ..)| id.encode()).collect())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_write_uses_the_row_read_before_it() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+        read(&ctx, &id).await.unwrap();
+        assert_eq!(kept(&txn), std::slice::from_ref(&id));
+        // Changed behind its back, which nothing does, to see which one the patch starts from.
+        let behind = "UPDATE documents SET json = json_set(json, '$.s', 'behind')";
+        txn.with_state(|s| Ok(s.reads().execute(behind, [])?)).unwrap();
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        assert!(kept(&txn).is_empty(), "written: not what is stored any more");
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        // What may write goes through `conn`, after which everything is read again.
+        assert_eq!(kept(&txn), std::slice::from_ref(&id));
+        txn.with_state(|s| Ok(s.conn().execute(behind, [])?)).unwrap();
+        ctx.patch_raw(&id, json!({ "n": 3 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("behind"))));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn few_rows_are_kept_and_no_large_ones() {
+        let (_dir, db) = open();
+        let mut ids = Vec::new();
+        for n in 0..RecentRows::MAX + 2 {
+            ids.push(insert(&db, json!({ "n": n })).await);
+        }
+        let large = insert(&db, json!({ "n": 0, "s": "x".repeat(RecentRows::MAX_BYTES) })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+        for id in ids.iter().chain([&large, ids.last().unwrap()]) {
+            read(&ctx, id).await.unwrap();
+        }
+        assert_eq!(kept(&txn), ids[2..], "the last ones read, each once");
+        // Those that aren't kept are written all the same.
+        ctx.patch_raw(&large, json!({ "s": "small" })).await.unwrap();
+        ctx.patch_raw(&ids[0], json!({ "n": 100 })).await.unwrap();
+        assert_eq!(read(&ctx, &large).await, Some((json!(0), json!("small"))));
+        assert_eq!(read(&ctx, &ids[0]).await, Some((json!(100), Value::Null)));
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn reads_and_writes_of_one_document_see_each_other() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        let txn = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(txn.clone());
+
+        // Read, patch, read, patch.
+        assert_eq!(read(&ctx, &id).await, Some((json!(1), json!("a"))));
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "s": "b" })).await.unwrap();
+        // Two patches in a row, and a replace.
+        ctx.patch_raw(&id, json!({ "n": 3 })).await.unwrap();
+        ctx.patch_raw(&id, json!({ "s": "c" })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("c"))));
+        ctx.replace_raw(&id, json!({ "n": 4 })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), Value::Null)));
+
+        // An error that is caught: nothing was written, before or after the row was read.
+        let refused = ctx.patch_raw(&id, json!({ "n": "text" })).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("must be an integer"), "{refused:#}");
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), Value::Null)));
+        ctx.patch_raw(&id, json!({ "s": "d" })).await.unwrap();
+        ctx.patch_raw(&id, json!({ "n": "text" })).await.unwrap_err();
+        assert_eq!(read(&ctx, &id).await, Some((json!(4), json!("d"))));
+
+        // Deleted, then inserted again under the same id, with another row.
+        ctx.delete_raw(&id).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, None);
+        assert!(ctx.patch_raw(&id, json!({ "n": 5 })).await.is_err());
+        let other = ctx.insert_raw("t", json!({ "n": 6 })).await.unwrap();
+        let table = db.catalog().table("t").unwrap().clone();
+        let Value::Object(fields) = json!({ "n": 7, "s": "again" }) else { unreachable!() };
+        txn.with_state(|s| s.insert_with_id(&table, DocId::decode(&id).unwrap(), fields, |_| Ok(()))).unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(7), json!("again"))));
+        ctx.patch_raw(&id, json!({ "n": 8 })).await.unwrap();
+        assert_eq!(read(&ctx, &other).await, Some((json!(6), Value::Null)));
+
+        txn.commit_with(|_, _| Ok(())).await.unwrap();
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
+        let txn = db.begin_write().await.unwrap();
+        assert_eq!(read(&MutationDb::new(txn.clone()), &id).await, Some((json!(8), json!("again"))));
+    }
+
+    /// Two mutations of one batch, the first of which is undone after it read and wrote the document.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mutation_does_not_see_the_rows_of_the_one_before_it() {
+        let (_dir, db) = open();
+        let id = insert(&db, json!({ "n": 1, "s": "a" })).await;
+        // Begins a transaction while `current` has the writer, so that it continues the batch. (The task is awaited later.)
+        #[allow(clippy::async_yields_async)]
+        let next = async || {
+            let next = tokio::spawn({
+                let db = db.clone();
+                async move { db.begin_write().await.unwrap() }
+            });
+            while db.writer.waiting.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            next
+        };
+
+        let first = db.begin_write().await.unwrap();
+        let ctx = MutationDb::new(first.clone());
+        read(&ctx, &id).await.unwrap();
+        ctx.patch_raw(&id, json!({ "n": 2 })).await.unwrap();
+        read(&ctx, &id).await.unwrap();
+        let second = next().await;
+        let first = tokio::spawn(async move { first.commit_with(|_, _| Ok(())).await });
+
+        let second = second.await.unwrap();
+        assert!(kept(&second).is_empty());
+        let ctx = MutationDb::new(second.clone());
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "n": 3, "s": "undone" })).await.unwrap();
+        assert_eq!(read(&ctx, &id).await, Some((json!(3), json!("undone"))));
+        let third = next().await;
+        second.rollback();
+
+        let third = third.await.unwrap();
+        assert!(kept(&third).is_empty());
+        let ctx = MutationDb::new(third.clone());
+        assert_eq!(read(&ctx, &id).await, Some((json!(2), json!("a"))));
+        ctx.patch_raw(&id, json!({ "s": "c" })).await.unwrap();
+        third.commit_with(|_, _| Ok(())).await.unwrap();
+        first.await.unwrap().unwrap();
+
+        let txn = db.begin_write().await.unwrap();
+        assert_eq!(read(&MutationDb::new(txn.clone()), &id).await, Some((json!(2), json!("c"))));
+        drop(txn);
+        assert_eq!(db.verify_indexes().await.unwrap(), Vec::<String>::new());
     }
 }

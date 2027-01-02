@@ -29,12 +29,19 @@ export interface ConnectMessage {
   connectionCount: number;
   lastCloseReason: string | null;
   clientVersion: string;
-  /** Optional protocol features this client supports: `"diffs"` (results may arrive as diffs, see `diff.ts`). */
+  /**
+   * Optional protocol features this client supports: `"diffs"` (results may arrive as diffs, see `diff.ts`) and
+   * `"hashes"` (they come with a hash, by which the server can tell later that the client has one already).
+   */
   features?: string[];
 }
 
 export type QuerySetModification =
-  | { type: "Add"; queryId: QueryId; udfPath: string; args: Record<string, unknown> }
+  /**
+   * `have`: the hash of a result the client holds that the query's may be equal to: from an earlier socket, or
+   * another query's.
+   */
+  | { type: "Add"; queryId: QueryId; udfPath: string; args: Record<string, unknown>; have?: string }
   | { type: "Remove"; queryId: QueryId };
 
 export interface ModifyQuerySetMessage {
@@ -80,9 +87,11 @@ export type ClientMessage =
 // Server -> client
 
 export type StateModification =
-  | { type: "QueryUpdated"; queryId: QueryId; value: unknown; logLines?: string[] }
+  | { type: "QueryUpdated"; queryId: QueryId; value: unknown; hash?: string; logLines?: string[] }
   /** The new result as a diff from the result this connection last received for the query (`diff.ts`). */
-  | { type: "QueryUpdated"; queryId: QueryId; diff: unknown; logLines?: string[] }
+  | { type: "QueryUpdated"; queryId: QueryId; diff: unknown; hash?: string; logLines?: string[] }
+  /** The query's first result on this socket is the one the client said it has (`have` of the `Add`). */
+  | { type: "QueryUpdated"; queryId: QueryId; unchanged: true; logLines?: string[] }
   | {
       type: "QueryFailed";
       queryId: QueryId;

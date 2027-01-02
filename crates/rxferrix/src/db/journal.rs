@@ -50,6 +50,16 @@ pub const META_OLAP_ID: &str = "olap_id";
 /// `_meta` key: the ts a new process taking over this database copied it at (`crate::ops::takeover`; rows after it
 /// are kept until the takeover finishes or is abandoned).
 pub const META_TAKEOVER_TS: &str = "takeover_ts";
+/// `_meta` key: the ts the org's standby is known to have (`crate::orgs::standby`).
+pub const META_STANDBY_TS: &str = "standby_ts";
+/// `_meta` key: which copy that is: a token made for it.
+pub const META_STANDBY: &str = "standby";
+/// `_meta` key: the ts every follower has applied (`crate::ops::follow`).
+pub const META_FOLLOWERS_TS: &str = "followers_ts";
+/// `_meta` key: the followers, and what each has applied.
+pub const META_FOLLOWERS: &str = "followers";
+/// `_meta` key: the commit since which every one has been journaled for followers.
+pub const META_FOLLOWERS_FROM: &str = "followers_from";
 
 /// A reader of the journal ([`release`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,10 +68,15 @@ pub enum Consumer {
     Olap,
     /// A new process taking over the data directory, catching up on commits made after its copy.
     Takeover,
+    /// Servers following this one (`crate::ops::follow`).
+    Followers,
+    /// The server that has a copy of this org (`crate::orgs::standby`).
+    Standby,
 }
 
 /// Every consumer.
-pub const CONSUMERS: [Consumer; 3] = [Consumer::Replication, Consumer::Olap, Consumer::Takeover];
+pub const CONSUMERS: [Consumer; 5] =
+    [Consumer::Replication, Consumer::Olap, Consumer::Takeover, Consumer::Followers, Consumer::Standby];
 
 impl Consumer {
     /// The `_meta` key holding its position.
@@ -70,6 +85,8 @@ impl Consumer {
             Consumer::Replication => META_SHIPPED_TS,
             Consumer::Olap => META_OLAP_TS,
             Consumer::Takeover => META_TAKEOVER_TS,
+            Consumer::Followers => META_FOLLOWERS_TS,
+            Consumer::Standby => META_STANDBY_TS,
         }
     }
 }
@@ -84,6 +101,8 @@ pub struct Journal {
     replication: AtomicBool,
     olap: AtomicBool,
     takeover: AtomicBool,
+    followers: AtomicBool,
+    standby: AtomicBool,
 }
 
 impl Journal {
@@ -117,6 +136,8 @@ impl Journal {
             Consumer::Replication => &self.replication,
             Consumer::Olap => &self.olap,
             Consumer::Takeover => &self.takeover,
+            Consumer::Followers => &self.followers,
+            Consumer::Standby => &self.standby,
         }
     }
 
@@ -337,14 +358,16 @@ pub fn stats(conn: &Connection) -> anyhow::Result<Option<(u64, u64, u64, u64)>> 
 /// Delete the rows up to `ts` (inclusive); returns the bytes of changes removed. (`octet_length` reads the size from
 /// the record header; `length` would read every row's text to count its characters, under the writer lock.)
 pub(crate) fn trim(conn: &Connection, ts: u64) -> anyhow::Result<u64> {
+    // (`u64::MAX`, for all rows, would be -1.)
+    let ts = i64::try_from(ts).unwrap_or(i64::MAX);
     let bytes: Option<i64> =
-        conn.query_row("SELECT SUM(octet_length(changes)) FROM _journal WHERE ts <= ?1", [ts as i64], |r| r.get(0))?;
-    conn.execute("DELETE FROM _journal WHERE ts <= ?1", [ts as i64])?;
+        conn.query_row("SELECT SUM(octet_length(changes)) FROM _journal WHERE ts <= ?1", [ts], |r| r.get(0))?;
+    conn.execute("DELETE FROM _journal WHERE ts <= ?1", [ts])?;
     Ok(bytes.unwrap_or(0) as u64)
 }
 
-/// Remove every replication trace from a database file that is not open elsewhere (a backup's copy, a restored
-/// database): the journal rows and the generation and shipped ts in `_meta`. A restored database then starts a new
+/// Remove every trace of replication, analytics and followers from a database file that is not open elsewhere (a
+/// backup's copy, a restored database): the journal rows and the consumers' keys in `_meta`. A restored database then starts a new
 /// replication generation instead of continuing (and contradicting) the one it was copied from, and rebuilds its
 /// analytics copy (its id and position go too).
 pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
@@ -363,8 +386,19 @@ pub fn scrub(conn: &Connection) -> anyhow::Result<()> {
     )?;
     if has_meta {
         conn.execute(
-            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5)",
-            params![META_GENERATION, META_SHIPPED_TS, META_SHIPPED_TIME, META_OLAP_TS, META_OLAP_ID],
+            "DELETE FROM _meta WHERE k IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                META_GENERATION,
+                META_SHIPPED_TS,
+                META_SHIPPED_TIME,
+                META_OLAP_TS,
+                META_OLAP_ID,
+                META_FOLLOWERS_TS,
+                META_FOLLOWERS,
+                META_FOLLOWERS_FROM,
+                META_STANDBY,
+                META_STANDBY_TS
+            ],
         )?;
     }
     Ok(())

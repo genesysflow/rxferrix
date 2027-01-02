@@ -39,7 +39,7 @@ A query holds a read-only connection for its run and reads one snapshot timestam
 
 Mutations run serially on the writer. Queued mutations may share a group commit, with one savepoint per mutation. A failed mutation rolls back its savepoint (the first one of a group has the group's transaction to itself until another joins); a failed batch commit fails the batch, and so does an error on which SQLite ends the transaction by itself (a full disk, an I/O error): nothing else commits on the writer connection while a group is open. Successful writes still get individual commit timestamps, and callers receive success only after commit.
 
-A group stays open while writes are queued, for up to four milliseconds, or four times as long as the last commit took where commits are slow (at most 32 ms and 4096 mutations). Its age is checked each time a mutation finishes, so a mutation that runs long keeps the group open until it ends. Where commits take 0.2 ms or more, a group with nothing queued also stays open for a moment, a quarter of the last commit's time and at most 0.5 ms, if it is smaller than the last two were: the callers of the last commit are likely to write again. After moments in which too few did, up to 63 groups commit without one. A recently slow mutation causes the current group to commit before it begins. This protects earlier fast mutations from waiting for it, but while it runs it still holds the single writer.
+A group stays open while writes are queued, for up to four milliseconds, or four times as long as the last commit took where commits are slow (at most 32 ms and 4096 mutations). Its age is checked each time a mutation finishes, so a mutation that runs long keeps the group open until it ends. Where commits take 0.2 ms or more, a group with nothing queued also stays open for a moment, a quarter of the last commit's time and at most 0.5 ms, if it is smaller than the last two were: the callers of the last commit are likely to write again. After moments in which too few did, up to 63 groups commit without one. Such slow commits run on a thread of their own, so the runtime's threads go on reading requests and running queries while the disk works. A recently slow mutation causes the current group to commit before it begins. This protects earlier fast mutations from waiting for it, but while it runs it still holds the single writer.
 
 External I/O belongs in actions. The context API separates transactional reads/writes from external work, but Rust is not sandboxed: the framework cannot prevent an app from making an inappropriate network call or blocking a thread. Timeouts are enforced at await points.
 
@@ -51,7 +51,7 @@ WAL checkpoints normally run off the write path. By default a commit waits for t
 
 A query records document reads, index ranges, search/filter dependencies, environment reads, and the parts of identity it uses. A write log tracks committed changes. The subscription manager matches those changes to read sets and reruns affected queries.
 
-A bounded scan such as `take(50)` records the span actually scanned. A post-read filter does not narrow that span. Changes to a document can invalidate its readers even when the fields relevant to the UI did not change.
+A bounded scan such as `take(50)` records the span actually scanned. A post-read filter does not narrow that span. Changes to a document can invalidate its readers even when the fields relevant to the UI did not change. A read of index entries alone (`count` without a filter, `scan_keys`) depends only on the entries: the write log marks keys that a write left as they were, and those don't invalidate it.
 
 Identical queries share executions when their arguments and relevant identity match. A query that never reads auth can be shared across callers. Authorization reads therefore belong in the query or its guard, where they participate in tracking.
 
@@ -72,6 +72,8 @@ On reconnect, the client restores subscriptions and resends eligible unanswered 
 ## Updates and recovery
 
 A takeover prepares a database copy using the new code while the old process keeps serving. It validates schema/index compatibility, catches up with writes, then drains the old server and switches databases. Preparation errors leave the old process running; later initialization failures still need an operator recovery plan.
+
+[Followers](/operations/followers) are read-only replicas: each replays the primary's journal into its own SQLite database, in the primary's order and with its timestamps, runs the queries and subscriptions of its clients there, and passes everything else on to the primary, which stays the only writer: mutations and actions, and HTTP requests such as signing in and uploading.
 
 Backups and continuous journal shipping support recovery. They do not create active replicas for serving app writes. Local SQLite storage and same-host coordination are requirements for the supplied takeover deployment.
 

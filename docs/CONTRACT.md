@@ -329,8 +329,10 @@ impl Auth {
     pub fn identity(&self) -> &Identity;
 }
 // What a query reads of `ctx.auth` decides who shares its subscription (docs/PROTOCOL.md "Shared subscriptions"):
-// nothing → every socket; user/admin id (user_id, require_user, user, is_admin, admin_id, require_admin) → every
-// socket of that principal (all anonymous sockets share one); session_id or identity → that session only.
+// nothing → every socket; whether someone is signed in (is_admin, a `SignedIn` parameter bound to `_` or to a `_name`
+// that isn't used, or `ctx.auth.require_user()?;` as the first statement, its result dropped) → every socket of a
+// signed-in user; user/admin id (user_id, require_user, user, admin_id, require_admin) → every socket of that principal
+// (all anonymous sockets share one); session_id, identity or `{:?}` → that session only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Identity {                                   // rxferrix::Identity = rxferrix::auth::Identity
     pub user_id: Option<String>, pub admin_id: Option<String>, pub session_id: Option<String>,  // string ids, no tokens
@@ -387,11 +389,13 @@ impl<'a, T: Table> Query<'a, T> {
     pub async fn unique(self) -> Result<Option<Doc<T>>>;                       // Err if > 1 match
     pub async fn count(self) -> Result<u64>;   // without a filter: an index range count (SQL COUNT over index_entries,
                                                // no documents read); with one: a scan counting matches. Read set: the
-                                               // whole range either way (also RawQuery::count)
+                                               // whole range either way (also RawQuery::count), without a filter only
+                                               // its keys: an edit that leaves a document's key as it was doesn't rerun it
     pub async fn paginate(self, opts: PaginationOpts) -> Result<PaginationResult<Doc<T>>>;   // see §1.2.1
     pub async fn scan_keys(self, f: impl FnMut(IndexKey<'_, T>) -> Result<ControlFlow<()>> + Send) -> Result<()>;
                                                // every index entry in the query's order until `f` breaks, no documents
-                                               // read. Read set: as a scan of the documents: the range up to the break.
+                                               // read. Read set: the keys of the range up to the break: an edit that
+                                               // leaves a document's key in the index as it was doesn't rerun the query.
                                                // An error after `filter`
     pub fn with_search_index(self, index: SearchIndex<T>, f: impl FnOnce(SearchFilter<T>) -> SearchFilter<T>)
         -> SearchQuery<'a, T>;                                                  // full-text search, see §1.8
@@ -406,7 +410,7 @@ impl<T> IndexRange<T> {   // fields must follow the index field order: eq* then 
 impl QueryDb {
     pub fn query_table(&self, table: &str) -> RawQuery<'_>;                 // unknown tables/indexes fail when it runs
     pub async fn get_raw(&self, id: &str) -> Result<Option<(Arc<TableInfo>, Value)>>;  // any table (from the id)
-    pub async fn count(&self, table: &str) -> Result<u64>;                  // read set: the whole table
+    pub async fn count(&self, table: &str) -> Result<u64>;                  // read set: the whole table's keys (inserts, deletes)
     pub fn catalog(&self) -> &Arc<Catalog>;
 }
 impl RawQuery<'_> {   // with_index(name, |r| r.eq("field", json).gte(..)), order, filter(Fn(&Value) -> bool),
@@ -1015,7 +1019,8 @@ AuthConfig::default()
 - Claims: `exp` required and `nbf` optional, both with the leeway; `aud` (string or array) must contain a configured
   audience, unless `any_audience()` (startup fails if neither is set); the user id claim must be a non-empty string
   (or number) of at most 255 characters. Rejections are `AuthError` / 401 `invalid_token` with the messages listed in
-  docs/PROTOCOL.md.
+  docs/PROTOCOL.md. A token of any kind that can't be checked at the moment (the database fails, another server is
+  becoming the primary) isn't rejected: 503 `primary_unavailable`, or the socket ends and the client connects again.
 - Users: the subject maps to an `_accounts` row `{ provider: <issuer>, providerAccountId: <subject> }` and its
   `_users` row, both created on first sight, so `ctx.auth.user_id()` is an ordinary `Id<User>` for every sign-in
   method. External subjects are never linked to an existing user by email (the issuer vouches for its subjects, not
@@ -1180,9 +1185,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
 - **Private mode** (`StorageConfig::private(true)`, `--storage-private` / `RXFERRIX_STORAGE_PRIVATE`): `GET
   /api/storage/<id>` without `exp`/`sig` is 403 `signature_required` (for unknown ids too), so only signed URLs
   work; `get_url` fails with `storage_private`. The dashboard's file list returns signed URLs (an hour, bucketed).
-- **Single use.** A token's nonce is recorded (raw table `_storage_used_upload_tokens` in `data.db`, kept until the
-  token expires) in the same transaction that inserts the file's document. A failed upload (413, a dropped
-  connection) does not use the URL up; a concurrent second upload with the same URL is refused (409).
+- **Single use.** A token's nonce is recorded (table `_used_uploads`, kept until the token expires) in the same
+  transaction that inserts the file's document. A failed upload (413, a dropped connection) does not use the URL up; a
+  concurrent second upload with the same URL is refused (409).
 - **Blob layout and consistency.** A blob is stored at `<prefix>/<storage id>` (local default `<data dir>/storage/`,
   no prefix). The id is chosen before the upload; the blob becomes visible only when complete (one `put` up to 8 MiB,
   otherwise a multipart upload completed at the end: a staged file renamed into place locally, a completed multipart
@@ -1209,9 +1214,10 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
   image has alpha, else JPEG (quality 85). Each variant is cached at `<prefix>/_thumbs/<id>/<W>x<H>-<fit>` and has
   the ETag `"<sha256>.t1.<W>x<H>.<fit>"`. A file keeps at most `thumbnail_max_variants` (16) cached variants: caching
   another deletes the oldest (by last write) first, so asking for every size of a public image can't fill the store;
-  an evicted size is generated again when asked for. At most min(cores, 4) thumbnails are generated at once, on blocking
-  threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail requests get 501
-  `thumbnails_unavailable`.
+  an evicted size is generated again when asked for. Requests for the same variant at the same time share one rendering,
+  which counts against `thumbnail_rate_limit` only for the one that started it. At most min(cores, 4) thumbnails are
+  generated at once, on blocking threads. Needs the crate's `thumbnails` feature (default); without it, thumbnail
+  requests get 501 `thumbnails_unavailable`.
 - **Configuration.**
   ```rust
   pub struct StorageConfig {
@@ -1304,7 +1310,8 @@ impl Scheduler {
     pub fn with_retries(&self, retries: u32) -> ScheduleWith<'_>;   // .run_after::<F>(..) / .run_at::<F>(..); actions only
 }
 impl ActionCtx {
-    pub fn is_canceled(&self) -> bool;     // this scheduled action's job was canceled (false outside scheduled jobs)
+    pub fn is_canceled(&self) -> bool;     // this scheduled action's job was canceled, or its server gave up the
+                                           // database (false outside scheduled jobs)
     pub async fn canceled(&self);          // resolves when it is (never outside scheduled jobs); for `select!`
 }
 ```
@@ -1342,6 +1349,12 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
 - The cron no-pile-up rule sees a canceled job as finished, so a cron's next run may start while a canceled action
   is still winding down (for at most `cancel_grace`). The action keeps its concurrency slot until it really stops.
 
+**A server that gives up its database** signals the scheduled actions it runs in the same way: a primary that is cut
+off from the others or that they have replaced, a server whose organization another one has or may have, and one that
+closes its database and has waited long enough for them. The action is aborted 1 s later (or `cancel_grace`, if that is
+less). Nothing is recorded, whatever it returned: the job stays `inProgress`, and the next server to open the database
+counts it as interrupted (`"server restarted while running"`: retried if it has retries left, else `failed`).
+
 **Delivery guarantees** (`crate::scheduler::runner`).
 - **Mutations: exactly once.** The runner calls the mutation with a hook inside its write transaction: first it
   re-reads the job and skips it unless still `pending`; after the handler succeeds it sets `success` (attempts,
@@ -1359,7 +1372,8 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
 - **Ordering:** due jobs start in `(runAt, scheduledAt)` order (`scheduledAt` is the job's strictly increasing
   `_creationTime`) within mutations and within each pool, so jobs due at the same time run in scheduling order. Each
   dispatch round fires due crons, then runs the due mutation jobs, one at a time, in that order (they serialize on the
-  single writer anyway), then starts each pool's due actions; actions run concurrently. Rounds repeat while jobs are
+  single writer anyway; several wait for it at once, so that short ones share a commit, and each sees what those before
+  it wrote, but that one of them *failed* may be recorded only after those queued behind it ran), then starts each pool's due actions; actions run concurrently. Rounds repeat while jobs are
   due, and crons fire in every round, so a long queue doesn't delay them.
 - **Concurrency:** at most `SchedulerOptions::concurrency` (10) actions of the default pool run at once; workpools
   have their own slots and mutations need none (see Workpools below).
@@ -1438,8 +1452,9 @@ snapshots don't grow with the number of jobs run. Each batch is committed to the
 `_scheduled_jobs` (a crash in between writes the same row again next time). The last job of every cron stays in
 `_scheduled_jobs` (the Scheduler page shows its state). Jobs, in either place, are deleted `retention` (7 days;
 `None` keeps them) after they finished, as are finished workflows (with their steps). `history_after: None` keeps
-finished jobs in `_scheduled_jobs` until `retention`. A built-in cleanup does all this at startup and every
-`cleanup_interval` (1h); `App::cleanup_scheduled_jobs()` runs it now. The history is read with
+finished jobs in `_scheduled_jobs` until `retention`. A built-in cleanup does all this from startup on, every
+`cleanup_interval` (1h), in the background: neither the start nor due jobs wait for it.
+`App::cleanup_scheduled_jobs()` runs it now, and returns when it is done. The history is read with
 `App::job_history(HistoryFilter { state, path, limit, before_completed_at, before_id })` (most recently finished
 first; pass the `completedAt` and id of a page's last job for the next one) and `App::job_history_get(id)`, and over
 HTTP (§4.2). It is not reactive, and it is in a backup only with `--with-aux`.
@@ -2087,7 +2102,8 @@ pub struct MigrationReport {   // camelCase JSON
   `{"done": null}` and one sending `{}` get separate entries.
 - **Invalidation is by index range, so writes are coarse.** Any write to a document (even one that leaves it
   unchanged) invalidates every query that read it through any index, and an insert invalidates every query whose
-  range covers its keys. Tips: skip no-op writes (check first; `mark_read` only patches when something is new, since
+  range covers its keys. A query that read only keys (`count` without a filter, `scan_keys`) is invalidated when an entry
+  enters, leaves or moves within its range, not by other edits. Tips: skip no-op writes (check first; `mark_read` only patches when something is new, since
   each membership write reruns the channel header for all its viewers); keep frequently changing fields (presence,
   typing, counters, `lastSeen`) in their own small table rather than on a widely read document; read narrow ranges
   (an `eq` prefix plus a `_creationTime` bound, `take(n)`: a limited scan records only what it scanned); prefer
@@ -2391,7 +2407,9 @@ pub fn function_path(module_path: &str, name: &str) -> String;
 pub fn is_system_path(path: &str) -> bool;
 
 /// A parameter filled from the context (`SignedIn`), implemented for QueryCtx, MutationCtx and ActionCtx.
-pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; }
+/// `unread` is for a query's parameter that binds nothing: a stand-in, not the user, and the query depends on the
+/// role only.
+pub trait FromCtx<C>: Sized { fn from_ctx(ctx: &C) -> Result<Self>; fn unread(ctx: &C) -> Result<Self>; }
 
 /// `#[validate(..)]` (§1, function declaration rules). Each check takes the value through a trait implemented for
 /// the types the rule applies to and `Option` of them; a failure is a `UserError` built from the `Rule`.
@@ -2749,6 +2767,7 @@ static __RXFERRIX_FN_list: ::rxferrix::__private::FunctionDef = ::rxferrix::__pr
   the args struct and its `From` impls; the handler resolves it first and passes it in signature order:
   `let __rxferrix_injected_0 = <SignedIn as ::rxferrix::__private::FromCtx<QueryCtx>>::from_ctx(&ctx)?;` then
   `decode_args`, then `mine(&ctx, __rxferrix_injected_0, a.limit)`. A non-lint attribute on it is a compile error.
+  In a query whose parameter binds nothing that the body uses, it is `unread` instead of `from_ctx`.
   An argument whose type is otherwise spelled `..::SignedIn` gets `assert_wire_arg_named_signed_in::<T>()` instead
   of `assert_wire_arg`, whose hint names the two spellings.
 - `#[validate(..)]` attributes are removed from the fn (and not moved to the args struct). Right after `decode_args`
@@ -3220,7 +3239,7 @@ turned their own second factor on or off), `settings_update`, `impersonate` (tar
 the canceled `source`; or the `exitCode`), `replication_snapshot` (`details`: the snapshot's name and ts),
 `olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `logs_clear` (§4.2; `details`: the
 function's `path`, null for all, and how many entries were `deleted`), `env_create` / `env_update` /
-`env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
+`env_delete` (§4.1.6), `server_remove` / `server_keep` (§4.2; `details`: `server`, its name), `key_replace` (`details`: the ids `from` and `to`), `key_use` / `key_finish` (`servers`) and `key_restart` (`server`). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
 16 KiB of JSON: past that, its largest top-level fields (or the whole value, when it isn't an object or that isn't
 enough) are replaced by `{ "$omitted": { "type", "bytes", "sha256" } }` (`type`: `string`, `object`, `array` or `other`), the length and lowercase-hex SHA-256 of the value's
 UTF-8 text for a string and of its compact JSON otherwise. The operations entries (`restore_*`, `replication_snapshot`,
@@ -3279,6 +3298,12 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `POST /api/admin/restore/restart` | 202 `{ restarting: true, exitCode }`, then a graceful shutdown and exit with `--restart-exit-code`, for the supervisor (systemd, Docker) to start the server again, which applies the restore. 400 `restart_unavailable` without `--restart-exit-code`; 409 `no_pending_restore`; 400 `invalid_backup` when the staged restore has an `error`. Audited (`restore_restart`). |
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. A `_creationTime` must be a finite number of ms since the epoch at most a day past the server's clock (later inserts get creation times after the latest one, so a far-future one would put every later document there). Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
+| `GET /api/admin/key` | `{ several, servers: [{ name, address, primary, key, waits }], next }`, of the main app: how replacing the server key stands. `key`: `{ runs, file, path, fixed, restarts }`, null if the server doesn't answer; `runs` and `file` are key ids as below, since its start and from its next one on; `fixed`: why it can't change its file; `restarts`: it can start again by itself. `next.do`: `begin` (it can be replaced), `copy` (`from`, `to`: a person copies the file), `write` (`step`: `use` or `finish`, `servers`), `restart` (`server`, `itself`), `wait` or `hand` (`why`). Ids only, never a key. |
+| `POST /api/admin/key` | `{ password }`: make a new key, if `next.do` is `begin` (else 409 `key_not_ready`). The administrator's password, not only a token: 400 `password_required`, `invalid_current_password`. The answer is that of the `GET`. |
+| `POST /api/admin/key/next` | Do what `next` says, if it is `write` or a `restart` by itself: `{ done }`. 400 `key_step_refused` when a server refuses, 503 `primary_unavailable` as below. |
+| `GET /api/admin/servers` | `{ enabled: false }` without `--servers` or `--join`, else `{ enabled: true, fewest, servers: [{ name, address, part, primary, connected, behind, waits, key }] }`: the servers that run the app together, as the primary sees them. `key`: `{ uses, accepts, stage }`, the ids of the server's keys (`key status`) and `one`, `added` or `used`, `null` while it isn't connected. `part`: `member`, `joining` or `leaving`; `behind`: how many commits it lacks (null: it has no copy yet); `waits`: what a change waits for (null: nothing); `fewest`: how many members have to stay. 503 `primary_unavailable` while there is no primary, also for the two below. |
+| `DELETE /api/admin/servers/{name}` | Have that server leave, as `servers remove`: it answers `{ done: true }` at once, and the server goes once its orgs and copies are elsewhere. 400 `server_change_refused` with the reason (no such server, too few would be left); 404 `servers_off` without several servers. Audited (`server_remove`). |
+| `POST /api/admin/servers/{name}/keep` | Have a server that is leaving stay → `{ done: true }`. Errors as above. Audited (`server_keep`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
 | `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[], clearing: boolean }`, newest first; `clearing` while one function's executions are being deleted (below). Query parameters: `pathPrefix`, `path` (exactly this function), `kind` (`query`, `mutation`, `action`), `outcome` (`success`, `userError`, `serverError`), `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
 | `DELETE /api/admin/logs?path=` | `{ deleted: number }`: deletes the executions recorded so far, of the function `path` (exactly) or, without it, all of them, system functions included; the stats below are made from them, so they start again too. The job history, the audit log and the `/metrics` counters stay; `aux.db` keeps its size and reuses the space. The app goes on meanwhile: all of them go at once; one function's are deleted a few at a time, writing at most about 10 MB per second, which takes up to minutes in a large log. After 20 seconds the answer is `{ deleted: null, upTo }`, and the rest is deleted in the background, up to the entry with the id `upTo` (entries left up to there once `GET` answers `clearing: false`: it failed, and the server's log says why), as it is when the client disconnects. 400 `invalid_request` for an empty `path` or any other parameter (nothing is deleted). Audited (`logs_clear`) once done. |
@@ -3331,7 +3356,7 @@ Any failure before the handover: it closes the socket, the running server disabl
 nothing else needs it, trimming the rows), and the new process exits non-zero. `{"op":"handover"}` returns the
 listening sockets with `SCM_RIGHTS` (roles `main`, `redirect`) and, under systemd, the new process sends
 `MAINPID=<pid>`. The running server stops accepting (`RunningServer::pauser`), sets `Connection: close` on responses
-for 100 ms (`App::begin_drain`), closes WebSockets with 1012 and ends admin log streams (`App::begin_close`), stops
+for 100 ms (20 ms on a normal stop with `--dev`; `App::begin_drain`), closes WebSockets with 1012 and ends admin log streams (`App::begin_close`), stops
 gracefully (up to 10 s for open requests), flushes the execution log, seals its database (`Database::seal`: no write
 transaction can begin) and exits. The new process waits for the socket to close, takes `rxferrix.lock`, replays the last
 rows, checks that the copy's ts equals the database's, copies the recorded mutation responses
@@ -3400,7 +3425,8 @@ binary's tables (schema check, as `serve` does it: a table whose documents preda
 migration for it is declared) and runs `verify_indexes` (`--skip-verify` skips the last two, for an archive and for a
 point in time with `--from` alike). Only then are
 `data.db`(`-wal`, `-shm`), `aux.db` (when the archive has one), persisted HNSW indexes (`vector_index_<id>.hnsw`) and, if restored,
-`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place; blobs are added to the
+`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place (not an `auth_secret.key` that the one
+in the directory has replaced, see below: that one stays); blobs are added to the
 storage directory. A database with a trigger or a view (rxferrix creates neither) is refused. While a restore is staged
 (below), `restore` refuses (`restore --cancel` cancels the staged one, offline).
 
@@ -3421,7 +3447,8 @@ don't match their checksums are not applied: the server starts on its current da
 until the restore is canceled. *Restart*: `serve --restart-exit-code N` (`RXFERRIX_RESTART_EXIT_CODE`, 1–255) lets an
 admin request `POST /api/admin/restore/restart`: `serve` shuts down gracefully (as on SIGTERM) and exits with `N`
 for the supervisor to start it again (`deploy/rxferrix.service` sets 75 with `RestartForceExitStatus=75`; with Docker,
-`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start.
+`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start. `POST /api/admin/key/next` restarts
+a server alone the same way, to have its new key.
 
 **Continuous replication** (`crate::ops::replicate`, `crate::db::journal`; `serve --replicate-to <dir | file:///dir |
 s3://bucket/prefix> [--replicate-every 1s] [--replicate-jobs-every 60s] [--snapshot-every 24h] [--replicate-keep 7d] [--replicate-max-pending 1GB]`,
@@ -3485,8 +3512,19 @@ one (`reached: false`). Before the oldest snapshot is an error. File blobs are n
 
 A backup holds the whole database, system tables included (`_users`, `_settings`, `_audit_log`, ...); secrets in
 `_settings` are encrypted with a key derived from `auth_secret.key`, so they are readable after a restore only with
-the same key file. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
+the same key file, or one that has replaced it. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
 they are rebuilt from the restored database at startup.
+
+**The server key** (`auth_secret.key`, `crate::auth::keyfile`): the first line is the key in use (hex, at least 32 bytes).
+`next <hex>` is a new key and `previous <hex>` the one it replaced, at most one of the two; `stored <hex>` (96 bytes: the hash, settings
+and org keys derived from an earlier one) any number of times. The server reads the file when it starts, signs, encrypts, hashes
+and proves itself to other servers with the first line, accepts tokens, URLs, cookies and servers of that and of `next` or
+`previous`, and looks up stored hashes and opens stored secrets with all of them. `key new` adds `next`, `key use` makes it the
+first line and the one before `previous`, `key finish` makes `previous` a `stored` line; `key replace` does all three. Servers
+whose files are one step apart work together. The dashboard does the same with `/api/admin/key` (`crate::ops::key::online`): what is next
+follows from the ids of the keys that each server runs with and has in its file, nothing keeps track of it. No answer, to an administrator
+or another server, has a key in it. The file is replaced whole, and keeps its owner and mode. With `--servers`, `new`
+needs all servers to have only this key, `use` all to accept the new one, and `finish` all to use it (or `--force`).
 
 **Export directories** (`rxferrix export`): `<table>.jsonl` or `<table>.csv` per table (all app tables by default;
 `--tables` may name system tables), `files/<storage id>` for exported `_storage` documents, and `manifest.json`:
@@ -3596,5 +3634,6 @@ min(cores, n) worker threads, unless `TOKIO_WORKER_THREADS` is set. `RxFerrix::l
 holds it (default 0: fails at once); SIGTERM or SIGINT meanwhile exits 0.
 Routing and caching rules are in `crates/rxferrix/src/ops/web.rs`: RxFerrix's routes and the app's routes first, static
 files as the fallback (never under `/api` or `/_`), SPA fallback to `index.html`, `no-cache` HTML, immutable hashed
-assets, precompressed `.br`/`.gz`, ETags.
+assets, precompressed `.br`/`.gz`, ETags. Other text files of 1 KiB to 8 MiB, and the dashboard's, are compressed with
+gzip once and the copy kept in memory (32 MiB for all). Nothing else is compressed.
 

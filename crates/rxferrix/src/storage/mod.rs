@@ -62,6 +62,16 @@ pub struct StoredFile {
     pub filename: Option<String>,
 }
 
+/// An upload URL that has been used, until it would have expired: each works once. Written with the file's document.
+#[table(name = "_used_uploads")]
+#[index(by_nonce = [nonce])]
+#[index(by_expires_at = [expires_at])]
+pub struct UsedUpload {
+    pub nonce: String,
+    // Seconds since the epoch.
+    pub expires_at: f64,
+}
+
 /// The id of a stored file.
 pub type StorageId = Id<StoredFile>;
 

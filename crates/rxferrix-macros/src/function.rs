@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
@@ -153,12 +153,72 @@ fn is_lint_attr(a: &syn::Attribute) -> bool {
     ["allow", "expect", "warn", "deny"].iter().any(|lint| a.path().is_ident(lint))
 }
 
+/// Whether a parameter's pattern binds nothing that `func` uses, in its body or its attributes
+/// (`#[instrument(skip(_user))]`): `_`, `_user` that isn't mentioned again, or `SignedIn(..)` around those.
+fn is_unread(pat: &syn::Pat, func: &syn::ItemFn) -> bool {
+    match pat {
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) => true,
+        syn::Pat::Ident(pi) => {
+            let name = pi.ident.unraw().to_string();
+            // Only names that say so: an unused `user` should still get rustc's warning.
+            name.starts_with('_')
+                && pi.by_ref.is_none()
+                && pi.subpat.is_none()
+                && !may_mention(func.block.to_token_stream(), &name)
+                && !func
+                    .attrs
+                    .iter()
+                    .filter(|attr| !attr.path().is_ident("doc"))
+                    .any(|attr| may_mention(attr.to_token_stream(), &name))
+        }
+        syn::Pat::TupleStruct(ts) => ts.elems.iter().all(|p| is_unread(p, func)),
+        _ => false,
+    }
+}
+
+/// Whether `tokens` contain the identifier `name`, or anything that could turn into it: a string (`"{_user}"` in a
+/// `format!`), `[<..>]` (macros that paste identifiers together) or `include!`.
+fn may_mention(tokens: TokenStream, name: &str) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => ident == "include" || ident.unraw() == name,
+        TokenTree::Literal(lit) => lit.to_string().contains(name),
+        TokenTree::Group(group) => {
+            let pastes = matches!(group.stream().into_iter().next(), Some(TokenTree::Punct(p)) if p.as_char() == '<');
+            pastes || may_mention(group.stream(), name)
+        }
+        TokenTree::Punct(_) => false,
+    })
+}
+
+/// Makes the statements `ctx.auth.require_user()?;` that `body` starts with only check that a user is signed in: their
+/// result is dropped, so the query doesn't depend on which user it is. Only the leading ones, where `ctx` can't be
+/// anything but the parameter yet.
+fn weaken_user_checks(body: &mut syn::Block, ctx: &syn::Ident) {
+    for stmt in &mut body.stmts {
+        let syn::Stmt::Expr(syn::Expr::Try(attempt), Some(_)) = stmt else { return };
+        let syn::Expr::MethodCall(call) = &*attempt.expr else { return };
+        let syn::Expr::Field(field) = &*call.receiver else { return };
+        let is_auth = matches!(&field.member, syn::Member::Named(name) if name == "auth")
+            && matches!(&*field.base, syn::Expr::Path(p) if p.attrs.is_empty() && p.path.is_ident(ctx));
+        let plain = attempt.attrs.is_empty() && call.attrs.is_empty() && field.attrs.is_empty();
+        if !is_auth || !plain || call.method != "require_user" || call.turbofish.is_some() || !call.args.is_empty() {
+            return;
+        }
+        let auth = &call.receiver;
+        *attempt.expr = syn::parse_quote_spanned!(call.method.span()=> ::rxferrix::__private::check_signed_in(&#auth));
+    }
+}
+
 /// One parameter after the context, in signature order.
 enum Param {
     /// From the client's arguments: the args struct field of this name.
     Arg(syn::Ident),
     /// Filled from the context with `FromCtx`.
-    Injected(Box<syn::Type>),
+    Injected {
+        ty: Box<syn::Type>,
+        /// The function can't see its value ([`is_unread`]).
+        unread: bool,
+    },
 }
 
 /// The name given by `#[serde(rename = "..")]` or `#[serde(rename(deserialize = ".."))]`, if any.
@@ -241,6 +301,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let macro_name = kind.macro_name(internal);
     let mut errors = Errors::default();
     let mut dev_only = false;
+    let mut org = false;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("dev_only") && kind != FnKind::Workflow {
             if dev_only {
@@ -251,11 +312,21 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             }
             dev_only = true;
             Ok(())
+        } else if meta.path.is_ident("org") && kind != FnKind::Workflow {
+            if org {
+                return Err(meta.error("duplicate `org`"));
+            }
+            if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                return Err(meta.error(format_args!("`org` takes no value: write `#[{macro_name}(org)]`")));
+            }
+            org = true;
+            Ok(())
         } else if kind == FnKind::Workflow {
             Err(meta.error("#[workflow] takes no arguments"))
         } else {
             Err(meta.error(format_args!(
-                "unknown #[{macro_name}] argument; the only one is `dev_only` (refused unless the server runs with --dev)"
+                "unknown #[{macro_name}] argument; there are `dev_only` (refused unless the server runs with --dev) and `org` (runs in \
+                 an org's database)"
             )))
         }
     });
@@ -356,7 +427,9 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
             for a in pt.attrs.iter().filter(|a| !is_lint_attr(a)) {
                 errors.error(a, "a `SignedIn` parameter is not a client argument and takes no attributes except lints");
             }
-            params.push(Param::Injected(pt.ty.clone()));
+            // Which user it is decides who shares a query's result, so a query that leaves it unused says so.
+            let unread = kind == FnKind::Query && is_unread(&pt.pat, &func);
+            params.push(Param::Injected { ty: pt.ty.clone(), unread });
             continue;
         }
         let ident = match &*pt.pat {
@@ -399,11 +472,25 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let output = output.expect("checked above");
 
     // The user's fn is emitted unchanged, except that parameter-level `#[serde]` / `#[ts]` / doc attributes (which
-    // rustc would reject on a fn parameter) are moved to the args struct fields, and `#[validate]` goes to the handler.
+    // rustc would reject on a fn parameter) are moved to the args struct fields, and `#[validate]` goes to the handler;
+    // and in a query, for what `is_unread` and `weaken_user_checks` say.
     for input in func.sig.inputs.iter_mut().skip(1) {
         if let syn::FnArg::Typed(pt) = input {
             pt.attrs.retain(|a| !is_moved_param_attr(a) && !is_validate_attr(a));
         }
+    }
+    for (input, param) in func.sig.inputs.iter_mut().skip(1).zip(&params) {
+        if let (syn::FnArg::Typed(pt), Param::Injected { unread: true, .. }) = (input, param) {
+            // Should the body have a way to the name after all, it is a compile error: it never reads a user that the
+            // query's result isn't kept apart by.
+            *pt.pat = syn::parse_quote_spanned!(pt.pat.span()=> _);
+        }
+    }
+    if kind == FnKind::Query
+        && let Some(syn::FnArg::Typed(pt)) = func.sig.inputs.first()
+        && let syn::Pat::Ident(ctx) = &*pt.pat
+    {
+        weaken_user_checks(&mut func.block, &ctx.ident);
     }
 
     // --- names
@@ -482,15 +569,18 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
     let injected_vars: Vec<syn::Ident> =
         (0..params.len()).map(|i| syn::Ident::new(&format!("__rxferrix_injected_{i}"), Span::mixed_site())).collect();
     let injections = params.iter().zip(&injected_vars).filter_map(|(param, var)| match param {
-        Param::Injected(ty) => Some(quote_spanned! {ty.span()=>
-            let #var = <#ty as ::rxferrix::__private::FromCtx<#ctx_ty>>::from_ctx(&#ctx_var)?;
-        }),
+        Param::Injected { ty, unread } => {
+            let from_ctx = if *unread { quote!(unread) } else { quote!(from_ctx) };
+            Some(quote_spanned! {ty.span()=>
+                let #var = <#ty as ::rxferrix::__private::FromCtx<#ctx_ty>>::#from_ctx(&#ctx_var)?;
+            })
+        }
         Param::Arg(_) => None,
     });
     let injections: Vec<TokenStream> = injections.collect();
     let call_args = params.iter().zip(&injected_vars).map(|(param, var)| match param {
         Param::Arg(ident) => quote!(#decoded_var.#ident),
-        Param::Injected(_) => quote!(#var),
+        Param::Injected { .. } => quote!(#var),
     });
     // `#[validate]` rules, in parameter order, after decoding (nothing for a function without any).
     let validations: TokenStream =
@@ -591,6 +681,7 @@ pub fn expand_function(kind: FnKind, internal: bool, attr: TokenStream, item: To
                 name: #name_str,
                 visibility: ::rxferrix::__private::Visibility::#visibility,
                 dev_only: #dev_only,
+                org: #org,
                 docs: #docs,
                 handler: ::rxferrix::__private::Handler::#variant(#body),
                 ts: #ts,

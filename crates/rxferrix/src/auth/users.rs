@@ -44,27 +44,40 @@ pub struct DeletedUser {
 /// Users and sessions, in a mutation's transaction: `ctx.users`. See the [module docs](self).
 pub struct Users {
     db: MutationDb,
+    in_org: bool,
 }
 
 impl Users {
-    pub(crate) fn new(db: MutationDb) -> Users {
-        Users { db }
+    pub(crate) fn new(db: MutationDb, in_org: bool) -> Users {
+        Users { db, in_org }
+    }
+
+    /// The accounts and sessions are in the main database; an org's has copies of the user documents only.
+    fn check(&self) -> crate::Result<()> {
+        anyhow::ensure!(
+            !self.in_org,
+            "ctx.users works in the main database, not in an org's (ctx.main_app(), from an action)"
+        );
+        Ok(())
     }
 
     /// Delete `user` together with their sessions (and rotated refresh tokens), linked OAuth and external accounts,
     /// password, second factor and pending email codes. Documents of app tables that reference the user are left
     /// alone. `None` if there is no such user.
     pub async fn delete(&self, user: Id<User>) -> crate::Result<Option<DeletedUser>> {
+        self.check()?;
         delete_user_in(&self.db, user).await
     }
 
     /// End every session of `user` (signed out everywhere). Returns how many there were.
     pub async fn revoke_sessions(&self, user: Id<User>) -> crate::Result<u32> {
+        self.check()?;
         store::end_sessions_in(&self.db, store::Principal::User(user), None).await
     }
 
     /// End one session (a user's or an administrator's). `false` if it had already ended.
     pub async fn revoke_session(&self, session: Id<Session>) -> crate::Result<bool> {
+        self.check()?;
         if self.db.get(session).await?.is_none() {
             return Ok(false);
         }

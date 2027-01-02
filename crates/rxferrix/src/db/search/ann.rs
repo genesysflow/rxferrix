@@ -948,11 +948,11 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
         let mut indexes: Vec<&Arc<AnnIndex>> = inner.indexes.values().collect();
         indexes.sort_by_key(|i| i.id);
         let result = at_snapshot(&mut |ts| {
+            // What isn't published yet, and may not be for long (`gate`), is for a later round.
+            let to = ts.min(inner.log.latest());
             for index in &indexes {
                 if index.is_ready() {
-                    if ts > seen {
-                        index.catch_up(&conn, ts, &inner.log)?;
-                    }
+                    index.catch_up(&conn, to, &inner.log)?;
                 } else if retry_at.get(&index.id).is_none_or(|t| Instant::now() >= *t)
                     && let Err(e) = index.initialize(&conn, ts)
                 {
@@ -963,7 +963,7 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
                     retry_at.insert(index.id, Instant::now() + Duration::from_secs(5));
                 }
             }
-            seen = seen.max(ts);
+            seen = seen.max(to);
             Ok(())
         });
         if let Err(e) = result

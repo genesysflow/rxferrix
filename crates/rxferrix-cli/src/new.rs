@@ -453,6 +453,26 @@ mod tests {
     }
 
     #[test]
+    fn debug_builds_of_apps_optimize_the_packages_this_repository_does() {
+        /// The `[profile.dev.package.NAME]` sections with their `opt-level` line.
+        fn optimized(manifest: &str) -> Vec<(&str, &str)> {
+            let lines: Vec<&str> = manifest.lines().collect();
+            lines
+                .windows(2)
+                .filter(|w| w[0].starts_with("[profile.dev.package.") && w[1].starts_with("opt-level"))
+                .map(|w| (w[0], w[1]))
+                .collect()
+        }
+        let ours = std::fs::read_to_string(repo_root().join("Cargo.toml")).unwrap();
+        let ours = optimized(&ours);
+        assert!(ours.contains(&("[profile.dev.package.libsqlite3-sys]", "opt-level = 1")), "{ours:?}");
+        for web in [Web::React, Web::Svelte, Web::None] {
+            let files = render("app", web, &Source::Published, None).unwrap();
+            assert_eq!(optimized(file(&files, "Cargo.toml")), ours, "{web:?}");
+        }
+    }
+
+    #[test]
     fn every_app_gets_the_cargo_config() {
         for web in [Web::React, Web::Svelte, Web::None] {
             let files = render("app", web, &Source::Published, None).unwrap();

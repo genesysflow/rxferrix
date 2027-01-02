@@ -81,7 +81,7 @@ describe("connection", () => {
         connectionCount: 0,
         lastCloseReason: null,
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       },
       {
         type: "ModifyQuerySet",
@@ -739,6 +739,86 @@ describe("actions", () => {
 });
 
 describe("reconnect", () => {
+  /** What the `Add`s sent on the current socket say the client has. */
+  const have = () => server.sentOfType("ModifyQuerySet").flatMap((m) => m.modifications.map((a) => a.type === "Add" && a.have));
+  const reopen = async () => {
+    server.close(1012, "service restart");
+    vi.advanceTimersByTime(20_000);
+    server.open();
+    await flushMicrotasks();
+  };
+
+  it("keeps results that the server says haven't changed", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    const updated = vi.fn();
+    watch.onUpdate(updated);
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    const [a, b, c] = ["a", "b", "c"].map((id) => ({ _id: id, text: id }));
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryUpdated", queryId: 0, value: [a], hash: "h1" },
+      { type: "QueryUpdated", queryId: 1, value: 1 },
+    ]);
+    server.transition({ ts: 2 }, [{ type: "QueryUpdated", queryId: 0, diff: { $a: [1, [b]] }, hash: "h2" }]);
+    const before = watch.localQueryResult();
+    expect(before).toEqual([a, b]);
+    updated.mockClear();
+
+    await reopen();
+    expect(have()).toEqual(["h2", undefined]);
+    server.transition({ querySet: 1, ts: 3 }, [
+      { type: "QueryUpdated", queryId: 0, unchanged: true },
+      { type: "QueryUpdated", queryId: 1, value: 2 },
+    ]);
+    expect(watch.localQueryResult()).toBe(before);
+    expect(updated).not.toHaveBeenCalled();
+
+    // Again, without an update in between; and what follows is a change to the result kept.
+    await reopen();
+    expect(have()).toEqual(["h2", undefined]);
+    server.transition({ querySet: 1, ts: 3 }, [{ type: "QueryUpdated", queryId: 0, unchanged: true }]);
+    server.transition({ ts: 4 }, [{ type: "QueryUpdated", queryId: 0, diff: { $a: [2, [c]] }, hash: "h3" }]);
+    expect(watch.localQueryResult()).toEqual([a, b, c]);
+    await reopen();
+    expect(have()).toEqual(["h3", undefined]);
+  });
+
+  it("forgets the hash of a result that failed, or that came without one", async () => {
+    client.watchQuery(api.todos.list, {}).onUpdate(() => {});
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    server.transition({ querySet: 1, ts: 1 }, [
+      { type: "QueryUpdated", queryId: 0, value: [], hash: "h1" },
+      { type: "QueryUpdated", queryId: 1, value: 1, hash: "h2" },
+    ]);
+    server.transition({ ts: 2 }, [
+      { type: "QueryFailed", queryId: 0, errorMessage: "no" },
+      // An older server, after a rollback.
+      { type: "QueryUpdated", queryId: 1, value: 2 },
+    ]);
+    await reopen();
+    expect(have()).toEqual([undefined, undefined]);
+  });
+
+  it("asks for whole results after one that doesn't fit what it has", async () => {
+    const watch = client.watchQuery(api.todos.list, {});
+    watch.onUpdate(() => {});
+    client.watchQuery(api.todos.count).onUpdate(() => {});
+    await openAndDrain();
+    server.transition({ querySet: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: [], hash: "h1" }]);
+    // Nothing is held for the count that could be unchanged.
+    server.transition({ ts: 2 }, [
+      { type: "QueryUpdated", queryId: 0, value: [{ _id: "a", text: "a" }], hash: "h2" },
+      { type: "QueryUpdated", queryId: 1, unchanged: true },
+    ]);
+    expect(watch.localQueryResult()).toEqual([]);
+    expect(server.sockets[0]!.closedByClient).toBe(true);
+    vi.advanceTimersByTime(20_000);
+    server.open();
+    await flushMicrotasks();
+    expect(have()).toEqual([undefined, undefined]);
+  });
+
   it("re-adds live queries, resends unacknowledged mutations and rejects in-flight actions", async () => {
     const watch = client.watchQuery(api.todos.list, {});
     watch.onUpdate(() => {});
@@ -777,7 +857,7 @@ describe("reconnect", () => {
         connectionCount: 1,
         lastCloseReason: "1006: network",
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       },
       {
         type: "ModifyQuerySet",
@@ -1182,12 +1262,13 @@ describe("auth", () => {
     // Sends go through meanwhile (anonymously), so the app isn't frozen while offline.
     const sent = await openAndDrain();
     expect(sent.map((m) => m.type)).toEqual(["Connect", "ModifyQuerySet"]);
-    expect(fetchToken).toHaveBeenCalledTimes(1);
+    // The socket opening is a reason to try again now; from then on it's the backoff.
+    expect(fetchToken).toHaveBeenCalledTimes(2);
 
-    vi.advanceTimersByTime(2_000);
+    vi.advanceTimersByTime(3_999);
     await flushMicrotasks();
     expect(fetchToken).toHaveBeenCalledTimes(2);
-    vi.advanceTimersByTime(4_000);
+    vi.advanceTimersByTime(1);
     await flushMicrotasks();
     expect(fetchToken).toHaveBeenCalledTimes(3);
     expect(onChange).not.toHaveBeenCalled();
@@ -1199,6 +1280,140 @@ describe("auth", () => {
     expect(server.drain()).toEqual([{ type: "Authenticate", baseVersion: 0, token: "tok" }]);
     server.transition({ identity: 1, ts: 1 });
     expect(onChange).toHaveBeenCalledWith(true);
+  });
+
+  describe("a token that expired while offline", () => {
+    let mode: "ok" | "fail" | "hang";
+    let failHanging: () => void;
+    const offline = () => new RxFerrixError("offline", { code: "network_error" });
+    const fetchToken = vi.fn(async () => {
+      if (mode === "fail") throw offline();
+      if (mode === "hang") await new Promise<void>((_, reject) => (failHanging = () => reject(offline())));
+      return `h.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 10 })).replace(/=+$/, "")}.s`;
+    });
+
+    /** Authenticated with a token good for 10s, then 12s without a network (fetches fail at 5, 7 and 11s). */
+    async function expireOffline(options: { closeSocket: boolean }): Promise<void> {
+      mode = "ok";
+      fetchToken.mockClear();
+      client.setAuth(fetchToken);
+      client.watchQuery(api.todos.count).onUpdate(() => {});
+      await flushMicrotasks();
+      await openAndDrain();
+      server.transition({ querySet: 1, identity: 1, ts: 1 }, [{ type: "QueryUpdated", queryId: 0, value: 0 }]);
+      mode = "fail";
+      if (options.closeSocket) server.close();
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(fetchToken).toHaveBeenCalledTimes(4); // the next one is due at 19s
+    }
+
+    it("is fetched when a socket opens, once per socket, and else with the backoff", async () => {
+      await expireOffline({ closeSocket: true });
+      // The network is back, the token endpoint isn't.
+      expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect"]);
+      expect(fetchToken).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(15_999); // the fourth failure in a row: 16s
+      expect(fetchToken).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchToken).toHaveBeenCalledTimes(6);
+      expect(server.drain()).toEqual([]);
+
+      mode = "ok";
+      server.close();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fetchToken).toHaveBeenCalledTimes(6);
+      expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect", "Authenticate", "ModifyQuerySet"]);
+      expect(fetchToken).toHaveBeenCalledTimes(7);
+    });
+
+    it("is fetched again at once when the fetch that was out as the socket opened fails", async () => {
+      await expireOffline({ closeSocket: true });
+      mode = "hang";
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(fetchToken).toHaveBeenCalledTimes(5);
+      expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect"]);
+      expect(fetchToken).toHaveBeenCalledTimes(5); // never two at once
+      mode = "ok";
+      failHanging();
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchToken).toHaveBeenCalledTimes(6);
+      expect(server.drain().map((m) => m.type)).toEqual(["Authenticate", "ModifyQuerySet"]);
+    });
+
+    it("is fetched when the browser is back online with the socket still open", async () => {
+      const listeners = new Map<string, () => void>();
+      vi.stubGlobal("addEventListener", (type: string, l: () => void) => listeners.set(type, l));
+      vi.stubGlobal("removeEventListener", () => {});
+      try {
+        client.close();
+        client = newClient();
+        await expireOffline({ closeSocket: false });
+        mode = "ok";
+        listeners.get("online")!();
+        await flushMicrotasks();
+        expect(fetchToken).toHaveBeenCalledTimes(5);
+        expect(server.drain()).toMatchObject([{ type: "Authenticate", baseVersion: 1 }]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("is not fetched any more after clearAuth or close", async () => {
+      await expireOffline({ closeSocket: true });
+      client.clearAuth();
+      expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect", "ModifyQuerySet"]); // anonymous
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(fetchToken).toHaveBeenCalledTimes(4);
+
+      client.close();
+      client = newClient();
+      await expireOffline({ closeSocket: true });
+      client.close();
+      server.open();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(fetchToken).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  it("doesn't send a refused token again while the retry for a new one is out", async () => {
+    const answers = [async () => "bad", async () => Promise.reject(new Error("offline")), async () => "good"];
+    const fetchToken = vi.fn(() => answers.shift()!());
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    await flushMicrotasks();
+    await openAndDrain();
+    server.push({ type: "AuthError", error: "expired" });
+    await flushMicrotasks();
+    expect(fetchToken).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(500); // the next socket; the token's retry is due after 2s
+    const sent = await openAndDrain();
+    expect(fetchToken).toHaveBeenCalledTimes(3);
+    expect(sent.slice(1)).toEqual([{ type: "Authenticate", baseVersion: 0, token: "good" }]);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("doesn't send a refused token again when the retry fails too", async () => {
+    let online = true;
+    const fetchToken = vi.fn(async ({ forceRefresh }: { forceRefresh: boolean }) => {
+      if (!online) throw new Error("offline");
+      return forceRefresh ? "good" : "bad";
+    });
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    await flushMicrotasks();
+    await openAndDrain();
+    online = false;
+    server.push({ type: "AuthError", error: "expired" });
+    await flushMicrotasks();
+    vi.advanceTimersByTime(500);
+    expect((await openAndDrain()).map((m) => m.type)).toEqual(["Connect"]);
+    expect(fetchToken).toHaveBeenCalledTimes(3); // on the AuthError and with the new socket
+    expect(onChange).not.toHaveBeenCalled();
+    online = true;
+    vi.advanceTimersByTime(4_000);
+    await flushMicrotasks();
+    expect(server.drain()).toMatchObject([{ type: "Authenticate", token: "good" }]);
   });
 
   it("does not leave sends paused when a superseded token fetch settles last", async () => {

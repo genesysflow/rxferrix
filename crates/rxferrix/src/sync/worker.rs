@@ -10,19 +10,22 @@
 //! Read-your-writes: when a mutation commits at ts M and the client has not seen M yet, the worker asks the manager to
 //! cover M; the manager then sends an update (possibly empty) at a ts >= M.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::SendError;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::auth::tokens::TokenError;
 use crate::db::dedup::IdempotencyKey;
 use crate::error::ClientError;
-use crate::runtime::{App, Identity};
+use crate::runtime::{ActionRun, App, Identity, MutationRun};
 use crate::sync::protocol::{
-    ClientMessage, QueryId, QuerySetModification, QueryValue, RequestId, ServerMessage, StateModification, StateVersion,
+    ClientMessage, QueryId, QuerySetModification, QueryValue, RequestId, ServerMessage, StateModification,
+    StateVersion, WireHash,
 };
 use crate::sync::subscriptions::{Connection, Mailbox, Update};
 
@@ -148,6 +151,11 @@ pub struct SyncWorker {
     /// With `diffs`: the result each live query last got on this connection, i.e. what the client has. Updates are
     /// diffed against it ([`StateModification::QueryUpdated`]'s `base`).
     bases: std::collections::HashMap<QueryId, QueryValue>,
+    /// The client takes results' hashes (`Connect` with `features: ["hashes"]`).
+    hashes: bool,
+    /// With `hashes`: the hash of a result that the client has already ([`QuerySetModification::Add`]), for the queries
+    /// it hasn't been sent anything for on this socket.
+    have: std::collections::HashMap<QueryId, String>,
     conn: Connection,
     mailbox: Arc<Mailbox>,
     /// The mailbox has updates the worker hasn't taken (its doorbell rang since it was last emptied).
@@ -162,13 +170,19 @@ pub struct SyncWorker {
     /// Fires when the authenticated session ends (sign-out, revocation, ...): the socket then ends with `AuthError`
     /// right away instead of at token expiry (`crate::auth::revocation`).
     session_watch: Option<crate::auth::SessionWatch>,
+    /// An org's socket: whether its identity may use the org ([`crate::orgs`]). Refused, `app` is the main app, and
+    /// nothing reaches it: no query is subscribed to and no call runs.
+    org: Option<crate::orgs::OrgSocket>,
+    /// Without access: the answers to query set changes, by the version they belong to (the manager gets none of the
+    /// queries).
+    refused: Vec<(u64, StateModification)>,
     /// When the client last sent anything ([`SILENCE_LIMIT`]).
     last_heard: Instant,
     /// One permit per running mutation or action ([`MAX_IN_FLIGHT`]).
     in_flight: Arc<tokio::sync::Semaphore>,
     /// Mutations and actions that arrived while every slot was taken, in order: each starts when one frees up. At
     /// most [`MAX_HELD`]; nothing more is read from the client while it is full.
-    held: std::collections::VecDeque<Held>,
+    held: VecDeque<Held>,
     /// The client's IP, which its mutations and actions are rate limited by (`crate::settings::rate_limits`).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -182,13 +196,85 @@ pub fn spawn(app: App) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>)
 pub fn spawn_from(app: App, ip: Option<std::net::IpAddr>) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>) {
     let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
-    tokio::spawn(run_from(app, ip, in_rx, out_tx));
+    tokio::spawn(run_from(app, ip, in_rx, out_tx, Default::default(), None));
     (in_tx, out_rx)
+}
+
+/// [`spawn_from`] for a socket on the org `name` of the main app `main`.
+pub(crate) fn spawn_in_org(
+    main: App,
+    name: String,
+    ip: Option<std::net::IpAddr>,
+) -> (mpsc::Sender<Inbound>, mpsc::Receiver<ServerMessage>) {
+    let (in_tx, mut in_rx) = mpsc::channel(INBOUND_QUEUE);
+    let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
+    tokio::spawn(async move {
+        let (first, identity) = first_messages(&main, &mut in_rx).await;
+        match crate::orgs::OrgSocket::enter(&main, name, identity).await {
+            Ok(org) => run_from(org.app().unwrap_or(main), ip, in_rx, out_tx, first, Some(org)).await,
+            // The socket just ends, and the client connects again (`crate::server::handle_socket`).
+            Err(e) if e.code == crate::orgs::MOVED => {}
+            // The same, but not at once: it would come back here until this server is gone.
+            Err(e) if e.code == crate::orgs::STOPPING => {
+                drop(main);
+                let _ = tokio::time::timeout(Duration::from_secs(1), out_tx.closed()).await;
+            }
+            Err(e) => {
+                let _ = out_tx.send(ServerMessage::FatalError { error: e.to_string() }).await;
+            }
+        }
+    });
+    (in_tx, out_rx)
+}
+
+/// An error for someone whom the app's access query doesn't let into the org, or if that can't be told here.
+async fn admits(app: &App, allowed: bool, identity: &Identity) -> crate::Result<()> {
+    if allowed && app.admits(identity).await? { Ok(()) } else { Err(crate::orgs::denied()) }
+}
+
+/// Resolves once an update can be queued for the socket.
+async fn room(app: App, out: mpsc::Sender<ServerMessage>) -> Result<mpsc::OwnedPermit<ServerMessage>, SendError<()>> {
+    let permit = out.reserve_owned().await;
+    // (What it says is current. If this server has lost the database, the socket is about to end.)
+    if app.db().gate().current().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    permit
+}
+
+/// The messages up to the one that tells who a new socket is: an `Authenticate`, or whatever it asks for without one
+/// (a guest). An org is only opened for those its app lets in, so this comes before.
+async fn first_messages(main: &App, inbound: &mut mpsc::Receiver<Inbound>) -> (VecDeque<Inbound>, Identity) {
+    let mut first = VecDeque::new();
+    let read = async {
+        while let Some(message) = inbound.recv().await {
+            first.push_back(message);
+            match first.back() {
+                Some(Inbound::Message(m) | Inbound::Counted(m, _)) => match m {
+                    ClientMessage::Connect { .. } | ClientMessage::Pong => {}
+                    ClientMessage::Authenticate { token: Some(token), .. } => {
+                        // One that isn't valid: the worker says so when it gets to the message.
+                        let known = main.auth().authenticate_watched(main, token).await;
+                        return known.map(|(a, _)| a.identity).unwrap_or_default();
+                    }
+                    _ => return Identity::default(),
+                },
+                _ => return Identity::default(),
+            }
+            if first.len() >= INBOUND_QUEUE {
+                break;
+            }
+        }
+        Identity::default()
+    };
+    // A client that only connects is a guest, and gets its pings.
+    let identity = tokio::time::timeout(PING_INTERVAL, read).await.unwrap_or_default();
+    (first, identity)
 }
 
 /// Run a worker until the input closes, the output is dropped, or a fatal error occurs.
 pub async fn run(app: App, inbound: mpsc::Receiver<Inbound>, out: mpsc::Sender<ServerMessage>) {
-    run_from(app, None, inbound, out).await
+    run_from(app, None, inbound, out, Default::default(), None).await
 }
 
 async fn run_from(
@@ -196,6 +282,8 @@ async fn run_from(
     client_ip: Option<std::net::IpAddr>,
     inbound: mpsc::Receiver<Inbound>,
     out: mpsc::Sender<ServerMessage>,
+    first: VecDeque<Inbound>,
+    org: Option<crate::orgs::OrgSocket>,
 ) {
     let (conn, mailbox, doorbell) = match app.subscriptions().connect().await {
         Ok(c) => c,
@@ -217,6 +305,8 @@ async fn run_from(
         session_id: None,
         diffs: false,
         bases: std::collections::HashMap::new(),
+        hashes: false,
+        have: std::collections::HashMap::new(),
         conn,
         mailbox,
         undelivered: false,
@@ -225,16 +315,23 @@ async fn run_from(
         auth_expires_at: None,
         auth_error: None,
         session_watch: None,
+        org,
+        refused: Vec::new(),
         last_heard: Instant::now(),
         in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
         held: Default::default(),
         client_ip,
     };
-    worker.run(inbound, doorbell).await
+    worker.run(first, inbound, doorbell).await
 }
 
 impl SyncWorker {
-    async fn run(mut self, mut inbound: mpsc::Receiver<Inbound>, mut doorbell: mpsc::Receiver<()>) {
+    async fn run(
+        mut self,
+        mut first: VecDeque<Inbound>,
+        mut inbound: mpsc::Receiver<Inbound>,
+        mut doorbell: mpsc::Receiver<()>,
+    ) {
         let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -242,8 +339,14 @@ impl SyncWorker {
             loop {
                 let auth_expiry = self.auth_expires_at;
                 let session_ended = self.session_watch.as_ref().map(|w| w.ended());
+                let next = async {
+                    match first.pop_front() {
+                        Some(message) => Some(message),
+                        None => inbound.recv().await,
+                    }
+                };
                 tokio::select! {
-                    msg = inbound.recv(), if self.held.len() < MAX_HELD => match msg {
+                    msg = next, if self.held.len() < MAX_HELD => match msg {
                         None => return Ok(()),
                         Some(Inbound::Malformed(e)) => return Err(Fatal(format!("malformed message: {e}"))),
                         Some(Inbound::Message(m)) => {
@@ -269,7 +372,7 @@ impl SyncWorker {
                     }
                     Some(()) = doorbell.recv() => self.undelivered = true,
                     // An update is only taken from the mailbox once it can be queued for the socket (see `OUT_QUEUE`).
-                    permit = self.out.clone().reserve_owned(), if self.undelivered => {
+                    permit = room(self.app.clone(), self.out.clone()), if self.undelivered => {
                         let permit = permit.map_err(|_| Fatal("connection closed".into()))?;
                         self.deliver(permit)?
                     }
@@ -279,6 +382,14 @@ impl SyncWorker {
                             return Err(Fatal("connection closed: the client has been silent too long".into()));
                         }
                         self.send(ServerMessage::Ping).await?
+                    }
+                    // The client connects again, and gets what it may see then.
+                    changed = crate::orgs::OrgSocket::changed(&mut self.org) => {
+                        // Closed under it (deleted, or the server stops): the socket just ends.
+                        if !changed {
+                            return Ok(());
+                        }
+                        return Err(Fatal("access to the organization has changed".into()));
                     }
                     _ = sleep_until_opt(auth_expiry) => {
                         self.auth_error = Some("access token expired".into());
@@ -327,17 +438,26 @@ impl SyncWorker {
         debug_assert!(end.ts >= self.sent.ts, "transitions must not go back in time");
         let start = std::mem::replace(&mut self.sent, end);
         let mut modifications = update.into_modifications();
-        if self.diffs {
-            // Every modification reaches the client in order on this connection, so after this Transition the client
-            // has exactly the values recorded here.
-            for m in &mut modifications {
-                match m {
-                    StateModification::QueryUpdated { query_id, value, base, .. } => {
+        if !self.refused.is_empty() {
+            let answered = self.refused.iter().take_while(|(version, _)| *version <= end.query_set).count();
+            modifications.extend(self.refused.drain(..answered).map(|(_, m)| m));
+        }
+        for m in &mut modifications {
+            let have = self.have.remove(&m.query_id());
+            match m {
+                StateModification::QueryUpdated { query_id, value, base, hash, .. } => {
+                    if self.hashes {
+                        let same = have.is_some() && have == value.wire_hash();
+                        *hash = if same { WireHash::Unchanged } else { WireHash::Yes };
+                    }
+                    // Every modification reaches the client in order on this connection, so after this Transition the
+                    // client has exactly the values recorded here.
+                    if self.diffs {
                         *base = self.bases.insert(*query_id, value.clone());
                     }
-                    StateModification::QueryFailed { query_id, .. } | StateModification::QueryRemoved { query_id } => {
-                        self.bases.remove(query_id);
-                    }
+                }
+                StateModification::QueryFailed { query_id, .. } | StateModification::QueryRemoved { query_id } => {
+                    self.bases.remove(query_id);
                 }
             }
         }
@@ -355,6 +475,7 @@ impl SyncWorker {
                 tracing::debug!(%session_id, connection_count, ?features, "sync client connected");
                 self.session_id = Some(session_id);
                 self.diffs = features.iter().any(|f| f == "diffs");
+                self.hashes = features.iter().any(|f| f == "hashes");
                 self.mailbox.set_accepts_diffs(self.diffs);
             }
             ClientMessage::ModifyQuerySet { base_version, new_version, modifications } => {
@@ -365,13 +486,14 @@ impl SyncWorker {
                         self.query_set
                     )));
                 }
+                let allowed = self.allowed();
                 let mut forwarded = Vec::with_capacity(modifications.len());
                 // About what the forwarded modifications hold, for the manager's queue (`MAX_QUEUED_MODIFY_BYTES`).
                 const ENTRY_BYTES: usize = 32;
                 let mut bytes = 0;
-                for m in modifications {
-                    match &m {
-                        QuerySetModification::Add { query_id, args, udf_path } => {
+                for mut m in modifications {
+                    match &mut m {
+                        QuerySetModification::Add { query_id, args, udf_path, have } => {
                             check_path(udf_path)?;
                             if self.live.contains_key(query_id) {
                                 return Err(Fatal(format!("duplicate queryId {query_id}")));
@@ -390,13 +512,33 @@ impl SyncWorker {
                             }
                             self.live.insert(*query_id, size);
                             self.live_args_bytes += size;
+                            // (A longer one is none of the server's.)
+                            if let Some(have) = have.take().filter(|h| self.hashes && h.len() <= 16) {
+                                self.have.insert(*query_id, have);
+                            }
+                            if !allowed {
+                                let error = ClientError::from_anyhow(&crate::orgs::denied(), self.app.options().dev);
+                                let failed = StateModification::QueryFailed {
+                                    query_id: *query_id,
+                                    error,
+                                    log_lines: Vec::new(),
+                                };
+                                self.refused.push((new_version, failed));
+                                continue;
+                            }
                             bytes += ENTRY_BYTES + size + udf_path.len();
                             forwarded.push(m);
                         }
                         QuerySetModification::Remove { query_id } => {
                             // Removing an id that isn't live is harmless (e.g. a client racing a reconnect); ignore it.
                             if let Some(size) = self.live.remove(query_id) {
+                                self.have.remove(query_id);
                                 self.live_args_bytes -= size;
+                                if !allowed {
+                                    let removed = StateModification::QueryRemoved { query_id: *query_id };
+                                    self.refused.push((new_version, removed));
+                                    continue;
+                                }
                                 bytes += ENTRY_BYTES;
                                 forwarded.push(m);
                             }
@@ -417,10 +559,13 @@ impl SyncWorker {
                 // An invalid, expired or revoked token ends the socket with AuthError (the client refreshes and
                 // reconnects); a valid one becomes this socket's identity until it expires. Query results may depend
                 // on who is asking: the manager moves every subscription to the shared query for the new identity.
+                let accounts = self.app.main_app();
                 let (identity, expires_at, watch) = match token {
                     None => (Identity::default(), None, None),
-                    Some(token) => match self.app.auth().authenticate_watched(&self.app, &token).await {
+                    Some(token) => match accounts.auth().authenticate_watched(&accounts, &token).await {
                         Ok((a, watch)) => (a.identity, Some(deadline(a.expires_at)), watch),
+                        // (It connects again with the same token.)
+                        Err(e @ TokenError::Unavailable) => return Err(Fatal(e.to_string())),
                         Err(e) => {
                             self.auth_error = Some(e.to_string());
                             return Err(Fatal(e.to_string()));
@@ -431,6 +576,13 @@ impl SyncWorker {
                 self.auth_expires_at = expires_at;
                 self.session_watch = watch;
                 self.identity_version = base_version + 1;
+                // What it asked for until now was answered for the other access, maybe by another database: it connects
+                // again and asks anew.
+                if let Some(org) = &mut self.org
+                    && !org.identify(&self.identity).await
+                {
+                    return Err(Fatal("access to the organization has changed".into()));
+                }
                 self.conn.authenticate(self.identity_version, identity).await?;
             }
             msg @ (ClientMessage::Mutation { .. } | ClientMessage::Action { .. }) => {
@@ -451,6 +603,11 @@ impl SyncWorker {
             ClientMessage::Pong => {}
         }
         Ok(())
+    }
+
+    /// Whether the socket's identity may use the app: an org's asks the app's access query (once per identity).
+    fn allowed(&self) -> bool {
+        self.org.as_ref().is_none_or(|org| org.allowed())
     }
 
     /// Count a mutation or action against the function rate limits; over the limit, answer it with `rate_limited`
@@ -484,7 +641,7 @@ impl SyncWorker {
         identity: Identity,
         session_id: Option<String>,
     ) {
-        let (app, tx) = (self.app.clone(), self.completions_tx.clone());
+        let (app, tx, allowed) = (self.app.clone(), self.completions_tx.clone(), self.allowed());
         match msg {
             ClientMessage::Mutation { request_id, udf_path, args } => {
                 // A client resending after a reconnect reuses (sessionId, requestId): the runtime then replays the
@@ -492,7 +649,16 @@ impl SyncWorker {
                 let key = session_id.map(|session_id| IdempotencyKey { session_id, request_id });
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await;
+                    let run = match admits(&app, allowed, &identity).await {
+                        Ok(()) => app.execute_mutation(&udf_path, args, &identity, key.as_ref()).await,
+                        Err(e) => MutationRun { result: Err(e), log_lines: Vec::new() },
+                    };
+                    let unknown = |e: &crate::Error| e.is::<crate::error::Unconfirmed>() || app.db().is_sealed();
+                    if run.result.as_ref().is_err_and(unknown) {
+                        // Not known here, or it came too late: this server has closed the database. This socket is
+                        // about to end (`App::begin_close` comes before a seal), and the client sends it again then.
+                        return;
+                    }
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);
                     let _ = tx.send(Completion::Mutation { request_id, result, log_lines });
@@ -501,7 +667,11 @@ impl SyncWorker {
             ClientMessage::Action { request_id, udf_path, args } => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let run = app.execute_action(&udf_path, args, &identity).await;
+                    let run = match admits(&app, allowed, &identity).await {
+                        Ok(()) => app.execute_action(&udf_path, args, &identity).await,
+                        Err(e) if e.is::<crate::error::Unconfirmed>() => return,
+                        Err(e) => ActionRun { result: Err(e), log_lines: Vec::new() },
+                    };
                     let result = run.result.map_err(|e| ClientError::from_anyhow(&e, app.options().dev));
                     let log_lines = client_log_lines(&app, run.log_lines);
                     let _ = tx.send(Completion::Action { request_id, result, log_lines });

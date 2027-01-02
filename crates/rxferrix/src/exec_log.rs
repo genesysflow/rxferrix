@@ -1,8 +1,8 @@
 //! The execution log: one row per function execution, in `<dir>/aux.db` (table `_logs`).
 //!
 //! A separate SQLite file keeps logging off the writer lock of `data.db`. Executions are recorded with
-//! [`Logs::record`], which never blocks: entries go through a bounded channel to a background thread that inserts
-//! them in batches (one transaction per batch). When the channel is full (by count, or by bytes:
+//! [`Logs::record`], which never blocks: entries go through a queue to a background thread that inserts
+//! them in batches (one transaction per batch). When the queue is full ([`MAX_QUEUED`] entries, or
 //! [`MAX_QUEUED_BYTES`]), entries are dropped and counted ([`Logs::dropped`]). After each batch is written, its entries (now with ids) are broadcast to live-tail
 //! subscribers ([`Logs::subscribe`]).
 //!
@@ -24,8 +24,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -39,10 +39,11 @@ use crate::private::FunctionKind;
 
 /// Bytes of JSON args kept per entry.
 pub const MAX_ARGS_BYTES: usize = 2048;
-/// Capacity of the channel between executions and the writer thread.
-const CHANNEL_CAPACITY: usize = 8192;
+/// The most entries waiting for the writer thread. Counted ([`Shared::queued`]) rather than the size of its channel: a
+/// bounded one has room for that many from the start, 256 KiB for every open database.
+const MAX_QUEUED: usize = 8192;
 /// The most bytes the entries waiting for the writer (queued, or in the batch it is writing) may hold, about. Past
-/// it, entries are dropped and counted like those past [`CHANNEL_CAPACITY`]: an entry may hold 1 MiB of log lines
+/// it, entries are dropped and counted like those past [`MAX_QUEUED`]: an entry may hold 1 MiB of log lines
 /// (`crate::log::MAX_LINES` of `MAX_LINE_BYTES`) and an error of any length, so with the writer stalled (aux.db's
 /// disk slow or full) the count alone let the queue hold gigabytes.
 const MAX_QUEUED_BYTES: usize = 64 << 20;
@@ -622,8 +623,11 @@ enum Msg {
 
 struct Shared {
     path: PathBuf,
-    live: broadcast::Sender<LogEntry>,
+    /// The live tail, once someone has subscribed: its [`BROADCAST_CAPACITY`] slots take 344 KiB, empty ones too.
+    live: OnceLock<broadcast::Sender<LogEntry>>,
     dropped: AtomicU64,
+    /// Entries the writer hasn't taken yet ([`MAX_QUEUED`]).
+    queued: AtomicUsize,
     /// About how many bytes the entries the writer hasn't written yet hold ([`MAX_QUEUED_BYTES`]).
     queued_bytes: AtomicUsize,
     /// Lazily opened read-only connection for queries.
@@ -643,8 +647,9 @@ impl std::panic::RefUnwindSafe for ClearLock {}
 /// Handle to the execution log. Cheap to clone. The writer thread stops when every handle is dropped.
 #[derive(Clone)]
 pub struct Logs {
-    tx: SyncSender<Msg>,
+    tx: Sender<Msg>,
     shared: Arc<Shared>,
+    closed: tokio::sync::watch::Receiver<()>,
 }
 
 impl std::fmt::Debug for Logs {
@@ -670,40 +675,45 @@ impl Logs {
         crate::scheduler::history::ensure_schema(&conn)?;
         trim(&conn, &retention)?;
 
-        let (live, _) = broadcast::channel(BROADCAST_CAPACITY);
         let shared = Arc::new(Shared {
             path: path.to_path_buf(),
-            live,
+            live: OnceLock::new(),
             dropped: AtomicU64::new(0),
+            queued: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
             reader: Mutex::new(None),
             clearing: ClearLock::default(),
         });
-        let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (open, closed) = tokio::sync::watch::channel(());
+        let (tx, rx) = std::sync::mpsc::channel();
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("rxferrix-exec-log".into())
-            .spawn(move || writer_loop(conn, rx, thread_shared, retention))
+            .spawn(move || {
+                writer_loop(conn, rx, thread_shared, retention);
+                drop(open);
+            })
             .context("spawning the execution log writer")?;
-        Ok(Logs { tx, shared })
+        Ok(Logs { tx, shared, closed })
+    }
+
+    /// Told when the log's writer has closed its file, a moment after the last handle is gone.
+    pub(crate) fn closed(&self) -> crate::db::Closed {
+        crate::db::Closed(self.closed.clone())
     }
 
     /// Record an execution. Never blocks: if the writer is behind (its queue is full, or holds
     /// [`MAX_QUEUED_BYTES`]), the entry is dropped and counted.
     pub fn record(&self, entry: LogEntry) {
         let bytes = entry.approx_bytes();
-        let queued = &self.shared.queued_bytes;
-        if queued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES {
-            queued.fetch_sub(bytes, Ordering::Relaxed);
+        let (queued, queued_bytes) = (&self.shared.queued, &self.shared.queued_bytes);
+        // (Both counted, whichever is too much.)
+        let many = queued.fetch_add(1, Ordering::Relaxed) >= MAX_QUEUED;
+        let large = queued_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES;
+        if many || large || self.tx.send(Msg::Entry(Box::new(entry), bytes)).is_err() {
+            queued.fetch_sub(1, Ordering::Relaxed);
+            queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        match self.tx.try_send(Msg::Entry(Box::new(entry), bytes)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                queued.fetch_sub(bytes, Ordering::Relaxed);
-                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            }
         }
     }
 
@@ -714,7 +724,7 @@ impl Logs {
 
     /// Live tail: every entry, after it has been written (so it carries its id).
     pub fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
-        self.shared.live.subscribe()
+        self.shared.live.get_or_init(|| broadcast::channel(BROADCAST_CAPACITY).0).subscribe()
     }
 
     /// Wait until every entry recorded before this call is written.
@@ -783,16 +793,12 @@ impl Logs {
 
     async fn round_trip(&self, msg: fn(oneshot::Sender<()>) -> Msg) -> anyhow::Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        let tx = self.tx.clone();
-        // A blocking send: unlike entries, control messages must not be dropped.
-        tokio::task::spawn_blocking(move || tx.send(msg(done_tx)))
-            .await?
-            .map_err(|_| anyhow::anyhow!("execution log writer stopped"))?;
+        self.tx.send(msg(done_tx)).map_err(|_| anyhow::anyhow!("execution log writer stopped"))?;
         done_rx.await.map_err(|_| anyhow::anyhow!("execution log writer stopped"))
     }
 
     /// Run `f` on the writer thread's connection (between batches of entries) and return its result. Unlike
-    /// [`Logs::record`], this waits for room in the queue: the work is never dropped.
+    /// [`Logs::record`], however full the queue is: the work is never dropped.
     pub(crate) async fn write_with<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> anyhow::Result<R> + Send + 'static,
@@ -801,10 +807,7 @@ impl Logs {
         let work: WriteFn = Box::new(move |conn| {
             let _ = done_tx.send(f(conn));
         });
-        let tx = self.tx.clone();
-        tokio::task::spawn_blocking(move || tx.send(Msg::Write(work)))
-            .await?
-            .map_err(|_| anyhow::anyhow!("execution log writer stopped"))?;
+        self.tx.send(Msg::Write(work)).map_err(|_| anyhow::anyhow!("execution log writer stopped"))?;
         done_rx.await.map_err(|_| anyhow::anyhow!("execution log writer stopped"))?
     }
 
@@ -903,6 +906,7 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
             Msg::Entry(e, bytes) => {
                 batch.push(*e);
                 batch_bytes += bytes;
+                shared.queued.fetch_sub(1, Ordering::Relaxed);
             }
             Msg::Write(work) => work(&mut conn),
             Msg::Flush(reply) => replies.push((reply, false)),
@@ -937,8 +941,9 @@ fn writer_loop(mut conn: Connection, rx: Receiver<Msg>, shared: Arc<Shared>, ret
             match insert_batch(&mut conn, &mut batch) {
                 Ok(()) => {
                     written += batch.len() as u64;
-                    for e in batch.drain(..) {
-                        let _ = shared.live.send(e);
+                    match shared.live.get() {
+                        Some(live) => batch.drain(..).for_each(|e| drop(live.send(e))),
+                        None => batch.clear(),
                     }
                 }
                 Err(e) => {
@@ -1667,6 +1672,43 @@ mod tests {
         assert_eq!(logs.dropped() as usize, dropped);
         let written = logs.query(LogFilter { limit: Some(1000), ..Default::default() }).await.unwrap().len();
         assert_eq!(written, entries - dropped + 1);
+    }
+
+    /// Nor does it take more entries than it may, and what isn't an entry always has room.
+    #[tokio::test]
+    async fn queued_entries_are_bounded_by_their_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Logs::open(&dir.path().join("aux.db"), LogRetention::default()).unwrap();
+        let now = crate::db::wall_clock_ms() as i64;
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let stall = logs.write_with(move |_| {
+            let _ = started_tx.send(());
+            let _ = stalled.recv();
+            Ok(())
+        });
+        let written = async {
+            started.await.unwrap();
+            for i in 0..MAX_QUEUED as u64 + 10 {
+                logs.record(entry("todos:list", FunctionKind::Query, LogOutcome::Success, i, now));
+            }
+            assert_eq!(logs.dropped(), 10);
+            let (count, ()) = tokio::join!(
+                logs.write_with(|conn| Ok(conn.query_row("SELECT count(*) FROM _logs", [], |r| r.get::<_, i64>(0))?)),
+                async { release.send(()).unwrap() }
+            );
+            count.unwrap()
+        };
+        let (stall, written) = tokio::join!(stall, written);
+        stall.unwrap();
+        assert!(written <= MAX_QUEUED as i64);
+        logs.flush().await.unwrap();
+        // All written: there is room for as many again.
+        assert_eq!(logs.shared.queued.load(Ordering::Relaxed), 0);
+        let tail = logs.subscribe();
+        logs.record(entry("todos:list", FunctionKind::Query, LogOutcome::Success, 1, now));
+        logs.flush().await.unwrap();
+        assert_eq!((logs.dropped(), tail.len()), (10, 1));
     }
 
     /// A busy server doesn't wait for the timer to trim: the log stays near `max_rows` while it is written.

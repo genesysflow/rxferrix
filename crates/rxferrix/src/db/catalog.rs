@@ -281,6 +281,9 @@ fn validate_defs(defs: &[TableDef]) -> anyhow::Result<Vec<TableDef>> {
 }
 
 /// Bring the stored catalog in line with `defs` and return it. Runs in its own write transaction.
+///
+/// What it runs for each table and index comes from the statement cache: compiling a statement takes far longer than
+/// running it here, and an app with hundreds of tables creates them all in every test's new database.
 pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Catalog> {
     let defs = validate_defs(defs)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -310,7 +313,8 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
                     storage::MAX_TABLE_NUMBER
                 );
                 next_table += 1;
-                tx.execute("INSERT INTO _tables (table_number, name) VALUES (?1, ?2)", params![n, def.name])?;
+                tx.prepare_cached("INSERT INTO _tables (table_number, name) VALUES (?1, ?2)")?
+                    .execute(params![n, def.name])?;
                 tracing::info!(table = def.name, number = n, "created table");
                 (n, Vec::new())
             }
@@ -338,21 +342,19 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
                     } else {
                         tracing::info!(table = def.name, index = %name, "index fields changed; rebuilding");
                     }
-                    tx.execute(
-                        "UPDATE _indexes SET fields = ?1, timestamp_fields = ?2 WHERE index_id = ?3",
-                        params![fields_json, timestamps_json, cur.id],
-                    )?;
-                    tx.execute("DELETE FROM index_entries WHERE index_id = ?1", [cur.id])?;
+                    tx.prepare_cached("UPDATE _indexes SET fields = ?1, timestamp_fields = ?2 WHERE index_id = ?3")?
+                        .execute(params![fields_json, timestamps_json, cur.id])?;
+                    tx.prepare_cached("DELETE FROM index_entries WHERE index_id = ?1")?.execute([cur.id])?;
                     Some(cur.id)
                 }
                 None => {
                     let id = next_index;
                     next_index += 1;
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT INTO _indexes (index_id, table_number, name, fields, timestamp_fields)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![id, number, name, fields_json, timestamps_json],
-                    )?;
+                    )?
+                    .execute(params![id, number, name, fields_json, timestamps_json])?;
                     Some(id)
                 }
             };
@@ -366,8 +368,8 @@ pub fn reconcile(conn: &mut Connection, defs: &[TableDef]) -> anyhow::Result<Cat
         for cur in &current_indexes {
             if !desired.iter().any(|(n, _)| n == &cur.name) {
                 tracing::info!(table = def.name, index = %cur.name, "index removed; deleting its entries");
-                tx.execute("DELETE FROM index_entries WHERE index_id = ?1", [cur.id])?;
-                tx.execute("DELETE FROM _indexes WHERE index_id = ?1", [cur.id])?;
+                tx.prepare_cached("DELETE FROM index_entries WHERE index_id = ?1")?.execute([cur.id])?;
+                tx.prepare_cached("DELETE FROM _indexes WHERE index_id = ?1")?.execute([cur.id])?;
             }
         }
         search::reconcile_table(&tx, def, number)?;

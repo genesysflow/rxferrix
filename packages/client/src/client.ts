@@ -191,8 +191,12 @@ function encodeArgs(udfPath: string, args: Record<string, unknown>): Record<stri
 interface AuthState {
   fetchToken: AuthTokenFetcher;
   onChange: ((isAuthenticated: boolean) => void) | undefined;
+  /** Called when a fetched token was taken over ({@link RxFerrixClient._setAuth}). */
+  onToken: (() => void) | undefined;
   /** True after one forced refresh in response to an AuthError; reset once a token is confirmed. */
   retriedAfterAuthError: boolean;
+  /** The token the server answered with that AuthError. */
+  refusedToken: string | null;
 }
 
 /**
@@ -253,6 +257,10 @@ export class RxFerrixClient {
   /** Token fetches in flight: the last one to finish lets held-back sends through again. */
   private tokenFetchesInFlight = 0;
   private tokenFetchFailures = 0;
+  /** A failed token fetch waits for its retry's timer (null: none does); `forceRefresh` is what the retry asks for. */
+  private tokenRetry: { forceRefresh: boolean } | null = null;
+  /** The network came back while a retry was out, which may fail for having started before: the next one won't wait. */
+  private retryTokenAtOnce = false;
   /** Rejecters of `query()` calls still waiting for their first result (settled on `close()`). */
   private readonly oneShotQueries = new Set<(e: RxFerrixError) => void>();
   /** Run on `close()` (`onClose`). */
@@ -278,6 +286,7 @@ export class RxFerrixClient {
     this.ws = new WebSocketManager(
       { url: this.syncUrl, sessionId: this.sessionId, webSocketConstructor: WS, logger: this.logger },
       {
+        onConnected: () => this.onConnected(),
         onOpen: () => this.onSocketOpen(),
         onResume: () => this.syncToServer(),
         onMessage: (message) => this.onMessage(message),
@@ -315,13 +324,26 @@ export class RxFerrixClient {
    * same `(udfPath, canonicalJSON(args))` share one server subscription.
    */
   watchQuery<Q extends FunctionReference<"query">>(ref: Q, ...args: OptionalArgs<Q>): QueryWatch<OutputOf<Q>> {
+    return this._watchLike(ref, args[0]);
+  }
+
+  /**
+   * @internal {@link watchQuery} for a query whose first result is probably the one held for the same function with
+   * the arguments `like`: the server is told so, and then needn't send it.
+   */
+  _watchLike<Q extends FunctionReference<"query">>(
+    ref: Q,
+    args: Record<string, unknown> | undefined,
+    like?: Record<string, unknown>,
+  ): QueryWatch<OutputOf<Q>> {
     const udfPath = ref._path;
-    const json = canonicalJSON(normalizeArgs(args[0]));
+    const json = canonicalJSON(normalizeArgs(args));
+    const likeToken: QueryToken | undefined = like && udfPath + canonicalJSON(normalizeArgs(like));
     const token: QueryToken = udfPath + json;
     // Copied now, not when subscribing: the caller's object may change in between (a render, then an effect).
     const copy = frozenArgs(json);
     return {
-      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback),
+      onUpdate: (callback) => this.subscribe(token, udfPath, copy, callback, likeToken),
       localQueryResult: () => {
         const state = this.optimistic.get(token) as QueryState<OutputOf<Q>>;
         if (state.status === "error") throw state.error;
@@ -385,6 +407,7 @@ export class RxFerrixClient {
     udfPath: string,
     args: Record<string, unknown>,
     callback: () => void,
+    like?: QueryToken,
   ): () => void {
     if (this.closed) return () => {};
     if (!this.localQueries.get(token) && this.localQueries.size >= MAX_LIVE_QUERIES) {
@@ -411,8 +434,12 @@ export class RxFerrixClient {
     // Wrap so the same callback can be registered twice and removed independently.
     const entry = () => callback();
     set.add(entry);
-    const { needsFlush } = this.localQueries.addRef(token, udfPath, args);
-    if (needsFlush) this.scheduleFlush();
+    const { query, needsFlush } = this.localQueries.addRef(token, udfPath, args);
+    if (needsFlush) {
+      const held = like === undefined ? undefined : this.localQueries.get(like);
+      if (held) this.remoteQueries.expect(query.queryId, held.queryId);
+      this.scheduleFlush();
+    }
     let active = true;
     return () => {
       if (!active) return;
@@ -437,7 +464,7 @@ export class RxFerrixClient {
 
   private flushQuerySet(): void {
     const canSend = this.ws.canSend();
-    const { messages, removed } = this.localQueries.flush(canSend);
+    const { messages, removed } = this.localQueries.flush(canSend, (queryId) => this.remoteQueries.hash(queryId));
     if (removed.length > 0) {
       for (const queryId of removed) this.remoteQueries.remove(queryId);
       this.recomputeAndNotify();
@@ -539,8 +566,16 @@ export class RxFerrixClient {
    * when auth is lost or cleared.
    */
   setAuth(fetchToken: AuthTokenFetcher, onChange?: (isAuthenticated: boolean) => void): void {
+    this._setAuth(fetchToken, onChange);
+  }
+
+  /**
+   * @internal {@link setAuth} for `RxFerrixAuth`. `onToken` is called each time a fetched token was taken over:
+   * whatever is subscribed from then on is sent after its `Authenticate`, so it never runs without that token.
+   */
+  _setAuth(fetchToken: AuthTokenFetcher, onChange?: (isAuthenticated: boolean) => void, onToken?: () => void): void {
     if (this.closed) return;
-    this.auth = { fetchToken, onChange, retriedAfterAuthError: false };
+    this.auth = { fetchToken, onChange, onToken, retriedAfterAuthError: false, refusedToken: null };
     void this.fetchAndApplyToken(false, true);
   }
 
@@ -572,26 +607,28 @@ export class RxFerrixClient {
         // have returned may well be valid, so the token in hand (if any) is kept and the fetch is retried with
         // backoff instead of treating the user as signed out.
         this.tokenFetchFailures++;
-        // An expired token in hand would only be rejected (and that AuthError would count as the server refusing the
-        // session, signing the user out): sends wait for a fresh one instead. (With no token yet, they go out
-        // anonymously meanwhile, so an app offline at page load isn't frozen.)
-        if (this.authToken !== null && isExpired(this.authToken)) {
+        // Sends wait for a fresh token then. (With no token yet, they go out anonymously meanwhile, so an app offline
+        // at page load isn't frozen.)
+        if (this.isTokenUseless(auth)) {
           this.awaitingToken = true;
           if (!this.ws.isPaused) this.ws.pause();
         }
-        const delay = Math.min(
-          TOKEN_FETCH_RETRY_MAX_MS,
-          TOKEN_FETCH_RETRY_BASE_MS * 2 ** Math.min(this.tokenFetchFailures - 1, 10),
-        );
+        const delay = this.retryTokenAtOnce
+          ? 0
+          : Math.min(TOKEN_FETCH_RETRY_MAX_MS, TOKEN_FETCH_RETRY_BASE_MS * 2 ** Math.min(this.tokenFetchFailures - 1, 10));
         this.logger.warn(`fetchToken failed; retrying in ${delay}ms`, e);
         this.scheduleTokenFetch(delay, forceRefresh);
+        this.tokenRetry = { forceRefresh };
         return;
       }
       if (generation !== this.authGeneration || this.auth !== auth || this.closed) return;
       this.tokenFetchFailures = 0;
       this.awaitingToken = false;
       this.applyToken(token);
-      if (token !== null) this.connectForToken();
+      if (token !== null) {
+        this.connectForToken();
+        auth.onToken?.();
+      }
       if (token === null) this.setAuthenticated(false, auth.onChange);
       else if (token === this.serverToken && this.awaitingAuthConfirmation === null && this.isAuthenticated) {
         // The server already holds (and confirmed) this very token, so no Authenticate goes out and no confirmation
@@ -605,6 +642,31 @@ export class RxFerrixClient {
       // `clearAuth`) must not leave the socket paused for good.
       if (this.tokenFetchesInFlight === 0 && this.ws.isPaused && !this.closed && !this.awaitingToken) this.ws.resume();
     }
+  }
+
+  /**
+   * The network is there: a failed token fetch is retried now rather than when its timer fires, up to a minute later
+   * (until then, a socket paused for a token shows nothing new). Once per call: if it fails again, the backoff goes on
+   * from where it was.
+   */
+  private onConnected(): void {
+    if (this.tokenFetchesInFlight > 0) {
+      this.retryTokenAtOnce = this.tokenFetchFailures > 0;
+      return;
+    }
+    const retry = this.tokenRetry;
+    if (!retry || !this.auth) return;
+    this.clearAuthRefreshTimer();
+    void this.fetchAndApplyToken(retry.forceRefresh, this.isTokenUseless(this.auth));
+  }
+
+  /**
+   * Whether the server has refused the token in hand, or would as it has expired. Sending it would only bring an
+   * AuthError, which counts as the server refusing the session and signs the user out, though a fresh token may be on
+   * its way.
+   */
+  private isTokenUseless(auth: AuthState): boolean {
+    return this.authToken !== null && (this.authToken === auth.refusedToken || isExpired(this.authToken));
   }
 
   /**
@@ -624,6 +686,7 @@ export class RxFerrixClient {
     this.clearAuthRefreshTimer();
     this.authRefreshTimer = setTimeout(() => {
       this.authRefreshTimer = null;
+      this.tokenRetry = null;
       void this.fetchAndApplyToken(forceRefresh, false);
     }, delay);
   }
@@ -659,6 +722,8 @@ export class RxFerrixClient {
   }
 
   private clearAuthRefreshTimer(): void {
+    this.tokenRetry = null;
+    this.retryTokenAtOnce = false;
     if (this.authRefreshTimer !== null) {
       clearTimeout(this.authRefreshTimer);
       this.authRefreshTimer = null;
@@ -672,6 +737,7 @@ export class RxFerrixClient {
     this.ws.reconnect("AuthError");
     if (auth && !auth.retriedAfterAuthError) {
       auth.retriedAfterAuthError = true;
+      auth.refusedToken = this.serverToken;
       void this.fetchAndApplyToken(true, true);
       return;
     }
@@ -781,12 +847,14 @@ export class RxFerrixClient {
     } catch (e) {
       if (e instanceof TransitionVersionMismatch) {
         this.logger.warn(e.message);
+        this.remoteQueries.forgetHashes();
         this.ws.reconnect("TransitionVersionMismatch");
         return;
       }
       if (e instanceof DiffMismatch) {
-        // A new connection starts from full results.
+        // A new connection starts from full results: without the hashes of those held here.
         this.logger.warn(e.message);
+        this.remoteQueries.forgetHashes();
         this.ws.reconnect("DiffMismatch");
         return;
       }

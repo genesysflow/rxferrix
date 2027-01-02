@@ -65,6 +65,7 @@ async fn serve_pausing(
                 pauser.stop_accepting();
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 a.begin_close();
+                a.close_orgs().await;
             })
             .await
             .unwrap();
@@ -78,16 +79,29 @@ async fn serve_pausing(
 }
 
 pub(crate) async fn start_old(dir: &Path) -> Serving {
+    start_old_with(dir, AppOptions { dev: true, ..Default::default() }).await
+}
+
+pub(crate) async fn start_old_with(dir: &Path, options: AppOptions) -> Serving {
     let lock = DirLock::acquire(dir).unwrap();
-    let app = App::open(dir, AppOptions { dev: true, ..Default::default() }).await.unwrap();
+    let app = App::open(dir, options).await.unwrap();
     serve(dir, lock, app, Listen::Http("127.0.0.1:0".parse().unwrap()), Vec::new()).await
 }
 
 /// Take over `dir` with `tables` and serve on the inherited socket.
 pub(crate) async fn take_over(dir: &Path, addr: SocketAddr, tables: Vec<TableDef>) -> rxferrix::Result<Serving> {
+    take_over_as(dir, addr, tables, AppOptions { dev: true, ..Default::default() }).await
+}
+
+pub(crate) async fn take_over_as(
+    dir: &Path,
+    addr: SocketAddr,
+    tables: Vec<TableDef>,
+    mut options: AppOptions,
+) -> rxferrix::Result<Serving> {
     let incoming = takeover::take_over_with(dir, &[("main".to_string(), addr)], tables).await?;
     assert!(incoming.migrating.is_some(), "the copy was swapped in");
-    let options = AppOptions { dev: true, prechecked_schema: incoming.migrating, ..Default::default() };
+    options.prechecked_schema = incoming.migrating;
     let app = App::open(dir, options).await?;
     Ok(serve(dir, incoming.lock, app, Listen::Http(addr), incoming.listeners).await)
 }

@@ -13,7 +13,8 @@
 //!    block writers) and opens the copy with its own tables: catalog reconcile (new and changed indexes, search and
 //!    vector indexes and aggregates are built here), the schema check, migration coverage. It also rebuilds the job
 //!    history in `aux.db`, which both processes share, if an earlier version laid it out differently (the running
-//!    server can use the rebuilt table). Any failure: it closes the socket, which the running server takes as
+//!    server can use the rebuilt table). With orgs, a copy of each org's database is opened too, unless it was last
+//!    opened with the same tables (`crate::orgs`). Any failure: it closes the socket, which the running server takes as
 //!    "abandoned" (journal back off), and exits with the report.
 //! 3. It replays the journal rows written since the copy into it (`Database::replay_batch_checked`: each document must
 //!    match the new types unless its table is migrating), until it has nearly caught up.
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::journal::{self, Consumer};
 use crate::db::{Database, OpenOptions, storage};
 use crate::ops::DirLock;
+use crate::orgs::Checked;
 use crate::runtime::App;
 
 /// The control socket in the data directory.
@@ -59,13 +61,16 @@ const ROUND: usize = 256;
 /// Catching up doesn't go on longer than this before the handover: under writes faster than the replay, it would never
 /// end. The rest is replayed after the handover, with the old server stopped (a longer pause, but a bounded one).
 const CATCH_UP_LIMIT: Duration = Duration::from_secs(30);
-/// `_meta` keys that follow the data rather than the binary: replication and analytics positions.
-const CARRIED_META: [&str; 5] = [
+/// `_meta` keys that follow the data rather than the binary: replication, analytics and followers' positions.
+const CARRIED_META: [&str; 8] = [
     journal::META_GENERATION,
     journal::META_SHIPPED_TS,
     journal::META_SHIPPED_TIME,
     journal::META_OLAP_TS,
     journal::META_OLAP_ID,
+    journal::META_FOLLOWERS_TS,
+    journal::META_FOLLOWERS,
+    journal::META_FOLLOWERS_FROM,
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -210,6 +215,39 @@ impl Drop for Control {
     }
 }
 
+/// From here on, keep every commit in the journal for whoever takes the database over. Returns the ts before them, and
+/// whether the journal was on already.
+pub(crate) async fn keep_journal(app: &App) -> crate::Result<(u64, bool)> {
+    let db = app.db();
+    let was_enabled = db.journal().is_enabled();
+    db.with_writer(|c| {
+        db.journal().set_enabled(true);
+        db.journal().set_consumer(Consumer::Takeover, true);
+        let ts = storage::read_meta_u64(c, storage::META_TS)?;
+        storage::write_meta(c, journal::META_TAKEOVER_TS, rusqlite::types::Value::Integer(ts as i64))?;
+        Ok((ts, was_enabled))
+    })
+    .await
+}
+
+/// Nobody does: let go of what only that was for.
+pub(crate) async fn drop_journal(app: &App, was_enabled: bool) -> crate::Result<()> {
+    let db = app.db();
+    let removed = db
+        .with_writer(|c| {
+            db.journal().set_consumer(Consumer::Takeover, false);
+            c.execute("DELETE FROM _meta WHERE k = ?1", [journal::META_TAKEOVER_TS])?;
+            if was_enabled || db.journal().others_active(Consumer::Takeover) {
+                return Ok(0);
+            }
+            db.journal().set_enabled(false);
+            journal::trim(c, u64::MAX)
+        })
+        .await?;
+    db.journal().sub_pending_bytes(removed);
+    Ok(())
+}
+
 /// One takeover, from the running server's side. Returns the connection after a handover (to be kept open while
 /// this server stops).
 #[cfg(unix)]
@@ -247,17 +285,7 @@ async fn serve_takeover(
     }
     let _release = Release(busy);
     let roles: Vec<String> = listeners.iter().map(|(r, _)| r.clone()).collect();
-    let db = app.db();
-    let was_enabled = db.journal().is_enabled();
-    let ts = db
-        .with_writer(|c| {
-            db.journal().set_enabled(true);
-            db.journal().set_consumer(Consumer::Takeover, true);
-            let ts = storage::read_meta_u64(c, storage::META_TS)?;
-            storage::write_meta(c, journal::META_TAKEOVER_TS, rusqlite::types::Value::Integer(ts as i64))?;
-            Ok(ts)
-        })
-        .await?;
+    let (ts, was_enabled) = keep_journal(app).await?;
     tracing::info!(ts, "takeover: a new process is preparing to take over; journaling commits for it");
     let reply = Reply {
         ok: true,
@@ -276,6 +304,9 @@ async fn serve_takeover(
             sockets_taken.store(sockets, std::sync::atomic::Ordering::SeqCst);
             conn.send(&Reply { ok: true, roles, ..Default::default() }, &fds).await?;
             tracing::info!(sockets, "takeover: handing over to the new process");
+            if let Some(orgs) = app.org_registry() {
+                orgs.hand_over();
+            }
             handover.notify_one();
             Ok(Some(conn))
         }
@@ -283,17 +314,7 @@ async fn serve_takeover(
             if let Err(e) = &other {
                 tracing::debug!("takeover connection: {e:#}");
             }
-            let removed = db
-                .with_writer(|c| {
-                    db.journal().set_consumer(Consumer::Takeover, false);
-                    if was_enabled || db.journal().others_active(Consumer::Takeover) {
-                        return Ok(0);
-                    }
-                    db.journal().set_enabled(false);
-                    journal::trim(c, u64::MAX)
-                })
-                .await?;
-            db.journal().sub_pending_bytes(removed);
+            drop_journal(app, was_enabled).await?;
             tracing::warn!("takeover: the new process gave up; this server carries on");
             Ok(None)
         }
@@ -362,7 +383,9 @@ pub async fn take_over_with(
         clear_staging(&dir.join(STAGING_DIR));
         e.context("this version can't take over (the running server carries on, unaffected)")
     };
-    let staged = Staged::create(dir, tables).await.map_err(abort)?;
+    let staged = Staged::create(dir, tables.clone()).await.map_err(abort)?;
+    // Before the running server is told to stop, and while it still serves: this can take a while with many orgs.
+    let orgs = check_orgs(dir, tables.clone(), Checked::default()).await.map_err(abort)?;
     // The job history in `aux.db` (not copied: both processes use the same file) is rebuilt now if an earlier version
     // laid it out differently, while the running server still serves, rather than after the handover.
     let aux = dir.join("aux.db");
@@ -376,15 +399,15 @@ pub async fn take_over_with(
         migrating = ?staged.migrating,
         "takeover: the copy opens with this version; catching up"
     );
-    let catching_up = Instant::now();
-    while staged.catch_up(dir, false).await.map_err(abort)? >= ROUND {
-        if catching_up.elapsed() >= CATCH_UP_LIMIT {
-            tracing::warn!(
-                "takeover: still catching up after {CATCH_UP_LIMIT:?} (writes outpace the replay); handing over now \
-                 and replaying the rest with the old server stopped"
-            );
-            break;
-        }
+    staged.catch_up_while_served(dir).await.map_err(abort)?;
+
+    // Those written to since.
+    let orgs = check_orgs(dir, tables, orgs).await.map_err(abort)?;
+    if orgs.orgs() > 0 {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(orgs = orgs.orgs(), migrating = ?orgs.migrating, elapsed_ms, "takeover: every org opens too");
+        // What the main database got while they were checked, not left to the pause.
+        staged.catch_up_while_served(dir).await.map_err(abort)?;
     }
 
     if !same_netns {
@@ -398,6 +421,9 @@ pub async fn take_over_with(
     anyhow::ensure!(reply.ok, "the handover failed: {}", reply.error.unwrap_or_default());
     let listeners: crate::ops::tls::Inherited =
         reply.roles.into_iter().zip(fds).map(|(role, fd)| (role, std::net::TcpListener::from(fd))).collect();
+    // Before the old process closes its clients' sockets: all of them connect again, to wait here until this one serves.
+    // (Done now rather than left to the old process, which may be of a version that listened with a short queue.)
+    listeners.iter().for_each(|(_, listener)| crate::ops::tls::lengthen_queue(listener));
     let handover = Instant::now();
     // Under systemd this process becomes the service's main process now, before the old one exits (an exiting main
     // process would stop the service and take this one with it).
@@ -437,6 +463,16 @@ pub async fn take_over(_dir: &Path, _wanted: &[(String, std::net::SocketAddr)]) 
     anyhow::bail!("`serve --takeover` needs a Unix system")
 }
 
+/// Check the orgs that `checked` hasn't, or that have changed since ([`Checked::run`]).
+async fn check_orgs(dir: &Path, tables: Vec<crate::schema::TableDef>, mut checked: Checked) -> crate::Result<Checked> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        checked.run(&dir, &dir.join(STAGING_DIR).join("orgs"), &tables)?;
+        Ok(checked)
+    })
+    .await?
+}
+
 /// The new version's copy of the database, being caught up.
 struct Staged {
     db: Option<Database>,
@@ -460,7 +496,7 @@ impl Staged {
                 let copy = open_source(&staging.join("data.db"))?;
                 journal_max(&copy)?
             };
-            let db = open_staged(&staging, &tables)?;
+            let db = open_staged(&staging, &tables, false)?;
             let migrating = db.catalog().migrating_tables();
             Ok(Staged { db: Some(db), dir: staging, migrating, journal_copied_to })
         })
@@ -469,6 +505,22 @@ impl Staged {
 
     fn db(&self) -> &Database {
         self.db.as_ref().expect("open until finished")
+    }
+
+    /// [`Staged::catch_up`] until little is left, with the running server still writing (for at most
+    /// [`CATCH_UP_LIMIT`]).
+    async fn catch_up_while_served(&self, dir: &Path) -> crate::Result<()> {
+        let started = Instant::now();
+        while self.catch_up(dir, false).await? >= ROUND {
+            if started.elapsed() >= CATCH_UP_LIMIT {
+                tracing::warn!(
+                    "takeover: still catching up after {CATCH_UP_LIMIT:?} (writes outpace the replay); handing over \
+                     now and replaying the rest with the old server stopped"
+                );
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Replay the journal rows of `<dir>/data.db` written after the copy's ts. One round of up to [`ROUND`] rows,
@@ -584,7 +636,7 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
     let journal_from: Option<i64> = source.query_row("SELECT MIN(ts) FROM _journal", [], |r| r.get(0))?;
     let journal_from = journal_from.map(|t| t as u64);
     // A consumer that has a position keeps the rows after it; with none, every row was only for this takeover.
-    let positions: Vec<u64> = [journal::META_SHIPPED_TS, journal::META_OLAP_TS]
+    let positions: Vec<u64> = [journal::META_SHIPPED_TS, journal::META_OLAP_TS, journal::META_FOLLOWERS_TS]
         .into_iter()
         .filter_map(|k| meta.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.as_ref()))
         .filter_map(|v| match v {
@@ -597,12 +649,17 @@ fn carried_state(source: &rusqlite::Connection, journal_copied_to: u64) -> crate
 }
 
 /// Open a copy of the database with `tables`: what a takeover does to its copy, and `check`.
-fn open_staged(staging: &Path, tables: &[crate::schema::TableDef]) -> crate::Result<Database> {
+/// With `scratch`, only to see whether it opens.
+pub(crate) fn open_staged(
+    staging: &Path,
+    tables: &[crate::schema::TableDef],
+    scratch: bool,
+) -> crate::Result<Database> {
     let migrations = crate::migrations::declared(tables)?;
     // The copy replays the live server's commits while it catches up, a round of them per transaction: waiting for the
     // disk after each round would only slow that down. It is a scratch copy until [`swap`], which folds its
     // WAL into the file (and so onto the disk) before moving it in place.
-    let options = OpenOptions { readers: 2, fsync_commits: false, ..Default::default() };
+    let options = OpenOptions { readers: 2, fsync_commits: false, scratch, ..Default::default() };
     Database::open_with_migrations(staging, tables, &options, &migrations)
 }
 
@@ -621,22 +678,8 @@ fn open_source(path: &Path) -> crate::Result<rusqlite::Connection> {
 /// Move the copy in place of `<dir>/data.db` (the old one goes to `<staging>/previous/`), crash-safely: the marker
 /// file says a swap is under way, and [`recover`] finishes it.
 fn swap(dir: &Path, staging: &Path) -> crate::Result<()> {
-    // Nothing may hold the copy open: fold its WAL into the file first.
     let staged = staging.join("data.db");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let conn = rusqlite::Connection::open(&staged)?;
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        drop(conn);
-        if busy == 0 {
-            break;
-        }
-        anyhow::ensure!(Instant::now() < deadline, "the copy is still in use");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(staging.join(format!("data.db{suffix}")));
-    }
+    fold_wal(&staged)?;
     std::fs::write(staging.join(SWAP_MARKER), b"")?;
     crate::ops::backup::sync_dir(staging)?;
     let previous = staging.join("previous");
@@ -652,6 +695,27 @@ fn swap(dir: &Path, staging: &Path) -> crate::Result<()> {
     crate::ops::backup::sync_dir(dir)?;
     std::fs::remove_file(staging.join(SWAP_MARKER))?;
     crate::ops::backup::sync_dir(staging)?;
+    Ok(())
+}
+
+/// Fold the WAL of the copy at `staged` into it, and so onto the disk. Nothing may hold it open.
+pub(crate) fn fold_wal(staged: &Path) -> crate::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let conn = rusqlite::Connection::open(staged)?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        drop(conn);
+        if busy == 0 {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "the copy is still in use");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut name = staged.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
     Ok(())
 }
 
@@ -696,6 +760,9 @@ pub struct CheckReport {
     pub ts: u64,
     /// Tables that open as migrating (documents waiting for a `#[migration]`).
     pub migrating: Vec<String>,
+    /// The orgs whose databases were checked too, and the tables that open as migrating in some, with in how many.
+    pub orgs: usize,
+    pub orgs_migrating: std::collections::BTreeMap<String, usize>,
     /// How long opening the copy took (index builds, the schema check): roughly what a takeover's preparation costs.
     pub elapsed: Duration,
 }
@@ -711,11 +778,15 @@ pub async fn check(dir: &Path) -> crate::Result<CheckReport> {
         std::fs::create_dir_all(&scratch)?;
         let result = (|| {
             crate::ops::backup::snapshot_db(&dir.join("data.db"), &scratch.join("data.db"))?;
-            let db = open_staged(&scratch, &crate::runtime::registered_tables())?;
+            let tables = crate::runtime::registered_tables();
+            let db = open_staged(&scratch, &tables, true)?;
             let migrating = db.catalog().migrating_tables();
             drop(db);
             let ts = storage::read_meta_u64(&open_source(&scratch.join("data.db"))?, storage::META_TS)?;
-            Ok(CheckReport { ts, migrating, elapsed: started.elapsed() })
+            let mut checked = Checked::default();
+            checked.run(&dir, &scratch.join("orgs"), &tables)?;
+            let (orgs, orgs_migrating) = (checked.orgs(), checked.migrating);
+            Ok(CheckReport { ts, migrating, orgs, orgs_migrating, elapsed: started.elapsed() })
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         result

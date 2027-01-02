@@ -24,11 +24,12 @@
     stageRestore,
     type PointInTimeRequest,
     uploadRestore,
+    waitForOrgRestore,
     waitForRestart,
   } from "../lib/admin.js";
   import { dashboardContext } from "../lib/context.js";
   import { formatBytes, formatRelative, formatTime, errorText } from "../lib/format.js";
-  import { href, link } from "../lib/router.svelte.js";
+  import { href, link, ORG } from "../lib/router.svelte.js";
   import PageHeading from "../components/PageHeading.svelte";
   import BackupSettings from "../components/BackupSettings.svelte";
   import Replication from "../components/Replication.svelte";
@@ -56,7 +57,8 @@
       // Shown as unavailable; the rest of the page works without it.
     }
   }
-  onMount(() => void loadSettings());
+  // The backups of an org go with the main database's.
+  onMount(() => void (ORG || loadSettings()));
 
   let target = $state<string | null>(null);
   let backups = $state<BackupInfo[] | null>(null);
@@ -170,8 +172,10 @@
     }
   }
 
-  const restoreWarning =
-    "It replaces ALL data (users, sessions, administrators and settings included) the next time the server starts; " +
+  const restoreWarning = ORG
+    ? `It replaces ALL data of ${ORG} once its database is closed and opened again; the current database files are ` +
+      "kept in pre-restore-<time>/ in its directory. The backup is checked completely first."
+    : "It replaces ALL data (users, sessions, administrators and settings included) the next time the server starts; " +
     "the current database files are kept in pre-restore-<time>/ in the data directory. The backup is checked " +
     "completely first.";
 
@@ -182,7 +186,7 @@
       const r = await stage();
       pending = r.pendingRestore;
       restartInfo = r.restart;
-      ctx.toast(`${label} checked and staged; it is restored at the next start`);
+      ctx.toast(`${label} checked and staged; it is restored at the next ${ORG ? "opening" : "start"}`);
     } catch (e) {
       restoreError = errorText(e);
     } finally {
@@ -223,9 +227,14 @@
   async function restartNow() {
     if (!pending) return;
     const ok = confirm(
-      `Restart the server now to restore ${pending.source}?\n\nOpen requests finish, then the server exits with code ` +
-        `${restartInfo.exitCode} for its supervisor to start it again. Everyone is disconnected for a few seconds, and ` +
-        "sessions that aren't in the backup end (you may have to sign in again).",
+      ORG
+        ? `Restore ${pending.source} now?\n\nEveryone who uses ${ORG} is disconnected for a moment.`
+        : restartInfo.servers
+          ? `Restore ${pending.source} now?\n\nEveryone is disconnected until most of the servers have a copy of it, and ` +
+            "sessions that aren't in the backup end (you may have to sign in again)."
+          : `Restart the server now to restore ${pending.source}?\n\nOpen requests finish, then the server exits with code ` +
+            `${restartInfo.exitCode} for its supervisor to start it again. Everyone is disconnected for a few seconds, and ` +
+            "sessions that aren't in the backup end (you may have to sign in again).",
     );
     if (!ok) return;
     try {
@@ -235,7 +244,7 @@
       return;
     }
     restarting = "waiting";
-    if (await waitForRestart()) location.reload();
+    if (await (ORG ? waitForOrgRestore(ctx.auth) : waitForRestart())) location.reload();
     else restarting = "timeout";
   }
 
@@ -273,6 +282,8 @@
             {#if schedule.lastJobState}· last run <span class="badge">{schedule.lastJobState}</span>{/if}
             · <button class="small" onclick={runScheduledNow}>Run now</button>
             · <a href={href("scheduler")} onclick={link}>cron <code>rxferrix-backup</code></a>
+          {:else if ORG}
+            <span class="muted">With the main database's: an org that changed is backed up right after it.</span>
           {:else}
             <span class="muted">No scheduled backups. Turn them on with <strong>Configure…</strong> (or start the server with <code>--backup-every 6h</code>).</span>
           {/if}
@@ -309,12 +320,12 @@
                   : ""}, {formatBytes(pending.bytes)})
               {/if}
               passed every check. It replaces the current data
-              <strong>the next time the server starts</strong>; the current files are kept in
+              <strong>the next time {ORG ? "this org's database is opened" : "the server starts"}</strong>; the current files are kept in
               <code>pre-restore-…/</code>.
               </p>
               {#if pending.secretIgnored}<div class="faint">The archive's <code>auth_secret.key</code> is not restored (only the app's <code>restore</code> command restores it).</div>{/if}
               {#if restarting === "waiting"}
-                <div data-testid="restarting">Restarting… this page reloads when the server is back.</div>
+                <div data-testid="restarting">{ORG || restartInfo.servers ? "Restoring… this page reloads when it is done." : "Restarting… this page reloads when the server is back."}</div>
               {:else if restarting === "timeout"}
                 <div class="error-text">The server hasn't come back yet. Check its supervisor (systemd, Docker).</div>
               {:else if !restartInfo.available}
@@ -327,7 +338,7 @@
           </div>
           <div class="pending-actions">
             {#if !pending.error && restartInfo.available && !restarting}
-              <button class="primary" onclick={restartNow} data-testid="restart-now">Restart now</button>
+              <button class="primary" onclick={restartNow} data-testid="restart-now">{ORG || restartInfo.servers ? "Restore now" : "Restart now"}</button>
             {/if}
             <button class="danger" onclick={cancelPending} disabled={restarting === "waiting"} data-testid="cancel-restore">Cancel restore</button>
           </div>

@@ -8,7 +8,13 @@ fn update(query_set: u64, ts: u64, removed: Vec<QueryId>, changed: &[(QueryId, i
         .map(|(q, v)| {
             (
                 *q,
-                StateModification::QueryUpdated { query_id: *q, value: json!(v).into(), base: None, log_lines: vec![] },
+                StateModification::QueryUpdated {
+                    query_id: *q,
+                    value: json!(v).into(),
+                    base: None,
+                    hash: WireHash::No,
+                    log_lines: vec![],
+                },
             )
         })
         .collect();
@@ -57,8 +63,20 @@ fn mailbox_merges_updates_without_version_steps() {
         updates[0].clone().into_modifications(),
         vec![
             StateModification::QueryRemoved { query_id: 3 },
-            StateModification::QueryUpdated { query_id: 1, value: json!(11).into(), base: None, log_lines: vec![] },
-            StateModification::QueryUpdated { query_id: 2, value: json!(21).into(), base: None, log_lines: vec![] },
+            StateModification::QueryUpdated {
+                query_id: 1,
+                value: json!(11).into(),
+                base: None,
+                hash: WireHash::No,
+                log_lines: vec![]
+            },
+            StateModification::QueryUpdated {
+                query_id: 2,
+                value: json!(21).into(),
+                base: None,
+                hash: WireHash::No,
+                log_lines: vec![]
+            },
         ]
     );
     assert!(mailbox.is_empty());
@@ -88,7 +106,52 @@ fn scopes() {
     assert_ne!(Scope::of(AuthDeps::Principal, &anon), Scope::of(AuthDeps::Principal, &alice));
     assert_eq!(Scope::of(AuthDeps::Principal, &alice), Scope::of(AuthDeps::Principal, &alice2));
     assert_ne!(Scope::of(AuthDeps::Session, &alice), Scope::of(AuthDeps::Session, &alice2));
-    for deps in [AuthDeps::None, AuthDeps::Principal, AuthDeps::Session] {
+    for deps in AuthDeps::ALL {
         assert_eq!(Scope::of(deps, &alice).deps(), deps);
+    }
+}
+
+/// The role scope keeps apart just what the checks behind it (`SignedIn`, `require_user`, `is_admin`) keep apart.
+#[test]
+fn the_role_scope_follows_the_checks() {
+    use crate::Id;
+    use crate::auth::identity::Auth;
+    let id = || crate::id::DocId::new_random(1);
+    let user = || Identity::user(Id::from_doc_id(id()), None);
+    let admin = || Identity::admin(Id::from_doc_id(id()), None);
+    // An id that isn't one: nobody, as far as functions can tell.
+    let broken = Identity { user_id: Some("not an id".into()), ..Default::default() };
+    let identities = [user(), user(), admin(), admin(), Identity::default(), broken];
+    let checks = |identity: &Identity| {
+        let (auth, access) = Auth::tracked(identity.clone());
+        let seen = (auth.check_user().is_ok(), auth.is_admin());
+        assert_eq!(access.deps(), AuthDeps::Role);
+        seen
+    };
+    for a in &identities {
+        for b in &identities {
+            let same_scope = Scope::of(AuthDeps::Role, a) == Scope::of(AuthDeps::Role, b);
+            assert_eq!(same_scope, checks(a) == checks(b), "{a:?} and {b:?}");
+        }
+    }
+    // Everything that tells who it is reads more than the role, whatever was read before.
+    type Read = fn(&Auth);
+    let reads: [(Read, AuthDeps); 7] = [
+        (|auth| _ = auth.user_id(), AuthDeps::Principal),
+        (|auth| _ = auth.require_user(), AuthDeps::Principal),
+        (|auth| _ = auth.admin_id(), AuthDeps::Principal),
+        (|auth| _ = auth.require_admin(), AuthDeps::Principal),
+        (|auth| _ = auth.session_id(), AuthDeps::Session),
+        (|auth| _ = auth.identity().clone(), AuthDeps::Session),
+        (|auth| _ = format!("{auth:?}"), AuthDeps::Session),
+    ];
+    for identity in &identities {
+        for (read, deps) in reads {
+            let (auth, access) = Auth::tracked(identity.clone());
+            let _ = auth.is_admin();
+            // A copy handed to a helper counts too.
+            read(&auth.clone());
+            assert_eq!(access.deps(), deps);
+        }
     }
 }

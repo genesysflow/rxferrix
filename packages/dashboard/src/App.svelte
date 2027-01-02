@@ -1,11 +1,11 @@
 <script lang="ts">
   import { RxFerrixClient, getAuth } from "@rxferrix/client";
   import { setupRxFerrix, useAuth, useConnectionState, useQuery } from "@rxferrix/svelte";
-  import { fetchTableDocuments } from "./lib/admin.js";
+  import { API_ROOT, fetchOrgsStatus, fetchServers, fetchTableDocuments } from "./lib/admin.js";
   import { dashboard, type TableSummary } from "./lib/api.js";
   import { poll } from "./lib/clock.svelte.js";
   import { setDashboard } from "./lib/context.js";
-  import { href, link, router, type Page } from "./lib/router.svelte.js";
+  import { BASE, href, link, ORG, rootOf, router, type Page } from "./lib/router.svelte.js";
   import { theme } from "./lib/theme.svelte.js";
   import { type Command } from "./lib/commands.js";
   import CommandPalette from "./components/CommandPalette.svelte";
@@ -19,17 +19,20 @@
   import Login from "./pages/Login.svelte";
   import Logs from "./pages/Logs.svelte";
   import Migrations from "./pages/Migrations.svelte";
+  import Orgs from "./pages/Orgs.svelte";
   import Overview from "./pages/Overview.svelte";
   import Scheduler from "./pages/Scheduler.svelte";
   import Workflows from "./pages/Workflows.svelte";
+  import Servers from "./pages/Servers.svelte";
   import Settings from "./pages/Settings.svelte";
   import Account from "./pages/Account.svelte";
   import Environment from "./pages/Environment.svelte";
   import Setup from "./pages/Setup.svelte";
   import Users from "./pages/Users.svelte";
 
-  // Same origin: the dashboard is served by the rxferrix server at /_/.
-  const client = new RxFerrixClient(location.origin, { unsavedChangesWarning: false });
+  // Same origin: the dashboard is served by the rxferrix server at /_/. An org's database has its own URL there, with
+  // the main one's sign-in.
+  const client = new RxFerrixClient(location.origin + API_ROOT, { unsavedChangesWarning: false });
   setupRxFerrix(client);
   // Its own storage key, so an app served from the same origin keeps its user session separate.
   const rxferrixAuth = getAuth(client, { storageKey: `rxferrix.dashboard.auth:${location.origin}` });
@@ -37,7 +40,18 @@
   const connection = useConnectionState();
   const isAdmin = $derived(auth.isAuthenticated && auth.isAdmin);
   const tables = useQuery(dashboard.tables, () => (isAdmin ? { counts: false } : "skip"));
-  const me = useQuery(dashboard.me, () => (isAdmin ? {} : "skip"));
+  const me = useQuery(dashboard.me, () => (isAdmin && !ORG ? {} : "skip"));
+  /** The app has a database per org. */
+  let hasOrgs = $state(false);
+  /** It is one of several servers that elect their primary. */
+  let hasServers = $state(false);
+  let noSuchOrg = $state(false);
+  // A connection to an org that doesn't exist is refused without saying why, before anyone could sign in.
+  if (ORG) fetch(`${API_ROOT}/api/health`).then((r) => (noSuchOrg = r.status === 404), () => {});
+  $effect(() => {
+    if (isAdmin && !ORG) fetchOrgsStatus(rxferrixAuth).then((status) => (hasOrgs = status !== null), () => {});
+    if (isAdmin && !ORG) fetchServers(rxferrixAuth).then((status) => (hasServers = status !== null), () => {});
+  });
   // Keep the tables subscribed on every page: the command palette lists them the moment it opens (a fresh
   // subscription would have none until its first result, and a table typed quickly would open another match).
   $effect(() => {
@@ -87,7 +101,7 @@
     /** Words the command palette also matches. */
     keywords?: string;
   }
-  const groups: { label: string | null; items: NavItem[] }[] = [
+  const allGroups: { label: string | null; items: NavItem[] }[] = [
     { label: null, items: [{ page: "overview", label: "Overview", icon: "overview", keywords: "stats home" }] },
     {
       label: "Build",
@@ -101,6 +115,7 @@
       label: "Manage",
       items: [
         { page: "users", label: "Users", icon: "users", keywords: "sessions auth impersonate" },
+        { page: "orgs", label: "Orgs", icon: "orgs", keywords: "organizations tenants databases customers" },
         { page: "files", label: "Files", icon: "files", keywords: "storage uploads" },
         { page: "scheduler", label: "Scheduler", icon: "scheduler", keywords: "crons jobs workpools" },
         { page: "workflows", label: "Workflows", icon: "workflows", keywords: "steps durable events" },
@@ -109,6 +124,7 @@
     {
       label: "Operate",
       items: [
+        { page: "servers", label: "Servers", icon: "servers", keywords: "scale cluster machines add remove primary failover" },
         { page: "migrations", label: "Migrations", icon: "migrations", keywords: "schema" },
         { page: "backups", label: "Backups", icon: "backups", keywords: "export import restore" },
         { page: "analytics", label: "Analytics", icon: "analytics", keywords: "olap sql duckdb parquet csv" },
@@ -124,7 +140,14 @@
       ],
     },
   ];
-  const nav = groups.flatMap((g) => g.items);
+  /** What only the main database has: accounts, settings, the analytics copy and the list of orgs. */
+  const MAIN_PAGES: Page[] = ["users", "orgs", "servers", "analytics", "environment", "settings", "account"];
+  const shown = (page: Page) => {
+    if (ORG) return !MAIN_PAGES.includes(page);
+    return (page !== "orgs" || hasOrgs) && (page !== "servers" || hasServers);
+  };
+  const groups = $derived(allGroups.map((g) => ({ ...g, items: g.items.filter((item) => shown(item.page)) })));
+  const nav = $derived(groups.flatMap((g) => g.items));
   /** Alt+1…9, then Alt+0, open the pages in sidebar order. */
   const shortcutOf = (i: number) => (i < 9 ? `Alt+${i + 1}` : i === 9 ? "Alt+0" : undefined);
 
@@ -155,6 +178,9 @@
       keywords: `data ${t.name}`,
       run: () => router.navigate(href("data", [t.name])),
     })),
+    ...(ORG
+      ? [{ id: "cmd:orgs", label: "All orgs", group: "Command", keywords: "main database switch organization", run: () => location.assign(`${BASE}orgs`) }]
+      : []),
     { id: "cmd:theme", label: "Switch theme (light, dark, system)", group: "Command", keywords: "dark mode", run: () => theme.cycle() },
     { id: "cmd:signout", label: "Sign out", group: "Command", keywords: "logout", run: () => void signOut() },
   ]);
@@ -187,6 +213,11 @@
 
 {#if route.page === "setup"}
   <Setup />
+{:else if noSuchOrg}
+  <div class="splash">
+    <p>There is no org <strong>{ORG}</strong>.</p>
+    <a href={`${BASE}orgs`}>All orgs</a>
+  </div>
 {:else if auth.isLoading}
   <div class="splash muted">Connecting…</div>
 {:else if !auth.isAuthenticated}
@@ -201,13 +232,19 @@
     <header class="topbar">
       <button class="ghost menu-button" aria-label="Menu" aria-expanded={menu} onclick={() => (menu = !menu)}><Icon name="menu" size={20} /></button>
       <a class="brand" href={href("overview")} onclick={link} aria-label="RxFerrix overview"><span class="logo">F</span></a>
-      <span class="topbar-title">{current?.label ?? ""}</span>
+      <span class="topbar-title">{ORG ? `${ORG} · ` : ""}{current?.label ?? ""}</span>
       <span class="dot" class:on={live} title={live ? "Connected: views update live" : "Reconnecting…"}></span>
       <button class="ghost menu-button" aria-label="Go to…" onclick={() => (palette = true)}><Icon name="search" size={18} /></button>
     </header>
     <button class="scrim" aria-label="Close menu" tabindex="-1" onclick={() => (menu = false)}></button>
     <nav class="sidebar" aria-label="Dashboard">
       <a class="brand" href={href("overview")} onclick={link}><span class="logo">F</span><span>rxferrix<span class="brand-caption">Developer console</span></span></a>
+{#if ORG}
+        <div class="org" data-testid="org">
+          <Icon name="orgs" size={14} /><a class="org-name" href={rootOf(ORG)} onclick={link} title={`The database of ${ORG}`}>{ORG}</a>
+          <a class="org-all" href={`${BASE}orgs`}>All orgs</a>
+        </div>
+      {/if}
       <button class="palette-button" onclick={() => (palette = true)} title="Command palette">
         <span class="palette-label"><Icon name="search" size={14} />Go to…</span><kbd>Ctrl K</kbd>
       </button>
@@ -236,9 +273,11 @@
         <div class="conn" title={live ? "Connected: views update live" : "Reconnecting…"}>
           <span class="dot" class:on={live}></span>{live ? "live" : "offline"}
         </div>
-        <a class="who mono" href={href("account")} onclick={link} title="Signed in administrator: your account">
-          {me.data?.email ?? ""}{#if me.data?.mfaEnabled}<span class="mfa" title="Two-factor authentication is on" aria-label="two-factor authentication on"> ⚿</span>{/if}
-        </a>
+        {#if !ORG}
+          <a class="who mono" href={href("account")} onclick={link} title="Signed in administrator: your account">
+            {me.data?.email ?? ""}{#if me.data?.mfaEnabled}<span class="mfa" title="Two-factor authentication is on" aria-label="two-factor authentication on"> ⚿</span>{/if}
+          </a>
+        {/if}
         <div class="foot-actions">
           <button class="small theme" onclick={() => theme.cycle()} title="Theme: light, dark or system">
             <Icon name={theme.current === "system" ? "system" : theme.current === "dark" ? "moon" : "sun"} size={14} />{theme.current}
@@ -248,7 +287,9 @@
       </div>
     </nav>
     <main>
-      {#if route.page === "data"}
+      {#if !shown(route.page) && ORG}
+        <Overview />
+      {:else if route.page === "data"}
         <Data {route} />
       {:else if route.page === "functions"}
         <Functions {route} />
@@ -260,6 +301,10 @@
         <Workflows {route} />
       {:else if route.page === "users"}
         <Users />
+      {:else if route.page === "orgs"}
+        <Orgs {route} />
+      {:else if route.page === "servers"}
+        <Servers />
       {:else if route.page === "files"}
         <Files {route} />
       {:else if route.page === "migrations"}
@@ -373,6 +418,31 @@
     letter-spacing: 0.06em;
     color: var(--faint);
     padding: 13px 10px 5px;
+  }
+  .org {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 13px;
+  }
+  .org-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: inherit;
+    font-weight: 600;
+  }
+  .org-all {
+    flex: none;
+    color: inherit;
+    font-size: 12px;
+    text-decoration: underline;
   }
   .palette-button {
     justify-content: space-between;

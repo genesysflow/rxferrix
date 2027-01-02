@@ -39,19 +39,26 @@ pub struct QueryCtx {
     pub storage: crate::storage::QueryStorage,
     /// Environment variables, set from the dashboard; reading one makes the query depend on it (`crate::env`).
     pub env: crate::env::Env,
+    org: Option<Arc<str>>,
     dev: bool,
 }
 
 impl QueryCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.org.as_deref()
+    }
+
     /// A query context over `db` (e.g. a mutation's transaction: a workflow's query steps), with no identity.
     pub(crate) fn internal(
         db: QueryDb,
         storage: crate::storage::QueryStorage,
         sbox: Arc<crate::auth::secretbox::SecretBox>,
+        org: Option<Arc<str>>,
         dev: bool,
     ) -> QueryCtx {
         let env = crate::env::Env::in_db(db.share(), sbox);
-        QueryCtx { db, auth: Auth::new(Identity::anonymous()), storage, env, dev }
+        QueryCtx { db, auth: Auth::new(Identity::anonymous()), storage, env, org, dev }
     }
 
     /// The commit time (ms since the epoch) of the snapshot the query runs at. Deterministic per ts.
@@ -84,11 +91,19 @@ pub struct MutationCtx {
     pub env: crate::env::Env,
     /// Delete users and end sessions, in this mutation's transaction (`crate::auth::users`).
     pub users: crate::auth::Users,
+    /// Create and delete orgs, in this mutation's transaction (`crate::orgs`; main database only).
+    pub orgs: crate::orgs::Orgs,
+    org: Option<Arc<str>>,
     now: f64,
     dev: bool,
 }
 
 impl MutationCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.org.as_deref()
+    }
+
     /// The time (ms since the epoch) this mutation commits at.
     pub fn now(&self) -> f64 {
         self.now
@@ -118,6 +133,22 @@ pub struct ActionCtx {
 }
 
 impl ActionCtx {
+    /// The name of the org whose database this is; `None` in the main one (`crate::orgs`).
+    pub fn org(&self) -> Option<&str> {
+        self.app.org()
+    }
+
+    /// The app of the org `name`, to run functions in its database: `ctx.org_app("acme").await?.mutation::<F>(args)`.
+    /// Server code: nothing asks whether the caller may ([`crate::RxFerrix::orgs`]).
+    pub async fn org_app(&self, name: &str) -> crate::Result<crate::orgs::OrgApp> {
+        self.app.org_app(name).await
+    }
+
+    /// The app of the main database (itself, outside an org): `ctx.main_app().mutation::<record_usage>(args)`.
+    pub fn main_app(&self) -> App {
+        self.app.main_app()
+    }
+
     /// True when the app runs in dev mode (`rxferrix serve --dev`, and `TestApp`).
     pub fn is_dev(&self) -> bool {
         self.app.options().dev
@@ -141,7 +172,7 @@ impl ActionCtx {
     /// The server's mailer, the one auth emails use (`--smtp-url`, `AuthConfig::mailer`, SMTP from the dashboard's
     /// settings; the dev log mailer in `--dev`), or `None` when email isn't configured.
     pub fn mailer(&self) -> Option<Arc<dyn crate::auth::Mailer>> {
-        self.app.auth().mailer()
+        self.app.main_app().auth().mailer()
     }
 
     /// Send an email through the server's mailer: `ctx.send_email(Email::new(to, subject, text).html(html))`. A
@@ -300,6 +331,20 @@ pub struct AppOptions {
     pub max_sockets_per_ip: Option<usize>,
     /// Which of RxFerrix's own endpoints the server has ([`Api`]). Default: all of them.
     pub api: Api,
+    /// A database per organization ([`crate::orgs`]). Default: none.
+    pub orgs: Option<crate::orgs::OrgsConfig>,
+    /// This server among several that share the orgs ([`crate::orgs::servers`]). Default: the only one.
+    #[doc(hidden)]
+    pub org_server: Option<crate::orgs::servers::ServerOptions>,
+    /// Set on the app of an org. Not for app code.
+    #[doc(hidden)]
+    pub org: Option<crate::orgs::OrgOf>,
+    /// Whether this server may have followers, or is one (`crate::ops::follow`; `--followers`, `--follow`).
+    #[doc(hidden)]
+    pub role: crate::ops::follow::Role,
+    /// Its role may change: it is one of several servers that elect their primary (`crate::ops::cluster`; `--servers`).
+    #[doc(hidden)]
+    pub elects: bool,
 }
 
 /// RxFerrix's own endpoints ([`AppOptions::api`]). What a server doesn't have answers 404, as any unknown path.
@@ -373,6 +418,11 @@ impl Default for AppOptions {
             max_sockets: DEFAULT_MAX_SOCKETS,
             max_sockets_per_ip: None,
             api: Api::Full,
+            orgs: None,
+            org: None,
+            org_server: None,
+            role: Default::default(),
+            elects: false,
         }
     }
 }
@@ -443,10 +493,18 @@ struct AppInner {
     determinism: Option<crate::determinism::DeterminismCheck>,
     /// The analytics copy, with `AppOptions::olap.enabled` (`crate::olap`).
     olap: OnceLock<Arc<crate::olap::OlapService>>,
+    /// The server that clients' mutations and actions run on, while this one follows it (`crate::ops::follow`).
+    primary: OnceLock<crate::ops::follow::calls::Primary>,
+    /// As the primary of servers that elect one: to see to which there are.
+    leads: OnceLock<crate::ops::cluster::members::Leads>,
+    /// Where uploaded files are sent ahead of their commits, on an elected primary (`crate::ops::follow::files`).
+    file_spread: OnceLock<crate::ops::follow::files::Spread>,
     /// The slow lane of one-off queries ([`crate::read_lanes`]).
     read_lanes: crate::read_lanes::ReadLanes,
     /// Open WebSockets, against `AppOptions::max_sockets` (`crate::server`).
-    socket_count: crate::server::SocketCount,
+    socket_count: Arc<crate::server::SocketCount>,
+    /// The orgs' apps, with `AppOptions::orgs`.
+    orgs: Option<Arc<crate::orgs::Registry>>,
     /// `--dev`'s warnings about integers past 2^53 in results ([`crate::precision`]).
     unsafe_ints: crate::precision::UnsafeIntWarnings,
     /// The app's background tasks ([`App::spawn`]).
@@ -591,22 +649,42 @@ impl App {
     /// [`AppOptions::skip_schema_check`]).
     pub async fn open(dir: impl AsRef<Path>, options: AppOptions) -> crate::Result<App> {
         crate::log::ensure_installed();
+        // A commit that the others don't get would make its history another one than theirs, and nobody would notice.
+        anyhow::ensure!(
+            options.elects || options.org.is_some() || !crate::ops::cluster::is_one(dir.as_ref()),
+            "this is the data directory of one of several servers (--servers), which all have the same database: do it \
+             in the dashboard, or on the running servers. (If too few of them are left: `servers begin`.) To have the \
+             database by itself from now on, delete {}",
+            dir.as_ref().join(crate::ops::cluster::FILE).display()
+        );
         let registry = registry()?;
         let tables = registered_tables();
         let migrations = crate::migrations::declared(&tables)?;
         let dir = dir.as_ref().to_path_buf();
         let data_dir = dir.clone();
-        let auth = crate::auth::AuthService::new(&dir, options.auth.clone(), options.dev)?;
+        let auth = match &options.org {
+            Some(org) => {
+                crate::ops::backup::create_private_dir_all(&dir)?;
+                let main = org.main.upgrade().context("the app of this org has been dropped")?;
+                main.auth().for_org(&org.dir, options.auth.clone(), options.dev)?
+            }
+            None => crate::auth::AuthService::new(&dir, options.auth.clone(), options.dev)?,
+        };
         let scheduler = crate::scheduler::SchedulerState::new(&options)?;
         let open_options = crate::db::OpenOptions {
             readers: options.readers,
             skip_schema_check: options.skip_schema_check,
             // Replication and the analytics copy read every commit from the very first one in the journal
             // (`crate::ops::replicate`, `crate::olap`).
-            journal: options.ops.replication.is_some() || options.olap.enabled,
+            journal: options.ops.replication.is_some()
+                || options.olap.enabled
+                || options.role == crate::ops::follow::Role::Primary
+                || options.elects
+                || crate::orgs::standby::may_have_one(&options),
             fsync_commits: options.fsync_commits,
             writer_cache_size: options.writer_cache_size,
             prechecked: options.prechecked_schema.clone(),
+            scratch: false,
         };
         let retention = options.log_retention.clone();
         let (db, logs) = tokio::task::spawn_blocking(move || -> crate::Result<_> {
@@ -636,12 +714,21 @@ impl App {
             &data_dir,
             storage_config,
             public_url.as_deref(),
-            *auth.keys.storage_key(),
+            auth.keys.storage_keys(),
             db.shared_clock(),
             options.fsync_commits,
         )?;
         let storage = Arc::new(storage);
         let readers = db.readers();
+        // The orgs' sockets count with the main app's.
+        let socket_count = match options.org.as_ref().and_then(|org| org.main.upgrade()) {
+            Some(main) => main.inner.socket_count.clone(),
+            None => Default::default(),
+        };
+        let orgs = options
+            .orgs
+            .clone()
+            .map(|config| Arc::new(crate::orgs::Registry::new(config, crate::orgs::servers::me(&options))));
         let app = App {
             inner: Arc::new(AppInner {
                 db,
@@ -661,12 +748,39 @@ impl App {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 determinism,
                 olap: OnceLock::new(),
+                primary: OnceLock::new(),
+                leads: OnceLock::new(),
+                file_spread: OnceLock::new(),
                 read_lanes: crate::read_lanes::ReadLanes::new(readers),
-                socket_count: Default::default(),
+                socket_count,
+                orgs,
                 unsafe_ints: Default::default(),
                 tasks: Default::default(),
             }),
         };
+        if let Some(orgs) = &app.inner.orgs {
+            orgs.set_main(&app);
+        }
+        if app.options().role == crate::ops::follow::Role::Follower {
+            if app.options().elects {
+                // For the others, when this server is the primary.
+                crate::ops::follow::begin_journal(&app).await?;
+                app.db().gate().follow();
+            }
+            // The other server did all of this, and its copy has it.
+            app.db().set_following();
+            app.auth().reload_settings(&app).await?;
+            // Of its own, for when this one is the primary.
+            if app.options().elects
+                && let Some(o) = crate::olap::start(&app).await?
+            {
+                let _ = app.inner.olap.set(o);
+            }
+            return Ok(app);
+        }
+        // Before anything commits: followers get every commit from here on.
+        crate::ops::follow::begin_journal(&app).await?;
+        crate::orgs::standby::begin_journal(&app).await?;
         crate::storage::service::ensure_schema(&app).await?;
         crate::migrations::startup(&app).await?;
         crate::auth::start(&app).await?;
@@ -685,8 +799,27 @@ impl App {
         Ok(app)
     }
 
+    pub(crate) fn org_registry(&self) -> Option<&Arc<crate::orgs::Registry>> {
+        self.inner.orgs.as_ref()
+    }
+
     pub(crate) fn downgrade(&self) -> WeakApp {
         WeakApp(Arc::downgrade(&self.inner))
+    }
+
+    pub(crate) fn set_file_spread(&self, spread: crate::ops::follow::files::Spread) {
+        let _ = self.inner.file_spread.set(spread);
+    }
+
+    pub(crate) fn file_spread(&self) -> Option<&crate::ops::follow::files::Spread> {
+        self.inner.file_spread.get()
+    }
+
+    /// A file has been written, and its document will be: what the other servers must have for that, they get now.
+    pub(crate) async fn spread_file(&self, id: crate::id::DocId, size: u64) {
+        if let Some(spread) = self.file_spread() {
+            spread.send(&id.encode(), size).await;
+        }
     }
 
     /// The analytics copy, when the app runs with `AppOptions::olap.enabled` (`--olap`).
@@ -778,6 +911,11 @@ impl App {
         self.inner.closing.send_replace(true);
     }
 
+    /// Whether [`App::begin_close`] was called.
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.inner.closing.borrow()
+    }
+
     /// Resolves once [`App::begin_close`] was called.
     pub async fn closed(&self) {
         let mut rx = self.inner.closing.subscribe();
@@ -834,7 +972,11 @@ impl App {
         F: FnOnce(QueryDb) -> Fut,
         Fut: Future<Output = crate::Result<R>>,
     {
-        f(self.latest_db().await?).await
+        let snapshot = self.db().snapshot().await?;
+        let ts = snapshot.ts;
+        let read = f(self.db_at(snapshot)).await?;
+        self.db().settled(ts).await?;
+        Ok(read)
     }
 
     /// Run `f` in one write transaction (not a registered function: no execution log entry); commit when it returns
@@ -853,14 +995,14 @@ impl App {
             }
             Err(e) => {
                 txn.rollback();
-                Err(e)
+                self.db().all_settled().await.and(Err(e))
             }
         }
     }
 
-    /// The key that seals environment variables (`crate::env`), for a context.
+    /// The key that seals environment variables (`crate::env`), for a context. An org's are copies of the main app's.
     pub(crate) fn env_box(&self) -> Arc<crate::auth::secretbox::SecretBox> {
-        self.auth().keys.secret_box().clone()
+        self.main_app().auth().keys.secret_box().clone()
     }
 
     /// Auth state and operations (token validation, sign-in, admins).
@@ -871,6 +1013,16 @@ impl App {
     /// Whether a client may run the query at `path` (public, and not dev-only outside dev mode).
     pub(crate) fn client_may_query(&self, path: &str) -> bool {
         self.lookup(path, FunctionKind::Query, Origin::Client).is_ok()
+    }
+
+    /// Set once, when this server starts to follow another one (`crate::ops::follow`).
+    pub(crate) fn primary(&self) -> &OnceLock<crate::ops::follow::calls::Primary> {
+        &self.inner.primary
+    }
+
+    /// Set on the primary of several servers that elect it.
+    pub(crate) fn leads(&self) -> &OnceLock<crate::ops::cluster::members::Leads> {
+        &self.inner.leads
     }
 
     /// Look up a function of `kind`. Internal functions are only found when `origin` allows them; dev-only functions
@@ -890,6 +1042,22 @@ impl App {
                 format!("'{path}' is a dev-only function: it only runs when the server is started with --dev"),
             )
             .into());
+        }
+        // Without orgs (a test of an org's functions on a plain app) they run in the one database there is.
+        let (in_org, has_orgs) = (self.org().is_some(), self.inner.orgs.is_some());
+        let elsewhere = match crate::private::is_system_path(path) {
+            true => in_org && crate::private::main_only(path),
+            false => (in_org || has_orgs) && def.org != in_org,
+        };
+        if elsewhere {
+            let message = match def.org {
+                true => format!("'{path}' runs in an org's database: call it on /api/orgs/<name>"),
+                false if crate::private::is_system_path(path) => {
+                    format!("'{path}' runs in the main database, not in an org's: call it on the main server URL")
+                }
+                false => format!("'{path}' runs in the main database, not in an org's (it isn't marked `org`)"),
+            };
+            return Err(FunctionNotFound::new("wrong_database", message).into());
         }
         if def.handler.kind() != kind {
             return Err(FunctionNotFound::new(
@@ -912,7 +1080,7 @@ impl App {
 
     /// Run a public mutation; returns its result and commit ts.
     pub async fn run_mutation(&self, path: &str, args: Value, identity: &Identity) -> crate::Result<(Value, u64)> {
-        self.call_mutation(path, args, identity, Origin::Client, None).await.result
+        self.execute_mutation(path, args, identity, None).await.result
     }
 
     /// Run a public mutation, returning its log lines too. With an `idempotency_key`, a key seen in the last ~10
@@ -924,17 +1092,23 @@ impl App {
         identity: &Identity,
         idempotency_key: Option<&IdempotencyKey>,
     ) -> MutationRun {
-        self.call_mutation(path, args, identity, Origin::Client, idempotency_key).await
+        match self.primary().get() {
+            Some(primary) => primary.mutation(self, path, args, identity, idempotency_key).await,
+            None => self.call_mutation(path, args, identity, Origin::Client, idempotency_key).await,
+        }
     }
 
     /// Run a public action.
     pub async fn run_action(&self, path: &str, args: Value, identity: &Identity) -> crate::Result<Value> {
-        self.call_action(path, args, identity, Origin::Client).await.result
+        self.execute_action(path, args, identity).await.result
     }
 
     /// Run a public action, returning its log lines too.
     pub async fn execute_action(&self, path: &str, args: Value, identity: &Identity) -> ActionRun {
-        self.call_action(path, args, identity, Origin::Client).await
+        match self.primary().get() {
+            Some(primary) => primary.action(self, path, args, identity).await,
+            None => self.call_action(path, args, identity, Origin::Client).await,
+        }
     }
 
     /// Run a query by its typed reference (internal functions allowed): `app.query::<list>((x,))`.
@@ -989,7 +1163,9 @@ impl App {
             let latest = self.db().write_log().latest();
             let hit = self.subscriptions().cache().get(path, &args, identity, latest);
             self.inner.metrics.record_cache_lookup(hit.is_some());
-            if let Some(hit) = hit {
+            if let Some(hit) = hit
+                && self.db().gate().current().await.is_ok()
+            {
                 return QueryOutcome::Cached(hit);
             }
         }
@@ -1023,8 +1199,11 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<(F::Output, u64)> {
-        let (out, ts) =
-            self.call_mutation(&F::path(), serde_json::to_value(args)?, identity, origin, None).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let (out, ts) = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, true).await?,
+            None => self.call_mutation(&path, args, identity, origin, None).await.result?,
+        };
         Ok((decode_output(&out)?, ts))
     }
 
@@ -1042,8 +1221,16 @@ impl App {
         identity: &Identity,
         origin: Origin,
     ) -> crate::Result<F::Output> {
-        let out = self.call_action(&F::path(), serde_json::to_value(args)?, identity, origin).await.result?;
+        let (path, args) = (F::path(), serde_json::to_value(args)?);
+        let out = match self.primary().get() {
+            Some(primary) => primary.server_call(self, &path, args, identity, false).await?.0,
+            None => self.call_action(&path, args, identity, origin).await.result?,
+        };
         Ok(decode_output(&out)?)
+    }
+
+    fn org_name(&self) -> Option<Arc<str>> {
+        self.options().org.as_ref().map(|org| org.name.clone())
     }
 
     /// The guard to run for a call of `def` at `path` from `origin`, if any ([`crate::guard`]).
@@ -1070,6 +1257,11 @@ impl App {
         };
         let started = Instant::now();
         let run = self.query_in_snapshot(&snapshot, path, args, identity, origin).await;
+        let ts = snapshot.ts;
+        drop(snapshot);
+        if let Err(e) = self.db().settled(ts).await {
+            return QueryRun::not_run(e, ts);
+        }
         if self.lookup(path, FunctionKind::Query, origin).is_ok() {
             lanes.record(path, started.elapsed());
         }
@@ -1136,7 +1328,7 @@ impl App {
         let db = self.db_at(snapshot.clone());
         let storage = crate::storage::QueryStorage::new(db.share(), self.storage().clone());
         let env = crate::env::Env::in_db(db.share(), self.env_box());
-        QueryCtx { db, auth, storage, env, dev: self.options().dev }
+        QueryCtx { db, auth, storage, env, org: self.org_name(), dev: self.options().dev }
     }
 
     /// The context of a guard that reads `db`.
@@ -1232,7 +1424,7 @@ impl App {
             && let Err(e) = hook.before(&MutationDb::new(txn.clone())).await
         {
             txn.rollback();
-            return not_run(e);
+            return not_run(self.db().all_settled().await.err().unwrap_or(e));
         }
         let storage = crate::storage::MutationStorage::new(
             MutationDb::new(txn.clone()),
@@ -1247,7 +1439,9 @@ impl App {
             scheduler: crate::scheduler::Scheduler::in_mutation(txn.clone(), path, pools.clone()),
             workflows: crate::workflow::Workflows::in_mutation(txn.clone(), path, pools),
             env: crate::env::Env::in_db(MutationDb::new(txn.clone()).share(), self.env_box()),
-            users: crate::auth::Users::new(MutationDb::new(txn.clone())),
+            users: crate::auth::Users::new(MutationDb::new(txn.clone()), self.org().is_some()),
+            orgs: crate::orgs::Orgs::new(MutationDb::new(txn.clone()), self),
+            org: self.org_name(),
             now: txn.now(),
             dev: self.options().dev,
         };
@@ -1281,7 +1475,7 @@ impl App {
                 // A dry run (`crate::migrations`): the handler succeeded, but nothing is kept.
                 Ok(value) if hook.is_some_and(|h| !h.commit()) => {
                     txn.rollback();
-                    Ok((value, self.db().write_log().latest()))
+                    self.db().all_settled().await.map(|()| (value, self.db().write_log().latest()))
                 }
                 Ok(value) => {
                     let committing = Instant::now();
@@ -1301,7 +1495,8 @@ impl App {
                         }
                         None => txn.rollback(),
                     }
-                    Err(e)
+                    // (It may have failed for what it read.)
+                    self.db().all_settled().await.and(Err(e))
                 }
             };
             (result, None)
@@ -1333,7 +1528,8 @@ impl App {
             scheduler: crate::scheduler::Scheduler::in_action(self.clone(), identity.clone(), path),
             workflows: crate::workflow::Workflows::in_action(self.clone(), identity.clone(), path),
             olap: crate::olap::Olap::new(self.clone()),
-            env: crate::env::Env::in_action(self.clone()),
+            // An org has no variables of its own yet: the main app's.
+            env: crate::env::Env::in_action(self.main_app()),
             app: self.clone(),
             identity: identity.clone(),
         };
@@ -1563,6 +1759,47 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    /// What a failed write says may rest on a commit that is held back (`crate::db::gate`), and be wrong once that is
+    /// lost with this server.
+    #[tokio::test]
+    async fn errors_wait_for_what_they_rest_on() {
+        #[crate::table(name = "runtime_test_notes")]
+        struct Note {
+            text: String,
+        }
+        let t = crate::testing::TestApp::new().await.unwrap();
+        let add = |app: App| async move {
+            app.write(|db| async move {
+                anyhow::ensure!(db.query::<Note>().first().await?.is_none(), "there is one");
+                db.insert(Note { text: "a".into() }).await
+            })
+            .await
+        };
+        let gate = t.app().db().shared_gate();
+        gate.shut(t.app().db().write_log().latest());
+        let first = tokio::spawn(add(t.app().clone()));
+        let published = t.app().db().write_log().latest();
+        gate.commits().wait_for(|ts| *ts > published).await.unwrap();
+        let second = tokio::spawn(add(t.app().clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!first.is_finished() && !second.is_finished());
+        gate.has(published + 1);
+        first.await.unwrap().unwrap();
+        assert_eq!(second.await.unwrap().unwrap_err().to_string(), "there is one");
+        // It isn't known whether there will be another one.
+        let third = tokio::spawn(async move {
+            t.app()
+                .write(|db| async move {
+                    db.insert(Note { text: "b".into() }).await?;
+                    anyhow::Ok(())
+                })
+                .await
+        });
+        gate.commits().wait_for(|ts| *ts > published + 1).await.unwrap();
+        gate.fail();
+        assert!(third.await.unwrap().unwrap_err().is::<crate::error::Unconfirmed>());
+    }
 
     /// `serve`'s shutdown: tasks that end on `closed()` are waited for (and may still run functions); one that doesn't
     /// is dropped after the grace period, releasing what it holds.

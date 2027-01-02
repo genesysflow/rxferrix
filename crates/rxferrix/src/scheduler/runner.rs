@@ -4,11 +4,14 @@
 //! `(runAt, scheduling order)` order through the `(state, runAt)` index and starts them in that order:
 //!
 //! - **Mutation jobs run one after another, inside the dispatcher.** They would serialize on the single writer
-//!   anyway, and this keeps their order deterministic. The job's row is checked (still `pending`) and updated to
+//!   anyway, and this keeps their order deterministic. The dispatcher doesn't wait for one's commit before it has the
+//!   next one queue for the writer, so short ones share commits ([`run_due_mutations`]). The job's row is checked
+//!   (still `pending`) and updated to
 //!   `success` *inside the mutation's own transaction* ([`JobTxn`]), so the job's writes and its completion commit
 //!   together: **exactly once**. If the mutation fails, its transaction is rolled back and a separate transaction
-//!   marks the job `failed`. A crash before the commit leaves the job `pending` with none of its writes, so it simply
-//!   runs (once) after the restart.
+//!   marks the job `failed`. (If only the commit it shared with others failed, it runs again first ([`TRIES`]), maybe
+//!   after jobs that were queued behind it.) A crash before the commit leaves the job `pending` with none of its
+//!   writes, so it simply runs (once) after the restart.
 //! - **Action jobs** are marked `inProgress` in a committed transaction first, then run in a spawned task; the
 //!   outcome is recorded afterwards. Actions can do anything (network I/O), so a crash mid-run can't be undone: at
 //!   startup, jobs still `inProgress` become `failed` ("server restarted while running"). **At most once.**
@@ -25,6 +28,9 @@
 //! The background loop sleeps until the next job or cron is due, and wakes early when a commit writes to
 //! `_scheduled_jobs` (it watches the write log, so jobs scheduled by any mutation, action, or the dashboard are
 //! picked up without any explicit hook), or when poked through [`SchedulerState::notify`].
+//!
+//! The cleanup of old finished jobs runs beside the background loop, in a task of the app ([`start_cleanup`]): neither
+//! the start nor due jobs wait for it. Once the server drains, it ends with the batch it is at.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +38,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::Value;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use super::cancellation::{self as cancel, ActionAborted, Registration};
 use super::cron::{self, ParsedCron};
@@ -52,6 +58,15 @@ use crate::schema::Doc;
 
 /// Due jobs read per round.
 const BATCH: usize = 128;
+/// How much work due mutation jobs may queue for the writer at once: other mutations wait for that much. About as long as
+/// a batch of the group commit stays open ([`BATCH_AGE`](crate::db::BATCH_AGE)).
+const QUEUED_TIME: Duration = Duration::from_millis(4);
+/// The first jobs of a round that queue at once are at most this many, however quick they are said to be: one run is all
+/// that may be known of them. Then twice as many each time.
+const FIRST_QUEUED: usize = 8;
+/// How often a mutation job runs whose commit fails (a full disk, an I/O error), before that counts as its failure: with
+/// others the first time, which may be what it failed for, and then by itself.
+const TRIES: usize = 3;
 /// Finished jobs deleted (or moved to the job history) per transaction by the cleanup.
 const CLEANUP_BATCH: usize = 256;
 /// The background loop re-checks at least this often (a safety net; it normally wakes exactly when needed).
@@ -90,7 +105,22 @@ pub struct SchedulerState {
     init: tokio::sync::OnceCell<()>,
     started: AtomicBool,
     dispatch: tokio::sync::Mutex<()>,
+    /// The app has closed without waiting any longer for the actions that run: they stop
+    /// ([`CancelSignal::stop`](cancel::CancelSignal::stop)).
+    stop_actions: watch::Sender<bool>,
+    /// When the last periodic cleanup was started.
     last_cleanup: std::sync::Mutex<Option<f64>>,
+    /// Held by the cleanup that runs, periodic or not: one at a time, so each counts only what it moved itself.
+    cleaning: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// How a dispatcher runs a cleanup that is due.
+#[derive(Clone, Copy, PartialEq)]
+enum Cleanup {
+    /// In a task of its own (the background loop).
+    Beside,
+    /// Before the jobs, waiting for it (`App::run_due_jobs`, for tests).
+    First,
 }
 
 impl SchedulerState {
@@ -99,6 +129,12 @@ impl SchedulerState {
     pub(crate) fn new(app_options: &crate::runtime::AppOptions) -> crate::Result<SchedulerState> {
         let options = &app_options.scheduler;
         let mut specs = options.crons.clone();
+        // Each runs where its function does; those of rxferrix that the options declare (backups) in the main app.
+        if app_options.orgs.is_some() || app_options.org.is_some() {
+            let registry = crate::runtime::registry()?;
+            let of_org = |spec: &super::CronSpec| registry.get(spec.path()).is_some_and(|def| def.org);
+            specs.retain(|spec| of_org(spec) == app_options.org.is_some());
+        }
         specs.extend(cron::system_crons(app_options));
         let crons = cron::parse_all(&specs)?;
         let declared = crons.iter().map(|c| c.name.clone()).collect();
@@ -129,7 +165,9 @@ impl SchedulerState {
             init: tokio::sync::OnceCell::new(),
             started: AtomicBool::new(false),
             dispatch: tokio::sync::Mutex::new(()),
+            stop_actions: watch::Sender::new(false),
             last_cleanup: std::sync::Mutex::new(None),
+            cleaning: Default::default(),
         })
     }
 
@@ -168,16 +206,19 @@ impl App {
     /// in a background task for as long as the process lives. `rxferrix serve` calls this; calling it again does
     /// nothing. (Tests usually drive the scheduler by hand instead: `TestApp::run_due_jobs`, `advance_time`.)
     pub async fn start_scheduler(&self) -> crate::Result<()> {
-        self.init_scheduler().await?;
+        // (Not `init_scheduler`: the loop starts the cleanup, and nothing here waits for it.)
+        self.recover_scheduler().await?;
         if !self.scheduler_state().started.swap(true, Ordering::SeqCst) {
             tokio::spawn(run_loop(self.clone()));
         }
+        self.start_orgs();
         Ok(())
     }
 
     /// Wait up to `grace` for the scheduled actions still running to finish (the server is stopping: nothing new
-    /// starts once it drains). One still running then is left `inProgress`; the next start retries it if it has
-    /// attempts left (`recover_interrupted`).
+    /// starts once it drains). One still running then is told to stop, and aborted soon after
+    /// ([`STOP_GRACE`](cancel::STOP_GRACE)): this process may go on without the app, and another may have the database.
+    /// Its job is left `inProgress`; the next start retries it if it has attempts left (`recover_interrupted`).
     pub(crate) async fn finish_running_actions(&self, grace: Duration) {
         let st = self.scheduler_state();
         let pools = st.all_slots();
@@ -190,20 +231,43 @@ impl App {
         };
         if tokio::time::timeout(grace, all).await.is_err() {
             tracing::warn!(
-                "scheduled actions still running {grace:?} after shutdown; at the next start they count as a failed \
-                 attempt: retried if they have retries left, else marked failed"
+                "scheduled actions still running {grace:?} after shutdown are stopped; at the next start they count as a \
+                 failed attempt: retried if they have retries left, else marked failed"
             );
+            st.stop_actions.send_replace(true);
         }
+    }
+
+    /// Whether a scheduled action is running.
+    pub(crate) fn has_running_actions(&self) -> bool {
+        self.scheduler_state().all_slots().iter().any(|(_, s)| s.semaphore.available_permits() < s.size as usize)
+    }
+
+    /// When the app has something of its own to do next: a pending job or an app's cron. (Its housekeeping, the
+    /// system crons and the cleanup of old jobs, can wait until it is open anyway: `crate::orgs`.)
+    pub(crate) async fn next_own_wake(&self) -> crate::Result<Option<f64>> {
+        self.read(|db| async move {
+            let job = db
+                .query::<ScheduledJob>()
+                .with_index(ScheduledJob::by_state_run_at, |q| q.eq(ScheduledJob::state, JobState::Pending))
+                .first()
+                .await?
+                .map(|job| job.run_at);
+            let crons = db.query::<Cron>().collect().await?;
+            let crons = crons.iter().filter(|c| !c.name.starts_with('_') && c.next_run < f64::MAX).map(|c| c.next_run);
+            Ok(crons.chain(job).reduce(f64::min))
+        })
+        .await
     }
 
     /// Run every job (and cron) that is due now, wait for them to finish, and repeat until nothing is due (jobs may
     /// schedule more jobs). Returns how many jobs ran. Initializes the scheduler first if needed.
     pub async fn run_due_jobs(&self) -> crate::Result<usize> {
-        self.init_scheduler().await?;
+        self.recover_scheduler().await?;
         let st = self.scheduler_state();
         let mut total = 0;
         loop {
-            let ran = dispatch(self).await?;
+            let ran = dispatch(self, Cleanup::First).await?;
             // Holding every slot means every running action has finished.
             for (_, slots) in st.all_slots() {
                 drop(slots.semaphore.acquire_many(slots.size).await?);
@@ -215,9 +279,16 @@ impl App {
         }
     }
 
-    /// Startup work, once per `App`: jobs left `inProgress` by a previous process are retried or become `failed`,
-    /// `_crons` is reconciled with the declared crons, and old finished jobs are cleaned up.
+    /// The startup work without the background loop, for a `TestApp`: [`App::recover_scheduler`], then old finished jobs
+    /// are cleaned up.
     pub(crate) async fn init_scheduler(&self) -> crate::Result<()> {
+        self.recover_scheduler().await?;
+        maybe_cleanup(self, self.db().clock().now_ms()).await
+    }
+
+    /// Startup work, once per `App`: jobs left `inProgress` by a previous process are retried or become `failed`, and
+    /// `_crons` is reconciled with the declared crons.
+    async fn recover_scheduler(&self) -> crate::Result<()> {
         self.scheduler_state()
             .init
             .get_or_try_init(|| async {
@@ -232,7 +303,6 @@ impl App {
                 }
                 discover_pools(self).await?;
                 cron::reconcile(self, &self.scheduler_state().crons(), now).await?;
-                maybe_cleanup(self, now).await?;
                 Ok::<_, crate::Error>(())
             })
             .await?;
@@ -274,10 +344,12 @@ impl App {
 
     /// Run the scheduler's cleanup now (it also runs periodically): move finished jobs older than
     /// `SchedulerOptions::history_after` to the job history, and delete finished jobs and workflows older than the
-    /// retention period. Returns how many jobs were moved or deleted from `_scheduled_jobs`.
+    /// retention period. Returns how many jobs were moved or deleted from `_scheduled_jobs`. (One that is running already
+    /// finishes first.)
     pub async fn cleanup_scheduled_jobs(&self) -> crate::Result<usize> {
+        let _one = self.scheduler_state().cleaning.lock().await;
         let now = self.db().clock().now_ms();
-        cleanup(self, now).await
+        cleanup(self, now, false).await
     }
 }
 
@@ -340,48 +412,81 @@ async fn discover_pools(app: &App) -> crate::Result<()> {
     }
 }
 
-/// Run the retention cleanup if it hasn't run within `cleanup_interval`.
+/// Whether a periodic cleanup is due: none was started within `cleanup_interval`. If so, this counts as its start
+/// (one that fails is tried again after the next interval).
+fn cleanup_due(st: &SchedulerState, now: f64) -> bool {
+    let interval_ms = st.options.cleanup_interval.as_secs_f64() * 1000.0;
+    let mut last = st.last_cleanup.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now - t < interval_ms) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Run the periodic cleanup if it is due, or else wait for one that the background loop started.
 async fn maybe_cleanup(app: &App, now: f64) -> crate::Result<()> {
     let st = app.scheduler_state();
-    let interval_ms = st.options.cleanup_interval.as_secs_f64() * 1000.0;
-    {
-        let mut last = st.last_cleanup.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| now - t < interval_ms) {
-            return Ok(());
-        }
-        *last = Some(now);
+    let due = cleanup_due(st, now);
+    let _one = st.cleaning.lock().await;
+    if due {
+        cleanup(app, now, true).await?;
     }
-    cleanup(app, now).await?;
     Ok(())
+}
+
+/// Start the periodic cleanup if it is due, in a task beside the dispatcher. Nothing if one is still running: the next
+/// is due an interval later. The task is one of the app's (`App::spawn`), so whoever closes the app waits for it
+/// (`App::stop_tasks`), and it ends soon after `App::begin_drain`. One started just as that is called does nothing.
+fn start_cleanup(app: &App, now: f64) {
+    let st = app.scheduler_state();
+    if !cleanup_due(st, now) {
+        return;
+    }
+    let Ok(one) = st.cleaning.clone().try_lock_owned() else { return };
+    let cleaned = app.clone();
+    app.spawn(async move {
+        let _one = one;
+        if let Err(e) = cleanup(&cleaned, now, true).await {
+            tracing::error!("scheduled job cleanup failed: {e:#}");
+        }
+    });
 }
 
 /// Delete success, failed and canceled jobs that finished more than `retention` ago (and finished workflows, with
 /// their steps), move those that finished more than `history_after` ago to the job history, and delete history rows
-/// past the retention. Returns how many jobs left `_scheduled_jobs`.
-async fn cleanup(app: &App, now: f64) -> crate::Result<usize> {
+/// past the retention. Returns how many jobs left `_scheduled_jobs`. A `periodic` one stops between two batches once the
+/// server drains: the next server's goes on with the rest.
+async fn cleanup(app: &App, now: f64, periodic: bool) -> crate::Result<usize> {
     let options = &app.scheduler_state().options;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let retention_cutoff = options.retention.map(|r| now - ms(r));
+    let stopped = || periodic && app.is_draining();
     let mut total = 0;
     if let Some(cutoff) = retention_cutoff {
+        if stopped() {
+            return Ok(total);
+        }
         let workflows = crate::workflow::cleanup(app, cutoff).await?;
         if workflows > 0 {
             tracing::info!("deleted {workflows} finished workflow(s) past their retention");
         }
-        let deleted = delete_finished(app, cutoff).await?;
+        let deleted = delete_finished(app, cutoff, &stopped).await?;
         if deleted > 0 {
             tracing::info!("deleted {deleted} finished scheduled job(s) past their retention");
         }
         total += deleted;
     }
     if let Some(after) = options.history_after {
-        let moved = move_to_history(app, now - ms(after)).await?;
+        let moved = move_to_history(app, now - ms(after), &stopped).await?;
         if moved > 0 {
             tracing::info!("moved {moved} finished scheduled job(s) to the job history");
         }
         total += moved;
     }
-    if let Some(cutoff) = retention_cutoff {
+    if let Some(cutoff) = retention_cutoff
+        && !stopped()
+    {
         let trimmed = app.logs().write_with(move |conn| super::history::trim(conn, cutoff)).await?;
         if trimmed > 0 {
             tracing::info!("deleted {trimmed} job(s) past their retention from the job history");
@@ -392,10 +497,14 @@ async fn cleanup(app: &App, now: f64) -> crate::Result<usize> {
 
 /// Move the jobs that finished before `cutoff` from `_scheduled_jobs` to the job history, a batch at a time: each
 /// batch is committed to the history first, then deleted from `_scheduled_jobs` (see [`super::history`]). The last
-/// job of every cron stays, so the cron's state is still known. Returns how many.
-async fn move_to_history(app: &App, cutoff: f64) -> crate::Result<usize> {
+/// job of every cron stays, so the cron's state is still known. Ends early, between two batches, once `stopped`.
+/// Returns how many.
+async fn move_to_history(app: &App, cutoff: f64, stopped: &(impl Fn() -> bool + Sync)) -> crate::Result<usize> {
     let mut total = 0;
     loop {
+        if stopped() {
+            return Ok(total);
+        }
         let (batch, more) = app
             .read(|db| async move {
                 let keep: std::collections::BTreeSet<_> =
@@ -430,13 +539,19 @@ async fn move_to_history(app: &App, cutoff: f64) -> crate::Result<usize> {
         if !more {
             return Ok(total);
         }
+        // Jobs and mutations get their turn.
+        tokio::task::yield_now().await;
     }
 }
 
-/// Delete the jobs that finished before `cutoff` from `_scheduled_jobs`. Returns how many.
-async fn delete_finished(app: &App, cutoff: f64) -> crate::Result<usize> {
+/// Delete the jobs that finished before `cutoff` from `_scheduled_jobs`. Ends early, between two batches, once
+/// `stopped`. Returns how many.
+async fn delete_finished(app: &App, cutoff: f64, stopped: &(impl Fn() -> bool + Sync)) -> crate::Result<usize> {
     let mut total = 0;
     loop {
+        if stopped() {
+            return Ok(total);
+        }
         let deleted = app
             .write(|db| async move {
                 let old = db
@@ -456,14 +571,15 @@ async fn delete_finished(app: &App, cutoff: f64) -> crate::Result<usize> {
         if deleted < CLEANUP_BATCH {
             return Ok(total);
         }
+        tokio::task::yield_now().await;
     }
 }
 
 /// One dispatch: rounds of firing due crons, then running the due mutation jobs and starting the due actions of
 /// every pool with free slots, until nothing more is due (or every pool with due actions is full). Crons fire (and
-/// the cleanup runs) every round, so a long queue of due jobs doesn't hold them back. Returns how many jobs were
-/// started. Starts nothing once the server is draining (shutting down or handing over).
-async fn dispatch(app: &App) -> crate::Result<usize> {
+/// a cleanup that is due starts) every round, so a long queue of due jobs doesn't hold them back. Returns how many jobs
+/// were started. Starts nothing once the server is draining (shutting down or handing over).
+async fn dispatch(app: &App, cleanup: Cleanup) -> crate::Result<usize> {
     let st = app.scheduler_state();
     let _one_dispatcher = st.dispatch.lock().await;
     let clock = app.db().clock();
@@ -472,7 +588,9 @@ async fn dispatch(app: &App) -> crate::Result<usize> {
         if app.is_draining() {
             return Ok(started);
         }
-        if let Err(e) = maybe_cleanup(app, clock.now_ms()).await {
+        if cleanup == Cleanup::Beside {
+            start_cleanup(app, clock.now_ms());
+        } else if let Err(e) = maybe_cleanup(app, clock.now_ms()).await {
             tracing::error!("scheduled job cleanup failed: {e:#}");
         }
         // A failure here (reading `_crons`, or a cron that stays due because its run could neither be enqueued nor
@@ -494,6 +612,13 @@ async fn dispatch(app: &App) -> crate::Result<usize> {
 }
 
 /// Run due mutation jobs, in order, one at a time (up to a batch). Returns how many ran.
+///
+/// They queue for the writer several at once (about [`QUEUED_TIME`] of work), in order, and get it in order, so that they
+/// share commits as mutations of different callers do. Waiting for each commit before the next job, a disk that syncs in
+/// 1.5 ms ran 400 to 600 of them a second.
+///
+/// Each still sees what the ones before it wrote, a cancellation included. Only recording that a job *failed* takes a
+/// transaction of its own, which comes after the jobs that were queued behind it.
 async fn run_due_mutations(app: &App) -> crate::Result<usize> {
     let now = app.db().clock().now_ms();
     let due = app
@@ -508,13 +633,58 @@ async fn run_due_mutations(app: &App) -> crate::Result<usize> {
                 .await
         })
         .await?;
-    let mut ran = 0;
-    for job in due {
-        if run_job(app, job, None).await? {
-            ran += 1;
+    let (mut ran, mut most) = (0, FIRST_QUEUED);
+    let mut due = &due[..];
+    while !due.is_empty() {
+        let (mut time, mut count) = (Duration::ZERO, 0);
+        while count < due.len().min(most) && time < QUEUED_TIME {
+            // (One that hasn't run yet may take long.)
+            time += app.db().expected_write(&due[count].path).unwrap_or(QUEUED_TIME);
+            count += 1;
         }
+        let (queued, later) = due.split_at(count);
+        (due, most) = (later, most * 2);
+        // Polled in order, each queues for the writer the first time it is. Tokio has a task that did much give way to
+        // others first, and whoever it told so would queue behind the jobs after it: not here.
+        let running = queued.iter().map(|job| tokio::task::unconstrained(run_job(app, job, None, 1)));
+        // All of them run to their end, also when one couldn't be recorded.
+        let all = futures::future::join_all(running).await;
+        let mut failed = None;
+        for (job, outcome) in queued.iter().zip(all) {
+            let mut outcome = outcome;
+            for run in 2..=TRIES {
+                if matches!(outcome, Ok(Ran::NotCommitted)) {
+                    outcome = run_job(app, job, None, run).await;
+                }
+            }
+            match outcome {
+                Ok(done) => ran += usize::from(done == Ran::Yes),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // With commits that wait for nothing, all of this may not have given way once.
+        tokio::task::yield_now().await;
     }
     Ok(ran)
+}
+
+/// What became of a job that was to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Yes,
+    /// It is no longer pending: someone else ran or canceled it. Or it was filed as an action.
+    No,
+    /// Its commit failed, and it is still pending: it is to run again.
+    NotCommitted,
+}
+
+impl Ran {
+    fn did(ran: bool) -> Ran {
+        if ran { Ran::Yes } else { Ran::No }
+    }
 }
 
 /// Start due actions of `pool`, in order, while it has free slots. Returns how many started.
@@ -547,7 +717,7 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
             // Registered before the claim commits, so a cancel committed right after it finds the running job.
             let registration = cancel::register(job.id, app.scheduler_state().options.cancel_grace);
             claiming.push((job, permit, registration));
-        } else if run_job(app, job, Some(permit)).await? {
+        } else if run_job(app, &job, Some(permit), TRIES).await? == Ran::Yes {
             started += 1;
         }
     }
@@ -563,13 +733,17 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
 
 /// Start one job found by `run_due_mutations`, or one `start_due_actions` found that is no action any more (with the
 /// slot `permit` it took): a mutation runs now; an action (stored as a mutation job) is filed as an action job for
-/// `start_due_actions` to start. Returns false if it didn't run (no longer pending: someone else ran or canceled it;
-/// or filed as an action).
-async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphorePermit>) -> crate::Result<bool> {
+/// `start_due_actions` to start. `run`: of how many ([`TRIES`]).
+async fn run_job(
+    app: &App,
+    job: &Doc<ScheduledJob>,
+    permit: Option<OwnedSemaphorePermit>,
+    run: usize,
+) -> crate::Result<Ran> {
     let kind = app.registry().get(&job.path).map(|def| def.handler.kind());
     match kind {
         Some(FunctionKind::Mutation) => {
-            let ran = run_mutation_job(app, &job).await;
+            let ran = run_mutation_job(app, job, run).await;
             drop(permit);
             ran
         }
@@ -594,7 +768,7 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
                 Ok(())
             })
             .await?;
-            Ok(false)
+            Ok(Ran::No)
         }
         other => {
             let msg = match other {
@@ -603,7 +777,7 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
                 }
                 _ => format!("No mutation or action is registered at `{}` any more", job.path),
             };
-            fail_pending(app, job.id, &msg).await
+            fail_pending(app, job.id, &msg).await.map(Ran::did)
         }
     }
 }
@@ -657,16 +831,20 @@ impl MutationHook for JobTxn<'_> {
 }
 
 /// Run a mutation job: its writes and its `success` commit together; a failure is recorded separately.
-async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<bool> {
+async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>, run: usize) -> crate::Result<Ran> {
     let hook = JobTxn { id: job.id, clock: app.db().clock() };
     let identity = Identity::anonymous();
     let started = app.db().clock().now_ms();
     let span = crate::log::new_job_span();
     let call = app.call_mutation_hooked(&job.path, job.args.clone(), &identity, Origin::Server, None, Some(&hook));
-    let run = crate::log::job_run(job.id.to_string(), span, false, IN_JOB.scope((), call)).await;
-    match run.result {
-        Ok(_) => Ok(true),
-        Err(e) if e.is::<NotPending>() => Ok(false),
+    let ended = crate::log::job_run(job.id.to_string(), span, false, IN_JOB.scope((), call)).await;
+    match ended.result {
+        Ok(_) => Ok(Ran::Yes),
+        Err(e) if e.is::<NotPending>() => Ok(Ran::No),
+        Err(e) if run < TRIES && e.is::<crate::db::NotCommitted>() => {
+            tracing::warn!(job = %job.id, "a scheduled job runs again by itself, as the commit it was in failed: {e:#}");
+            Ok(Ran::NotCommitted)
+        }
         Err(e) => {
             crate::log::job_run(job.id.to_string(), span, true, async {
                 let error = store::truncate(format!("{e:#}"));
@@ -694,7 +872,7 @@ async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<b
                 {
                     tracing::error!(job = %job.id, "could not end the workflow of a failed engine job: {e:#}");
                 }
-                Ok(recorded)
+                Ok(Ran::did(recorded))
             })
             .await
         }
@@ -747,7 +925,8 @@ async fn claim_actions(app: &App, ids: Vec<Id<ScheduledJob>>) -> crate::Result<V
     .await
 }
 
-/// Run a claimed action in a task of its own, holding its pool slot (`permit`) and cancel `registration`.
+/// Run a claimed action in a task of its own, holding its pool slot (`permit`) and cancel `registration`. It stops if
+/// this server loses the database (another one may run the job again), or closes it and has waited long enough.
 fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit, registration: Registration) {
     let app = app.clone();
     let signal = registration.signal.clone();
@@ -756,7 +935,12 @@ fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit,
         (),
         cancel::scope(signal, async move {
             // The outcome's bookkeeping too: an `onComplete` it schedules is linked to this run.
-            crate::log::job_run(id, span, false, run_action_job(&app, job, &registration)).await;
+            tokio::select! {
+                biased;
+                // (First, so that the action doesn't even begin if it is lost already.)
+                never = stop_when_lost(&app, &registration) => match never {},
+                () = crate::log::job_run(id, span, false, run_action_job(&app, job, &registration)) => {}
+            }
             drop(registration);
             drop(permit);
             // A slot is free: its pool's next due action can start.
@@ -765,15 +949,38 @@ fn spawn_action(app: &App, job: Doc<ScheduledJob>, permit: OwnedSemaphorePermit,
     ));
 }
 
+/// Has the action of `registration` stop once its job may be another server's. Never returns.
+async fn stop_when_lost(app: &App, registration: &Registration) -> std::convert::Infallible {
+    let mut lost = app.db().gate().failures();
+    let mut closed = app.scheduler_state().stop_actions.subscribe();
+    tokio::select! {
+        _ = lost.wait_for(|lost| *lost) => {}
+        _ = closed.wait_for(|closed| *closed) => {}
+    }
+    registration.signal.stop();
+    std::future::pending().await
+}
+
 /// Run a claimed action and record its outcome (or schedule a retry). A job canceled while it ran keeps its
-/// `canceled` state; how the action ended is appended to its `error` (and a value it still returned is kept).
+/// `canceled` state; how the action ended is appended to its `error` (and a value it still returned is kept). Nothing is
+/// recorded for one that had to stop because its job may be another server's: the job stays `inProgress`, which whoever
+/// has the database next counts as interrupted (`recover_interrupted`).
 async fn run_action_job(app: &App, job: Doc<ScheduledJob>, registration: &Registration) {
     let signal = &registration.signal;
     if signal.is_canceled() {
-        // Canceled between the claim and the start: never started.
+        // Canceled (or stopped) between the claim and the start: never started.
         return;
     }
     let run = app.call_action(&job.path, job.args.clone(), &Identity::anonymous(), Origin::Server).await;
+    if signal.is_stopped() {
+        // (Even if it returned a value: it may have been told to stop halfway.)
+        let how = match &run.result {
+            Ok(_) => "it returned".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!(job = %job.id, path = job.path, "a scheduled action had to stop, as this server gave up its database: {how}");
+        return;
+    }
     let st = app.scheduler_state();
     let canceled = signal.is_canceled();
     let recorded = app
@@ -924,7 +1131,7 @@ async fn run_loop(app: App) {
         if app.is_draining() {
             return;
         }
-        let wait = match dispatch(&app).await {
+        let wait = match dispatch(&app, Cleanup::Beside).await {
             Ok(_) => match next_wake(&app).await {
                 Ok(Some(at)) => {
                     // A job can be due as far ahead as its caller said (`run_at`): further than a `Duration` holds.
@@ -968,6 +1175,138 @@ async fn run_loop(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::MutationCtx;
+    use crate::testing::TestApp;
+
+    static RAN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// Whose that is at the moment.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[crate::internal_mutation]
+    async fn job(ctx: &MutationCtx, label: String, cancel: Option<Id<ScheduledJob>>) -> crate::Result<()> {
+        RAN.lock().unwrap().push(label.clone());
+        if let Some(other) = cancel {
+            ctx.scheduler.cancel(other).await?;
+        }
+        if label.starts_with("slow") {
+            // (Those behind it queue meanwhile.)
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if label.starts_with("lose") {
+            // (As SQLite does by itself when the disk is full.)
+            ctx.db
+                .txn()
+                .with_state(|s| Ok(s.conn().execute("INSERT OR ROLLBACK INTO _meta (k) VALUES ('ts')", [])?))?;
+        }
+        anyhow::ensure!(!label.starts_with("fail"), "as planned");
+        Ok(())
+    }
+
+    #[crate::internal_mutation]
+    async fn schedule_jobs(ctx: &MutationCtx, labels: Vec<String>) -> crate::Result<Vec<Id<ScheduledJob>>> {
+        let mut ids: Vec<Id<ScheduledJob>> = Vec::new();
+        // (Last first, so that a job can cancel one after it.)
+        for (i, label) in labels.into_iter().enumerate().rev() {
+            let cancel = label.starts_with("cancel the next").then(|| *ids.last().unwrap());
+            ids.push(ctx.scheduler.run_after::<job>(Duration::from_secs(i as u64), (label, cancel)).await?);
+        }
+        ids.reverse();
+        Ok(ids)
+    }
+
+    /// A job whose commit fails has done nothing, and needn't be why it failed: it runs again.
+    #[tokio::test]
+    async fn jobs_run_again_when_the_commit_they_shared_fails() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        let db = t.app().db();
+        let labels: Vec<String> = ["a", "b", "c", "lose", "d"].map(String::from).to_vec();
+        // (As above: in some round, those before it share its commit.)
+        for round in 1.. {
+            RAN.lock().unwrap().clear();
+            let ids = t.mutation::<schedule_jobs>((labels.clone(),)).await.unwrap();
+            db.pretend_commits_take(Duration::from_millis(1)).await;
+            assert_eq!(t.advance_time(Duration::from_secs(60)).await.unwrap(), 5);
+            db.pretend_commits_take(Duration::ZERO).await;
+            for (id, label) in ids.into_iter().zip(&labels) {
+                let job = t.app().read(|db| async move { db.get(id).await }).await.unwrap().unwrap();
+                let expected = if label == "lose" { JobState::Failed } else { JobState::Success };
+                assert_eq!(job.state, expected, "{label}: {:?}", job.error);
+            }
+            if RAN.lock().unwrap().iter().filter(|label| *label == "c").count() > 1 {
+                break;
+            }
+            assert!(round < 20, "none shared its commit");
+        }
+    }
+
+    /// One quick run says little: many that turn out slow don't queue all before everyone else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_jobs_dont_keep_others_waiting_for_all_of_them() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        // (Says that all of them are quick.)
+        t.app().db().pretend_commits_take(Duration::ZERO).await;
+        t.mutation::<job>(("quick".to_string(), None)).await.unwrap();
+        RAN.lock().unwrap().clear();
+        let labels = (0..40).map(|i| format!("slow {i}")).collect();
+        t.mutation::<schedule_jobs>((labels,)).await.unwrap();
+        let app = t.app().clone();
+        let other = tokio::spawn(async move {
+            while RAN.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            app.mutation::<job>(("someone else".to_string(), None)).await.unwrap();
+        });
+        t.advance_time(Duration::from_secs(60)).await.unwrap();
+        other.await.unwrap();
+        let waited = RAN.lock().unwrap().iter().position(|label| label == "someone else").unwrap();
+        // (About [`FIRST_QUEUED`]. With time for a busy computer.)
+        assert!(waited < 30, "it waited for {waited} of 40");
+    }
+
+    /// Where commits are slow, due jobs share them, and still run one by one in order: each sees what those before it
+    /// did, and one that fails or is canceled doesn't keep the others from running.
+    #[tokio::test]
+    async fn due_jobs_share_slow_commits_and_keep_their_order() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        let db = t.app().db();
+        let mut labels: Vec<String> = (0..40).map(|i| format!("{i}")).collect();
+        (labels[10], labels[20]) = ("fail".into(), "cancel the next".into());
+        let mut expected = labels.clone();
+        expected.remove(21);
+        // (The first job of the first round runs alone: nobody knows yet how long it takes. And on a busy machine, a batch
+        // is soon too old for another job: in some round it isn't.)
+        for round in 1.. {
+            RAN.lock().unwrap().clear();
+            let ids = t.mutation::<schedule_jobs>((labels.clone(),)).await.unwrap();
+            let before = db.pretend_commits_take(Duration::from_millis(1)).await;
+            assert_eq!(t.advance_time(Duration::from_secs(60)).await.unwrap(), 39);
+            let commits = db.pretend_commits_take(Duration::ZERO).await - before;
+            assert_eq!(*RAN.lock().unwrap(), expected);
+            let states = t.app().read(|db| async move {
+                let mut states = Vec::new();
+                for id in ids {
+                    states.push(db.get(id).await?.unwrap().state);
+                }
+                Ok(states)
+            });
+            for (i, state) in states.await.unwrap().into_iter().enumerate() {
+                let expected = match i {
+                    10 => JobState::Failed,
+                    21 => JobState::Canceled,
+                    _ => JobState::Success,
+                };
+                assert_eq!(state, expected, "job {i}");
+            }
+            // (Without sharing, there are more commits than jobs.)
+            if round > 2 && commits < 20 {
+                break;
+            }
+            assert!(round < 100, "{commits} commits for 39 jobs");
+        }
+    }
 
     #[test]
     fn a_backoff_past_what_a_duration_holds_is_the_longest_one() {
@@ -999,7 +1338,7 @@ mod tests {
 
         app.init_scheduler().await.unwrap();
         // `dispatch` (what the loop runs), not `run_due_jobs`, which waits for every slot to free up on purpose.
-        let ran = tokio::time::timeout(Duration::from_secs(10), dispatch(app))
+        let ran = tokio::time::timeout(Duration::from_secs(10), dispatch(app, Cleanup::First))
             .await
             .expect("dispatch doesn't wait for a slot")
             .unwrap();
@@ -1012,5 +1351,199 @@ mod tests {
         assert_eq!(app.run_due_jobs().await.unwrap(), 1, "started once a slot is free");
         app.finish_running_actions(Duration::from_secs(10)).await;
         assert_eq!(get().await.unwrap().unwrap().state, JobState::Success);
+    }
+
+    /// How often [`goes_on`] has done something, and whether it was told to stop.
+    static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static TOLD: AtomicBool = AtomicBool::new(false);
+
+    /// Goes on though it is told to stop.
+    #[crate::internal_action]
+    async fn goes_on(ctx: &crate::runtime::ActionCtx) -> crate::Result<()> {
+        loop {
+            TICKS.fetch_add(1, Ordering::SeqCst);
+            TOLD.store(ctx.is_canceled(), Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An action doesn't outlive its app's database: neither when that is closed, nor when another server may have it.
+    /// Its job is left for the next one to have it, which starts it again.
+    #[tokio::test]
+    async fn actions_stop_when_the_database_is_closed_or_lost() {
+        for lost in [false, true] {
+            let t = TestApp::new().await.unwrap();
+            let app = t.app();
+            let now = app.db().clock().now_ms();
+            let path = <goes_on as crate::FunctionRef>::path();
+            let job = store::NewJob::new(path, JobKind::Action, serde_json::json!({}), now, 2, None);
+            let id = app.write(|db| async move { store::insert(&db, job, now).await }).await.unwrap();
+            app.init_scheduler().await.unwrap();
+            TICKS.store(0, Ordering::SeqCst);
+            TOLD.store(false, Ordering::SeqCst);
+            assert_eq!(dispatch(app, Cleanup::First).await.unwrap(), 1);
+            let until = async |what: &str, is: &dyn Fn() -> bool| {
+                let all = async {
+                    while !is() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), all).await.expect(what);
+            };
+            until("it runs", &|| TICKS.load(Ordering::SeqCst) > 2).await;
+            assert!(!TOLD.load(Ordering::SeqCst));
+            match lost {
+                true => app.db().gate().fail(),
+                false => app.finish_running_actions(Duration::from_millis(50)).await,
+            }
+            until("it is told to stop", &|| TOLD.load(Ordering::SeqCst)).await;
+            until("it is stopped", &|| !app.has_running_actions()).await;
+            let ticks = TICKS.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(TICKS.load(Ordering::SeqCst), ticks);
+            let job = app.read(|db| async move { db.get(id).await }).await;
+            let job = job.unwrap().unwrap();
+            assert_eq!((job.state, job.attempts, &job.error), (JobState::InProgress, 1, &None));
+        }
+    }
+
+    /// An app that isn't started, with `n` jobs that finished two hours ago: a cleanup moves them to the history.
+    async fn app_with_old_jobs(dir: &std::path::Path, retention: Option<Duration>, n: usize) -> App {
+        let scheduler = SchedulerOptions { retention, ..Default::default() };
+        let options = crate::AppOptions { dev: true, fsync_commits: false, scheduler, ..Default::default() };
+        let app = App::open(dir, options).await.unwrap();
+        let now = app.db().clock().now_ms();
+        app.write(|db| async move {
+            for _ in 0..n {
+                let job = store::NewJob::new(OLD.into(), JobKind::Mutation, serde_json::json!({}), now, 1, None);
+                let id = store::insert(&db, job, now).await?;
+                let mut job = db.get(id).await?.unwrap().value;
+                job.state = JobState::Success;
+                job.completed_at = Some(now - 2.0 * 3_600_000.0);
+                db.replace(id, job).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        app
+    }
+
+    const OLD: &str = "old:job";
+
+    /// How many of the old jobs are still in `_scheduled_jobs`, and how many are in the history.
+    async fn left_and_moved(app: &App) -> (usize, usize) {
+        let jobs = app.read(|db| async move { db.query::<ScheduledJob>().collect().await }).await.unwrap();
+        let count = "SELECT COUNT(*) FROM _job_history WHERE path = ?1";
+        let moved = app.logs().with_reader(move |c| Ok(c.query_row(count, [OLD], |r| r.get::<_, i64>(0))?)).await;
+        (jobs.iter().filter(|job| job.path == OLD).count(), moved.unwrap() as usize)
+    }
+
+    /// Keep the writer of `aux.db` busy until the sender is dropped: a cleanup gets as far as its first batch for the
+    /// history.
+    async fn hold_history(app: &App) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (holds, held) = tokio::sync::oneshot::channel();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let hold = move |_: &mut rusqlite::Connection| {
+                let _ = holds.send(());
+                let _ = released.recv();
+                Ok(())
+            };
+            app.logs().write_with(hold).await
+        });
+        held.await.unwrap();
+        release
+    }
+
+    #[tokio::test]
+    async fn neither_the_start_nor_due_jobs_wait_for_the_cleanup() {
+        const N: usize = 2 * CLEANUP_BATCH + 10;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_old_jobs(dir.path(), Some(Duration::from_secs(7 * 86_400)), N).await;
+        let hold = hold_history(&app).await;
+        let started = tokio::time::timeout(Duration::from_secs(30), app.start_scheduler()).await;
+        started.expect("the start doesn't wait for the cleanup").unwrap();
+
+        let now = app.db().clock().now_ms();
+        let path = <crate::env::put as crate::FunctionRef>::path();
+        let args = serde_json::json!({ "name": "RAN", "value": "1" });
+        let job = store::NewJob::new(path, JobKind::Mutation, args, now, 1, None);
+        let mut commits = app.db().write_log().subscribe();
+        let id = app.write(|db| async move { store::insert(&db, job, now).await }).await.unwrap();
+        let ran = async {
+            while app.read(|db| async move { db.get(id).await }).await.unwrap().unwrap().state != JobState::Success {
+                commits.changed().await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), ran).await.expect("a due job doesn't wait for the cleanup");
+        assert!(app.scheduler_state().cleaning.try_lock().is_err(), "it is still under way");
+        assert_eq!(left_and_moved(&app).await, (N, 0));
+
+        drop(hold);
+        // Waits for the one under way, as nothing is due.
+        app.run_due_jobs().await.unwrap();
+        assert_eq!(left_and_moved(&app).await, (0, N));
+        app.begin_drain();
+        app.scheduler_state().notify();
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_ends_after_its_batch_when_the_server_drains() {
+        const N: usize = 3 * CLEANUP_BATCH;
+        let dir = tempfile::tempdir().unwrap();
+        // (Without a retention period, the first thing it writes is a batch for the history.)
+        let app = app_with_old_jobs(dir.path(), None, N).await;
+        // It gets as far as deleting its first batch.
+        let writing = app.db().begin_write().await.unwrap();
+        start_cleanup(&app, app.db().clock().now_ms());
+        let first = async {
+            while left_and_moved(&app).await.1 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), first).await.expect("the first batch is in the history");
+        app.begin_drain();
+        drop(writing);
+        app.stop_tasks(Duration::from_secs(30)).await;
+        let after_one = (N - CLEANUP_BATCH, CLEANUP_BATCH);
+        assert_eq!(left_and_moved(&app).await, after_one, "that batch is done, and no other is begun");
+
+        // One that is started after all does nothing.
+        *app.scheduler_state().last_cleanup.lock().unwrap() = None;
+        start_cleanup(&app, app.db().clock().now_ms());
+        app.stop_tasks(Duration::from_secs(30)).await;
+        assert_eq!(left_and_moved(&app).await, after_one);
+
+        // The next server goes on with the rest.
+        app.db().seal().await.unwrap();
+        let options = app.options().clone();
+        drop(app);
+        let app = App::open(dir.path(), options).await.unwrap();
+        app.run_due_jobs().await.unwrap();
+        assert_eq!(left_and_moved(&app).await, (0, N));
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_asked_for_is_done_when_it_returns_also_with_another_under_way() {
+        const N: usize = CLEANUP_BATCH + 10;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_old_jobs(dir.path(), Some(Duration::from_secs(7 * 86_400)), N).await;
+        let hold = hold_history(&app).await;
+        start_cleanup(&app, app.db().clock().now_ms());
+        let asked = tokio::spawn({
+            let app = app.clone();
+            async move { app.cleanup_scheduled_jobs().await }
+        });
+        drop(hold);
+        assert_eq!(asked.await.unwrap().unwrap(), 0, "the other one moved them all");
+        assert_eq!(left_and_moved(&app).await, (0, N));
+
+        let other = tempfile::tempdir().unwrap();
+        let app = app_with_old_jobs(other.path(), Some(Duration::from_secs(7 * 86_400)), N).await;
+        assert_eq!(app.cleanup_scheduled_jobs().await.unwrap(), N);
+        assert_eq!(app.cleanup_scheduled_jobs().await.unwrap(), 0);
+        assert_eq!(left_and_moved(&app).await, (0, N));
     }
 }

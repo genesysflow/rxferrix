@@ -8,9 +8,11 @@
 //!   stored, so a leaked database alone does not allow brute-forcing 6-digit codes or matching tokens;
 //! - the HMAC key that signs file upload URLs (`crate::storage`);
 //! - the XChaCha20-Poly1305 key that encrypts secrets stored in `_settings` (OAuth client secrets, the SMTP password;
-//!   see `super::secretbox`).
+//!   see `super::secretbox`);
+//! - the key by which a primary and its followers know each other (`crate::ops::follow`).
 //!
-//! Deleting the file signs everyone out: every access token and every stored token hash becomes invalid.
+//! Deleting the file signs everyone out: every access token and every stored token hash becomes invalid. To replace the
+//! key without that, the file can hold more than one (`super::keyfile`).
 //!
 //! **Access tokens** are compact JWTs with header `{"alg":"HS256","typ":"JWT"}` and claims
 //! `{ iss: "rxferrix", typ: "access", sub, sid, adm?, imp?, iat, exp }`. Verification accepts exactly that header (no
@@ -21,13 +23,14 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use data_encoding::BASE64URL_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+use super::keyfile::{KeyFile, KeyIds, Stage, Stored};
 use super::secretbox::SecretBox;
 
 /// What the refresh tokens of impersonation sessions start with (and no other: `.` is not in the base64url
@@ -46,12 +49,51 @@ const DEVICE_TYPE: &str = "device";
 /// The header of every token signed here, as it stands in them.
 static ENCODED_HEADER: LazyLock<String> = LazyLock::new(|| BASE64URL_NOPAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#));
 
-/// Keys derived from the server secret.
-pub struct Keys {
+/// Keys derived from one server secret.
+struct Derived {
     jwt: [u8; 32],
     hash: [u8; 32],
     storage: [u8; 32],
+    follow: [u8; 32],
+    orgs: [u8; 32],
+    settings: [u8; 32],
+}
+
+impl Derived {
+    fn of(secret: &[u8]) -> Derived {
+        Derived {
+            jwt: blake3::derive_key("rxferrix auth v1 access token HS256 key", secret),
+            hash: blake3::derive_key("rxferrix auth v1 stored token hash key", secret),
+            storage: blake3::derive_key("rxferrix storage v1 upload url HMAC key", secret),
+            follow: blake3::derive_key("rxferrix followers v1 Ed25519 link key seed", secret),
+            orgs: blake3::derive_key("rxferrix orgs v1 server secret", secret),
+            settings: blake3::derive_key("rxferrix settings v1 XChaCha20-Poly1305 secret encryption key", secret),
+        }
+    }
+}
+
+/// What reads the database, of the key derived from `secret`.
+pub(super) fn stored_part(secret: &[u8]) -> Stored {
+    let Derived { hash, settings, orgs, .. } = Derived::of(secret);
+    Stored { hash, settings, orgs }
+}
+
+/// The secret of the org whose directory is `dir`, by [`Derived::orgs`].
+fn org_secret(orgs: &[u8; 32], dir: &str) -> [u8; 32] {
+    *blake3::keyed_hash(orgs, dir.as_bytes()).as_bytes()
+}
+
+/// The keys of the server. While its secret is being replaced there are two, and after that a part of the earlier ones
+/// (`super::keyfile`): everything is made with the current one.
+pub struct Keys {
+    current: Derived,
+    /// Accepted as well.
+    other: Option<Derived>,
+    /// Of earlier ones: these only read what is stored.
+    stored: Vec<Stored>,
     settings: Arc<SecretBox>,
+    /// (An org's: those that its keys follow from.)
+    ids: KeyIds,
 }
 
 impl Keys {
@@ -60,43 +102,67 @@ impl Keys {
         crate::ops::backup::create_private_dir_all(dir)
             .with_context(|| format!("creating data dir {}", dir.display()))?;
         let path = dir.join(SECRET_FILE);
-        let secret = match std::fs::read(&path) {
-            Ok(bytes) => {
+        let file = match KeyFile::read(&path)? {
+            Some(file) => {
                 check_permissions(&path);
-                let decoded = data_encoding::HEXLOWER
-                    .decode(String::from_utf8_lossy(&bytes).trim().as_bytes())
-                    .with_context(|| format!("{} is not valid hex", path.display()))?;
-                if decoded.len() < 32 {
-                    bail!("{} must hold at least 32 bytes of secret", path.display());
-                }
-                decoded
+                file
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let secret: [u8; 64] = rand::random();
-                write_new_secret(&path, &data_encoding::HEXLOWER.encode(&secret))?;
+            None => {
+                let file = KeyFile::generate();
+                write_new_secret(&path, &file.render())?;
                 tracing::info!("auth: created a new server secret at {}", path.display());
-                secret.to_vec()
+                file
             }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Keys::from_secret(&secret))
+        if let (stage @ (Stage::Added | Stage::Used), Some(other)) = (file.stage(), file.other_id()) {
+            let (next, then) = if stage == Stage::Added { ("new", "use") } else { ("old", "finish") };
+            tracing::info!(
+                "auth: the key in use is {}, and the {next} one, {other}, is accepted as well: once all \
+                            servers say so, go on with `key {then}`",
+                file.id()
+            );
+        }
+        Ok(Keys::from_file(&file))
+    }
+
+    /// The keys of a key file.
+    pub(crate) fn from_file(file: &KeyFile) -> Keys {
+        let other = file.next.as_deref().or(file.previous.as_deref()).map(Derived::of);
+        Keys::with(Derived::of(&file.current), other, file.stored.clone(), file.ids())
+    }
+
+    fn with(current: Derived, other: Option<Derived>, stored: Vec<Stored>, ids: KeyIds) -> Keys {
+        let earlier = other.iter().map(|key| key.settings).chain(stored.iter().map(|key| key.settings));
+        let settings = Arc::new(SecretBox::new(current.settings).and_open(earlier));
+        Keys { current, other, stored, settings, ids }
     }
 
     pub fn from_secret(secret: &[u8]) -> Keys {
-        Keys {
-            jwt: blake3::derive_key("rxferrix auth v1 access token HS256 key", secret),
-            hash: blake3::derive_key("rxferrix auth v1 stored token hash key", secret),
-            storage: blake3::derive_key("rxferrix storage v1 upload url HMAC key", secret),
-            settings: Arc::new(SecretBox::new(blake3::derive_key(
-                "rxferrix settings v1 XChaCha20-Poly1305 secret encryption key",
-                secret,
-            ))),
-        }
+        Keys::from_file(&KeyFile::one(secret.to_vec()))
     }
 
-    /// The HMAC-SHA256 key that signs file upload URLs (`crate::storage`).
-    pub(crate) fn storage_key(&self) -> &[u8; 32] {
-        &self.storage
+    pub(crate) fn ids(&self) -> &KeyIds {
+        &self.ids
+    }
+
+    /// The keys of the org whose directory is `dir`. They follow from this app's, which every server of the app has:
+    /// what an org signed (the URLs of its files) is good on any server it moves to. Another org's are others, also
+    /// one's that had its name before (`dir` is never used again).
+    pub(crate) fn of_org(&self, dir: &str) -> Keys {
+        let of = |orgs: &[u8; 32]| Derived::of(&org_secret(orgs, dir));
+        let stored = self.stored.iter().map(|key| stored_part(&org_secret(&key.orgs, dir))).collect();
+        Keys::with(of(&self.current.orgs), self.other.as_ref().map(|key| of(&key.orgs)), stored, self.ids.clone())
+    }
+
+    /// The HMAC-SHA256 keys of file upload URLs (`crate::storage`): the first signs, any of them is accepted.
+    pub(crate) fn storage_keys(&self) -> Vec<[u8; 32]> {
+        std::iter::once(&self.current).chain(&self.other).map(|key| key.storage).collect()
+    }
+
+    /// The seeds of the keys by which servers know each other (`crate::ops::follow`): this one proves itself with the
+    /// first, and others may with any of them.
+    pub(crate) fn follow_keys(&self) -> Vec<[u8; 32]> {
+        std::iter::once(&self.current).chain(&self.other).map(|key| key.follow).collect()
     }
 
     /// Encrypts and decrypts secrets stored in `_settings` and `_env`.
@@ -104,14 +170,28 @@ impl Keys {
         &self.settings
     }
 
-    /// Encrypts and decrypts the OAuth flow cookie (`super::oauth`).
+    /// Encrypts and decrypts the OAuth flow cookie (`super::oauth`). (Not with an earlier key, whose hash key is kept:
+    /// a cookie comes from a client, and who has that key could make one.)
     pub(crate) fn oauth_box(&self) -> SecretBox {
-        SecretBox::new(blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &self.hash))
+        let of = |key: &Derived| blake3::derive_key("rxferrix auth v1 OAuth flow cookie key", &key.hash);
+        SecretBox::new(of(&self.current)).and_open(self.other.iter().map(of))
     }
 
     /// The keyed hash under which a token or code is stored (hex).
     pub fn hash_token(&self, token: &str) -> String {
-        blake3::keyed_hash(&self.hash, token.as_bytes()).to_hex().to_string()
+        hash_with(&self.current.hash, token)
+    }
+
+    /// The hash keys that something stored may have been hashed with, the current one first.
+    fn hash_keys(&self) -> impl Iterator<Item = &[u8; 32]> {
+        let stored = self.stored.iter().map(|key| &key.hash);
+        std::iter::once(&self.current).chain(&self.other).map(|key| &key.hash).chain(stored)
+    }
+
+    /// The keyed hashes ([`Self::hash_token`]) under which a token or code may be stored: one, unless the server secret
+    /// was replaced.
+    pub(crate) fn stored_hashes(&self, token: &str) -> Vec<String> {
+        self.hash_keys().map(|key| hash_with(key, token)).collect()
     }
 
     /// The refresh token that follows `current` when it is rotated: a keyed hash of it, not a new random one.
@@ -120,15 +200,18 @@ impl Keys {
     /// Without the server's key nobody can tell a token's successor; 256 bits, like a random one.
     /// An impersonation session's tokens keep their [`IMPERSONATION_REFRESH_PREFIX`].
     pub fn next_refresh_token(&self, current: &str) -> String {
-        // A key of its own, derived from the hashing key: what [`Keys::hash_token`] computes for some input (it
-        // hashes whatever a client presents) is never a successor.
-        let key = blake3::derive_key("rxferrix auth v1 refresh token successor", &self.hash);
-        let next = BASE64URL_NOPAD.encode(blake3::keyed_hash(&key, current.as_bytes()).as_bytes());
-        if current.starts_with(IMPERSONATION_REFRESH_PREFIX) {
-            format!("{IMPERSONATION_REFRESH_PREFIX}{next}")
-        } else {
-            next
-        }
+        next_with(&self.current.hash, current)
+    }
+
+    /// The successors that `current` may have been given ([`Self::next_refresh_token`]), each with the hash it is
+    /// stored under: a refresh may be asked again just after the server secret was replaced.
+    pub(crate) fn given_successors(&self, current: &str) -> Vec<(String, String)> {
+        let given = |key| {
+            let next = next_with(key, current);
+            let hash = hash_with(key, &next);
+            (next, hash)
+        };
+        self.hash_keys().map(given).collect()
     }
 
     /// Sign access token claims.
@@ -172,7 +255,7 @@ impl Keys {
         let header = &*ENCODED_HEADER;
         let payload = BASE64URL_NOPAD.encode(&serde_json::to_vec(claims).expect("claims serialize"));
         let signing_input = format!("{header}.{payload}");
-        let sig = self.mac(signing_input.as_bytes()).finalize().into_bytes();
+        let sig = mac(&self.current.jwt, signing_input.as_bytes()).finalize().into_bytes();
         format!("{signing_input}.{}", BASE64URL_NOPAD.encode(&sig))
     }
 
@@ -189,16 +272,36 @@ impl Keys {
         }
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| TokenError::Malformed)?;
         let signing_input_len = header.len() + 1 + payload.len();
+        let signed = &token.as_bytes()[..signing_input_len];
         // `verify_slice` compares in constant time.
-        self.mac(&token.as_bytes()[..signing_input_len]).verify_slice(&sig).map_err(|_| TokenError::BadSignature)?;
+        let signed_with = |key: &Derived| mac(&key.jwt, signed).verify_slice(&sig).is_ok();
+        if !signed_with(&self.current) && !self.other.as_ref().is_some_and(signed_with) {
+            return Err(TokenError::BadSignature);
+        }
         let payload = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| TokenError::Malformed)?;
         serde_json::from_slice(&payload).map_err(|_| TokenError::Malformed)
     }
+}
 
-    fn mac(&self, data: &[u8]) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.jwt).expect("HMAC takes any key length");
-        mac.update(data);
-        mac
+fn mac(key: &[u8; 32], data: &[u8]) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(data);
+    mac
+}
+
+fn hash_with(key: &[u8; 32], token: &str) -> String {
+    blake3::keyed_hash(key, token.as_bytes()).to_hex().to_string()
+}
+
+fn next_with(hash: &[u8; 32], current: &str) -> String {
+    // A key of its own, derived from the hashing key: what [`Keys::hash_token`] computes for some input (it
+    // hashes whatever a client presents) is never a successor.
+    let key = blake3::derive_key("rxferrix auth v1 refresh token successor", hash);
+    let next = BASE64URL_NOPAD.encode(blake3::keyed_hash(&key, current.as_bytes()).as_bytes());
+    if current.starts_with(IMPERSONATION_REFRESH_PREFIX) {
+        format!("{IMPERSONATION_REFRESH_PREFIX}{next}")
+    } else {
+        next
     }
 }
 
@@ -316,6 +419,9 @@ pub enum TokenError {
     InvalidClaims,
     /// An external token whose `nbf` is still in the future.
     NotYetValid,
+    /// Whether it is good can't be told right now, e.g. because another server is becoming the primary. Nothing is
+    /// known against the token.
+    Unavailable,
 }
 
 impl std::fmt::Display for TokenError {
@@ -329,6 +435,7 @@ impl std::fmt::Display for TokenError {
             TokenError::UnknownKey => "unknown token signing key",
             TokenError::InvalidClaims => "invalid access token claims",
             TokenError::NotYetValid => "access token not yet valid",
+            TokenError::Unavailable => "the access token can't be checked right now",
         })
     }
 }
@@ -366,7 +473,7 @@ pub fn pkce_challenge(verifier: &str) -> String {
 }
 
 #[cfg(unix)]
-fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
+pub(super) fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
@@ -381,7 +488,7 @@ fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
+pub(super) fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
     std::fs::write(path, contents).with_context(|| format!("creating {}", path.display()))
 }
 
@@ -389,9 +496,10 @@ fn write_new_secret(path: &Path, contents: &str) -> crate::Result<()> {
 fn check_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path)
-        && meta.permissions().mode() & 0o077 != 0
+        // (Its group may read it: a Kubernetes secret is root's, and in the group of who runs the server.)
+        && meta.permissions().mode() & 0o037 != 0
     {
-        tracing::warn!("auth: {} is readable by other users; run `chmod 600` on it", path.display());
+        tracing::warn!("auth: {} is open to other users; run `chmod 600` on it", path.display());
     }
 }
 

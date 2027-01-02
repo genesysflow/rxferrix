@@ -2,15 +2,17 @@
 //! streaming writes with hashing and a size limit, the `_storage` document writes, the thumbnail cache, and the
 //! orphan sweep.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::body::Bytes;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use futures::{Stream, StreamExt};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::{SignedUrlOptions, Signer};
@@ -20,8 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::StoredFile;
 use super::config::{StorageConfig, upload_rule};
+use super::thumbs::{ThumbError, ThumbSpec};
+use super::{StoredFile, UsedUpload};
 use crate::auth::rate_limit::RateLimiter;
 use crate::id::{DocId, Id};
 use crate::runtime::App;
@@ -34,9 +37,10 @@ const PART_SIZE: usize = 8 * 1024 * 1024;
 /// Parts uploaded concurrently per multipart upload.
 const PART_CONCURRENCY: usize = 4;
 
-/// Raw SQLite table (in `data.db`, outside the catalog) of upload tokens that have been used, so each upload URL
-/// works once. Rows are written in the same transaction as the `_storage` document and kept until the token expires.
-const USED_TOKENS_TABLE: &str = "_storage_used_upload_tokens";
+/// The table that earlier versions had for [`UsedUpload`].
+const EARLIER_USED_TOKENS: &str = "_storage_used_upload_tokens";
+/// Expired [`UsedUpload`]s that an upload deletes at most.
+const MAX_PURGED: usize = 100;
 
 /// The claims of an upload URL's token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,9 +165,10 @@ pub struct StorageService {
     signer: Option<Arc<dyn Signer>>,
     /// The app's clock (the test clock in tests): URL expiries count from it.
     clock: Arc<crate::db::Clock>,
-    key: [u8; 32],
-    /// Signs file URLs (`get_signed_url`); derived from `key`.
-    file_url_key: [u8; 32],
+    /// Of upload URLs: the first signs, any of them is accepted (two while the server secret is being replaced).
+    keys: Vec<[u8; 32]>,
+    /// Of file URLs (`get_signed_url`); derived from `keys`.
+    file_url_keys: Vec<[u8; 32]>,
     base_url: String,
     pub(crate) limiter: RateLimiter,
     /// Nonces of upload tokens whose upload is running (a second concurrent upload with one token is refused).
@@ -172,6 +177,8 @@ pub struct StorageService {
     blobs_in_flight: Mutex<HashSet<DocId>>,
     /// Thumbnails generated at the same time.
     pub(crate) thumbnail_permits: tokio::sync::Semaphore,
+    /// The thumbnails that requests are being answered with ([`StorageService::want_thumbnail`]).
+    wanted_thumbnails: Mutex<HashMap<(DocId, ThumbSpec), WantedEntry>>,
 }
 
 impl fmt::Debug for StorageService {
@@ -182,6 +189,17 @@ impl fmt::Debug for StorageService {
 
 fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn mac(key: &[u8; 32], data: &[u8]) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(data);
+    mac
+}
+
+/// (Each compared in constant time.)
+fn signed_with_any(keys: &[[u8; 32]], data: &[u8], sig: &[u8]) -> bool {
+    keys.iter().any(|key| mac(key, data).verify_slice(sig).is_ok())
 }
 
 /// Removes an entry from an in-flight set when dropped.
@@ -198,15 +216,78 @@ impl<T: std::hash::Hash + Eq> Drop for InFlight<'_, T> {
     }
 }
 
+/// What rendering a thumbnail came to, for each request that waited for it.
+pub(crate) type Rendered = Result<Bytes, Arc<Result<ThumbError, anyhow::Error>>>;
+
+#[derive(Default)]
+struct WantedEntry {
+    /// How many requests want it. The entry goes with the last of them.
+    requests: usize,
+    /// Under way or done. It runs as long as one of the requests waits for it, whichever that is.
+    render: Option<Shared<BoxFuture<'static, Rendered>>>,
+}
+
+/// One request's interest in a thumbnail ([`StorageService::want_thumbnail`]).
+pub(crate) struct WantedThumbnail {
+    service: Arc<StorageService>,
+    key: (DocId, ThumbSpec),
+}
+
+impl WantedThumbnail {
+    /// The rendering of this thumbnail that another request started, or else a new one: `start` makes it, or refuses to
+    /// (which is this request's own problem: another one may still start it). A failed one is forgotten once it has
+    /// failed, so only those that waited for it get the error.
+    pub(crate) fn render<E>(
+        &self,
+        start: impl FnOnce() -> Result<BoxFuture<'static, Rendered>, E>,
+    ) -> Result<Shared<BoxFuture<'static, Rendered>>, E> {
+        let mut wanted = self.service.wanted_thumbnails();
+        let entry = wanted.get_mut(&self.key).expect("the entry stays while a request wants it");
+        if let Some(render) = &entry.render {
+            return Ok(render.clone());
+        }
+        let work = start()?;
+        let (service, key) = (self.service.clone(), self.key);
+        let render = async move {
+            let rendered = AssertUnwindSafe(work).catch_unwind().await;
+            let rendered =
+                rendered.unwrap_or_else(|_| Err(Arc::new(Err(anyhow::anyhow!("rendering a thumbnail panicked")))));
+            if rendered.is_err()
+                && let Some(entry) = service.wanted_thumbnails().get_mut(&key)
+            {
+                entry.render = None;
+            }
+            rendered
+        };
+        let render = render.boxed().shared();
+        entry.render = Some(render.clone());
+        Ok(render)
+    }
+}
+
+impl Drop for WantedThumbnail {
+    fn drop(&mut self) {
+        let mut wanted = self.service.wanted_thumbnails();
+        let last = wanted.get_mut(&self.key).is_some_and(|entry| {
+            entry.requests -= 1;
+            entry.requests == 0
+        });
+        let entry = if last { wanted.remove(&self.key) } else { None };
+        // Unlocked first: with the entry goes a rendering that nobody waits for any more.
+        drop(wanted);
+        drop(entry);
+    }
+}
+
 impl StorageService {
-    /// Open the configured backend. `public_url` is the fallback base URL (the auth public URL); `key` signs upload
-    /// URLs. `fsync`: a local directory syncs each blob to the disk before its upload is answered
+    /// Open the configured backend. `public_url` is the fallback base URL (the auth public URL); `keys`: of upload
+    /// URLs, the first of them signs. `fsync`: a local directory syncs each blob to the disk before its upload is answered
     /// (`AppOptions::fsync_commits`).
     pub(crate) fn new(
         data_dir: &std::path::Path,
         config: StorageConfig,
         public_url: Option<&str>,
-        key: [u8; 32],
+        keys: Vec<[u8; 32]>,
         clock: Arc<crate::db::Clock>,
         fsync: bool,
     ) -> crate::Result<StorageService> {
@@ -217,7 +298,8 @@ impl StorageService {
             .or(public_url)
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_default();
-        let file_url_key = blake3::derive_key("rxferrix storage v1 signed file url HMAC key", &key);
+        let file_url_key = |key: &[u8; 32]| blake3::derive_key("rxferrix storage v1 signed file url HMAC key", key);
+        let file_url_keys = keys.iter().map(file_url_key).collect();
         let thumbnail_permits = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
         Ok(StorageService {
             config,
@@ -225,13 +307,14 @@ impl StorageService {
             prefix,
             signer,
             clock,
-            key,
-            file_url_key,
+            keys,
+            file_url_keys,
             base_url,
             limiter: RateLimiter::default(),
             tokens_in_flight: Mutex::new(HashSet::new()),
             blobs_in_flight: Mutex::new(HashSet::new()),
             thumbnail_permits: tokio::sync::Semaphore::new(thumbnail_permits),
+            wanted_thumbnails: Mutex::new(HashMap::new()),
         })
     }
 
@@ -302,16 +385,9 @@ impl StorageService {
         Ok(Some(url.to_string()))
     }
 
-    fn file_mac(&self, id: &str, expires: u64) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.file_url_key).expect("HMAC takes any key length");
-        mac.update(id.as_bytes());
-        mac.update(b"\n");
-        mac.update(expires.to_string().as_bytes());
-        mac
-    }
-
     fn file_signature(&self, id: &str, expires: u64) -> String {
-        BASE64URL_NOPAD.encode(&self.file_mac(id, expires).finalize().into_bytes())
+        let signed = mac(&self.file_url_keys[0], format!("{id}\n{expires}").as_bytes());
+        BASE64URL_NOPAD.encode(&signed.finalize().into_bytes())
     }
 
     /// Check a request's `exp` / `sig` for file `id` at `now_s` (constant-time comparison). Without either, the
@@ -331,7 +407,9 @@ impl StorageService {
         };
         let expires: u64 = exp.parse().map_err(|_| SignatureProblem::Invalid)?;
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| SignatureProblem::Invalid)?;
-        self.file_mac(id, expires).verify_slice(&sig).map_err(|_| SignatureProblem::Invalid)?;
+        if !signed_with_any(&self.file_url_keys, format!("{id}\n{expires}").as_bytes(), &sig) {
+            return Err(SignatureProblem::Invalid);
+        }
         if expires <= now_s {
             return Err(SignatureProblem::Expired);
         }
@@ -350,6 +428,18 @@ impl StorageService {
     /// The cache key of one thumbnail variant (`200x200-cover`) of a file.
     pub fn thumbnail_path(&self, id: &str, variant: &str) -> ObjectPath {
         self.thumbs_dir(id).join(variant)
+    }
+
+    fn wanted_thumbnails(&self) -> std::sync::MutexGuard<'_, HashMap<(DocId, ThumbSpec), WantedEntry>> {
+        self.wanted_thumbnails.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say that a request wants a thumbnail, *before* looking for it in the cache: a rendering that ends while the
+    /// request looks is then still there for it ([`WantedThumbnail::render`]), and isn't done twice.
+    pub(crate) fn want_thumbnail(self: &Arc<Self>, file: DocId, spec: ThumbSpec) -> WantedThumbnail {
+        let key = (file, spec);
+        self.wanted_thumbnails().entry(key).or_default().requests += 1;
+        WantedThumbnail { service: self.clone(), key }
     }
 
     /// A cached thumbnail, if any.
@@ -426,15 +516,9 @@ impl StorageService {
         format!("{}/api/storage/upload?token={}", self.base_url, self.sign(&claims))
     }
 
-    fn mac(&self, data: &[u8]) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("HMAC takes any key length");
-        mac.update(data);
-        mac
-    }
-
     pub(crate) fn sign(&self, claims: &UploadToken) -> String {
         let payload = BASE64URL_NOPAD.encode(&serde_json::to_vec(claims).expect("claims serialize"));
-        let sig = self.mac(payload.as_bytes()).finalize().into_bytes();
+        let sig = mac(&self.keys[0], payload.as_bytes()).finalize().into_bytes();
         format!("{payload}.{}", BASE64URL_NOPAD.encode(&sig))
     }
 
@@ -442,7 +526,9 @@ impl StorageService {
     pub(crate) fn verify(&self, token: &str) -> Result<UploadToken, TokenProblem> {
         let (payload, sig) = token.split_once('.').ok_or(TokenProblem::Invalid)?;
         let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).map_err(|_| TokenProblem::Invalid)?;
-        self.mac(payload.as_bytes()).verify_slice(&sig).map_err(|_| TokenProblem::Invalid)?;
+        if !signed_with_any(&self.keys, payload.as_bytes(), &sig) {
+            return Err(TokenProblem::Invalid);
+        }
         let json = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| TokenProblem::Invalid)?;
         let claims: UploadToken = serde_json::from_slice(&json).map_err(|_| TokenProblem::Invalid)?;
         if claims.e <= now_s() {
@@ -460,8 +546,8 @@ impl StorageService {
         }
         let guard = InFlight { set: &self.tokens_in_flight, value: Some(token.n.clone()) };
         let used = async {
-            let snapshot = app.db().snapshot().await?;
-            snapshot.with_conn(|c| token_used(c, &token.n))
+            let nonce = token.n.clone();
+            app.read(|db| async move { token_used(&db, &nonce).await }).await
         }
         .await;
         match used {
@@ -574,6 +660,12 @@ impl StorageService {
         self.delete_thumbnails(id).await
     }
 
+    /// Delete everything stored under `sub`, a directory below this storage's place (`crate::orgs`).
+    pub(crate) async fn delete_under(&self, sub: &str) -> crate::Result<()> {
+        let path = if self.prefix.is_empty() { sub.to_string() } else { format!("{}/{sub}", self.prefix) };
+        crate::ops::upload::delete_under(&self.store, &ObjectPath::from(path)).await
+    }
+
     /// Delete a blob in the background (after the deleting transaction committed). A failure is logged; the sweep
     /// removes the blob later.
     pub(crate) fn delete_blob_later(self: &Arc<Self>, id: String) {
@@ -605,37 +697,30 @@ impl StorageService {
         let table = app.db().catalog().table(StoredFile::NAME)?.clone();
         let Value::Object(fields) = serde_json::to_value(file)? else { anyhow::bail!("StoredFile is not an object") };
         let txn = app.db().begin_write().await?;
-        let inserted = txn.with_state(|s| {
-            if let Some(token) = token {
-                let now = now_s() as i64;
-                // An index seek (`ensure_schema`): nearly always nothing to delete.
-                // `USED_TOKENS_TABLE`, spelled out: no SQL string to build per upload.
-                const PURGE: &str = "DELETE FROM _storage_used_upload_tokens WHERE expires_at < ?1";
-                const MARK: &str =
-                    "INSERT OR IGNORE INTO _storage_used_upload_tokens (nonce, expires_at) VALUES (?1, ?2)";
-                s.conn().prepare_cached(PURGE)?.execute([now])?;
-                let fresh = s.conn().prepare_cached(MARK)?.execute(rusqlite::params![token.n, token.e as i64])?;
-                if fresh == 0 {
-                    return Ok(Err(TokenProblem::Used));
-                }
+        if let Some(token) = token {
+            let db = crate::db::query::MutationDb::new(txn.clone());
+            if token_used(&db, &token.n).await? {
+                txn.rollback();
+                return Ok(Err(TokenProblem::Used));
             }
+            // An index seek: nearly always there is nothing to delete.
+            let expired = db
+                .query::<UsedUpload>()
+                .with_index(UsedUpload::by_expires_at, |q| q.lt(UsedUpload::expires_at, now_s() as f64));
+            for used in expired.take(MAX_PURGED).await? {
+                db.delete(used.id).await?;
+            }
+            db.insert(UsedUpload { nonce: token.n.clone(), expires_at: token.e as f64 }).await?;
+        }
+        txn.with_state(|s| {
             s.insert_with_id(&table, id, fields, |doc| {
                 crate::private::validate_doc::<StoredFile>(&Value::Object(doc.clone())).map_err(|e| {
                     anyhow::anyhow!("inserted document {id} does not match table `{}`: {e}", StoredFile::NAME)
                 })
-            })?;
-            Ok(Ok(()))
+            })
         })?;
-        match inserted {
-            Ok(()) => {
-                txn.commit_with(|_, _| Ok(())).await.context("committing the file's document")?;
-                Ok(Ok(Id::from_doc_id(id)))
-            }
-            Err(problem) => {
-                txn.rollback();
-                Ok(Err(problem))
-            }
-        }
+        txn.commit_with(|_, _| Ok(())).await.context("committing the file's document")?;
+        Ok(Ok(Id::from_doc_id(id)))
     }
 
     /// Write `bytes` as a new file (no upload URL involved): the blob, then its document.
@@ -655,13 +740,21 @@ impl StorageService {
             Err(e) => anyhow::bail!("storing a file failed: {e:?}"),
         };
         let file = StoredFile { sha256, size, content_type, created_by, filename };
+        app.spread_file(id, size).await;
         match self.insert_file(app, id, &file, None).await {
             Ok(Ok(id)) => Ok(id),
             Ok(Err(problem)) => anyhow::bail!("{problem}"),
             Err(e) => {
-                self.delete_blob(&id.encode()).await.ok();
+                self.delete_blob_of(id, &e).await;
                 Err(e)
             }
+        }
+    }
+
+    /// The document of this blob could not be inserted. (Unless that isn't known: then it stays for the sweep.)
+    pub(crate) async fn delete_blob_of(&self, id: DocId, e: &crate::Error) {
+        if !e.is::<crate::error::Unconfirmed>() {
+            self.delete_blob(&id.encode()).await.ok();
         }
     }
 
@@ -733,7 +826,10 @@ impl StorageService {
                 }
                 Ok((out, kept))
             })?;
+            let ts = snapshot.ts;
             drop(snapshot);
+            // A deletion that may still be lost with this server doesn't count.
+            app.db().settled(ts).await?;
             stats.kept += kept;
             for (id, path, thumbnail, _) in orphans {
                 if self.blobs_in_flight.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
@@ -753,7 +849,7 @@ impl StorageService {
         let forget = |c: &Connection| {
             Ok(c.prepare_cached("DELETE FROM _storage_deleted WHERE deleted_at < ?1")?.execute([forget_before])?)
         };
-        app.db().with_writer(forget).await?;
+        app.db().keep_books(forget).await?;
         if stats.deleted > 0 || stats.thumbnails > 0 {
             tracing::info!(
                 "storage sweep: deleted {} orphaned blob(s) and {} thumbnail(s) of {} scanned",
@@ -766,26 +862,39 @@ impl StorageService {
     }
 }
 
-fn token_used(conn: &Connection, nonce: &str) -> crate::Result<bool> {
-    let found: Option<i64> = conn
-        .query_row(&format!("SELECT 1 FROM {USED_TOKENS_TABLE} WHERE nonce = ?1"), [nonce], |r| r.get(0))
-        .optional()?;
-    Ok(found.is_some())
+async fn token_used(db: &crate::QueryDb, nonce: &str) -> crate::Result<bool> {
+    let used =
+        db.query::<UsedUpload>().with_index(UsedUpload::by_nonce, |q| q.eq(UsedUpload::nonce, nonce.to_string()));
+    Ok(used.first().await?.is_some())
 }
 
-/// Create the raw table of used upload tokens (idempotent). Runs once when the app opens.
+/// What an earlier version kept in a table of its own is in [`UsedUpload`]: other servers have that one too. Runs once
+/// when the app opens.
 pub(crate) async fn ensure_schema(app: &App) -> crate::Result<()> {
-    let txn = app.db().begin_write().await?;
-    txn.with_state(|s| {
-        s.conn().execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {USED_TOKENS_TABLE} (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) \
-             WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS {USED_TOKENS_TABLE}_by_expiry ON {USED_TOKENS_TABLE} (expires_at);"
-        ))?;
-        Ok(())
+    let snapshot = app.db().snapshot().await?;
+    let left: Vec<(String, i64)> = snapshot.with_conn(|c| {
+        let there = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)";
+        if !c.query_row(there, [EARLIER_USED_TOKENS], |r| r.get::<_, bool>(0))? {
+            return Ok(Vec::new());
+        }
+        let mut stmt =
+            c.prepare(&format!("SELECT nonce, expires_at FROM {EARLIER_USED_TOKENS} WHERE expires_at >= ?1"))?;
+        let left = stmt.query_map([now_s() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(left)
     })?;
-    txn.commit_with(|_, _| Ok(())).await?;
-    Ok(())
+    drop(snapshot);
+    if !left.is_empty() {
+        app.write(|db| async move {
+            for (nonce, expires_at) in left {
+                if !token_used(&db, &nonce).await? {
+                    db.insert(UsedUpload { nonce, expires_at: expires_at as f64 }).await?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    app.db().with_writer(|c| Ok(c.execute_batch(&format!("DROP TABLE IF EXISTS {EARLIER_USED_TOKENS}"))?)).await
 }
 
 /// The upload rate limit check for `ip`: `Err(retry_after)` when exhausted.
@@ -797,12 +906,168 @@ pub(crate) fn check_upload_rate(service: &StorageService, ip: &str) -> Result<()
 }
 
 /// The thumbnail generation rate limit check for `ip` (`StorageConfig::thumbnail_rate_limit`): `Err(retry_after)`
-/// when exhausted. Called for cache misses only.
+/// when exhausted. Called only when a thumbnail is about to be rendered: neither for cached ones nor by requests that
+/// wait for another one's rendering.
 pub(crate) fn check_thumbnail_rate(service: &StorageService, ip: &str) -> Result<(), Duration> {
     match service.config.thumbnail_rate_limit {
         Some((burst, per_minute)) => {
             service.limiter.check("storage_thumbnail", ip, crate::auth::rate_limit::Rule { burst, per_minute })
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod used_upload_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uploads_that_an_earlier_version_recorded_stay_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = async || App::open(dir.path(), crate::AppOptions::default()).await.unwrap();
+        let close = async |app: App| {
+            app.db().seal().await.unwrap();
+            drop(app);
+        };
+        close(open().await).await;
+        let raw = || Connection::open(dir.path().join("data.db")).unwrap();
+        let (soon, before) = (now_s() as i64 + 1000, now_s() as i64 - 1000);
+        raw()
+            .execute_batch(&format!(
+                "CREATE TABLE {EARLIER_USED_TOKENS} (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+                 INSERT INTO {EARLIER_USED_TOKENS} VALUES ('valid', {soon}), ('expired', {before});"
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            let app = open().await;
+            let used = async |nonce| app.read(|db| async move { token_used(&db, nonce).await }).await.unwrap();
+            assert!(used("valid").await && !used("expired").await && !used("other").await);
+            close(app).await;
+            let left = "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1";
+            assert_eq!(raw().query_row(left, [EARLIER_USED_TOKENS], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wanted_thumbnail_tests {
+    use std::convert::Infallible;
+
+    use futures::poll;
+    use tokio::sync::oneshot;
+
+    use super::super::thumbs::Fit;
+    use super::*;
+
+    const SPEC: ThumbSpec = ThumbSpec { width: 10, height: 10, fit: Fit::Contain };
+
+    fn service() -> (tempfile::TempDir, Arc<StorageService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig::default();
+        let service = StorageService::new(dir.path(), config, None, vec![[1; 32]], Default::default(), false).unwrap();
+        (dir, Arc::new(service))
+    }
+
+    /// A rendering that ends when the sender says how (or panics when it is dropped).
+    fn rendering() -> (oneshot::Sender<Rendered>, BoxFuture<'static, Rendered>) {
+        let (tx, rx) = oneshot::channel();
+        (tx, async move { rx.await.expect("a rendering that panics") }.boxed())
+    }
+
+    fn started(wanted: &WantedThumbnail, work: BoxFuture<'static, Rendered>) -> Shared<BoxFuture<'static, Rendered>> {
+        wanted.render(|| Ok::<_, Infallible>(work)).unwrap()
+    }
+
+    /// The rendering that is there already.
+    fn joined(wanted: &WantedThumbnail) -> Shared<BoxFuture<'static, Rendered>> {
+        wanted.render(|| -> Result<_, Infallible> { panic!("rendered twice") }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rendering_is_shared_and_outlives_the_request_that_started_it() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second, late) =
+            (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        let (done, work) = rendering();
+        let mut render = started(&first, work);
+        assert!(poll!(&mut render).is_pending());
+        let waiting = tokio::spawn({
+            let render = joined(&second);
+            async move { (render.await, second) }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "it waits, with a waker of its own");
+        // The first client is gone.
+        drop((render, first));
+        // Other variants and files have renderings of their own.
+        let cover = service.want_thumbnail(id, ThumbSpec { fit: Fit::Cover, ..SPEC });
+        let other = service.want_thumbnail(DocId::new_random(1), SPEC);
+        for (wanted, bytes) in [(&cover, "cover"), (&other, "other")] {
+            let work = async move { Ok(Bytes::from(bytes)) }.boxed();
+            assert_eq!(started(wanted, work).await.unwrap(), bytes);
+        }
+        assert!(done.send(Ok(Bytes::from("thumbnail"))).is_ok(), "the rendering goes on");
+        let (rendered, second) = waiting.await.unwrap();
+        assert_eq!(rendered.unwrap(), "thumbnail");
+        drop(second);
+        // One that was still looking in the cache when the rendering ended doesn't start another.
+        assert_eq!(joined(&late).await.unwrap(), "thumbnail");
+        drop((late, cover, other));
+        assert!(service.wanted_thumbnails().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_rendering_is_not_remembered() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        for panics in [false, true] {
+            let (done, work) = rendering();
+            let (a, b) = (started(&first, work), joined(&second));
+            if panics {
+                drop(done);
+            } else {
+                done.send(Err(Arc::new(Ok(ThumbError::Unsupported)))).unwrap();
+            }
+            for render in [a, b] {
+                let e = render.await.unwrap_err();
+                assert_eq!(matches!(&*e, Ok(ThumbError::Unsupported)), !panics);
+                assert_eq!(e.is_err(), panics);
+            }
+        }
+        // The next one tries again.
+        assert_eq!(started(&second, async { Ok(Bytes::from("fine")) }.boxed()).await.unwrap(), "fine");
+        drop((first, second));
+        assert!(service.wanted_thumbnails().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_leaves_the_rendering_to_others() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (refused, allowed) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        assert_eq!(refused.render(|| Err("rate limited")).err(), Some("rate limited"));
+        let (done, work) = rendering();
+        let render = started(&allowed, work);
+        // Now that somebody else renders it, waiting for it is free.
+        let waiting = joined(&refused);
+        done.send(Ok(Bytes::from("thumbnail"))).unwrap();
+        assert_eq!((render.await.unwrap(), waiting.await.unwrap()), ("thumbnail".into(), "thumbnail".into()));
+    }
+
+    #[tokio::test]
+    async fn a_rendering_that_nobody_waits_for_is_dropped() {
+        let (_dir, service) = service();
+        let id = DocId::new_random(1);
+        let (first, second) = (service.want_thumbnail(id, SPEC), service.want_thumbnail(id, SPEC));
+        let (done, work) = rendering();
+        let (mut a, mut b) = (started(&first, work), joined(&second));
+        assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
+        drop((a, first));
+        assert!(!done.is_closed());
+        drop((b, second));
+        assert!(done.is_closed());
+        assert!(service.wanted_thumbnails().is_empty());
     }
 }

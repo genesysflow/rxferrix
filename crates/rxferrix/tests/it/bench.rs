@@ -159,6 +159,7 @@ async fn scenario(name: &str, shared: bool, slow_clients: u64) {
                 query_id: 0,
                 udf_path: fns::bench_slow::path(),
                 args: json!({ "ms": slow_ms }),
+                have: None,
             }]
         } else {
             (0..queries)
@@ -166,6 +167,7 @@ async fn scenario(name: &str, shared: bool, slow_clients: u64) {
                     query_id: g,
                     udf_path: fns::bench_group::path(),
                     args: json!({ "group": g, "salt": if shared { 0 } else { c } }),
+                    have: None,
                 })
                 .collect()
         };
@@ -499,6 +501,7 @@ async fn subscribers(app: &rxferrix::App, clients: u64, queries: u64) -> Vec<tok
                 query_id: g,
                 udf_path: fns::bench_group::path(),
                 args: json!({ "group": g, "salt": 0 }),
+                have: None,
             })
             .collect();
         tx.send(Inbound::Message(ClientMessage::ModifyQuerySet { base_version: 0, new_version: 1, modifications }))

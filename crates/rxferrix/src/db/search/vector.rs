@@ -393,6 +393,7 @@ impl ActionCtx {
         let vector = vector.as_ref();
         let plan = VectorPlan::new(self.app.db().catalog(), index, vector, &opts)?;
         let snapshot = self.app.db().snapshot().await?;
+        self.app.db().settled(snapshot.ts).await?;
         // HNSW: catch the graph up to this snapshot, then search it (exact while the graph isn't ready).
         if !opts.exact
             && let Some(ann) = self.app.db().ann().index(plan.info.id).filter(|a| a.is_ready()).cloned()

@@ -23,6 +23,7 @@
   import ProxyHeaders from "../components/settings/ProxyHeaders.svelte";
   import RateLimits from "../components/settings/RateLimits.svelte";
   import SecretInput from "../components/settings/SecretInput.svelte";
+  import ServerKey from "../components/settings/ServerKey.svelte";
   import PageHeading from "../components/PageHeading.svelte";
   import Empty from "../components/Empty.svelte";
 
@@ -41,6 +42,7 @@
     ["s-smtp", "Email"],
     ["s-templates", "Templates"],
     ["s-oauth", "OAuth"],
+    ["s-key", "Server key"],
   ] as const;
 
   const ctx = dashboardContext();
@@ -305,6 +307,8 @@
       <EmailTemplates bind:form view={v} {err} {sectionError} />
 
       <OAuthProviders bind:form view={v} {err} {sectionError} />
+
+      <ServerKey />
     {/if}
   </div>
 </div>

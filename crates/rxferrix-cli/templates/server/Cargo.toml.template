@@ -24,6 +24,11 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# SQLite does much of the work in tests and in debug builds, and is several times slower unoptimized. Costs a few
+# seconds, once per clean build.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1
+
 # With analytics (`rxferrix = { ..., features = ["olap"] }`): an optimized DuckDB runs queries at release speed in
 # debug builds.
 # [profile.dev.package.libduckdb-sys]

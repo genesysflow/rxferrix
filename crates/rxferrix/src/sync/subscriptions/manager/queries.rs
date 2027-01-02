@@ -129,6 +129,7 @@ impl Manager {
     /// queue without bound); one that is already running finishes, and its result is ignored.
     pub(super) fn drop_query(&mut self, id: SharedId) {
         self.retries.remove(&id);
+        self.first_run_over(id);
         let Some(q) = self.queries.remove(&id) else { return };
         if let Some(seq) = q.job {
             self.in_flight.remove(&seq);
@@ -200,7 +201,7 @@ impl Manager {
         identity: &Identity,
     ) -> SharedId {
         let mut found = None;
-        for deps in [AuthDeps::None, AuthDeps::Principal, AuthDeps::Session] {
+        for deps in AuthDeps::ALL {
             let key = QueryKey { path: path.clone(), args: args_key.clone(), scope: Scope::of(deps, identity) };
             if let Some(&id) = self.by_key.get(&key) {
                 if self.queries[&id].is_current() {
@@ -215,8 +216,56 @@ impl Manager {
         let key =
             QueryKey { path: path.clone(), args: args_key.clone(), scope: Scope::of(AuthDeps::Session, identity) };
         let id = self.create(key, args, identity.clone());
+        for key in self.first_run_keys(id) {
+            self.first_runs.entry(key).or_default().insert(id);
+        }
         self.launch([id]);
         id
+    }
+
+    /// The keys `id` is listed by in [`Manager::first_runs`] until it has a result.
+    fn first_run_keys(&self, id: SharedId) -> Vec<QueryKey> {
+        let Some(q) = self.queries.get(&id).filter(|q| q.versions.is_empty()) else { return Vec::new() };
+        let shareable = AuthDeps::ALL.into_iter().filter(|deps| *deps != AuthDeps::Session);
+        shareable.map(|deps| QueryKey { scope: Scope::of(deps, &q.identity), ..q.key.clone() }).collect()
+    }
+
+    /// `id` is about to get its first result, or to be dropped: no other run can answer it any more.
+    pub(super) fn first_run_over(&mut self, id: SharedId) {
+        for key in self.first_run_keys(id) {
+            if let Some(ids) = self.first_runs.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.first_runs.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// A run of `id` finished, and `id` has the key that run's reads of the identity call for: the queries for the
+    /// same path and args that match that key too, but have yet to finish their first run, are merged into it. It is
+    /// what [`Manager::settle_key`] does with each once it has run, without the run. Returns the connections that
+    /// watch them, to be sent the result.
+    ///
+    /// Only a result that is valid at the frontier (where theirs would be) and isn't an error is shared: a timeout or
+    /// a failure to read may well be this run's alone.
+    pub(super) fn share_first_run(&mut self, id: SharedId) -> BTreeSet<ConnId> {
+        let mut conns = BTreeSet::new();
+        let Some(q) = self.queries.get(&id) else { return conns }; // merged into another
+        let settled = q.key.scope == Scope::of(q.deps, &q.identity);
+        if !settled || !q.is_current() || q.versions.back().is_none_or(|v| v.result.outcome.is_err()) {
+            return conns;
+        }
+        let Some(others) = self.first_runs.get(&q.key).cloned() else { return conns };
+        for other in others {
+            let Some(q) = self.queries.get(&other) else { continue };
+            for (c, qid) in q.subscribers.clone() {
+                // Dropped, and its job with it, when the last one moves.
+                self.move_sub(c, qid, other, id);
+                conns.insert(c);
+            }
+        }
+        conns
     }
 
     pub(super) fn create(&mut self, key: QueryKey, args: Value, identity: Identity) -> SharedId {

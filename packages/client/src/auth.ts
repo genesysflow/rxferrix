@@ -308,6 +308,16 @@ function errorFrom(status: number, body: unknown): RxFerrixError {
   return new RxFerrixError(`Auth request failed with HTTP ${status}`, { code: "http_error", data: { status } });
 }
 
+function notify(listeners: Set<() => void>): void {
+  for (const l of [...listeners]) {
+    try {
+      l();
+    } catch (e) {
+      console.error("[rxferrix] auth listener threw", e);
+    }
+  }
+}
+
 /** Auth bound to one {@link RxFerrixClient}. Create it with {@link getAuth}. */
 export class RxFerrixAuth {
   readonly client: RxFerrixClient;
@@ -318,6 +328,11 @@ export class RxFerrixAuth {
   private tokens: StoredTokens | null = null;
   private current: AuthState = LOADING_STATE;
   private readonly listeners = new Set<() => void>();
+  /** The client has taken over the access token of the session that `current` is still loading ({@link _loadsUser}). */
+  private hasToken = false;
+  /** Whether that session began with nobody signed in. */
+  private fromSignedOut = true;
+  private readonly tokenListeners = new Set<() => void>();
   private readonly loaded: Promise<void>;
   private refreshing: Promise<string | null> | null = null;
   private removeStorageListener: () => void = () => {};
@@ -337,7 +352,7 @@ export class RxFerrixAuth {
     this.baseUrl = client.url.replace(/\/+$/, "");
     this.loaded = this.load(client._hasSentQueries);
     // Holds the socket's subscriptions back until the stored session (if any) has been sent with Authenticate.
-    this.client.setAuth(this.fetchToken, this.onServerAuthChange);
+    this.client._setAuth(this.fetchToken, this.onServerAuthChange, this.onToken);
     if (options.syncTabs !== false) this.listenToOtherTabs();
     client.onClose(() => this.dispose());
   }
@@ -358,6 +373,46 @@ export class RxFerrixAuth {
     };
   }
 
+  /**
+   * @internal Whether `systemApi.auth.me` is worth subscribing to: signed in, or about to be, with the token on its
+   * way to the server ahead of the subscription. The user then arrives along with the server's confirmation.
+   *
+   * Not before the client has the token: the query could run anonymously, and its `null` would still be shown once
+   * the session is confirmed. Nor while one session replaces another: the previous user would be. A subscription
+   * dropped until the confirmation starts from nothing.
+   */
+  get _loadsUser(): boolean {
+    return this.current.isAuthenticated || (this.current.isLoading && this.hasToken);
+  }
+
+  /** @internal Calls `listener` whenever {@link _loadsUser} may have changed. Returns an unsubscribe function. */
+  _subscribeLoadsUser(listener: () => void): () => void {
+    const unsubscribe = this.subscribe(listener);
+    this.tokenListeners.add(listener);
+    return () => {
+      unsubscribe();
+      this.tokenListeners.delete(listener);
+    };
+  }
+
+  /** The client has taken over a token (and sends it before anything subscribed from now on). */
+  private onToken = (): void => {
+    if (this.fromSignedOut) this.setHasToken(true);
+  };
+
+  private setHasToken(value: boolean): void {
+    if (this.hasToken === value) return;
+    this.hasToken = value;
+    notify(this.tokenListeners);
+  }
+
+  /** A session begins (a sign-in, here or in another tab): loading until the server confirms its token. */
+  private setPending(t: StoredTokens): void {
+    this.fromSignedOut = !this.current.isLoading && !this.current.isAuthenticated;
+    this.setHasToken(false);
+    this.setState(this.pendingState(t));
+  }
+
   private setState(next: AuthState): void {
     const prev = this.current;
     if (
@@ -369,13 +424,7 @@ export class RxFerrixAuth {
       return;
     }
     this.current = Object.freeze({ ...next });
-    for (const l of [...this.listeners]) {
-      try {
-        l();
-      } catch (e) {
-        console.error("[rxferrix] auth listener threw", e);
-      }
-    }
+    notify(this.listeners);
   }
 
   private pendingState(t: StoredTokens): AuthState {
@@ -437,8 +486,8 @@ export class RxFerrixAuth {
     this.epoch++;
     const t = toStored(tokens);
     await this.saveTokens(t);
-    this.setState(this.pendingState(t));
-    this.client.setAuth(this.fetchToken, this.onServerAuthChange);
+    this.setPending(t);
+    this.client._setAuth(this.fetchToken, this.onServerAuthChange, this.onToken);
   }
 
   /** The `fetchToken` given to `client.setAuth`. */
@@ -616,8 +665,8 @@ export class RxFerrixAuth {
     const sameSession = had !== null && had.userId === next.userId && had.adminId === next.adminId;
     if (!sameSession) {
       // Signed in (or as someone else) in another tab.
-      this.setState(this.pendingState(next));
-      this.client.setAuth(this.fetchToken, this.onServerAuthChange);
+      this.setPending(next);
+      this.client._setAuth(this.fetchToken, this.onServerAuthChange, this.onToken);
     }
     // Same session, rotated tokens: the next refresh picks them up.
   }
@@ -626,6 +675,7 @@ export class RxFerrixAuth {
   dispose(): void {
     this.removeStorageListener();
     this.listeners.clear();
+    this.tokenListeners.clear();
   }
 
   // ---------------------------------------------------------------------------------------------------------------

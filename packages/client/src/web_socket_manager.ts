@@ -21,6 +21,11 @@ export type SocketState = "disconnected" | "connecting" | "ready" | "stopped";
 
 export interface WebSocketManagerCallbacks {
   /**
+   * The network is there: a socket has just opened (called before `onOpen`, and also while paused), or the browser
+   * says it is back online and the socket is still open.
+   */
+  onConnected(): void;
+  /**
    * The socket is open, `Connect` has been sent, and the manager is not paused. The client must now (re)build the
    * server state for this socket: Authenticate, ModifyQuerySet, pending mutations.
    */
@@ -236,8 +241,9 @@ export class WebSocketManager {
         connectionCount: this._connectionCount,
         lastCloseReason: this.lastCloseReason,
         clientVersion: CLIENT_VERSION,
-        features: ["diffs"],
+        features: ["diffs", "hashes"],
       });
+      this.callbacks.onConnected();
       if (!this.paused) {
         this.initialized = true;
         this.callbacks.onOpen();
@@ -361,10 +367,15 @@ export class WebSocketManager {
         this.connect();
       }
     };
-    g.addEventListener("online", kick);
+    const online = () => {
+      kick();
+      // The socket outlived a short outage: nothing will open that says so.
+      if (this._state === "ready") this.callbacks.onConnected();
+    };
+    g.addEventListener("online", online);
     g.addEventListener("visibilitychange", kick);
     return () => {
-      g.removeEventListener?.("online", kick);
+      g.removeEventListener?.("online", online);
       g.removeEventListener?.("visibilitychange", kick);
     };
   }

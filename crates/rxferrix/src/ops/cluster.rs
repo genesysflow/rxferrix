@@ -1003,7 +1003,8 @@ impl Cluster {
             };
             let written = app.write(|db| async move {
                 match db.query::<ServerList>().first().await? {
-                    Some(there) => db.replace(there.id, next).await,
+                    // (Also the list there is: a new primary writes it again, as what commits it has to be of its term.)
+                    Some(there) => db.rewrite(there.id, next).await,
                     None => db.insert(next).await.map(|_| ()),
                 }
             });

@@ -1365,7 +1365,8 @@ error `ActionAborted` ("canceled: the action was aborted 5s after its job was ca
 - **Ordering:** due jobs start in `(runAt, scheduledAt)` order (`scheduledAt` is the job's strictly increasing
   `_creationTime`) within mutations and within each pool, so jobs due at the same time run in scheduling order. Each
   dispatch round fires due crons, then runs the due mutation jobs, one at a time, in that order (they serialize on the
-  single writer anyway), then starts each pool's due actions; actions run concurrently. Rounds repeat while jobs are
+  single writer anyway; several wait for it at once, so that short ones share a commit, and each sees what those before
+  it wrote, but that one of them *failed* may be recorded only after those queued behind it ran), then starts each pool's due actions; actions run concurrently. Rounds repeat while jobs are
   due, and crons fire in every round, so a long queue doesn't delay them.
 - **Concurrency:** at most `SchedulerOptions::concurrency` (10) actions of the default pool run at once; workpools
   have their own slots and mutations need none (see Workpools below).

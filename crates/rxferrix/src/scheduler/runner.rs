@@ -4,11 +4,14 @@
 //! `(runAt, scheduling order)` order through the `(state, runAt)` index and starts them in that order:
 //!
 //! - **Mutation jobs run one after another, inside the dispatcher.** They would serialize on the single writer
-//!   anyway, and this keeps their order deterministic. The job's row is checked (still `pending`) and updated to
+//!   anyway, and this keeps their order deterministic. The dispatcher doesn't wait for one's commit before it has the
+//!   next one queue for the writer, so short ones share commits ([`run_due_mutations`]). The job's row is checked
+//!   (still `pending`) and updated to
 //!   `success` *inside the mutation's own transaction* ([`JobTxn`]), so the job's writes and its completion commit
 //!   together: **exactly once**. If the mutation fails, its transaction is rolled back and a separate transaction
-//!   marks the job `failed`. A crash before the commit leaves the job `pending` with none of its writes, so it simply
-//!   runs (once) after the restart.
+//!   marks the job `failed`. (If only the commit it shared with others failed, it runs again first ([`TRIES`]), maybe
+//!   after jobs that were queued behind it.) A crash before the commit leaves the job `pending` with none of its
+//!   writes, so it simply runs (once) after the restart.
 //! - **Action jobs** are marked `inProgress` in a committed transaction first, then run in a spawned task; the
 //!   outcome is recorded afterwards. Actions can do anything (network I/O), so a crash mid-run can't be undone: at
 //!   startup, jobs still `inProgress` become `failed` ("server restarted while running"). **At most once.**
@@ -55,6 +58,15 @@ use crate::schema::Doc;
 
 /// Due jobs read per round.
 const BATCH: usize = 128;
+/// How much work due mutation jobs may queue for the writer at once: other mutations wait for that much. About as long as
+/// a batch of the group commit stays open ([`BATCH_AGE`](crate::db::BATCH_AGE)).
+const QUEUED_TIME: Duration = Duration::from_millis(4);
+/// The first jobs of a round that queue at once are at most this many, however quick they are said to be: one run is all
+/// that may be known of them. Then twice as many each time.
+const FIRST_QUEUED: usize = 8;
+/// How often a mutation job runs whose commit fails (a full disk, an I/O error), before that counts as its failure: with
+/// others the first time, which may be what it failed for, and then by itself.
+const TRIES: usize = 3;
 /// Finished jobs deleted (or moved to the job history) per transaction by the cleanup.
 const CLEANUP_BATCH: usize = 256;
 /// The background loop re-checks at least this often (a safety net; it normally wakes exactly when needed).
@@ -594,6 +606,13 @@ async fn dispatch(app: &App, cleanup: Cleanup) -> crate::Result<usize> {
 }
 
 /// Run due mutation jobs, in order, one at a time (up to a batch). Returns how many ran.
+///
+/// They queue for the writer several at once (about [`QUEUED_TIME`] of work), in order, and get it in order, so that they
+/// share commits as mutations of different callers do. Waiting for each commit before the next job, a disk that syncs in
+/// 1.5 ms ran 400 to 600 of them a second.
+///
+/// Each still sees what the ones before it wrote, a cancellation included. Only recording that a job *failed* takes a
+/// transaction of its own, which comes after the jobs that were queued behind it.
 async fn run_due_mutations(app: &App) -> crate::Result<usize> {
     let now = app.db().clock().now_ms();
     let due = app
@@ -608,13 +627,58 @@ async fn run_due_mutations(app: &App) -> crate::Result<usize> {
                 .await
         })
         .await?;
-    let mut ran = 0;
-    for job in due {
-        if run_job(app, job, None).await? {
-            ran += 1;
+    let (mut ran, mut most) = (0, FIRST_QUEUED);
+    let mut due = &due[..];
+    while !due.is_empty() {
+        let (mut time, mut count) = (Duration::ZERO, 0);
+        while count < due.len().min(most) && time < QUEUED_TIME {
+            // (One that hasn't run yet may take long.)
+            time += app.db().expected_write(&due[count].path).unwrap_or(QUEUED_TIME);
+            count += 1;
         }
+        let (queued, later) = due.split_at(count);
+        (due, most) = (later, most * 2);
+        // Polled in order, each queues for the writer the first time it is. Tokio has a task that did much give way to
+        // others first, and whoever it told so would queue behind the jobs after it: not here.
+        let running = queued.iter().map(|job| tokio::task::unconstrained(run_job(app, job, None, 1)));
+        // All of them run to their end, also when one couldn't be recorded.
+        let all = futures::future::join_all(running).await;
+        let mut failed = None;
+        for (job, outcome) in queued.iter().zip(all) {
+            let mut outcome = outcome;
+            for run in 2..=TRIES {
+                if matches!(outcome, Ok(Ran::NotCommitted)) {
+                    outcome = run_job(app, job, None, run).await;
+                }
+            }
+            match outcome {
+                Ok(done) => ran += usize::from(done == Ran::Yes),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // With commits that wait for nothing, all of this may not have given way once.
+        tokio::task::yield_now().await;
     }
     Ok(ran)
+}
+
+/// What became of a job that was to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Yes,
+    /// It is no longer pending: someone else ran or canceled it. Or it was filed as an action.
+    No,
+    /// Its commit failed, and it is still pending: it is to run again.
+    NotCommitted,
+}
+
+impl Ran {
+    fn did(ran: bool) -> Ran {
+        if ran { Ran::Yes } else { Ran::No }
+    }
 }
 
 /// Start due actions of `pool`, in order, while it has free slots. Returns how many started.
@@ -647,7 +711,7 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
             // Registered before the claim commits, so a cancel committed right after it finds the running job.
             let registration = cancel::register(job.id, app.scheduler_state().options.cancel_grace);
             claiming.push((job, permit, registration));
-        } else if run_job(app, job, Some(permit)).await? {
+        } else if run_job(app, &job, Some(permit), TRIES).await? == Ran::Yes {
             started += 1;
         }
     }
@@ -663,13 +727,17 @@ async fn start_due_actions(app: &App, pool: Option<String>, slots: &Slots) -> cr
 
 /// Start one job found by `run_due_mutations`, or one `start_due_actions` found that is no action any more (with the
 /// slot `permit` it took): a mutation runs now; an action (stored as a mutation job) is filed as an action job for
-/// `start_due_actions` to start. Returns false if it didn't run (no longer pending: someone else ran or canceled it;
-/// or filed as an action).
-async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphorePermit>) -> crate::Result<bool> {
+/// `start_due_actions` to start. `run`: of how many ([`TRIES`]).
+async fn run_job(
+    app: &App,
+    job: &Doc<ScheduledJob>,
+    permit: Option<OwnedSemaphorePermit>,
+    run: usize,
+) -> crate::Result<Ran> {
     let kind = app.registry().get(&job.path).map(|def| def.handler.kind());
     match kind {
         Some(FunctionKind::Mutation) => {
-            let ran = run_mutation_job(app, &job).await;
+            let ran = run_mutation_job(app, job, run).await;
             drop(permit);
             ran
         }
@@ -694,7 +762,7 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
                 Ok(())
             })
             .await?;
-            Ok(false)
+            Ok(Ran::No)
         }
         other => {
             let msg = match other {
@@ -703,7 +771,7 @@ async fn run_job(app: &App, job: Doc<ScheduledJob>, permit: Option<OwnedSemaphor
                 }
                 _ => format!("No mutation or action is registered at `{}` any more", job.path),
             };
-            fail_pending(app, job.id, &msg).await
+            fail_pending(app, job.id, &msg).await.map(Ran::did)
         }
     }
 }
@@ -757,16 +825,20 @@ impl MutationHook for JobTxn<'_> {
 }
 
 /// Run a mutation job: its writes and its `success` commit together; a failure is recorded separately.
-async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<bool> {
+async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>, run: usize) -> crate::Result<Ran> {
     let hook = JobTxn { id: job.id, clock: app.db().clock() };
     let identity = Identity::anonymous();
     let started = app.db().clock().now_ms();
     let span = crate::log::new_job_span();
     let call = app.call_mutation_hooked(&job.path, job.args.clone(), &identity, Origin::Server, None, Some(&hook));
-    let run = crate::log::job_run(job.id.to_string(), span, false, IN_JOB.scope((), call)).await;
-    match run.result {
-        Ok(_) => Ok(true),
-        Err(e) if e.is::<NotPending>() => Ok(false),
+    let ended = crate::log::job_run(job.id.to_string(), span, false, IN_JOB.scope((), call)).await;
+    match ended.result {
+        Ok(_) => Ok(Ran::Yes),
+        Err(e) if e.is::<NotPending>() => Ok(Ran::No),
+        Err(e) if run < TRIES && e.is::<crate::db::NotCommitted>() => {
+            tracing::warn!(job = %job.id, "a scheduled job runs again by itself, as the commit it was in failed: {e:#}");
+            Ok(Ran::NotCommitted)
+        }
         Err(e) => {
             crate::log::job_run(job.id.to_string(), span, true, async {
                 let error = store::truncate(format!("{e:#}"));
@@ -794,7 +866,7 @@ async fn run_mutation_job(app: &App, job: &Doc<ScheduledJob>) -> crate::Result<b
                 {
                     tracing::error!(job = %job.id, "could not end the workflow of a failed engine job: {e:#}");
                 }
-                Ok(recorded)
+                Ok(Ran::did(recorded))
             })
             .await
         }
@@ -1068,6 +1140,138 @@ async fn run_loop(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::MutationCtx;
+    use crate::testing::TestApp;
+
+    static RAN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// Whose that is at the moment.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[crate::internal_mutation]
+    async fn job(ctx: &MutationCtx, label: String, cancel: Option<Id<ScheduledJob>>) -> crate::Result<()> {
+        RAN.lock().unwrap().push(label.clone());
+        if let Some(other) = cancel {
+            ctx.scheduler.cancel(other).await?;
+        }
+        if label.starts_with("slow") {
+            // (Those behind it queue meanwhile.)
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if label.starts_with("lose") {
+            // (As SQLite does by itself when the disk is full.)
+            ctx.db
+                .txn()
+                .with_state(|s| Ok(s.conn().execute("INSERT OR ROLLBACK INTO _meta (k) VALUES ('ts')", [])?))?;
+        }
+        anyhow::ensure!(!label.starts_with("fail"), "as planned");
+        Ok(())
+    }
+
+    #[crate::internal_mutation]
+    async fn schedule_jobs(ctx: &MutationCtx, labels: Vec<String>) -> crate::Result<Vec<Id<ScheduledJob>>> {
+        let mut ids: Vec<Id<ScheduledJob>> = Vec::new();
+        // (Last first, so that a job can cancel one after it.)
+        for (i, label) in labels.into_iter().enumerate().rev() {
+            let cancel = label.starts_with("cancel the next").then(|| *ids.last().unwrap());
+            ids.push(ctx.scheduler.run_after::<job>(Duration::from_secs(i as u64), (label, cancel)).await?);
+        }
+        ids.reverse();
+        Ok(ids)
+    }
+
+    /// A job whose commit fails has done nothing, and needn't be why it failed: it runs again.
+    #[tokio::test]
+    async fn jobs_run_again_when_the_commit_they_shared_fails() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        let db = t.app().db();
+        let labels: Vec<String> = ["a", "b", "c", "lose", "d"].map(String::from).to_vec();
+        // (As above: in some round, those before it share its commit.)
+        for round in 1.. {
+            RAN.lock().unwrap().clear();
+            let ids = t.mutation::<schedule_jobs>((labels.clone(),)).await.unwrap();
+            db.pretend_commits_take(Duration::from_millis(1)).await;
+            assert_eq!(t.advance_time(Duration::from_secs(60)).await.unwrap(), 5);
+            db.pretend_commits_take(Duration::ZERO).await;
+            for (id, label) in ids.into_iter().zip(&labels) {
+                let job = t.app().read(|db| async move { db.get(id).await }).await.unwrap().unwrap();
+                let expected = if label == "lose" { JobState::Failed } else { JobState::Success };
+                assert_eq!(job.state, expected, "{label}: {:?}", job.error);
+            }
+            if RAN.lock().unwrap().iter().filter(|label| *label == "c").count() > 1 {
+                break;
+            }
+            assert!(round < 20, "none shared its commit");
+        }
+    }
+
+    /// One quick run says little: many that turn out slow don't queue all before everyone else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_jobs_dont_keep_others_waiting_for_all_of_them() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        // (Says that all of them are quick.)
+        t.app().db().pretend_commits_take(Duration::ZERO).await;
+        t.mutation::<job>(("quick".to_string(), None)).await.unwrap();
+        RAN.lock().unwrap().clear();
+        let labels = (0..40).map(|i| format!("slow {i}")).collect();
+        t.mutation::<schedule_jobs>((labels,)).await.unwrap();
+        let app = t.app().clone();
+        let other = tokio::spawn(async move {
+            while RAN.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            app.mutation::<job>(("someone else".to_string(), None)).await.unwrap();
+        });
+        t.advance_time(Duration::from_secs(60)).await.unwrap();
+        other.await.unwrap();
+        let waited = RAN.lock().unwrap().iter().position(|label| label == "someone else").unwrap();
+        // (About [`FIRST_QUEUED`]. With time for a busy computer.)
+        assert!(waited < 30, "it waited for {waited} of 40");
+    }
+
+    /// Where commits are slow, due jobs share them, and still run one by one in order: each sees what those before it
+    /// did, and one that fails or is canceled doesn't keep the others from running.
+    #[tokio::test]
+    async fn due_jobs_share_slow_commits_and_keep_their_order() {
+        let _one = ONE.lock().await;
+        let t = TestApp::new().await.unwrap();
+        let db = t.app().db();
+        let mut labels: Vec<String> = (0..40).map(|i| format!("{i}")).collect();
+        (labels[10], labels[20]) = ("fail".into(), "cancel the next".into());
+        let mut expected = labels.clone();
+        expected.remove(21);
+        // (The first job of the first round runs alone: nobody knows yet how long it takes. And on a busy machine, a batch
+        // is soon too old for another job: in some round it isn't.)
+        for round in 1.. {
+            RAN.lock().unwrap().clear();
+            let ids = t.mutation::<schedule_jobs>((labels.clone(),)).await.unwrap();
+            let before = db.pretend_commits_take(Duration::from_millis(1)).await;
+            assert_eq!(t.advance_time(Duration::from_secs(60)).await.unwrap(), 39);
+            let commits = db.pretend_commits_take(Duration::ZERO).await - before;
+            assert_eq!(*RAN.lock().unwrap(), expected);
+            let states = t.app().read(|db| async move {
+                let mut states = Vec::new();
+                for id in ids {
+                    states.push(db.get(id).await?.unwrap().state);
+                }
+                Ok(states)
+            });
+            for (i, state) in states.await.unwrap().into_iter().enumerate() {
+                let expected = match i {
+                    10 => JobState::Failed,
+                    21 => JobState::Canceled,
+                    _ => JobState::Success,
+                };
+                assert_eq!(state, expected, "job {i}");
+            }
+            // (Without sharing, there are more commits than jobs.)
+            if round > 2 && commits < 20 {
+                break;
+            }
+            assert!(round < 100, "{commits} commits for 39 jobs");
+        }
+    }
 
     #[test]
     fn a_backoff_past_what_a_duration_holds_is_the_longest_one() {

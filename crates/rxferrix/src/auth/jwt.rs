@@ -38,6 +38,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::client::LazyClient;
 use super::tokens::TokenError;
 
 const MAX_JWKS_BYTES: usize = 1 << 20;
@@ -333,11 +334,27 @@ struct ProviderState {
 /// The configured external issuers and their key caches. Part of `AuthService`.
 pub(crate) struct JwtVerifier {
     providers: HashMap<String, ProviderState>,
-    http: reqwest::Client,
+    pub(super) http: LazyClient,
 }
 
 impl JwtVerifier {
     pub fn new(providers: &[JwtProvider]) -> crate::Result<JwtVerifier> {
+        let http = LazyClient::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .connect_timeout(Duration::from_secs(3))
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
+        });
+        if !providers.is_empty() {
+            // Now rather than when the first token comes.
+            http.get();
+        }
+        Self::with_client(providers, http)
+    }
+
+    /// [`JwtVerifier::new`] with the client of another one.
+    pub(super) fn with_client(providers: &[JwtProvider], http: LazyClient) -> crate::Result<JwtVerifier> {
         let mut map = HashMap::new();
         for p in providers {
             p.validate()?;
@@ -346,13 +363,6 @@ impl JwtVerifier {
                 anyhow::bail!("JWT issuer `{}` is configured twice", p.issuer);
             }
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .connect_timeout(Duration::from_secs(3))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("rxferrix/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("building the HTTP client");
         Ok(JwtVerifier { providers: map, http })
     }
 
@@ -479,8 +489,14 @@ impl JwtVerifier {
     }
 
     async fn get(&self, url: &str) -> crate::Result<Vec<u8>> {
-        let mut res =
-            self.http.get(url).header(reqwest::header::ACCEPT, "application/json").send().await?.error_for_status()?;
+        let mut res = self
+            .http
+            .get()
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?
+            .error_for_status()?;
         if res.content_length().is_some_and(|l| l as usize > MAX_JWKS_BYTES) {
             anyhow::bail!("{url}: response too large");
         }

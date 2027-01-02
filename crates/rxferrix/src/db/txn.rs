@@ -48,6 +48,8 @@ pub(crate) struct WriteState {
     pub(super) journal: Option<journal::Changes>,
     /// Commit a new ts even without writes (a replayed journal entry whose writes cancel out here).
     pub(super) force_ts_bump: bool,
+    /// [`WriteState::replace`] writes a document that stays the same too ([`MutationDb::rewrite`](super::query::MutationDb)).
+    pub(super) rewrites: bool,
     /// A write failed part way ([`WriteState::check_whole`]).
     pub(super) half_written: bool,
     pub(super) recent: RecentRows,
@@ -261,7 +263,16 @@ impl WriteTxn {
 /// A document as stored, and its rid.
 struct Stored {
     rid: i64,
+    json: Arc<str>,
     doc: Map<String, Value>,
+}
+
+impl Stored {
+    /// Whether `new` would be stored as the same text. (Compared as values first, which ends at the first difference and
+    /// doesn't serialize `new`; equal ones can still differ in their text: `0.0` and `-0.0`.)
+    fn is_same(&self, new: &Map<String, Value>) -> anyhow::Result<bool> {
+        Ok(self.doc == *new && *self.json == *serde_json::to_string(new)?)
+    }
 }
 
 impl WriteState {
@@ -320,7 +331,7 @@ impl WriteState {
         };
         let Some((rid, json)) = row else { return Ok(None) };
         match serde_json::from_str(&json)? {
-            Value::Object(doc) => Ok(Some(Stored { rid, doc })),
+            Value::Object(doc) => Ok(Some(Stored { rid, json, doc })),
             _ => bail!("stored document {id} is not an object"),
         }
     }
@@ -511,7 +522,8 @@ impl WriteState {
         Ok(id)
     }
 
-    /// Replace all user fields of a document, keeping its system fields. `validate` sees the complete new document.
+    /// Replace all user fields of a document, keeping its system fields. `validate` sees the complete new document. Writes
+    /// nothing if that is the document there is: queries that read it don't run again for it.
     pub(crate) fn replace(
         &mut self,
         table: &TableInfo,
@@ -528,10 +540,14 @@ impl WriteState {
         }
         table.floats_as_floats(&mut fields);
         self.validate_update(table, &old.doc, &fields, validate)?;
+        if !self.rewrites && old.is_same(&fields)? {
+            return self.check_whole();
+        }
         self.write(table, id, Some(&old), Some(&fields))
     }
 
-    /// Shallow-merge `patch` into a document. Returns the merged document so the caller can validate it.
+    /// Shallow-merge `patch` into a document. `validate` sees the merged document. Writes nothing if it changes nothing, as
+    /// [`WriteState::replace`].
     pub(crate) fn patch(
         &mut self,
         table: &TableInfo,
@@ -545,6 +561,9 @@ impl WriteState {
         new.extend(patch);
         table.floats_as_floats(&mut new);
         self.validate_update(table, &old.doc, &new, validate)?;
+        if old.is_same(&new)? {
+            return self.check_whole();
+        }
         self.write(table, id, Some(&old), Some(&new))
     }
 

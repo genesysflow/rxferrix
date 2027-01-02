@@ -421,6 +421,9 @@ pub async fn take_over_with(
     anyhow::ensure!(reply.ok, "the handover failed: {}", reply.error.unwrap_or_default());
     let listeners: crate::ops::tls::Inherited =
         reply.roles.into_iter().zip(fds).map(|(role, fd)| (role, std::net::TcpListener::from(fd))).collect();
+    // Before the old process closes its clients' sockets: all of them connect again, to wait here until this one serves.
+    // (Done now rather than left to the old process, which may be of a version that listened with a short queue.)
+    listeners.iter().for_each(|(_, listener)| crate::ops::tls::lengthen_queue(listener));
     let handover = Instant::now();
     // Under systemd this process becomes the service's main process now, before the old one exits (an exiting main
     // process would stop the service and take this one with it).

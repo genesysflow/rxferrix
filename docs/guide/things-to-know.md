@@ -60,7 +60,7 @@ Changing query arguments normally returns to loading. React's `useQueryKeepingPr
 
 ## Keep reads narrow and writes small
 
-An ordinary query that read a document can rerun after any write to that document, including a no-op patch. Skip unnecessary writes. Store frequently changing presence or typing data separately from widely read profiles.
+An ordinary query that read a document can rerun after any write to that document, also one that changes only fields it doesn't return. (A patch or replace that leaves the document as it is writes nothing.) Skip unnecessary writes. Store frequently changing presence or typing data separately from widely read profiles.
 
 A subscribed query reruns in full when a write touches a document or index range it read. It runs once for all its subscribers, and a changed result goes to every one of them. Writes that commit while reruns are still pending are folded into one rerun, and a slow client gets the latest results rather than every intermediate one, so at high write rates subscribers see fewer updates than there were writes. For hot data, subscribe to narrower queries, such as one per section or channel, so a write reruns only the queries whose ranges it touches.
 

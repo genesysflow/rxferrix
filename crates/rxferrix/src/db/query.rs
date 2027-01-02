@@ -387,6 +387,20 @@ impl MutationDb {
         self.replace_value(T::NAME, id.doc_id(), serde_json::to_value(&value), check_fields::<T>)
     }
 
+    /// [`MutationDb::replace`] that writes the document also if it stays as it is, for who needs the commit.
+    pub(crate) async fn rewrite<T: Table>(&self, id: Id<T>, value: T) -> crate::Result<()> {
+        self.write(|s| {
+            s.rewrites = true;
+            Ok(())
+        })?;
+        let replaced = self.replace(id, value).await;
+        self.write(|s| {
+            s.rewrites = false;
+            Ok(())
+        })?;
+        replaced
+    }
+
     fn replace_value(
         &self,
         table: &str,
@@ -404,7 +418,8 @@ impl MutationDb {
     /// or a JSON object keyed by the fields' JSON names (`json!({ "completedAt": null })`). A `null` value sets the
     /// field to null. JSON keys must be fields of `T`: a key that isn't is an error, since the merged document would
     /// still deserialize (serde ignores unknown keys) while the field meant stays unchanged. The merged document must
-    /// deserialize as `Doc<T>`; otherwise the patch is rejected and nothing is written.
+    /// deserialize as `Doc<T>`; otherwise the patch is rejected and nothing is written. Nor is anything if the document
+    /// stays as it is: queries that read it don't run again.
     pub async fn patch<T: Table>(&self, id: Id<T>, patch: impl IntoPatch<T>) -> crate::Result<()> {
         self.patch_fields(T::NAME, id.doc_id(), patch.into_patch(), check_fields::<T>)
     }

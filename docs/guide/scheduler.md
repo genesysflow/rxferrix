@@ -66,6 +66,8 @@ A cron's arguments are limited to 1 MiB of JSON, like any job's: larger ones sto
 | Scheduled action, no retries | One attempt; an interruption may have external side effects and is marked failed on recovery. |
 | Scheduled action with retries | Failures and restart interruptions can retry while attempts remain. External side effects may repeat. |
 
+A server that can't keep its database stops the scheduled actions it runs, because the next one may run them again: a primary that is cut off from [the other servers](/operations/several-servers), one that hands over an organization, or one that shuts down and has waited 5 seconds for them. `ctx.is_canceled()` becomes true and `ctx.canceled()` resolves, and the action is aborted at an await point one second later. That counts as an interruption, whatever the action returned.
+
 Opt into action retries with `ctx.scheduler.with_retries(3).run_after::<f>(delay, args)`. Retries use exponential backoff. Add `.jitter(0.5)` to randomize each delay by up to half, so actions that fail together don't retry at the same moment. Retry options do not make failed mutations retry.
 
 An error that trying again can't fix (a missing setting, a request the remote service refused) shouldn't wait through every backoff. Mark it with `rxferrix::permanent` and the job fails at once, whatever retries remain:

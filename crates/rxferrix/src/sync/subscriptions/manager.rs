@@ -456,7 +456,7 @@ impl Manager {
                 conn.query_set = query_set;
                 for m in modifications {
                     match m {
-                        QuerySetModification::Add { query_id, udf_path, args } => {
+                        QuerySetModification::Add { query_id, udf_path, args, .. } => {
                             self.subscribe(c, query_id, udf_path, args)
                         }
                         QuerySetModification::Remove { query_id } => self.unsubscribe(c, query_id),

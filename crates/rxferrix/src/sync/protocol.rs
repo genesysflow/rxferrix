@@ -27,7 +27,8 @@ pub enum ClientMessage {
         last_close_reason: Option<String>,
         #[serde(default)]
         client_version: Option<String>,
-        /// Optional protocol features the client supports: `"diffs"` (result diffs, see [`QueryValue::diff_from`]).
+        /// Optional protocol features the client supports: `"diffs"` (result diffs, see [`QueryValue::diff_from`]) and
+        /// `"hashes"` (results come with a hash, [`QueryValue::wire_hash`], for the `have` of its next socket).
         #[serde(default)]
         features: Vec<String>,
     },
@@ -64,6 +65,9 @@ pub enum QuerySetModification {
         udf_path: String,
         #[serde(default = "empty_object")]
         args: Value,
+        /// The hash of the result that the client still has for this query, from an earlier socket.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        have: Option<String>,
     },
     Remove {
         query_id: QueryId,
@@ -91,6 +95,7 @@ struct QueryValueInner {
     id: u64,
     value: Value,
     json: Box<str>,
+    hash: std::sync::OnceLock<[u8; 32]>,
     /// Diffs to this result from earlier ones (by their id), as JSON text; `None` where sending the value is better.
     /// Each is computed once, outside the list's lock: connections needing other diffs don't wait for it.
     diffs: std::sync::Mutex<Vec<(u64, Arc<DiffCell>)>>,
@@ -107,7 +112,7 @@ impl QueryValue {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let json = serde_json::to_string(&value).expect("a JSON value serializes").into_boxed_str();
-        QueryValue(Arc::new(QueryValueInner { id, value, json, diffs: std::sync::Mutex::new(Vec::new()) }))
+        QueryValue(Arc::new(QueryValueInner { id, value, json, hash: Default::default(), diffs: Default::default() }))
     }
 
     /// The diff ([`crate::sync::diff`]) that turns `base` into this result, as JSON text: computed once and shared by
@@ -147,6 +152,20 @@ impl QueryValue {
     pub fn json(&self) -> &str {
         &self.0.json
     }
+
+    /// A hash of the JSON text, which is the same for equal values, also in another process (the keys of objects are
+    /// sorted).
+    pub(crate) fn hash(&self) -> &[u8; 32] {
+        self.0.hash.get_or_init(|| *blake3::hash(self.0.json.as_bytes()).as_bytes())
+    }
+
+    /// The start of [`QueryValue::hash`] as clients get it and send it back when they connect again, to be told that the
+    /// result they have hasn't changed rather than get it once more. 96 bits, so nobody finds two results with the same
+    /// one. `None` for a result that is hardly longer than its hash.
+    pub fn wire_hash(&self) -> Option<String> {
+        const WORTH_IT: usize = 256;
+        (self.0.json.len() >= WORTH_IT).then(|| data_encoding::BASE64URL_NOPAD.encode(&self.hash()[..12]))
+    }
 }
 
 impl std::ops::Deref for QueryValue {
@@ -185,6 +204,7 @@ pub enum StateModification {
         query_id: QueryId,
         value: QueryValue,
         base: Option<QueryValue>,
+        hash: WireHash,
         log_lines: Vec<String>,
     },
     QueryFailed {
@@ -195,6 +215,17 @@ pub enum StateModification {
     QueryRemoved {
         query_id: QueryId,
     },
+}
+
+/// Whether a [`StateModification::QueryUpdated`] carries the result's [`QueryValue::wire_hash`] (set by the sync worker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireHash {
+    /// No: the client doesn't know what to do with it.
+    #[default]
+    No,
+    Yes,
+    /// The client sent the same one for this query, so it has the result: the text form says just that.
+    Unchanged,
 }
 
 impl StateModification {
@@ -222,10 +253,11 @@ impl StateModification {
     /// Append the JSON form ([`StateModification::to_json`]) to `out`, splicing in a result's shared text.
     fn write_json(&self, out: &mut String) {
         match self {
-            StateModification::QueryUpdated { query_id, value, base, log_lines } => {
+            StateModification::QueryUpdated { query_id, value, base, hash, log_lines } => {
                 out.push_str(r#"{"type":"QueryUpdated","queryId":"#);
                 out.push_str(&query_id.to_string());
                 match base.as_ref().and_then(|base| value.diff_from(base)) {
+                    _ if *hash == WireHash::Unchanged => out.push_str(r#","unchanged":true"#),
                     Some(diff) => {
                         out.push_str(r#","diff":"#);
                         out.push_str(&diff);
@@ -234,6 +266,13 @@ impl StateModification {
                         out.push_str(r#","value":"#);
                         out.push_str(value.json());
                     }
+                }
+                if *hash == WireHash::Yes
+                    && let Some(hash) = value.wire_hash()
+                {
+                    out.push_str(r#","hash":""#);
+                    out.push_str(&hash);
+                    out.push('"');
                 }
                 out.push_str(r#","logLines":"#);
                 out.push_str(&serde_json::to_string(log_lines).expect("strings serialize"));
@@ -397,7 +436,12 @@ mod tests {
                 base_version: 0,
                 new_version: 1,
                 modifications: vec![
-                    QuerySetModification::Add { query_id: 0, udf_path: "todos:list".into(), args: json!({}) },
+                    QuerySetModification::Add {
+                        query_id: 0,
+                        udf_path: "todos:list".into(),
+                        args: json!({}),
+                        have: None
+                    },
                     QuerySetModification::Remove { query_id: 3 },
                 ],
             }
@@ -464,12 +508,14 @@ mod tests {
                     query_id: 7,
                     value: value.clone(),
                     base: None,
+                    hash: WireHash::No,
                     log_lines: vec!["[INFO] \"hi\"".into()],
                 },
                 StateModification::QueryUpdated {
                     query_id: 8,
                     value: json!(null).into(),
                     base: None,
+                    hash: WireHash::No,
                     log_lines: vec![],
                 },
                 StateModification::QueryFailed {
@@ -505,7 +551,13 @@ mod tests {
             json!({"type":"MutationResponse","requestId":1,"success":true,"result":null,"ts":5,"logLines":[]})
         );
         let log_lines = vec!["[INFO] x".to_string()];
-        let m = StateModification::QueryUpdated { query_id: 2, value: json!(1).into(), base: None, log_lines };
+        let m = StateModification::QueryUpdated {
+            query_id: 2,
+            value: json!(1).into(),
+            base: None,
+            hash: WireHash::No,
+            log_lines,
+        };
         assert_eq!(m.to_json()["logLines"], json!(["[INFO] x"]));
         let t = ServerMessage::Transition {
             start_version: StateVersion::default(),

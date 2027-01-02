@@ -188,7 +188,12 @@ fn client_message(rng: &mut StdRng, paths: &[String], session: &mut Session, hos
                         id
                     };
                     Some(if add {
-                        QuerySetModification::Add { query_id, udf_path: pick(rng, paths).clone(), args: args(rng) }
+                        QuerySetModification::Add {
+                            query_id,
+                            udf_path: pick(rng, paths).clone(),
+                            args: args(rng),
+                            have: rng.random_bool(0.2).then(|| string(rng)),
+                        }
                     } else {
                         QuerySetModification::Remove { query_id }
                     })
@@ -218,7 +223,7 @@ fn client_message(rng: &mut StdRng, paths: &[String], session: &mut Session, hos
             connection_count: rng.random(),
             last_close_reason: rng.random_bool(0.5).then(|| string(rng)),
             client_version: Some(string(rng)),
-            features: vec![string(rng), "diffs".into()],
+            features: vec![string(rng), "diffs".into(), "hashes".into()],
         },
         _ => ClientMessage::Pong,
     }
@@ -278,7 +283,7 @@ async fn fuzz_protocol_sessions_never_crash_a_worker() {
             connection_count: 0,
             last_close_reason: None,
             client_version: None,
-            features: if rng.random_bool(0.5) { vec!["diffs".into()] } else { vec![] },
+            features: ["diffs", "hashes"].into_iter().filter(|_| rng.random_bool(0.5)).map(Into::into).collect(),
         };
         // Drawn before any is sent: how many get sent depends on when the worker ends the session, and the seed must
         // replay the same messages however that goes.

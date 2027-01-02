@@ -30,7 +30,7 @@ impl Prepared {
         }
         // Log lines don't count towards the hash: a rerun with the same result sends nothing.
         let hash = match &outcome {
-            Ok(value) => hash_bytes(b"ok", value.json().as_bytes()),
+            Ok(value) => *value.hash(),
             Err(e) => {
                 let error = serde_json::to_vec(&serde_json::json!([e.message, e.data])).unwrap_or_default();
                 hash_bytes(b"err", &error)
@@ -808,7 +808,7 @@ mod tests {
             m.handle(Command::Connect { conn, mailbox: mailbox.clone() });
             m.handle(Command::Authenticate { conn, version: 1, identity: identity.clone() });
             mailbox.take();
-            let add = QuerySetModification::Add { query_id: QID, udf_path: "q:f".into(), args: json!({}) };
+            let add = QuerySetModification::Add { query_id: QID, udf_path: "q:f".into(), args: json!({}), have: None };
             m.handle(Command::Modify { conn, query_set: 1, modifications: vec![add], bytes: 0 });
             mailboxes.push(mailbox);
         }

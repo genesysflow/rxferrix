@@ -40,6 +40,9 @@ export function utf8Length(s: string): number {
 /** About what a `Remove` takes in a `ModifyQuerySet`, in characters. */
 export const REMOVE_CHARS = 40;
 
+/** What the hash of the result the client has takes in an `Add`, in characters. */
+export const HAVE_CHARS = 32;
+
 /** The error for one query too many, by the size of their arguments ({@link MAX_QUERY_ARGS_BYTES}). */
 export function tooMuchWatched(udfPath: string): RxFerrixError {
   return new RxFerrixError(

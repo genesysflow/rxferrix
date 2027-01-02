@@ -446,7 +446,7 @@ export class RxFerrixClient {
 
   private flushQuerySet(): void {
     const canSend = this.ws.canSend();
-    const { messages, removed } = this.localQueries.flush(canSend);
+    const { messages, removed } = this.localQueries.flush(canSend, (queryId) => this.remoteQueries.hash(queryId));
     if (removed.length > 0) {
       for (const queryId of removed) this.remoteQueries.remove(queryId);
       this.recomputeAndNotify();
@@ -829,12 +829,14 @@ export class RxFerrixClient {
     } catch (e) {
       if (e instanceof TransitionVersionMismatch) {
         this.logger.warn(e.message);
+        this.remoteQueries.forgetHashes();
         this.ws.reconnect("TransitionVersionMismatch");
         return;
       }
       if (e instanceof DiffMismatch) {
-        // A new connection starts from full results.
+        // A new connection starts from full results: without the hashes of those held here.
         this.logger.warn(e.message);
+        this.remoteQueries.forgetHashes();
         this.ws.reconnect("DiffMismatch");
         return;
       }

@@ -8,7 +8,13 @@ fn update(query_set: u64, ts: u64, removed: Vec<QueryId>, changed: &[(QueryId, i
         .map(|(q, v)| {
             (
                 *q,
-                StateModification::QueryUpdated { query_id: *q, value: json!(v).into(), base: None, log_lines: vec![] },
+                StateModification::QueryUpdated {
+                    query_id: *q,
+                    value: json!(v).into(),
+                    base: None,
+                    hash: WireHash::No,
+                    log_lines: vec![],
+                },
             )
         })
         .collect();
@@ -57,8 +63,20 @@ fn mailbox_merges_updates_without_version_steps() {
         updates[0].clone().into_modifications(),
         vec![
             StateModification::QueryRemoved { query_id: 3 },
-            StateModification::QueryUpdated { query_id: 1, value: json!(11).into(), base: None, log_lines: vec![] },
-            StateModification::QueryUpdated { query_id: 2, value: json!(21).into(), base: None, log_lines: vec![] },
+            StateModification::QueryUpdated {
+                query_id: 1,
+                value: json!(11).into(),
+                base: None,
+                hash: WireHash::No,
+                log_lines: vec![]
+            },
+            StateModification::QueryUpdated {
+                query_id: 2,
+                value: json!(21).into(),
+                base: None,
+                hash: WireHash::No,
+                log_lines: vec![]
+            },
         ]
     );
     assert!(mailbox.is_empty());

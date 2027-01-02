@@ -33,9 +33,14 @@ use crate::id::{DocId, Id};
 use crate::runtime::App;
 use crate::schema::{Doc, Table};
 
-/// The storage routes, merged into the main router by `server::router`.
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/storage/upload", post(upload)).route("/api/storage/{id}", get(serve_file))
+/// The storage routes, merged into the main router by `server::router`: uploads.
+pub(crate) fn upload_route() -> Router<App> {
+    Router::new().route("/api/storage/upload", post(upload))
+}
+
+/// Files.
+pub(crate) fn file_route() -> Router<App> {
+    Router::new().route("/api/storage/{id}", get(serve_file))
 }
 
 fn failure(status: u16, code: &str, message: impl Into<String>) -> Response {
@@ -197,6 +202,7 @@ async fn upload(
     };
     let filename = params.filename.as_deref().and_then(sanitize_filename);
     let file = StoredFile { sha256, size, content_type, created_by: token.b.clone(), filename };
+    app.spread_file(id, size).await;
     match service.insert_file(&app, id, &file, Some(&token)).await {
         Ok(Ok(id)) => {
             ([(header::CACHE_CONTROL, "no-store")], axum::Json(json!({ "storageId": id.as_str() }))).into_response()
@@ -206,7 +212,7 @@ async fn upload(
             token_failure(problem)
         }
         Err(e) => {
-            service.delete_blob(&id.encode()).await.ok();
+            service.delete_blob_of(id, &e).await;
             internal(e)
         }
     }

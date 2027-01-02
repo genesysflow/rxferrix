@@ -401,6 +401,8 @@ pub struct FunctionDef {
     /// `#[query(dev_only)]` (etc.): refused unless the app runs in dev mode (`--dev`), and generated into `devApi`
     /// instead of `api`.
     pub dev_only: bool,
+    /// `#[query(org)]` (etc.): runs in an org's database, not the main one (`crate::orgs`).
+    pub org: bool,
     /// The fn's doc comment (lines joined by `\n`; empty without one): the JSDoc of its entry in the generated `api`.
     pub docs: &'static str,
     pub handler: Handler,
@@ -447,6 +449,20 @@ pub const SYSTEM_PREFIX: &str = "_system";
 /// True for paths of rxferrix's built-in functions (see [`function_path`]).
 pub fn is_system_path(path: &str) -> bool {
     path.split(['/', ':']).next() == Some(SYSTEM_PREFIX)
+}
+
+/// Whether the system function at `path` is about what only the main database of an app with orgs has: accounts,
+/// sessions, settings, environment variables and the list of orgs. The others (documents, jobs, files, migrations, the
+/// audit log, and users, whose documents are copied) work in an org's too.
+pub(crate) fn main_only(path: &str) -> bool {
+    match path.strip_prefix(SYSTEM_PREFIX).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once(':')) {
+        Some(("auth", function)) => function != "me",
+        Some(("settings" | "env" | "orgs" | "orgs/servers", _)) => true,
+        Some(("dashboard", function)) => {
+            matches!(function, "user_sessions" | "revoke_session" | "delete_user" | "reset_mfa" | "me" | "my_sessions")
+        }
+        _ => false,
+    }
 }
 
 /// Deserialize args; on failure the error message starts with `"Invalid args for <name>: "`.

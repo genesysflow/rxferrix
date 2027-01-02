@@ -93,8 +93,8 @@ Timeouts and cancellation take effect at await points; a function's timeout also
 
 Scheduled jobs, crons, and workflow steps do not carry the user identity that requested them. Check authorization before scheduling, pass required user IDs explicitly, and make job functions internal. Recheck current permissions when delayed work requires it.
 
-## Plan for one active server
+## Each database has one writer
 
-The database belongs on local disk and has one active server writer. Takeover prepares a replacement, rather than scaling writes across machines. Replication supports recovery rather than active replicas serving the app.
+The database belongs on local disk, and one server at a time writes to it. Others can [answer queries](/operations/followers), or [take its place](/operations/several-servers) when it fails, but they don't make its writes faster. Takeover prepares a replacement, and replication is for recovery. For writes that need more than one machine, give each organization [a database of its own](/guide/organizations). See [Scale an app](/operations/scaling).
 
 By default, a write is acknowledged only once it is on disk, so neither a process crash nor a power or OS failure loses it; files uploaded to local storage are synced before the upload is answered too. `--fsync-commits=false` acknowledges sooner, at the risk of losing the most recent commits on a power or OS failure. Keep [backups](/operations/backups) and retain `auth_secret.key` independently.

@@ -1015,7 +1015,8 @@ AuthConfig::default()
 - Claims: `exp` required and `nbf` optional, both with the leeway; `aud` (string or array) must contain a configured
   audience, unless `any_audience()` (startup fails if neither is set); the user id claim must be a non-empty string
   (or number) of at most 255 characters. Rejections are `AuthError` / 401 `invalid_token` with the messages listed in
-  docs/PROTOCOL.md.
+  docs/PROTOCOL.md. A token of any kind that can't be checked at the moment (the database fails, another server is
+  becoming the primary) isn't rejected: 503 `primary_unavailable`, or the socket ends and the client connects again.
 - Users: the subject maps to an `_accounts` row `{ provider: <issuer>, providerAccountId: <subject> }` and its
   `_users` row, both created on first sight, so `ctx.auth.user_id()` is an ordinary `Id<User>` for every sign-in
   method. External subjects are never linked to an existing user by email (the issuer vouches for its subjects, not
@@ -1180,9 +1181,9 @@ impl ActionStorage {     // generate_upload_url, get_url, get_signed_url / get_d
 - **Private mode** (`StorageConfig::private(true)`, `--storage-private` / `RXFERRIX_STORAGE_PRIVATE`): `GET
   /api/storage/<id>` without `exp`/`sig` is 403 `signature_required` (for unknown ids too), so only signed URLs
   work; `get_url` fails with `storage_private`. The dashboard's file list returns signed URLs (an hour, bucketed).
-- **Single use.** A token's nonce is recorded (raw table `_storage_used_upload_tokens` in `data.db`, kept until the
-  token expires) in the same transaction that inserts the file's document. A failed upload (413, a dropped
-  connection) does not use the URL up; a concurrent second upload with the same URL is refused (409).
+- **Single use.** A token's nonce is recorded (table `_used_uploads`, kept until the token expires) in the same
+  transaction that inserts the file's document. A failed upload (413, a dropped connection) does not use the URL up; a
+  concurrent second upload with the same URL is refused (409).
 - **Blob layout and consistency.** A blob is stored at `<prefix>/<storage id>` (local default `<data dir>/storage/`,
   no prefix). The id is chosen before the upload; the blob becomes visible only when complete (one `put` up to 8 MiB,
   otherwise a multipart upload completed at the end: a staged file renamed into place locally, a completed multipart
@@ -3219,7 +3220,7 @@ turned their own second factor on or off), `settings_update`, `impersonate` (tar
 the canceled `source`; or the `exitCode`), `replication_snapshot` (`details`: the snapshot's name and ts),
 `olap_rebuild`, `olap_query`, `olap_export` (§4.2; `details`: the SQL and row count), `logs_clear` (§4.2; `details`: the
 function's `path`, null for all, and how many entries were `deleted`), `env_create` / `env_update` /
-`env_delete` (§4.1.6). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
+`env_delete` (§4.1.6), `server_remove` / `server_keep` (§4.2; `details`: `server`, its name), `key_replace` (`details`: the ids `from` and `to`), `key_use` / `key_finish` (`servers`) and `key_restart` (`server`). Secrets are masked by the §4.1 rule. Each of `before`, `after` and `details` keeps at most
 16 KiB of JSON: past that, its largest top-level fields (or the whole value, when it isn't an object or that isn't
 enough) are replaced by `{ "$omitted": { "type", "bytes", "sha256" } }` (`type`: `string`, `object`, `array` or `other`), the length and lowercase-hex SHA-256 of the value's
 UTF-8 text for a string and of its compact JSON otherwise. The operations entries (`restore_*`, `replication_snapshot`,
@@ -3278,6 +3279,12 @@ endpoints' shape; responses carry `Cache-Control: no-store`. The backup, export 
 | `POST /api/admin/restore/restart` | 202 `{ restarting: true, exitCode }`, then a graceful shutdown and exit with `--restart-exit-code`, for the supervisor (systemd, Docker) to start the server again, which applies the restore. 400 `restart_unavailable` without `--restart-exit-code`; 409 `no_pending_restore`; 400 `invalid_backup` when the staged restore has an `error`. Audited (`restore_restart`). |
 | `GET /api/admin/export/{table}?format=jsonl\|csv` | The table, streamed from one read transaction (a consistent snapshot; never blocks writes), in id order. JSONL (`application/x-ndjson`): one stored document per line. CSV (`text/csv`): header `_id,_creationTime,<other top-level fields, sorted>`, RFC 4180 quoting, CRLF line ends; strings as is, `null`/missing empty, other values as JSON. `Content-Disposition: attachment; filename="<table>.<format>"`. In system tables, secret fields are masked as in §4.1. With `format=csv&spreadsheet=true` (file name `<table>.sheet.csv`), a top-level string or field name that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and so does such a character right after a `;` or a tab in any string, so a spreadsheet shows the text instead of running it as a formula (for reading: such a file does not import back as it was). 404 `not_found` for an unknown table, 400 `invalid_request` for another format, or for `spreadsheet` without `format=csv`. |
 | `POST /api/admin/import/{table}?mode=insert\|upsert\|replace&format=jsonl\|csv` | Body: JSONL, or CSV with `format=csv` (as exported: a header row, RFC 4180; cells typed with the table's shape, §4.4) (≤ 256 MiB, else 413 `too_large`) → `ImportReport` = `{ tables: [{ table, documents, replaced, deleted, droppedFields }], files, missingFiles, remappedIds }`. App tables only (400 `read_only_table` for `_`-prefixed ones; 404 `not_found` for unknown tables). Every line is parsed and validated before anything is written (400 `import_failed` with up to 20 `<line>: <error>` messages); then batches of 500 documents per transaction through the normal write path, so the dashboard's live views update. `insert` (default) refuses ids that exist; `upsert` replaces them; `replace` deletes every document of the table first. Ids and `_creationTime` are kept; lines without `_id` get a new one. A `_creationTime` must be a finite number of ms since the epoch at most a day past the server's clock (later inserts get creation times after the latest one, so a far-future one would put every later document there). Fields the table doesn't define (also inside nested structs, not in open ones or JSON fields) are left out and listed in `droppedFields` by path (`notes`, `address.zip`, `items[].extra`). |
+| `GET /api/admin/key` | `{ several, servers: [{ name, address, primary, key, waits }], next }`, of the main app: how replacing the server key stands. `key`: `{ runs, file, path, fixed, restarts }`, null if the server doesn't answer; `runs` and `file` are key ids as below, since its start and from its next one on; `fixed`: why it can't change its file; `restarts`: it can start again by itself. `next.do`: `begin` (it can be replaced), `copy` (`from`, `to`: a person copies the file), `write` (`step`: `use` or `finish`, `servers`), `restart` (`server`, `itself`), `wait` or `hand` (`why`). Ids only, never a key. |
+| `POST /api/admin/key` | `{ password }`: make a new key, if `next.do` is `begin` (else 409 `key_not_ready`). The administrator's password, not only a token: 400 `password_required`, `invalid_current_password`. The answer is that of the `GET`. |
+| `POST /api/admin/key/next` | Do what `next` says, if it is `write` or a `restart` by itself: `{ done }`. 400 `key_step_refused` when a server refuses, 503 `primary_unavailable` as below. |
+| `GET /api/admin/servers` | `{ enabled: false }` without `--servers` or `--join`, else `{ enabled: true, fewest, servers: [{ name, address, part, primary, connected, behind, waits, key }] }`: the servers that run the app together, as the primary sees them. `key`: `{ uses, accepts, stage }`, the ids of the server's keys (`key status`) and `one`, `added` or `used`, `null` while it isn't connected. `part`: `member`, `joining` or `leaving`; `behind`: how many commits it lacks (null: it has no copy yet); `waits`: what a change waits for (null: nothing); `fewest`: how many members have to stay. 503 `primary_unavailable` while there is no primary, also for the two below. |
+| `DELETE /api/admin/servers/{name}` | Have that server leave, as `servers remove`: it answers `{ done: true }` at once, and the server goes once its orgs and copies are elsewhere. 400 `server_change_refused` with the reason (no such server, too few would be left); 404 `servers_off` without several servers. Audited (`server_remove`). |
+| `POST /api/admin/servers/{name}/keep` | Have a server that is leaving stay → `{ done: true }`. Errors as above. Audited (`server_keep`). |
 | `GET /metrics` | Not under `/api/admin`: Prometheus text (`text/plain; version=0.0.4`), only when the server runs with `--metrics` (404 otherwise); with `--metrics-token`, `Authorization: Bearer <token>` is required (401). Metrics are listed in `crates/rxferrix/src/ops/metrics.rs`. |
 | `GET /api/admin/logs?<LogFilter>` | `{ entries: LogEntry[], clearing: boolean }`, newest first; `clearing` while one function's executions are being deleted (below). Query parameters: `pathPrefix`, `path` (exactly this function), `kind` (`query`, `mutation`, `action`), `outcome` (`success`, `userError`, `serverError`), `since`, `minDurationUs` (only executions that took at least this many µs), `limit` (≤ 1000), `beforeId`, `identity`, `excludeSystem`, `excludeBackground` (leave out scheduled jobs, crons and workflow steps, and the functions they call), `topLevel` (leave out nested executions, which their caller's `steps` show), `jobId` (the attempts of one scheduled job). 400 `invalid_request` for malformed ones. |
 | `DELETE /api/admin/logs?path=` | `{ deleted: number }`: deletes the executions recorded so far, of the function `path` (exactly) or, without it, all of them, system functions included; the stats below are made from them, so they start again too. The job history, the audit log and the `/metrics` counters stay; `aux.db` keeps its size and reuses the space. The app goes on meanwhile: all of them go at once; one function's are deleted a few at a time, writing at most about 10 MB per second, which takes up to minutes in a large log. After 20 seconds the answer is `{ deleted: null, upTo }`, and the rest is deleted in the background, up to the entry with the id `upTo` (entries left up to there once `GET` answers `clearing: false`: it failed, and the server's log says why), as it is when the client disconnects. 400 `invalid_request` for an empty `path` or any other parameter (nothing is deleted). Audited (`logs_clear`) once done. |
@@ -3399,7 +3406,8 @@ binary's tables (schema check, as `serve` does it: a table whose documents preda
 migration for it is declared) and runs `verify_indexes` (`--skip-verify` skips the last two, for an archive and for a
 point in time with `--from` alike). Only then are
 `data.db`(`-wal`, `-shm`), `aux.db` (when the archive has one), persisted HNSW indexes (`vector_index_<id>.hnsw`) and, if restored,
-`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place; blobs are added to the
+`auth_secret.key` moved to `<dir>/pre-restore-<time>/` and the restored files put in place (not an `auth_secret.key` that the one
+in the directory has replaced, see below: that one stays); blobs are added to the
 storage directory. A database with a trigger or a view (rxferrix creates neither) is refused. While a restore is staged
 (below), `restore` refuses (`restore --cancel` cancels the staged one, offline).
 
@@ -3420,7 +3428,8 @@ don't match their checksums are not applied: the server starts on its current da
 until the restore is canceled. *Restart*: `serve --restart-exit-code N` (`RXFERRIX_RESTART_EXIT_CODE`, 1–255) lets an
 admin request `POST /api/admin/restore/restart`: `serve` shuts down gracefully (as on SIGTERM) and exits with `N`
 for the supervisor to start it again (`deploy/rxferrix.service` sets 75 with `RestartForceExitStatus=75`; with Docker,
-`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start.
+`--restart unless-stopped`). Without the flag nothing restarts by itself: the restore waits for the next start. `POST /api/admin/key/next` restarts
+a server alone the same way, to have its new key.
 
 **Continuous replication** (`crate::ops::replicate`, `crate::db::journal`; `serve --replicate-to <dir | file:///dir |
 s3://bucket/prefix> [--replicate-every 1s] [--replicate-jobs-every 60s] [--snapshot-every 24h] [--replicate-keep 7d] [--replicate-max-pending 1GB]`,
@@ -3484,8 +3493,19 @@ one (`reached: false`). Before the oldest snapshot is an error. File blobs are n
 
 A backup holds the whole database, system tables included (`_users`, `_settings`, `_audit_log`, ...); secrets in
 `_settings` are encrypted with a key derived from `auth_secret.key`, so they are readable after a restore only with
-the same key file. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
+the same key file, or one that has replaced it. Persisted HNSW vector indexes (`vector_index_<id>.hnsw`) are caches and are not backed up:
 they are rebuilt from the restored database at startup.
+
+**The server key** (`auth_secret.key`, `crate::auth::keyfile`): the first line is the key in use (hex, at least 32 bytes).
+`next <hex>` is a new key and `previous <hex>` the one it replaced, at most one of the two; `stored <hex>` (96 bytes: the hash, settings
+and org keys derived from an earlier one) any number of times. The server reads the file when it starts, signs, encrypts, hashes
+and proves itself to other servers with the first line, accepts tokens, URLs, cookies and servers of that and of `next` or
+`previous`, and looks up stored hashes and opens stored secrets with all of them. `key new` adds `next`, `key use` makes it the
+first line and the one before `previous`, `key finish` makes `previous` a `stored` line; `key replace` does all three. Servers
+whose files are one step apart work together. The dashboard does the same with `/api/admin/key` (`crate::ops::key::online`): what is next
+follows from the ids of the keys that each server runs with and has in its file, nothing keeps track of it. No answer, to an administrator
+or another server, has a key in it. The file is replaced whole, and keeps its owner and mode. With `--servers`, `new`
+needs all servers to have only this key, `use` all to accept the new one, and `finish` all to use it (or `--force`).
 
 **Export directories** (`rxferrix export`): `<table>.jsonl` or `<table>.csv` per table (all app tables by default;
 `--tables` may name system tables), `files/<storage id>` for exported `_storage` documents, and `manifest.json`:

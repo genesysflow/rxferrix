@@ -15,7 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::tables::{JobState, ScheduledJob};
-use crate::id::Id;
+use crate::db::journal::JournalEntry;
+use crate::id::{DocId, Id};
 use crate::runtime::App;
 use crate::schema::Doc;
 
@@ -212,6 +213,51 @@ pub(crate) fn insert(conn: &mut Connection, jobs: &[Doc<ScheduledJob>]) -> anyho
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Before a follower replays `entries`, which may delete finished jobs: it moves them to its own history, as the server
+/// did that made the commits. (With one that may become the primary, the history goes on where it was.)
+pub(crate) async fn keep(app: &App, entries: &[JournalEntry]) -> anyhow::Result<()> {
+    let table = <ScheduledJob as crate::schema::Table>::NAME;
+    if app.options().scheduler.history_after.is_none() || !entries.iter().any(|e| e.changes.contains(table)) {
+        return Ok(());
+    }
+    // What the entries themselves wrote of a job counts, not what is here.
+    let mut written = std::collections::HashMap::new();
+    let mut deleted = Vec::new();
+    for entry in entries.iter().filter(|e| e.changes.contains(table)) {
+        for change in entry.parse_raw_changes()?.into_iter().filter(|c| c.table == table) {
+            match change.doc {
+                Some(doc) => drop(written.insert(change.id, doc)),
+                None => deleted.push(change.id),
+            }
+        }
+    }
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let snapshot = app.db().snapshot().await?;
+    let mut jobs = Vec::new();
+    for id in deleted {
+        let doc = match written.remove(&id) {
+            Some(doc) => Some(doc),
+            None => snapshot.with_conn(|c| crate::db::storage::get_document(c, &DocId::decode(&id)?.0))?,
+        };
+        let job: Option<Doc<ScheduledJob>> = doc.map(|doc| serde_json::from_str(&doc)).transpose()?;
+        jobs.extend(job.filter(|job| job.completed_at.is_some()));
+    }
+    drop(snapshot);
+    let cutoff = app.options().scheduler.retention.map(|r| app.db().clock().now_ms() - r.as_secs_f64() * 1000.0);
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    app.logs()
+        .write_with(move |conn| {
+            insert(conn, &jobs)?;
+            cutoff.map(|cutoff| trim(conn, cutoff)).transpose()
+        })
+        .await?;
     Ok(())
 }
 

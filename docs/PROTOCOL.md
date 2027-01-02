@@ -54,6 +54,8 @@ The sync protocol is version 1. It uses WebSocket at `GET /api/sync`, with one U
 // the token's user (or admin), every query is re-evaluated for the new identity, and the next Transition carries
 // endVersion.identity = baseVersion + 1 (with the results that changed). Invalid, expired, or its session ended
 // (signed out, revoked): AuthError, then the server closes the socket; the identity is unchanged.
+// Can't be checked right now (the database fails, another server is becoming the primary): FatalError, and the client
+// connects again with the same token.
 { "type": "Authenticate", "baseVersion": 0, "token": "eyJ…" }
 
 // Keepalive answer to a server Ping (optional for the client to send unprompted).
@@ -103,6 +105,9 @@ When the server shuts down or hands over to a new process (`serve --takeover`), 
 code **1012** ("service restart"). The client reconnects right away (within 250 ms of jitter, the backoff reset)
 instead of backing off: during a takeover the listening socket stays open, so the connection waits for the new
 process rather than being refused.
+
+A mutation that arrives too late to run on that server gets no `MutationResponse`. The client sends it again on the
+next socket, as it does every mutation without a response (guarantee 7).
 
 ## Server guarantees
 
@@ -269,8 +274,9 @@ These rules apply to the WebSocket client. HTTP calls are one-shot and HTTP muta
 
 `POST /api/query`, `POST /api/mutation`, `POST /api/action` with body `{ "path": "todos:list", "args": {} }` and an
 optional `Authorization: Bearer <access token>`. Without the header the call is anonymous; with an invalid, expired
-or signed-out token it fails with 401 and `errorData.code = "invalid_token"` (never silently anonymous; in the auth
-endpoints' error shape, without `logLines`). A function that needs a signed-in caller, called without a token, fails
+or signed-out token it fails with 401 and `errorData.code = "invalid_token"`, or with 503 and
+`primary_unavailable` while the server can't tell (never silently anonymous; in the auth endpoints' error shape,
+without `logLines`). A function that needs a signed-in caller, called without a token, fails
 like any user error: 400 with `errorData.code = "unauthenticated"` (401 is only for a token that was sent and isn't
 valid). Branch on `errorData.code`, not the status.
 
@@ -294,7 +300,7 @@ valid). Branch on `errorData.code`, not the status.
 - **Access token**: a JWT, `{"alg":"HS256","typ":"JWT"}`, claims `{ iss: "rxferrix", typ: "access", sub, sid, adm?, iat,
   exp }`. `sub` is the `Id<User>` (or the `Id<Admin>` when `adm: true`), `sid` the `Id<Session>`. Lifetime 15 minutes
   by default. Signed with a key derived from `<data dir>/auth_secret.key` (created on first start, mode 0600; deleting
-  it signs everyone out). Validation checks the header, the signature (constant time), `iss`, `typ`, `exp`, and that
+  it signs everyone out, `key replace` puts another in its place without that). Validation checks the header, the signature (constant time), `iss`, `typ`, `exp`, and that
   the session still exists and is unexpired (so sign-out and revocation apply immediately to new sockets and HTTP
   calls; sockets already authenticated with it get `AuthError` right away, guarantee 10). The access token never
   outlives its session (its `exp` is capped at the session's expiry).

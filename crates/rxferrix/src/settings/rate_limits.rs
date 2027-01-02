@@ -7,6 +7,8 @@
 //!   the requests it counts don't also count against shorter ones. Paths compare as the file server reads them
 //!   (percent-decoded, without empty and `.` segments: `//files/x` and `/%66iles/x` are `/files/x`), a label
 //!   included, and by exact case: on a file system that ignores case, `/FILES/x` is the same file and no match.
+//!   Below an org's URL (`crate::orgs`) the rules count as they do for the main database, with it: `/api/mutation`
+//!   is also `/api/orgs/acme/api/mutation`. A rule for `/api/orgs/` or `/api/orgs/acme/` is for orgs only.
 //! - `module:function`, either side `*`, or a lone `*`: app functions called by clients, over HTTP (`/api/query`,
 //!   `/api/mutation`, `/api/action`) and over the WebSocket (mutations and actions; query subscriptions are not
 //!   counted). The most specific match decides: `messages:send`, then `messages:*`, then `*:send`, then `*`.
@@ -45,8 +47,15 @@ pub(crate) const MAX_REQUESTS: u32 = 1_000_000;
 pub(crate) const MAX_INTERVAL_SECS: u32 = 24 * 3600;
 const MAX_LABEL: usize = 256;
 
+/// The path below an org's URL (`/api/orgs/acme/api/query` is `/api/query` of acme's database), or `path` itself.
+fn below_org(path: &str) -> &str {
+    let below = path.strip_prefix("/api/orgs/").and_then(|p| p.find('/').map(|at| &p[at..]));
+    below.filter(|p| p.starts_with("/api/")).unwrap_or(path)
+}
+
 /// Paths no rule applies to: the dashboard, its API and sign-in, health checks and metrics scrapes.
 fn exempt_path(path: &str) -> bool {
+    let path = below_org(path);
     path == "/_"
         || path.starts_with("/_/")
         || path.starts_with("/api/admin/")
@@ -161,8 +170,10 @@ impl Compiled {
 
     fn matches_path(&self, path: &str) -> bool {
         let Target::Path(prefix) = &self.target else { return false };
-        path.starts_with(prefix.as_str())
-            && DEDICATED_PATHS.iter().all(|d| !path.starts_with(d) || prefix.starts_with(d))
+        // A rule is for a path in every database, or below `/api/orgs/` for orgs' only.
+        let below = below_org(path);
+        (below.starts_with(prefix.as_str()) || path.starts_with(prefix.as_str()))
+            && DEDICATED_PATHS.iter().all(|d| !below.starts_with(d) || below_org(prefix).starts_with(d))
     }
 
     fn matches_function(&self, path: &str) -> bool {
@@ -273,7 +284,8 @@ pub(crate) fn client_key(ip: IpAddr) -> IpAddr {
 
 fn take(app: &App, rule: &Compiled, ip: Option<IpAddr>) -> std::result::Result<(), RateLimited> {
     let ip = client_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
-    app.auth()
+    app.main_app()
+        .auth()
         .request_limiter
         .take((rule.id, ip), rule.burst, rule.per_sec)
         .map_err(|retry_after| RateLimited { retry_after })
@@ -287,6 +299,7 @@ pub(crate) fn check_function(
     identity: &Identity,
     ip: impl FnOnce() -> Option<IpAddr>,
 ) -> std::result::Result<(), RateLimited> {
+    let app = &app.main_app();
     if !app.auth().function_limits_on() || identity.admin_id.is_some() || path.starts_with("_system/") {
         return Ok(());
     }
@@ -310,7 +323,7 @@ pub(crate) fn request_client(
     headers: &axum::http::HeaderMap,
 ) -> (Option<IpAddr>, bool) {
     let peer = parts.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let current = app.auth().current();
+    let current = app.main_app().auth().current();
     let (ip, header) = crate::auth::http::client_ip(&current.proxy, headers, peer);
     (ip, header.is_some())
 }
@@ -430,6 +443,26 @@ mod tests {
     }
 
     #[test]
+    fn rules_count_below_an_orgs_url_too() {
+        use RateLimitAudience::*;
+        let r = rules(&[("/api/", All), ("/api/mutation", All), ("/api/orgs/acme/", All)]);
+        let path = |p: &str| label_of(r.paths.iter().find(|x| x.matches_path(p)));
+        assert_eq!(path("/api/orgs/globex/api/mutation").as_deref(), Some("/api/mutation"));
+        assert_eq!(path("/api/orgs/globex/api/query").as_deref(), Some("/api/"));
+        assert_eq!(path("/api/orgs/acme/api/query").as_deref(), Some("/api/orgs/acme/"));
+        // The dashboard's connections and refreshes there: only a rule naming them, as everywhere.
+        assert_eq!(path("/api/orgs/acme/api/sync"), None);
+        assert_eq!(path("/api/orgs/acme/api/auth/refresh"), None);
+        for label in ["/api/sync", "/api/orgs/acme/api/sync"] {
+            let r = rules(&[(label, All)]);
+            assert!(r.paths[0].matches_path("/api/orgs/acme/api/sync"), "{label}");
+        }
+        // An app's own route that looks alike is no org's.
+        assert_eq!(path("/api/orgs/5/members").as_deref(), Some("/api/"));
+        assert!(!exempt_path("/api/orgs/5/metrics") && exempt_path("/api/orgs/acme/api/admin/backup"));
+    }
+
+    #[test]
     fn the_most_specific_rule_decides() {
         use RateLimitAudience::*;
         let r = rules(&[("/api/", All), ("/api/storage/", All), ("/api/", Guest), ("*", All), ("*:send", All)]);
@@ -484,10 +517,18 @@ mod tests {
 
     #[test]
     fn dashboard_and_probes_are_exempt() {
-        for p in ["/_", "/_/settings", "/api/admin/stats", "/api/auth/admin/signin", "/api/health", "/metrics"] {
+        for p in [
+            "/_",
+            "/_/settings",
+            "/api/admin/stats",
+            "/api/auth/admin/signin",
+            "/api/health",
+            "/metrics",
+            "/api/orgs/acme/api/admin/stats",
+        ] {
             assert!(exempt_path(p), "{p}");
         }
-        for p in ["/api/query", "/_app", "/api/healthz", "/"] {
+        for p in ["/api/query", "/_app", "/api/healthz", "/", "/api/orgs/acme/api/query", "/api/orgs/acme"] {
             assert!(!exempt_path(p), "{p}");
         }
     }

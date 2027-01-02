@@ -395,6 +395,11 @@ impl RunningServer {
     /// Serve until `signal` resolves, then shut down gracefully: stop accepting, and give open requests up to
     /// [`DRAIN_TIMEOUT`] to finish.
     pub async fn run_until(self, signal: impl Future<Output = ()>) -> crate::Result<()> {
+        self.run_until_for(signal, DRAIN_TIMEOUT).await
+    }
+
+    /// The same, with `drain` in place of [`DRAIN_TIMEOUT`].
+    pub(crate) async fn run_until_for(self, signal: impl Future<Output = ()>, drain: Duration) -> crate::Result<()> {
         let stop = self.stop.clone();
         let tasks = self.tasks;
         let mut all = futures::future::try_join_all(tasks.into_iter().map(|t| async move { t.await? }));
@@ -403,11 +408,11 @@ impl RunningServer {
             _ = signal => {}
         }
         stop.send_replace(true);
-        match tokio::time::timeout(DRAIN_TIMEOUT, &mut all).await {
+        match tokio::time::timeout(drain, &mut all).await {
             Ok(r) => {
                 r?;
             }
-            Err(_) => tracing::warn!("requests still open after {DRAIN_TIMEOUT:?}; stopping anyway"),
+            Err(_) => tracing::warn!("requests still open after {drain:?}; stopping anyway"),
         }
         Ok(())
     }

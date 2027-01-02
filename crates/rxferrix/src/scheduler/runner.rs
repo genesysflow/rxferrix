@@ -99,6 +99,12 @@ impl SchedulerState {
     pub(crate) fn new(app_options: &crate::runtime::AppOptions) -> crate::Result<SchedulerState> {
         let options = &app_options.scheduler;
         let mut specs = options.crons.clone();
+        // Each runs where its function does; those of rxferrix that the options declare (backups) in the main app.
+        if app_options.orgs.is_some() || app_options.org.is_some() {
+            let registry = crate::runtime::registry()?;
+            let of_org = |spec: &super::CronSpec| registry.get(spec.path()).is_some_and(|def| def.org);
+            specs.retain(|spec| of_org(spec) == app_options.org.is_some());
+        }
         specs.extend(cron::system_crons(app_options));
         let crons = cron::parse_all(&specs)?;
         let declared = crons.iter().map(|c| c.name.clone()).collect();
@@ -172,6 +178,7 @@ impl App {
         if !self.scheduler_state().started.swap(true, Ordering::SeqCst) {
             tokio::spawn(run_loop(self.clone()));
         }
+        self.start_orgs();
         Ok(())
     }
 
@@ -194,6 +201,28 @@ impl App {
                  attempt: retried if they have retries left, else marked failed"
             );
         }
+    }
+
+    /// Whether a scheduled action is running.
+    pub(crate) fn has_running_actions(&self) -> bool {
+        self.scheduler_state().all_slots().iter().any(|(_, s)| s.semaphore.available_permits() < s.size as usize)
+    }
+
+    /// When the app has something of its own to do next: a pending job or an app's cron. (Its housekeeping, the
+    /// system crons and the cleanup of old jobs, can wait until it is open anyway: `crate::orgs`.)
+    pub(crate) async fn next_own_wake(&self) -> crate::Result<Option<f64>> {
+        self.read(|db| async move {
+            let job = db
+                .query::<ScheduledJob>()
+                .with_index(ScheduledJob::by_state_run_at, |q| q.eq(ScheduledJob::state, JobState::Pending))
+                .first()
+                .await?
+                .map(|job| job.run_at);
+            let crons = db.query::<Cron>().collect().await?;
+            let crons = crons.iter().filter(|c| !c.name.starts_with('_') && c.next_run < f64::MAX).map(|c| c.next_run);
+            Ok(crons.chain(job).reduce(f64::min))
+        })
+        .await
     }
 
     /// Run every job (and cron) that is due now, wait for them to finish, and repeat until nothing is due (jobs may

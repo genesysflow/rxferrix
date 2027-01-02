@@ -77,7 +77,7 @@ The default listener is `127.0.0.1:8090`. Use `--http` to change it. Configure a
 | `data.db` | Documents, indexes, auth data, jobs, settings, and migration state. |
 | `aux.db` | Execution logs and finished-job history. |
 | `storage/` | Local uploaded files, unless using an external object store. |
-| `auth_secret.key` | Session-signing and secret-encryption key. Preserve it independently. |
+| `auth_secret.key` | Session-signing and secret-encryption key. Preserve it independently, and [replace it](/operations/server-key) if someone else gets it. |
 | `backups/` | Default backup destination. |
 | `olap.duckdb` | Optional derived analytics copy; rebuilt when needed. |
 
@@ -149,8 +149,9 @@ The repository supplies deployment examples:
 | Docker build | Your app's `Dockerfile` (from `rxferrix new`), or the repository's [`Dockerfile`](https://github.com/genesysflow/rxferrix/blob/master/Dockerfile) |
 | Docker Compose with Traefik | [`deploy/docker`](https://github.com/genesysflow/rxferrix/tree/master/deploy/docker) |
 | Kubernetes on k3s | [`deploy/k8s`](https://github.com/genesysflow/rxferrix/tree/master/deploy/k8s) |
+| Several servers on Kubernetes | [`deploy/k8s-servers`](/operations/several-servers#on-kubernetes) |
 
-The Compose file takes the image from `IMAGE` (required: `IMAGE=my-app:latest docker compose up -d`); the Kubernetes manifest from `images` in [`deploy/k8s/kustomization.yaml`](https://github.com/genesysflow/rxferrix/blob/master/deploy/k8s/kustomization.yaml) (`kubectl apply -k deploy/k8s`). Adapt binary names, paths, and hostnames to your app. Keep the local data volume persistent. Use one active writer per directory; multiple replicas are not horizontal database scaling.
+The Compose file takes the image from `IMAGE` (required: `IMAGE=my-app:latest docker compose up -d`); the Kubernetes manifest from `images` in [`deploy/k8s/kustomization.yaml`](https://github.com/genesysflow/rxferrix/blob/master/deploy/k8s/kustomization.yaml) (`kubectl apply -k deploy/k8s`). Adapt binary names, paths, and hostnames to your app. Keep the local data volume persistent. One server uses a data directory at a time: don't raise the replicas of these. To run [more servers](/operations/scaling), each has its own.
 
 To try the repository's todo image from the framework root:
 

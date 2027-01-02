@@ -2,7 +2,7 @@ import { RxFerrixClient, RxFerrixError } from "@rxferrix/client";
 import { FakeServer, flushMicrotasks } from "@rxferrix/client/testing";
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MASK, type SettingsView } from "../src/lib/api.js";
+import { MASK, type KeyIds, type KeyStanding, type SettingsView } from "../src/lib/api.js";
 import { background } from "../src/lib/background.svelte.js";
 import type { ChartPoint } from "../src/lib/chart.js";
 import type { Command } from "../src/lib/commands.js";
@@ -18,8 +18,11 @@ import Functions from "../src/pages/Functions.svelte";
 import Login from "../src/pages/Login.svelte";
 import Logs from "../src/pages/Logs.svelte";
 import Migrations from "../src/pages/Migrations.svelte";
+import Orgs from "../src/pages/Orgs.svelte";
+import Servers from "../src/pages/Servers.svelte";
 import Overview from "../src/pages/Overview.svelte";
 import Settings from "../src/pages/Settings.svelte";
+import ServerKey from "../src/components/settings/ServerKey.svelte";
 import UserSessions from "../src/pages/UserSessions.svelte";
 import Workflows from "../src/pages/Workflows.svelte";
 
@@ -560,6 +563,239 @@ describe("Workflows page", () => {
     await settle();
     expect(toast).toHaveBeenCalledWith("Workflow canceled", "info");
     client.close();
+  });
+});
+
+describe("Orgs page", () => {
+  it("shows the servers, moves an org to another, and drains one", async () => {
+    const server = new FakeServer();
+    const client = new RxFerrixClient("http://localhost:3210", { webSocketConstructor: server.WebSocket, unsavedChangesWarning: false });
+    const toast = vi.fn();
+    const ctx: DashboardContext = {
+      auth: { getAccessToken: async () => "token" } as unknown as DashboardContext["auth"],
+      tables: [],
+      documents: () => undefined,
+      tableByNumber: () => undefined,
+      toast,
+    };
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ enabled: true, open: 1, maxOpen: 1000 }))));
+    const now = Date.now();
+    const one = { group: "default", address: null, maxOrgs: null, draining: false, seen: now, cpu: 0.25, orgs: 1, open: 1, busiest: [] };
+    const fleet = [
+      { ...one, name: "main" },
+      { ...one, name: "gone", orgs: 0, seen: now - 60_000 },
+      { ...one, name: "quiet-1", group: "quiet", maxOrgs: 3, orgs: 1, busiest: [{ name: "globex", load: 0.2 }] },
+    ];
+    const org = { _creationTime: now, deleted: false, open: true, used: true, nextWake: null, group: "default", movingTo: null, moveError: null, standby: null, inSync: false };
+    const orgs = [
+      { ...org, name: "acme", server: "main" },
+      { ...org, name: "globex", server: "quiet-1", group: "quiet", movingTo: "main" },
+      { ...org, name: "hooli", server: "quiet-1", standby: "main", inSync: true },
+      { ...org, name: "initech", server: "quiet-1", standby: "main" },
+    ];
+    mounted = mount(Orgs, {
+      target,
+      props: { route: { page: "orgs", rest: [], params: new URLSearchParams() } },
+      context: new Map<unknown, unknown>([
+        [Symbol.for("@rxferrix/svelte:client"), client],
+        [DASHBOARD_CONTEXT, ctx],
+      ]),
+    });
+    server.open();
+    await settle();
+    const added = server
+      .drain()
+      .flatMap((m) => (m.type === "ModifyQuerySet" ? m.modifications : []))
+      .filter((m) => m.type === "Add");
+    const id = (path: string) => added.find((m) => m.udfPath === path)!.queryId;
+    const answer = (value: unknown[]) => [
+      { type: "QueryUpdated" as const, queryId: id("_system/orgs/servers:list_servers"), value: value as never },
+      { type: "QueryUpdated" as const, queryId: id("_system/orgs:list"), value: { page: orgs, isDone: true, continueCursor: "end" } },
+    ];
+    server.transition({ querySet: 1, ts: 1 }, answer(fleet));
+    await settle();
+    const rows = (table: string) =>
+      [...target.querySelectorAll(`[data-testid=${table}] tbody tr`)].map((r) => r.textContent!.replace(/\s+/g, " ").trim());
+    expect(rows("servers")).toHaveLength(3);
+    expect(rows("servers")[0]).toBe("maindefault1 25%upDrain");
+    expect(rows("servers")[1]).toContain("not there");
+    expect(rows("servers")[1]).toContain("Forget");
+    expect(rows("servers")[2]).toContain("1 of at most 3");
+    expect(rows("orgs")[1]).toContain("moving to main");
+    expect(rows("orgs")[0]).not.toContain("cop");
+    expect(rows("orgs")[2]).toContain("copy on main");
+    expect(rows("orgs")[3]).toContain("copying to main");
+    expect(target.querySelector("[data-testid=orgs-status]")!.textContent).toContain("open on this server");
+
+    const mutation = async () => {
+      await settle();
+      const call = server.drain().find((m) => m.type === "Mutation");
+      if (call?.type !== "Mutation") throw new Error("no mutation");
+      server.push({ type: "MutationResponse", requestId: call.requestId, success: true, result: null, ts: 2 });
+      server.transition({ ts: 2 });
+      await settle();
+      return call;
+    };
+    const select = target.querySelector<HTMLSelectElement>("select[aria-label='Move acme']")!;
+    // Not where it is, and not to a server that is away.
+    expect([...select.options].map((o) => [o.value, o.disabled])).toEqual([["", false], ["gone", true], ["quiet-1", false]]);
+    select.value = "quiet-1";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(await mutation()).toMatchObject({ udfPath: "_system/orgs/servers:move_to", args: { name: "acme", to: "quiet-1" } });
+    expect(toast).toHaveBeenLastCalledWith("Moving acme to quiet-1");
+
+    button("Drain").click();
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(await mutation()).toMatchObject({ udfPath: "_system/orgs/servers:drain", args: { name: "main", on: true } });
+    client.close();
+  });
+});
+
+describe("Servers page", () => {
+  it("shows the servers, says how to add one, removes one and keeps it after all", async () => {
+    const toast = vi.fn();
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], toast } as unknown as DashboardContext;
+    const confirm = vi.fn((_: string) => true);
+    vi.stubGlobal("confirm", confirm);
+    const one = { part: "member", primary: false, connected: true, behind: 0, waits: null };
+    let servers = [
+      { ...one, name: "a", address: "a:8091", primary: true },
+      { ...one, name: "b", address: "b:8091" },
+      { ...one, name: "c", address: "c:8091", connected: false },
+    ];
+    const asked: string[] = [];
+    let refuses = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") return new Response(JSON.stringify({ enabled: true, fewest: 3, servers }));
+        asked.push(`${method} ${url}`);
+        if (refuses) return new Response(JSON.stringify({ errorMessage: "Try again", errorData: { code: "primary_unavailable" } }), { status: 503 });
+        const part = method === "DELETE" ? "leaving" : "member";
+        servers = servers.map((s) => (url.includes("/b") ? (s.name === "b" ? { ...s, part, waits: part === "leaving" ? "orgs: 2" : null } : s) : s)) as typeof servers;
+        return new Response(JSON.stringify({ done: true }));
+      }),
+    );
+    mounted = mount(Servers, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    const rows = () => [...target.querySelectorAll("[data-testid=servers] tbody tr")].map((r) => r.textContent!.replace(/\s+/g, " ").trim());
+    const removing = () => [...target.querySelectorAll<HTMLButtonElement>("[data-testid=servers] button")];
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0]).toContain("primary");
+    expect(rows()[2]).toContain("not there");
+    // Three have to stay.
+    expect(removing().every((b) => b.disabled)).toBe(true);
+
+    button("Add a server").click();
+    await settle();
+    const [name, address] = target.querySelectorAll<HTMLInputElement>("[data-testid=add-server] input");
+    for (const [input, value] of [[name!, "b"], [address!, "d:8091"]] as const) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await settle();
+    expect(target.textContent).toContain("There is a server with this name already");
+    expect(target.querySelector("[data-testid=join-command]")!.textContent).toContain("--join a:8091,b:8091");
+
+    servers = [...servers, { ...one, name: "d", address: "d:8091" }];
+    await vi.waitFor(() => expect(rows()).toHaveLength(4), { timeout: 4000 });
+    removing()[1]!.click();
+    await vi.waitFor(() => expect(rows()[1]).toContain("Waiting: orgs: 2"));
+    expect(confirm.mock.calls[0]![0]).not.toContain("primary");
+    expect(toast).toHaveBeenLastCalledWith("b is leaving");
+    button("Keep it").click();
+    await vi.waitFor(() => expect(rows()[1]).not.toContain("leaving"));
+    refuses = true;
+    await vi.waitFor(() => expect(removing()[0]!.disabled).toBe(false));
+    removing()[0]!.click();
+    await vi.waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("Try again"), "error"));
+    expect(confirm.mock.calls[1]![0]).toContain("It is the primary");
+    expect(asked).toEqual(["DELETE /api/admin/servers/b", "POST /api/admin/servers/b/keep", "DELETE /api/admin/servers/a"]);
+  });
+});
+
+describe("Server key", () => {
+  const ids = (uses: string, accepts: string | null = null, stage: KeyIds["stage"] = "one"): KeyIds => ({ uses, accepts, stage });
+  const own = (runs: KeyIds, file = runs) => ({ runs, file, path: "/data/auth_secret.key", fixed: null, restarts: true });
+  const three = (runs: KeyIds, file = runs) =>
+    ["a", "b", "c"].map((name) => ({ name, address: `${name}.internal:8091`, primary: name === "a", key: own(runs, file), waits: null }));
+  const [old, added, done] = [ids("0ld"), ids("0ld", "4ew", "added"), ids("4ew")];
+
+  async function open(first: KeyStanding, answers: (path: string, body: unknown) => Response | undefined) {
+    const now = { standing: first };
+    const asked: string[] = [];
+    const toast = vi.fn();
+    const ctx = { auth: { getAccessToken: async () => "token" }, tables: [], toast } as unknown as DashboardContext;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "GET") return new Response(JSON.stringify(now.standing));
+        asked.push(url);
+        return answers(url, init?.body ? JSON.parse(String(init.body)) : null) ?? new Response(JSON.stringify(now.standing));
+      }),
+    );
+    mounted = mount(ServerKey, { target, context: new Map<unknown, unknown>([[DASHBOARD_CONTEXT, ctx]]) });
+    await settle();
+    return { now, asked, toast };
+  }
+  const text = () => target.querySelector("[data-testid=server-key]")!.textContent!.replace(/\s+/g, " ");
+  async function ask(password: string) {
+    const input = document.querySelector<HTMLInputElement>("input[type=password]")!;
+    input.value = password;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    document.querySelector<HTMLFormElement>("#replace-key")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
+  }
+
+  it("asks for the password, has a person copy the file, and goes on until it is done", async () => {
+    const begin: KeyStanding = { several: true, servers: three(old), next: { do: "begin" } };
+    const page = await open(begin, (path, body) => {
+      if (path !== "/api/admin/key") return undefined;
+      if ((body as { password: string }).password !== "right")
+        return new Response(JSON.stringify({ errorMessage: "The password is not correct", errorData: { code: "invalid_current_password" } }), { status: 400 });
+      page.now.standing = { several: true, servers: three(old, added), next: { do: "copy", from: "a", to: ["b", "c"] } };
+      return undefined;
+    });
+    expect(text()).toContain("The key in use is 0ld");
+    button("Replace the key…").click();
+    await settle();
+    await ask("wrong");
+    expect(document.body.textContent).toContain("The password is not correct");
+    await ask("right");
+    expect(document.querySelector("input[type=password]")).toBeNull();
+    expect(target.querySelector("[data-testid=copy-key]")!.textContent).toBe(
+      "scp -3 -p a.internal:/data/auth_secret.key b.internal:/data/auth_secret.key\nscp -3 -p a.internal:/data/auth_secret.key c.internal:/data/auth_secret.key",
+    );
+    page.now.standing = { several: true, servers: three(old, added), next: { do: "restart", server: "b", itself: true } };
+    await vi.waitFor(() => expect(page.asked.at(-1)).toBe("/api/admin/key/next"), { timeout: 4000 });
+    expect(text()).toContain("b starts again");
+    page.now.standing = { several: true, servers: three(done), next: { do: "begin" } };
+    await vi.waitFor(() => expect(page.toast).toHaveBeenCalledWith(expect.stringContaining("The key was replaced")), { timeout: 4000 });
+    expect(text()).toContain("The key in use is 4ew");
+  });
+
+  it("does nothing by itself that was begun elsewhere, and stops when a server refuses", async () => {
+    const page = await open({ several: true, servers: three(added), next: { do: "write", step: "use", servers: ["a", "b", "c"] } }, () =>
+      new Response(JSON.stringify({ errorMessage: "b: its key has changed meanwhile", errorData: { code: "key_step_refused" } }), { status: 400 }),
+    );
+    expect(text()).toContain("0ld, accepts the new one, 4ew");
+    expect(page.asked).toEqual([]);
+    button("Go on").click();
+    await vi.waitFor(() => expect(text()).toContain("its key has changed meanwhile"), { timeout: 4000 });
+    expect(button("Go on").disabled).toBe(false);
+  });
+
+  it("says what a person has to do", async () => {
+    const one = [{ name: "this server", address: null, primary: true, key: { ...own(old, done), restarts: false }, waits: null }];
+    const page = await open({ several: false, servers: one, next: { do: "restart", server: "this server", itself: false } }, () => undefined);
+    expect(text()).toContain("Restart this server now. Until then the old key still works.");
+    page.now.standing = { several: false, servers: one, next: { do: "hand", why: "a can't change its auth_secret.key" } };
+    await vi.waitFor(() => expect(text()).toContain("This can't be done from here: a can't change"), { timeout: 4000 });
+    expect(target.querySelectorAll("[data-testid=server-key] button")).toHaveLength(0);
   });
 });
 

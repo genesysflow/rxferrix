@@ -30,32 +30,45 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 
 use crate::error::ClientError;
+use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::rate_limits;
-use crate::sync::protocol::ClientMessage;
+use crate::sync::protocol::{ClientMessage, ServerMessage};
 use crate::sync::worker::{self, Inbound};
 
 /// The axum router for `app`, with the endpoints [`crate::AppOptions::api`] leaves on.
 pub fn router(app: App) -> Router {
     let api = app.options().api;
-    let mut routes = Router::new()
-        .route("/api/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
-        .merge(crate::ops::http::metrics_routes());
+    let mut routes = Router::new().route("/api/health", get(health)).merge(crate::ops::http::metrics_routes());
     if api != Api::Off {
         routes = routes
             .route("/api/sync", get(sync_handler))
             .route("/api/query", post(http_query))
             .route("/api/mutation", post(http_mutation))
-            .route("/api/action", post(http_action))
-            .merge(crate::auth::http::routes())
-            .merge(crate::storage::http::routes());
+            .route("/api/action", post(http_action));
+    }
+    if app.org().is_some() {
+        // Reached through the main app's router (`crate::orgs::forward`), which has the sign-in endpoints and what
+        // every request goes through.
+        if api != Api::Off {
+            routes = routes.merge(crate::storage::http::upload_route()).merge(crate::storage::http::file_route());
+        }
+        if api == Api::Full {
+            routes = routes.merge(crate::dashboard::http::database_routes()).merge(crate::ops::http::database_routes());
+        }
+        return routes.with_state(app);
+    }
+    if api != Api::Off {
+        routes = routes.merge(match app.options().role {
+            Role::Follower => passed_to_primary(&app),
+            Role::Alone | Role::Primary => primarys_routes(api),
+        });
+        if app.org_registry().is_some() {
+            routes = routes.nest_service("/api/orgs", axum::routing::any(crate::orgs::forward).with_state(app.clone()));
+        }
     }
     if api == Api::Full {
-        routes = routes
-            .merge(crate::auth::http::admin_routes())
-            .merge(crate::dashboard::http::routes())
-            .merge(crate::ops::http::routes())
-            .merge(dashboard_ui());
+        routes = routes.merge(crate::dashboard::http::client_ip_route()).merge(dashboard_ui());
     }
     routes
         // As one layer (the first is the outermost): each `layer` puts every route behind one more boxed service, and
@@ -70,6 +83,81 @@ pub fn router(app: App) -> Router {
             axum::middleware::from_fn_with_state(app.clone(), rate_limits::limit_requests),
         ))
         .with_state(app)
+}
+
+/// The sign-in endpoints alone, for requests to an org's (`crate::orgs::forward`).
+pub(crate) fn auth_router(app: App) -> Router {
+    let mut routes = match app.options().role {
+        Role::Follower => return auth_passed_to_primary(&app).with_state(app),
+        Role::Alone | Role::Primary => crate::auth::http::routes(),
+    };
+    if app.options().api == Api::Full {
+        routes = routes.merge(crate::auth::http::admin_routes());
+    }
+    routes.with_state(app)
+}
+
+/// What an org's URL has that doesn't open the org by itself (`crate::orgs::forward`): `app` is the main app.
+pub(crate) fn org_socket_router(app: App) -> Router {
+    Router::new().route("/api/health", get(health)).route("/api/sync", get(sync_handler)).with_state(app)
+}
+
+/// The endpoints that write, or that are about this server: a follower passes them on.
+fn primarys_routes(api: Api) -> Router<App> {
+    let mut routes = Router::new();
+    if api != Api::Off {
+        routes = routes
+            .merge(crate::auth::http::routes())
+            .merge(crate::storage::http::upload_route())
+            .merge(crate::storage::http::file_route());
+    }
+    if api == Api::Full {
+        routes = routes
+            .merge(crate::auth::http::admin_routes())
+            .merge(crate::dashboard::http::routes())
+            .merge(crate::ops::http::routes());
+    }
+    routes
+}
+
+/// What a follower's clients get from the primary ([`crate::ops::follow::http`]), for the same endpoints.
+fn passed_to_primary(app: &App) -> Router<App> {
+    use crate::ops::follow::http::passed_on;
+    let mut routes = auth_passed_to_primary(app).merge(passed_on(&["/api/storage/upload"]));
+    if app.options().api == Api::Full {
+        routes = routes.merge(passed_on(&["/api/admin/{*path}"]));
+    }
+    // Whatever can be presigned is a bucket, the same one from here. Other files only the primary may have.
+    routes.merge(if app.storage().presigns_downloads() {
+        crate::storage::http::file_route()
+    } else {
+        passed_on(&["/api/storage/{id}"])
+    })
+}
+
+fn auth_passed_to_primary(app: &App) -> Router<App> {
+    let routes = crate::ops::follow::http::passed_on(&["/api/auth/{*path}"]);
+    if app.options().api == Api::Full {
+        return routes;
+    }
+    // Off here, whatever the primary has.
+    routes.route("/api/auth/admin/{*path}", axum::routing::any(StatusCode::NOT_FOUND))
+}
+
+/// The router for the requests followers pass on. CORS and the path rate limits have been applied there.
+pub(crate) fn router_for_followers(app: &App) -> Router {
+    primarys_routes(app.options().api).with_state(app.clone())
+}
+
+/// A follower that lost its primary, or is still catching up with it, answers 503, so that a load balancer sends its clients to another server.
+async fn health(State(app): State<App>) -> Response {
+    match app.primary().get().and_then(|p| p.stale()) {
+        None => axum::Json(json!({ "status": "ok" })).into_response(),
+        Some(since) => {
+            let body = json!({ "status": "stale", "upToDateSecsAgo": since.map(|s| s.as_secs()) });
+            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+        }
+    }
 }
 
 /// While the server drains before stopping (`App::begin_drain`), every response asks the client to close the
@@ -289,6 +377,7 @@ async fn sync_handler(
     extensions: axum::http::Extensions,
     headers: HeaderMap,
 ) -> Response {
+    let org = extensions.get::<crate::orgs::SocketOrg>().map(|org| org.0.clone());
     // The client IP the connection's mutations and actions are rate limited by.
     let (ip, from_header) = rate_limits::request_client(&app, &extensions, &headers);
     let slot = match SocketSlot::take(&app, ip, from_header) {
@@ -306,12 +395,18 @@ async fn sync_handler(
     ws.read_buffer_size(READ_BUFFER_SIZE)
         .max_message_size(2 * worker::MAX_MESSAGE_BYTES)
         .max_frame_size(2 * worker::MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot))
+        .on_upgrade(move |socket| handle_socket(app, socket, ip, slot, org))
 }
 
 /// Wire a socket to a sync worker: a reader loop parses frames into the worker's input; a writer task serializes the
 /// worker's output. When the worker stops (fatal error), the writer flushes, closes the socket, and we stop reading.
-async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>, _slot: SocketSlot) {
+async fn handle_socket(
+    app: App,
+    socket: WebSocket,
+    ip: Option<std::net::IpAddr>,
+    _slot: SocketSlot,
+    org: Option<String>,
+) {
     struct Open(App);
     impl Drop for Open {
         fn drop(&mut self) {
@@ -322,11 +417,16 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
     let _open = Open(app.clone());
     let (mut sink, mut stream) = socket.split();
     let closing = app.clone();
-    let (in_tx, mut out_rx) = worker::spawn_from(app, ip);
+    let in_org = org.is_some();
+    let (in_tx, mut out_rx) = match org {
+        Some(name) => worker::spawn_in_org(app, name, ip),
+        None => worker::spawn_from(app, ip),
+    };
     // What the reader may have read that the worker hasn't used yet (`worker::INBOUND_BYTES`).
     let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(worker::INBOUND_BYTES));
 
     let mut writer = tokio::spawn(async move {
+        let mut failed = false;
         loop {
             let msg = tokio::select! {
                 msg = out_rx.recv() => match msg {
@@ -340,6 +440,7 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
                     return;
                 }
             };
+            failed = matches!(msg, ServerMessage::FatalError { .. } | ServerMessage::AuthError { .. });
             // A client that stops reading (while its TCP stack still acknowledges) would otherwise keep this task,
             // its worker and their queues alive for good.
             match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(msg.to_text().into()))).await {
@@ -351,7 +452,10 @@ async fn handle_socket(app: App, socket: WebSocket, ip: Option<std::net::IpAddr>
                 }
             }
         }
-        let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Close(None))).await;
+        // (An org's database was closed under it, or moved to another server: the client connects again at once, and
+        // finds it there. After an error it has its own reasons to wait.)
+        let restart = || axum::extract::ws::CloseFrame { code: 1012, reason: "service restart".into() };
+        let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Close((in_org && !failed).then(restart)))).await;
     });
 
     let reader = async {
@@ -459,6 +563,19 @@ async fn admit(
     Ok((call, identity))
 }
 
+fn failure_response(app: &App, e: &crate::Error, log_lines: Vec<String>) -> Response {
+    if e.is::<crate::error::Unconfirmed>() {
+        let (code, message) = match app.org() {
+            Some(_) => {
+                ("org_lost", "This organization went to another server just now: the call may or may not have run")
+            }
+            None => ("primary_lost", "Another server became the primary just now: the call may or may not have run"),
+        };
+        return crate::auth::AuthFailure::new(503, code, message).into_response();
+    }
+    error_response(&ClientError::from_anyhow(e, app.options().dev), log_lines)
+}
+
 async fn http_query(
     State(app): State<App>,
     extensions: axum::http::Extensions,
@@ -481,7 +598,7 @@ async fn http_query(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok(value) => success_response(&value, None, &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 
@@ -499,7 +616,7 @@ async fn http_mutation(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok((value, ts)) => success_response(&value, Some(ts), &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 
@@ -517,7 +634,7 @@ async fn http_action(
     let log_lines = client_log_lines(&app, run.log_lines);
     match run.result {
         Ok(value) => success_response(&value, None, &log_lines),
-        Err(e) => error_response(&ClientError::from_anyhow(&e, app.options().dev), log_lines),
+        Err(e) => failure_response(&app, &e, log_lines),
     }
 }
 

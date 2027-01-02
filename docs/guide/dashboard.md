@@ -41,11 +41,13 @@ You can run as a user through a short-lived, audited impersonation session, unle
 | Files | Upload, preview, download, or delete stored files, including with private storage. |
 | Scheduler | Inspect crons, run a cron now, cancel jobs, retry failures, and browse finished-job history. |
 | Workflows | Inspect workflow state and recorded steps, or cancel a run. |
+| Orgs | With a [database per organization](/guide/organizations): find an organization, open its own data, jobs, logs and backups, see how busy the servers are, move an organization, or empty a server. |
+| Servers | With [several servers](/operations/several-servers): see which are there and up to date, add one, or have one leave. |
 | Migrations | Check schema state, preview changes, run/cancel/restart migrations, and inspect failures. |
 | Backups | Create/download backups, configure schedules and destinations, and stage restores. |
 | Analytics | Query the optional DuckDB copy and export results as CSV or Parquet. |
 | Environment | Add or update reactive app variables read through `ctx.env`. |
-| Settings | Configure auth providers, SMTP, redirects, sign-ups, email templates, CORS, trusted proxy headers, and request rate limits. |
+| Settings | Configure auth providers, SMTP, redirects, sign-ups, email templates, CORS, trusted proxy headers, and request rate limits. [Replace the server key](/operations/server-key). |
 | Audit log | Review administrator edits, settings changes, impersonation, function runs, and recovery operations. |
 | Account | Manage the administrator's own second factor and recovery codes, and see and revoke the administrator's own sessions. |
 

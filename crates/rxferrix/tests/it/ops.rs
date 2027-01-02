@@ -1414,6 +1414,41 @@ async fn backup_and_other_dir() -> (TestApp, tempfile::TempDir, PathBuf, tempfil
     (t, target_dir, archive, dest)
 }
 
+/// A backup with the key from before it was replaced doesn't bring it back: whoever took it would be let in again.
+#[tokio::test]
+async fn a_restore_doesnt_bring_a_replaced_key_back() {
+    let (t, target_dir, archive, _dest) = backup_and_other_dir().await;
+    let (_t, _target, other, _dest) = backup_and_other_dir().await;
+    let dest = tempfile::tempdir().unwrap();
+    let secret = dest.path().join("auth_secret.key");
+    std::fs::copy(t.dir().join("auth_secret.key"), &secret).unwrap();
+    let restore = |archive: &Path| {
+        let args = ["app", "restore", archive.to_str().unwrap(), "--dir", dest.path().to_str().unwrap()];
+        std::thread::scope(|s| s.spawn(|| rxferrix::RxFerrix::new().run_args(args.map(Into::into))).join().unwrap())
+    };
+    restore(&archive).unwrap();
+    // Also not one that was made in the middle of it.
+    let mut archives = vec![archive];
+    for step in ["new", "use", "finish"] {
+        let args = ["app", "key", step, "--dir", dest.path().to_str().unwrap()];
+        rxferrix::RxFerrix::new().run_args(args.map(Into::into)).unwrap();
+        let file = std::fs::read_to_string(&secret).unwrap();
+        for archive in &archives {
+            restore(archive).unwrap();
+            assert_eq!(std::fs::read_to_string(&secret).unwrap(), file, "after `{step}`");
+        }
+        let app = App::open(dest.path(), AppOptions::default()).await.unwrap();
+        let target = BackupTarget::parse(target_dir.path().to_str().unwrap(), dest.path()).unwrap();
+        let spec = BackupSpec { include_aux: false, include_files: false, include_secret: true };
+        let info = backup::create(&app, &spec, &target, false).await.unwrap();
+        archives.push(archive_path(target_dir.path(), &info));
+    }
+    // One of another app has another key: that is needed.
+    restore(&other).unwrap();
+    assert_ne!(std::fs::read_to_string(&secret).unwrap().lines().count(), 2);
+    assert_eq!(pair_texts(dest.path()).await, ["one a", "one b"]);
+}
+
 async fn pair_texts(dir: &Path) -> Vec<String> {
     let app = App::open(dir, AppOptions::default()).await.unwrap();
     let texts = app.query::<all_pairs>(()).await.unwrap().into_iter().map(|p| p.value.text).collect();

@@ -376,8 +376,21 @@ impl Manager {
                 }
             }
             let Some(app) = self.app.upgrade() else { return };
-            self.pump(&app).await;
+            let mut failures = app.db().gate().failures();
+            let lost = tokio::select! {
+                biased;
+                _ = failures.wait_for(|failed| *failed) => true,
+                () = self.pump(&app) => false,
+            };
             drop(app);
+            if lost {
+                // What it waits for will never be published. The database is being closed, and its connections with
+                // it: nothing holds that up, nor is anyone told anything any more.
+                let mut rx = std::mem::replace(&mut self.rx, mpsc::channel(1).1);
+                drop(self);
+                while rx.recv().await.is_some() {}
+                return;
+            }
             self.publish_stats();
             #[cfg(debug_assertions)]
             self.check_invariants();

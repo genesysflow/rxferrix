@@ -261,7 +261,7 @@ The sign-in endpoints are rate limited per client IP: 10 credential checks (sign
 
 Checking a password takes about 19 MiB of memory and a core for tens of milliseconds, so the server bounds how much of it goes on at once: together, password hashes take at most a quarter of the memory of the machine or container, and there is at most one per core. Change the memory with `--password-hash-memory 128MB` or `AuthConfig::password_hash_memory(bytes)`; more of it never runs more than one per core. An imported argon2 hash made with more memory than all of that still runs, by itself, so its user can sign in: leave room for it. Further sign-ins wait their turn for up to 5 seconds, then get 503 `busy` with `Retry-After`: the password was not checked, so tell the user to try again. One client IP gets a quarter of the waiting line, and 429 `rate_limited` past it.
 
-The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app.
+The data directory's `auth_secret.key` signs built-in sessions and encrypts secrets. Preserve it when moving or restoring the app. If someone else gets it, [replace it](/operations/server-key): nobody is signed out.
 
 Dashboard administrators can update providers, SMTP, redirects, sign-up settings, token lifetimes, and CORS without restarting. Values explicitly fixed in code, flags, or environment take precedence. Admin changes and impersonation sessions are audited.
 

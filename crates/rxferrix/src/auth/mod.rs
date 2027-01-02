@@ -44,6 +44,7 @@ pub(crate) mod apple;
 pub(crate) mod effective;
 pub(crate) mod external_cache;
 pub(crate) mod hashing;
+pub(crate) mod keyfile;
 pub(crate) mod password;
 pub(crate) mod secretbox;
 pub(crate) mod session_cache;

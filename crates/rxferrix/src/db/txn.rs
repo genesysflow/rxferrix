@@ -29,6 +29,7 @@ pub struct WriteTxn {
     /// Run after a successful `COMMIT`, before its write-log entries are published; dropped on rollback (see
     /// [`WriteTxn::on_commit`]).
     pub(super) on_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    pub(super) on_published: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// The mutation timeout, while the mutation's handler runs ([`WriteTxn::set_deadline`]).
     pub(super) deadline: Mutex<Option<Arc<Deadline>>>,
 }
@@ -88,12 +89,17 @@ impl WriteTxn {
         self.with_state(|s| Ok(s.now)).unwrap_or(0.0)
     }
 
-    /// Run `f` once this transaction has committed (never if it rolls back). Used for side effects outside the
-    /// database that must follow the commit, e.g. deleting a stored file's blob. `f` runs synchronously right after
+    /// Run `f` once this transaction has committed (never if it rolls back). `f` runs synchronously right after
     /// `COMMIT`, under the writer lock and before the batch's write-log entries are published, so it should only
     /// update in-memory state or hand work off (e.g. `tokio::spawn`), never wait for the writer.
     pub(crate) fn on_commit(&self, f: impl FnOnce() + Send + 'static) {
         self.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    /// The same once the commit can't be lost with this server any more either ([`super::gate`]): for what can't be
+    /// undone, such as deleting a stored file's blob.
+    pub(crate) fn on_published(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_published.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
     /// Commit. Returns the new ts, or the current ts if no document was written (then ts is not bumped), once the
@@ -126,6 +132,7 @@ impl WriteTxn {
         state.check_whole()?;
         let (done, committed) = tokio::sync::oneshot::channel();
         let on_commit = std::mem::take(&mut *self.on_commit.lock().unwrap_or_else(|e| e.into_inner()));
+        let on_published = std::mem::take(&mut *self.on_published.lock().unwrap_or_else(|e| e.into_inner()));
         let writes = !state.writes.is_empty() || state.force_ts_bump;
         let ts = state.prev_ts + u64::from(writes);
         let response = before_commit(&state.conn, ts)?;
@@ -139,19 +146,28 @@ impl WriteTxn {
             _ => 0,
         };
         let entry = writes.then(|| CommitEntry { ts, writes: std::mem::take(&mut state.writes) });
-        let member = Member { entry, journaled, on_commit, done, result: Ok(()) };
+        let member = Member { entry, journaled, on_commit, on_published, done, result: Ok(()) };
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish([member], meta, response)?;
+        let conn = state.take_conn();
+        let gate = conn.gate().clone();
+        conn.finish([member], meta, response)?;
         match committed.await {
-            Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Ok(())) if writes => Ok(ts),
+            // (It read something, which another server may have changed.)
+            Ok(Ok(())) => gate.current().await.map(|()| ts),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }
 
     /// Commit a transaction that holds several commits, each ended with [`WriteState::end_commit`] (nothing may have
     /// been written after the last one), at least one. Returns the ts of the last, once the batch has committed.
-    pub(super) async fn commit_replayed(&self, commits: Vec<ReplayedCommit>) -> anyhow::Result<u64> {
+    /// `responses` are recorded with them.
+    pub(super) async fn commit_replayed(
+        &self,
+        commits: Vec<ReplayedCommit>,
+        responses: Vec<dedup::Record>,
+    ) -> anyhow::Result<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         let state = state.context("the mutation's transaction has already finished")?;
         state.check_whole()?;
@@ -165,14 +181,21 @@ impl WriteTxn {
             .map(|ReplayedCommit { entry, journaled }| {
                 let (done, wait) = tokio::sync::oneshot::channel();
                 committed = Some(wait);
-                Member { entry: Some(entry), journaled, on_commit: Vec::new(), done, result: Ok(()) }
+                Member {
+                    entry: Some(entry),
+                    journaled,
+                    on_commit: Vec::new(),
+                    on_published: Vec::new(),
+                    done,
+                    result: Ok(()),
+                }
             })
             .collect();
         let meta = (ts, state.now, state.last_creation_time);
-        state.take_conn().finish(members, meta, None)?;
+        state.take_conn().finish(members, meta, responses)?;
         match committed.expect("at least one commit").await {
             Ok(Ok(())) => Ok(ts),
-            Ok(Err(e)) => bail!("{e}"),
+            Ok(Err(e)) => Err(e.into()),
             Err(_) => bail!("the write batch was dropped before it committed"),
         }
     }

@@ -20,11 +20,19 @@ const NONCE_LEN: usize = 24;
 /// Seals and opens secrets with the server's settings key.
 pub(crate) struct SecretBox {
     cipher: XChaCha20Poly1305,
+    /// These only open: the server secret was, or is being, replaced (`super::keyfile`).
+    others: Vec<XChaCha20Poly1305>,
 }
 
 impl SecretBox {
     pub fn new(key: [u8; 32]) -> SecretBox {
-        SecretBox { cipher: XChaCha20Poly1305::new(&key.into()) }
+        SecretBox { cipher: XChaCha20Poly1305::new(&key.into()), others: Vec::new() }
+    }
+
+    /// Also open what was sealed with `keys`.
+    pub fn and_open(mut self, keys: impl IntoIterator<Item = [u8; 32]>) -> SecretBox {
+        self.others.extend(keys.into_iter().map(|key| XChaCha20Poly1305::new(&key.into())));
+        self
     }
 
     /// Encrypt `plaintext`, bound to `aad` (the setting's key).
@@ -51,9 +59,10 @@ impl SecretBox {
         }
         let (nonce, ciphertext) = raw.split_at(NONCE_LEN);
         let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
-        self.cipher
-            .decrypt(&XNonce::from(nonce), Payload { msg: ciphertext, aad: aad.as_bytes() })
-            .map_err(|_| anyhow::anyhow!("secret could not be decrypted (wrong auth_secret.key, or tampered)"))
+        std::iter::once(&self.cipher)
+            .chain(&self.others)
+            .find_map(|c| c.decrypt(&XNonce::from(nonce), Payload { msg: ciphertext, aad: aad.as_bytes() }).ok())
+            .context("secret could not be decrypted (wrong auth_secret.key, or tampered)")
     }
 }
 
@@ -70,6 +79,9 @@ mod tests {
         assert_eq!(b.open("oauth", &sealed).unwrap(), b"s3cret");
         assert!(b.open("smtp", &sealed).is_err(), "bound to its setting");
         assert!(SecretBox::new([4u8; 32]).open("oauth", &sealed).is_err(), "other key");
+        let newer = SecretBox::new([4u8; 32]).and_open([[3u8; 32]]);
+        assert_eq!(newer.open("oauth", &sealed).unwrap(), b"s3cret", "sealed with the earlier key");
+        assert!(newer.open("smtp", &sealed).is_err() && b.open("oauth", &newer.seal("oauth", b"x")).is_err());
         let mut raw = BASE64URL_NOPAD.decode(&sealed.as_bytes()[3..]).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;

@@ -1,10 +1,11 @@
 /**
  * Admin-only HTTP endpoints (`/api/admin/*`): the execution log, the job history and stats live in `aux.db`, outside the reactive
  * database, so they are read over HTTP with the admin's bearer token instead of through the sync protocol; so are
- * backups, export and import, and impersonation (docs/CONTRACT.md §4.2).
+ * backups, export and import, and impersonation (docs/CONTRACT.md §4.2). In an org's dashboard, that org's.
  */
 import { RxFerrixError, type RxFerrixAuth } from "@rxferrix/client";
 import type {
+  ClusterStatus,
   BackupInfo,
   BackupListing,
   ClientIp,
@@ -12,6 +13,7 @@ import type {
   LargeDocuments,
   ExportFormat,
   Impersonation,
+  KeyStanding,
   ImportMode,
   ImportReport,
   JobHistoryFilter,
@@ -19,6 +21,7 @@ import type {
   LogEntry,
   LogFilter,
   OlapResult,
+  OrgsStatus,
   OlapStatus,
   PhaseSeries,
   ReplicationSnapshot,
@@ -30,6 +33,7 @@ import type {
   WriterHolder,
 } from "./api.js";
 import { errorText } from "./format.js";
+import { ORG } from "./router.svelte.js";
 import { readSse } from "./sse.js";
 
 /** `filter` as a query string, without what is unset. */
@@ -43,6 +47,9 @@ export function filterQuery(filter: LogFilter | JobHistoryFilter): string {
   return s ? `?${s}` : "";
 }
 
+/** Where the server has the API of the database this dashboard is about: an org's is below its own URL. */
+export const API_ROOT = ORG ? `/api/orgs/${ORG}` : "";
+
 /** `fetch` with `Authorization: Bearer <admin access token>`, retrying once with a refreshed token on 401. */
 export async function adminFetch(auth: RxFerrixAuth, path: string, init: RequestInit = {}): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
@@ -50,7 +57,7 @@ export async function adminFetch(auth: RxFerrixAuth, path: string, init: Request
     if (!token) throw new RxFerrixError("Not signed in", { code: "unauthenticated" });
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${token}`);
-    const res = await fetch(path, { ...init, headers });
+    const res = await fetch(API_ROOT + path, { ...init, headers });
     if (res.status === 401 && attempt === 0) continue;
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as { errorMessage?: string; errorData?: { code: string } } | null;
@@ -386,6 +393,18 @@ export async function waitForRestart(timeoutMs = 120_000, interval = 500): Promi
   return false;
 }
 
+/** Resolves once an org's staged restore is applied, or failed: its database is closed and opened again for it. */
+export async function waitForOrgRestore(auth: RxFerrixAuth, timeoutMs = 60_000, interval = 500): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, interval));
+    // Refused for a moment while it is closed.
+    const state = await getJson<RestoreState>(auth, "/api/admin/restore").catch(() => null);
+    if (state && (!state.pendingRestore || state.pendingRestore.error)) return true;
+  }
+  return false;
+}
+
 export async function createBackup(
   auth: RxFerrixAuth,
   options: { includeAux: boolean; includeFiles: boolean },
@@ -399,6 +418,41 @@ export function downloadBackup(auth: RxFerrixAuth, name: string): Promise<Downlo
 
 export async function deleteBackup(auth: RxFerrixAuth, name: string): Promise<void> {
   await adminFetch(auth, `/api/admin/backups/${encodeURIComponent(name)}`, { method: "DELETE" });
+}
+
+/** `GET /api/admin/orgs`: how many org databases are open, or null for an app without orgs. */
+export function fetchOrgsStatus(auth: RxFerrixAuth): Promise<OrgsStatus | null> {
+  return statusOf<OrgsStatus>(auth, "/api/admin/orgs");
+}
+
+/** `GET /api/admin/servers`: the servers that elect their primary, or null on a server of its own. */
+export function fetchServers(auth: RxFerrixAuth): Promise<ClusterStatus | null> {
+  return statusOf<ClusterStatus>(auth, "/api/admin/servers");
+}
+
+/** `DELETE /api/admin/servers/{name}`: have it leave. It goes on until what it has is elsewhere. */
+export async function removeServer(auth: RxFerrixAuth, name: string): Promise<void> {
+  await adminFetch(auth, `/api/admin/servers/${encodeURIComponent(name)}`, { method: "DELETE" });
+}
+
+/** `POST /api/admin/servers/{name}/keep`: one that is leaving stays after all. */
+export async function keepServer(auth: RxFerrixAuth, name: string): Promise<void> {
+  await post(auth, `/api/admin/servers/${encodeURIComponent(name)}/keep`);
+}
+
+/** `GET /api/admin/key`: which keys the servers go by, and what there is to do next. */
+export function fetchKey(auth: RxFerrixAuth): Promise<KeyStanding> {
+  return getJson<KeyStanding>(auth, "/api/admin/key");
+}
+
+/** `POST /api/admin/key`: make a new key, which is to replace the one in use. */
+export function replaceKey(auth: RxFerrixAuth, password: string): Promise<KeyStanding> {
+  return postJson<KeyStanding>(auth, "/api/admin/key", { password });
+}
+
+/** `POST /api/admin/key/next`: have the servers do the next thing, if it is theirs to do. */
+export async function nextKeyStep(auth: RxFerrixAuth): Promise<void> {
+  await post(auth, "/api/admin/key/next");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

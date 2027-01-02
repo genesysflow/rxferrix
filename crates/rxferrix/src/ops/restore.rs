@@ -370,6 +370,7 @@ pub fn apply_pending(dir: &Path, storage_dir: Option<PathBuf>) -> crate::Result<
 pub struct RestartHandle {
     exit_code: Option<i32>,
     tx: Arc<tokio::sync::watch::Sender<bool>>,
+    check: Option<Arc<dyn Fn() -> crate::Result<()> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for RestartHandle {
@@ -384,7 +385,16 @@ impl std::fmt::Debug for RestartHandle {
 impl RestartHandle {
     /// Restarts exit with `exit_code` (`None`: restarting is not available).
     pub fn new(exit_code: Option<i32>) -> Self {
-        RestartHandle { exit_code, tx: Default::default() }
+        RestartHandle { exit_code, ..Default::default() }
+    }
+
+    /// Only when `check` has nothing against it.
+    pub(crate) fn if_ok(self, check: impl Fn() -> crate::Result<()> + Send + Sync + 'static) -> Self {
+        RestartHandle { check: Some(Arc::new(check)), ..self }
+    }
+
+    pub(crate) fn check(&self) -> crate::Result<()> {
+        self.check.as_ref().map_or(Ok(()), |check| check())
     }
 
     pub fn exit_code(&self) -> Option<i32> {

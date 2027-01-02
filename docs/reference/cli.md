@@ -88,6 +88,12 @@ For a compiled app, replace `cargo run --` with its path, such as `./target/rele
 | `migrate --dir DIR` | Run pending migrations. | No; use the dashboard or `serve --migrate` while serving. |
 | `migrate status --dir DIR` | Show migration progress offline. | No; use the dashboard while serving. |
 | `env list`, `env set NAME [VALUE]`, `env unset NAME` | Manage app variables offline. | No; use the dashboard while serving. |
+| `key replace --dir DIR` | [Replace the server key](/operations/server-key) of the only server. | Yes; restart it afterwards. |
+| `key new\|use\|finish --dir DIR` | The same for several servers, step by step. `--print` prints the new file and changes nothing. | Yes; restart them one after another. |
+| `key status --dir DIR` | Which key is in use, and whether it is being replaced. | Yes. |
+| `servers list --dir DIR` | Show [several servers](/operations/several-servers#add-or-remove-servers) and how they are. | Yes; it asks them. |
+| `servers remove NAME --dir DIR` | Take one of them away. `--cancel` has it stay. | Yes; the others go on. |
+| `servers begin --dir DIR` | Have [several servers](/operations/several-servers#when-most-of-them-are-lost) go on with this one's database. Without `--yes`, only show its last commit. | No; stop them first. |
 | `admin create EMAIL` | Create a dashboard administrator. | No; a running server prints a setup link for the first one. |
 | `admin reset-password EMAIL` | Reset an administrator's password. | No; stop the server first. |
 | `admin disable-2fa EMAIL` | Remove a lost administrator second factor. | No; stop the server first. |
@@ -106,12 +112,22 @@ Run a command's `--help` for its full options. Always pass the same `--dir` used
 | `--public-url URL` | Public backend URL for links and OAuth callbacks. |
 | `--auth-redirect-url URL` | Allowed frontend auth return URL; repeatable. |
 | `--migrate` | Run pending migrations in the background after startup. |
-| `--takeover[=require\|auto]` | Replace the server using the same data directory. |
+| `--takeover[=require\|auto]` | Replace the server using the same data directory. `auto` starts as usual if there is none, and does nothing with `--servers`, `--join`, or `--follow`. |
 | `--lock-wait 2m` | Wait for another server to let go of the data directory (default: fail at once). |
 | `--fsync-commits[=false]` | Wait for disk durability before acknowledging commits (default on; `=false` turns it off). |
 | `--metrics` | Expose Prometheus metrics at `/metrics`. |
 | `--backup-every 6h` | Enable scheduled backups. |
 | `--replicate-to LOCATION` | Enable continuous replication. |
+| `--followers ADDRESS` | Let [followers](/operations/followers) connect to this address. |
+| `--follow HOST:PORT` | Be a [follower](/operations/followers) of the server with that `--followers` address. |
+| `--follow-stale-after 60s` | With `--follow`: when `/api/health` starts to answer 503 (`0s`: never). |
+| `--follower-grace 1h`, `--follower-max-pending 1GB` | How long, and how much, changes are kept for a follower or another of the `--servers` that is away. Past it, that one gets a new copy. |
+| `--servers a=HOST:PORT,b=HOST:PORT,c=HOST:PORT` | Be one of [several servers](/operations/several-servers) that elect their primary. A server that isn't in the list joins them, if it has a `--server-address`. |
+| `--join HOST:PORT` | Be [one more](/operations/several-servers#add-or-remove-servers) of those servers, while they run. Needs `--server-name` and `--server-address`. |
+| `--server-name NAME` | With `--servers`: which of them this one is. With `--join`: its name, which no other has. |
+| `--server-address HOST:PORT` | Where the other servers reach this one, if not where `--servers` says. |
+| `--server-group GROUP`, `--server-max-orgs N` | With a [database per organization](/guide/organizations#several-servers): the group this server is in, and the most organizations it gets. |
+| `--primary-after 5s` | With `--servers`: how long the primary may be silent before another is elected. |
 | `--olap` | Enable the analytics copy; also requires the `olap` Cargo feature. |
 | `--olap-memory 2GB`, `--olap-threads N`, `--olap-temp-limit 4GB` | DuckDB's memory, threads, and disk spill cap (defaults: a quarter of the memory, half the cores, 4 GB). |
 

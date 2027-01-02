@@ -299,7 +299,36 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
     .await
 }
 
-/// The user behind an external JWT subject (`super::jwt`): the `_accounts` row `(provider = issuer,
+/// The user of an external JWT subject and their account; `Err`: the account of a user that is gone.
+async fn external_account(
+    db: QueryDb,
+    provider: String,
+    subject: String,
+) -> crate::Result<Option<Result<(Id<User>, Id<Account>), Id<Account>>>> {
+    let account = db
+        .query::<Account>()
+        .with_index(Account::by_provider_account, |q| {
+            q.eq(Account::provider, provider).eq(Account::provider_account_id, subject)
+        })
+        .first()
+        .await?;
+    Ok(match account {
+        Some(a) if db.get(a.user).await?.is_some() => Some(Ok((a.user, a.id))),
+        Some(a) => Some(Err(a.id)),
+        None => None,
+    })
+}
+
+/// The user behind an external JWT subject, if it was seen before ([`create_external_user`]).
+pub(crate) async fn find_external_user(
+    app: &App,
+    claims: &super::jwt::ExternalClaims,
+) -> crate::Result<Option<(Id<User>, Id<Account>)>> {
+    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
+    Ok(app.read(|db| external_account(db, provider, subject)).await?.and_then(|found| found.ok()))
+}
+
+/// Create the user behind an external JWT subject (`super::jwt`): the `_accounts` row `(provider = issuer,
 /// providerAccountId = subject)` links it, and is created together with a fresh `_users` row the first time the
 /// subject is seen.
 ///
@@ -309,33 +338,15 @@ pub(crate) async fn oauth_would_create(app: &App, provider: &str, profile: &Exte
 /// magic links can't be used to take it over either), plus `name` and `picture`. The profile is not updated on later
 /// sign-ins (apps can do that from the claims they receive through their own functions).
 ///
-/// Returns the user id; looks up first in a snapshot so that known subjects cost no write.
-pub(crate) async fn external_user(
+/// After [`find_external_user`], so that known subjects cost no write.
+pub(crate) async fn create_external_user(
     app: &App,
     claims: &super::jwt::ExternalClaims,
 ) -> crate::Result<(Id<User>, Id<Account>)> {
-    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
-    let lookup = |db: QueryDb, provider: String, subject: String| async move {
-        let account = db
-            .query::<Account>()
-            .with_index(Account::by_provider_account, |q| {
-                q.eq(Account::provider, provider).eq(Account::provider_account_id, subject)
-            })
-            .first()
-            .await?;
-        Ok::<_, crate::Error>(match account {
-            Some(a) if db.get(a.user).await?.is_some() => Some(Ok((a.user, a.id))),
-            Some(a) => Some(Err(a.id)),
-            None => None,
-        })
-    };
-    let (p, s) = (provider.clone(), subject.clone());
-    if let Some(Ok(found)) = app.read(|db| lookup(db, p, s)).await? {
-        return Ok(found);
-    }
     let claims = claims.clone();
+    let (provider, subject) = (claims.issuer.clone(), claims.subject.clone());
     app.write(|db| async move {
-        match lookup(db.share(), provider.clone(), subject.clone()).await? {
+        match external_account(db.share(), provider.clone(), subject.clone()).await? {
             Some(Ok(found)) => return Ok(found),
             // An account whose user is gone (shouldn't happen: delete_user removes accounts): replace it.
             Some(Err(stale)) => db.delete(stale).await?,
@@ -465,34 +476,64 @@ pub(crate) async fn create_impersonation_session(
     let refresh = format!("{}{}", crate::auth::tokens::IMPERSONATION_REFRESH_PREFIX, random_token());
     let refresh_token_hash = keys.hash_token(&refresh);
     let expires_at = now + ttl_ms;
-    let found = app
-        .write(|db| async move {
-            // An id of another table is "no such user", not an error.
-            if db.get(user).await.ok().flatten().is_none() {
-                return Ok(None);
-            }
-            let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
-            let session = Session {
-                user: Some(user),
-                admin: None,
-                refresh_token_hash,
-                expires_at,
-                user_agent: Some(format!("impersonation by {admin_email}").chars().take(512).collect()),
-                ip: client.ip,
-                last_used_at: now,
-                impersonated_by: Some(admin),
-            };
-            let id = db.insert(session).await?;
-            let mut details = purpose;
-            details["sessionId"] = id.to_string().into();
-            details["expiresAt"] = expires_at.into();
-            let rec =
-                crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
-            crate::audit::record(&db, Some(admin), rec).await?;
-            Ok(Some(id))
-        })
-        .await?;
+    let session = Session {
+        user: Some(user),
+        admin: None,
+        refresh_token_hash,
+        expires_at,
+        user_agent: None,
+        ip: client.ip,
+        last_used_at: now,
+        impersonated_by: Some(admin),
+    };
+    let found =
+        app.write(|db| async move { impersonation_session_in(&db, admin, user, session, purpose).await }).await?;
     Ok(found.map(|id| (id, refresh, expires_at)))
+}
+
+async fn impersonation_session_in(
+    db: &MutationDb,
+    admin: Id<Admin>,
+    user: Id<User>,
+    mut session: Session,
+    purpose: serde_json::Value,
+) -> crate::Result<Option<Id<Session>>> {
+    // An id of another table is "no such user", not an error.
+    if db.get(user).await.ok().flatten().is_none() {
+        return Ok(None);
+    }
+    let admin_email = db.get(admin).await?.map(|a| a.value.email).unwrap_or_default();
+    session.user_agent = Some(format!("impersonation by {admin_email}").chars().take(512).collect());
+    let expires_at = session.expires_at;
+    let id = db.insert(session).await?;
+    let mut details = purpose;
+    details["sessionId"] = id.to_string().into();
+    details["expiresAt"] = expires_at.into();
+    let rec = crate::audit::Record::new("impersonate").target("_users", Some(user.to_string())).details(details);
+    crate::audit::record(db, Some(admin), rec).await?;
+    Ok(Some(id))
+}
+
+/// The same for as long as one function runs, without tokens: nobody can sign in with it.
+pub(crate) async fn session_for_run_in(
+    db: &MutationDb,
+    admin: Id<Admin>,
+    user: Id<User>,
+    now: f64,
+    purpose: serde_json::Value,
+) -> crate::Result<Option<Id<Session>>> {
+    let session = Session {
+        user: Some(user),
+        admin: None,
+        // (The hash of nothing.)
+        refresh_token_hash: random_token(),
+        expires_at: now + 300_000.0,
+        user_agent: None,
+        ip: None,
+        last_used_at: now,
+        impersonated_by: Some(admin),
+    };
+    impersonation_session_in(db, admin, user, session, purpose).await
 }
 
 pub(crate) async fn delete_session_in(db: &MutationDb, session: Id<Session>) -> crate::Result<()> {
@@ -533,33 +574,52 @@ pub(crate) async fn delete_session(app: &App, session: Id<Session>) -> crate::Re
     app.write(|db| async move { delete_session_in(&db, session).await }).await
 }
 
+/// The session whose current refresh token has one of `hashes` ([`Keys::stored_hashes`]).
+async fn session_by_refresh(db: &QueryDb, hashes: &[String]) -> crate::Result<Option<Doc<Session>>> {
+    for hash in hashes {
+        let found = db
+            .query::<Session>()
+            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash.clone()))
+            .first()
+            .await?;
+        // The index lookup matched the keyed hash; compare again in constant time for good measure.
+        if let Some(session) = found.filter(|s| ct_eq(&s.refresh_token_hash, hash)) {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+/// The code whose link token has one of `hashes` ([`Keys::stored_hashes`]).
+async fn code_by_token(db: &QueryDb, hashes: &[String]) -> crate::Result<Option<Doc<VerificationCode>>> {
+    for hash in hashes {
+        let found = db
+            .query::<VerificationCode>()
+            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
+            .first()
+            .await?;
+        if let Some(row) = found.filter(|row| ct_eq(&row.token_hash, hash)) {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
 /// Delete the session whose current refresh token is `refresh` (sign-out with a refresh token). Checked in a
 /// snapshot first: an unknown token (the endpoint is unauthenticated) never takes the write lock.
 pub(crate) async fn delete_session_by_refresh(app: &App, keys: &Keys, refresh: &str) -> crate::Result<bool> {
-    let hash = keys.hash_token(refresh);
+    let hashes = keys.stored_hashes(refresh);
     let known = app
         .read(|db| {
-            let hash = hash.clone();
-            async move {
-                Ok(db
-                    .query::<Session>()
-                    .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
-                    .first()
-                    .await?
-                    .is_some())
-            }
+            let hashes = hashes.clone();
+            async move { Ok(session_by_refresh(&db, &hashes).await?.is_some()) }
         })
         .await?;
     if !known {
         return Ok(false);
     }
     app.write(|db| async move {
-        let session = db
-            .query::<Session>()
-            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash))
-            .first()
-            .await?;
-        match session {
+        match session_by_refresh(&db, &hashes).await? {
             Some(s) => {
                 delete_session_in(&db, s.id).await?;
                 Ok(true)
@@ -618,22 +678,14 @@ pub(crate) async fn rotate_refresh_token(
     ttl_ms: f64,
     grace_ms: f64,
 ) -> crate::Result<RefreshOutcome> {
-    let hash = keys.hash_token(refresh);
+    let hashes = keys.stored_hashes(refresh);
     // Derived from the token it replaces (`Keys::next_refresh_token`), so that the same refresh asked again within
     // the grace window can be given the same answer.
     let new_refresh = keys.next_refresh_token(refresh);
     let new_hash = keys.hash_token(&new_refresh);
+    let given = keys.given_successors(refresh);
     app.write(|db| async move {
-        let current = db
-            .query::<Session>()
-            .with_index(Session::by_refresh_token_hash, |q| q.eq(Session::refresh_token_hash, hash.clone()))
-            .first()
-            .await?;
-        if let Some(s) = current {
-            // The index lookup matched the keyed hash; compare again in constant time for good measure.
-            if !ct_eq(&s.refresh_token_hash, &hash) {
-                return Ok(RefreshOutcome::Invalid);
-            }
+        if let Some(s) = session_by_refresh(&db, &hashes).await? {
             if s.expires_at <= now {
                 delete_session_in(&db, s.id).await?;
                 return Ok(RefreshOutcome::Expired);
@@ -643,9 +695,9 @@ pub(crate) async fn rotate_refresh_token(
                 (None, Some(a)) => Principal::Admin(a),
                 (None, None) => anyhow::bail!("session {} has no owner", s.id),
             };
-            db.insert(UsedRefreshToken { session: s.id, token_hash: hash, rotated_at: now }).await?;
             let mut session = s.value;
-            session.refresh_token_hash = new_hash;
+            let used = std::mem::replace(&mut session.refresh_token_hash, new_hash);
+            db.insert(UsedRefreshToken { session: s.id, token_hash: used, rotated_at: now }).await?;
             // Impersonation sessions keep their fixed expiry; others slide.
             if session.impersonated_by.is_none() {
                 session.expires_at = now + ttl_ms;
@@ -664,11 +716,17 @@ pub(crate) async fn rotate_refresh_token(
                 impersonated,
             });
         }
-        let used = db
-            .query::<UsedRefreshToken>()
-            .with_index(UsedRefreshToken::by_token_hash, |q| q.eq(UsedRefreshToken::token_hash, hash))
-            .first()
-            .await?;
+        let mut used = None;
+        for hash in hashes {
+            used = db
+                .query::<UsedRefreshToken>()
+                .with_index(UsedRefreshToken::by_token_hash, |q| q.eq(UsedRefreshToken::token_hash, hash))
+                .first()
+                .await?;
+            if used.is_some() {
+                break;
+            }
+        }
         match used {
             // Rotated a moment ago. If its successor is still the session's token, this is the same refresh asked
             // again (the answer was lost on the way, or two tabs refreshed at once): the same answer, and nothing
@@ -676,9 +734,10 @@ pub(crate) async fn rotate_refresh_token(
             // that, past the grace window, revokes the session.
             Some(u) if now - u.rotated_at < grace_ms => {
                 let Some(s) = db.get(u.session).await? else { return Ok(RefreshOutcome::Invalid) };
-                if !ct_eq(&s.refresh_token_hash, &new_hash) || s.expires_at <= now {
+                let given = given.into_iter().find(|(_, hash)| ct_eq(&s.refresh_token_hash, hash));
+                let Some((new_refresh, _)) = given.filter(|_| s.expires_at > now) else {
                     return Ok(RefreshOutcome::Stale);
-                }
+                };
                 let principal = match (s.user, s.admin) {
                     (Some(u), _) => Principal::User(u),
                     (None, Some(a)) => Principal::Admin(a),
@@ -770,18 +829,10 @@ pub(crate) async fn peek_token(
     token: &str,
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(token);
+    let hashes = keys.stored_hashes(token);
     app.read(|db| async move {
-        let row = db
-            .query::<VerificationCode>()
-            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
-            .first()
-            .await?;
-        let Some(row) = row else { return Ok(None) };
-        let valid = row.purpose == purpose
-            && ct_eq(&row.token_hash, &hash)
-            && row.attempts < MAX_CODE_ATTEMPTS
-            && row.expires_at > now;
+        let Some(row) = code_by_token(&db, &hashes).await? else { return Ok(None) };
+        let valid = row.purpose == purpose && row.attempts < MAX_CODE_ATTEMPTS && row.expires_at > now;
         Ok(valid.then_some(row.value))
     })
     .await
@@ -795,15 +846,10 @@ pub(crate) async fn consume_token(
     token: &str,
     now: f64,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(token);
+    let hashes = keys.stored_hashes(token);
     app.write(|db| async move {
-        let row = db
-            .query::<VerificationCode>()
-            .with_index(VerificationCode::by_token_hash, |q| q.eq(VerificationCode::token_hash, hash.clone()))
-            .first()
-            .await?;
-        let Some(row) = row else { return Ok(None) };
-        if row.purpose != purpose || !ct_eq(&row.token_hash, &hash) || row.attempts >= MAX_CODE_ATTEMPTS {
+        let Some(row) = code_by_token(&db, &hashes).await? else { return Ok(None) };
+        if row.purpose != purpose || row.attempts >= MAX_CODE_ATTEMPTS {
             return Ok(None);
         }
         db.delete(row.id).await?;
@@ -839,7 +885,7 @@ pub(crate) async fn check_code(
     now: f64,
     consume: bool,
 ) -> crate::Result<Option<VerificationCode>> {
-    let hash = keys.hash_token(code.trim());
+    let hashes = keys.stored_hashes(code.trim());
     app.write(|db| async move {
         let Some(row) = codes_for(&db, &email, purpose).await?.into_iter().next() else { return Ok(None) };
         let window_open = row.failures_since.is_some_and(|since| now - since < CODE_FAILURE_WINDOW_MS);
@@ -853,7 +899,7 @@ pub(crate) async fn check_code(
         {
             return Ok(None);
         }
-        if ct_eq(&row.code_hash, &hash) {
+        if hashes.iter().any(|hash| ct_eq(&row.code_hash, hash)) {
             if consume {
                 db.delete(row.id).await?;
             }

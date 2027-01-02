@@ -201,7 +201,13 @@ impl Manager {
                     };
                     // The fast lane's first runner uses the generation's snapshot; other runners an idle reader's.
                     let shared = if lane == FAST && self.runners[FAST] == 0 { self.gen_snapshot.clone() } else { None };
-                    let may_advance = lane == FAST && self.runners[FAST] * 2 <= wanted && !advanced;
+                    // Without a generation's snapshot nothing runs, and the slow lane has none to share (below): it
+                    // moves on too, rather than leave its queries waiting while a commit lands (or for a whole hold).
+                    let may_advance = !advanced
+                        && match lane {
+                            FAST => self.runners[FAST] * 2 <= wanted,
+                            _ => self.gen_snapshot.is_none(),
+                        };
                     // Opening a snapshot that can only be newer than the frontier is wasted unless it starts the next
                     // generation.
                     let stale_frontier = self.write_log.latest() > self.ts && !may_advance;
@@ -665,6 +671,38 @@ mod tests {
             matches!(changed.get(&qid), Some(StateModification::QueryUpdated { .. })),
             "the subscriber sent the timeout gets the result again: {changed:?}"
         );
+    }
+
+    /// The only query to run is a slow one, and a commit has landed that the manager hasn't been told of yet: no
+    /// generation's snapshot is there to share, and one of its own would be newer than the frontier. It runs there,
+    /// and doesn't wait for something else to happen (its connection may be holding new generations).
+    #[tokio::test]
+    async fn a_slow_query_queued_as_a_commit_lands_gets_a_runner() {
+        for holding in [false, true] {
+            let t = crate::testing::TestApp::new().await.unwrap();
+            let (_commands, rx) = mpsc::channel(1);
+            let (cache, reruns) = (Arc::new(QueryCache::new(false)), Arc::new(Reruns::default()));
+            let mut m = Manager::new(t.app(), Arc::new(Metrics::default()), rx, cache, reruns);
+            let key = QueryKey { path: "q:slow".into(), args: "{}".into(), scope: Scope::Any };
+            let id = m.create(key, json!({}), Identity::default());
+            m.queries.get_mut(&id).unwrap().cost_us = SLOW_RUN_US;
+            let (mailbox, _doorbell) = Mailbox::new();
+            let mut conn = Conn::new(mailbox);
+            (conn.waiting, conn.starving) = (true, holding);
+            conn.subs.insert(5, Sub { shared: id, sent: None, runs: (0, 0) });
+            m.queries.get_mut(&id).unwrap().subscribers.insert((1, 5));
+            m.conns.insert(1, conn);
+            m.starving.extend(holding.then_some(1));
+            m.subscriptions = 1;
+            m.launch([id]);
+            t.create_user("ann@example.com", None).await.unwrap();
+            let ts = t.app().db().write_log().latest();
+            assert!(ts > m.ts);
+            m.pump(t.app()).await;
+            assert_eq!((m.holding, m.runners[SLOW], m.ts), (holding, 1, ts));
+            #[cfg(debug_assertions)]
+            m.check_invariants();
+        }
     }
 
     /// Queries invalidated together finish one by one, in any order: a connection watching all of them gets one

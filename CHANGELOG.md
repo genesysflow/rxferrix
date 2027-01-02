@@ -6,21 +6,35 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 
 ### Added
 
+- **Read-only followers:** servers on other machines that answer queries and live subscriptions from their own copy of the data, for apps whose subscriptions need more CPU than one machine has. Start the main server with `serve --followers 0.0.0.0:8091` and others with `serve --follow main:8091`. A follower copies the database, then gets every commit as it happens; it sends its clients' mutations and actions to the main server and answers once it has their commits, so clients read their own writes there. The connection between the servers is encrypted, and only servers with the same `auth_secret.key` get anything. Clients can use any server for everything: signing in, uploads, files, and the dashboard's API are passed on to the main server too. [Guide](docs/operations/followers.md).
+- **Several servers that elect their primary:** three or more servers (`serve --servers a=..,b=..,c=.. --server-name a`), each with a copy of the database and of the stored files. When the primary is gone, another one takes its place within seconds, with every write that was answered: a write is answered once more than half of them have it on disk. A primary that is cut off answers nothing that may be old by then. Each server can answer every request; backups are restored on all of them; `servers begin` goes on with what is left when most of them lost their disks. Servers join (`serve --join`) and leave (`servers remove`) while the others go on: none of them has to restart, and no write is lost. [Guide](docs/operations/several-servers.md).
+- **A database per organization:** each customer's data in a database of its own (`RxFerrix::orgs`, `#[query(org)]`, `ctx.orgs`), with its own files, jobs, logs and backups. Several servers share the organizations and so the writes. They move between servers while they are used, by themselves when a server is busy (`OrgsConfig::balance`), to servers with few others for those who pay for it (`ctx.orgs.set_group`), and to a server with a copy when theirs fails (`OrgsConfig::failover`). [Guide](docs/guide/organizations.md).
+- **Servers on the dashboard:** add one, with the command to run, and have one leave. With several servers, any of them can be asked (`/api/admin/servers`).
+- **Several servers on Kubernetes:** [`deploy/k8s-servers`](deploy/k8s-servers/rxferrix.yaml), scaled with `kubectl scale`. A server that isn't in `--servers` and has a `--server-address` joins those that are, so all can have the same command line. `--takeover=auto`, which images set, does nothing for them and for followers.
+- **Replace the server key** (`auth_secret.key`) when someone else may have it, without signing anyone out or losing stored secrets: `key replace` for one server, and `key new`, `key use` and `key finish` for several, which go on meanwhile. The old key is of no use after that. Restoring an older backup doesn't bring it back. 0.28 and older can't read the new file and don't start with it: to be able to go back, make a backup with `--include-secret` first. Also in the dashboard, under **Settings → Server key**: several servers restart one after another by themselves once you have copied one file. [Guide](docs/operations/server-key.md).
+- [A guide to scaling an app](docs/operations/scaling.md).
+- How long, and how much, changes are kept for a follower that is away: `--follower-grace` and `--follower-max-pending`.
 - `Database::replay_batch` and `replay_batch_checked`: replay consecutive journal entries in one transaction, each keeping its own ts and time.
 
 ### Changed
 
+- The warning that others can read `auth_secret.key` no longer counts the file's group: a Kubernetes secret is readable by the group that the server runs as. Files that everyone can read are still reported.
 - A mutation that catches an error of the database itself in the middle of a write (a full disk, an I/O error) can no longer commit the rest of what it wrote. Errors of validation, and an id that exists, can be caught as before.
 
 ### Performance
 
 - **Point-in-time restores and zero-downtime takeovers replay commits in batches** instead of one transaction each. Restoring 100,000 small commits from a local directory took 4 to 17 seconds on a laptop's disk and now takes 1.4 (without the final check of the restored database). A takeover keeps up with a server under heavy writes (1,024 clients inserting without a pause), where it used to run into its 30-second limit for catching up and then pause writes for longer.
-
 - **Writes that wait for the disk share commits better.** Callers that write again as soon as they are answered (loops in actions, jobs, sockets) used to be split over two commits, each waiting for both. A batch now stays open for a moment, at most a quarter of the time a commit takes, if it is smaller than the last two were. With 1.2 ms per sync, 16 writers in a loop went from 7,400 to 9,400 mutations a second, and 2 from 750 to 1,450: one of them could wait 86 ms for the other. Mutations that arrive one by one at random times take as long as before (p99 about 5% longer from 3,000 a second).
 - **Cheaper document writes.** Mutations that insert 10 documents run 47% faster where the disk isn't the limit, and those that write one 10% to 13%.
 - **Queries that return lists run 7% to 10% faster**, as documents are decoded without being copied out of the database first.
 - **Changes of long lists reach live queries sooner:** 6.1 instead of 6.9 ms with 1,000 sockets watching 10 lists of 500 documents.
 - HTTP calls do a little less work, and in `--dev`, functions that return many numbers or strings are checked for integers past 2^53 much faster.
+
+### Fixed
+
+- A request whose access token couldn't be checked because the database failed was answered with 401 `invalid_token`, as if its session had ended. It is 503 `primary_unavailable` now, and a socket connects again with the same token.
+- A mutation that arrived at the very end of a shutdown, a takeover or a move of an organization, once the database was closed, could fail with "Server Error". It gets no answer now, so the client sends it again and the next server runs it.
+- A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
 
 ## 0.28.3 - 2026-12-28
 

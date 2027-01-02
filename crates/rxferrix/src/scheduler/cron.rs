@@ -53,6 +53,11 @@ enum Every {
 }
 
 impl CronSpec {
+    /// The path of the function it runs.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Run `F` with `args` on a cron schedule: 6 fields with seconds (`sec min hour day-of-month month
     /// day-of-week`, an optional 7th is the year), evaluated in UTC unless a [`CronSpec::timezone`] is set. E.g.
     /// `"0 */5 * * * *"` (every 5 minutes), `"0 0 3 * * *"` (03:00 daily), `"0 0 9 * * Mon-Fri"`.

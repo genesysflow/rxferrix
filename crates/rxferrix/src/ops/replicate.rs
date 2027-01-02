@@ -289,7 +289,7 @@ pub async fn list_generations(target: &BackupTarget) -> crate::Result<Vec<Genera
 
 /// The time in a snapshot name (`rxferrix-auto-<time>-ts<N>.tar.zst`).
 fn snapshot_time(name: &str) -> Option<f64> {
-    super::parse_file_timestamp(backup::name_after_prefix(name)?.get(..20)?)
+    backup::time_from_name(name)
 }
 
 async fn put(target: &BackupTarget, rel: &str, bytes: Vec<u8>) -> crate::Result<()> {
@@ -1338,7 +1338,7 @@ pub fn plan_restore(generations: &[Generation], point: &PointInTime) -> crate::R
 
 /// Make sure `staging/data.db` knows every table the replayed entries write, with the numbers the journal uses
 /// (tables created after the snapshot). Tables the binary doesn't define get the two built-in indexes.
-fn seed_tables(db: &Path, tables: &BTreeMap<u32, String>) -> crate::Result<()> {
+pub(crate) fn seed_tables(db: &Path, tables: &BTreeMap<u32, String>) -> crate::Result<()> {
     let conn = Connection::open(db)?;
     let tx = conn.unchecked_transaction()?;
     for (number, name) in tables {
@@ -1559,6 +1559,16 @@ pub async fn restore_point_in_time(
     options: &backup::RestoreOptions,
 ) -> crate::Result<(backup::RestoreReport, PointInTimeInfo)> {
     let _lock = super::DirLock::acquire(dir)?;
+    restore_locked(target, dir, point, options).await
+}
+
+/// [`restore_point_in_time`] by who holds the directory's lock.
+pub(crate) async fn restore_locked(
+    target: &BackupTarget,
+    dir: &Path,
+    point: &PointInTime,
+    options: &backup::RestoreOptions,
+) -> crate::Result<(backup::RestoreReport, PointInTimeInfo)> {
     backup::finish_or_forget_interrupted_restore(dir)?;
     let scratch = tempfile::Builder::new().prefix(backup::PITR_SCRATCH_PREFIX).tempdir_in(dir)?;
     let staging = scratch.path().join("staged");

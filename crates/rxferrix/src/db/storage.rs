@@ -87,6 +87,10 @@ INSERT OR IGNORE INTO _meta (k, v) VALUES ('ts', 0);
 -- its blob can be kept for a while (`StorageConfig::keep_deleted`): point-in-time restores to before the deletion find
 -- it. Removed when the document comes back.
 CREATE TABLE IF NOT EXISTS _storage_deleted (id BLOB PRIMARY KEY, deleted_at REAL NOT NULL) WITHOUT ROWID;
+
+-- The terms (`crate::ops::cluster`) and the ts of the first commit of each: a commit is of the latest term that began at
+-- or before its ts.
+CREATE TABLE IF NOT EXISTS _terms (term INTEGER PRIMARY KEY, began INTEGER NOT NULL);
 "
 );
 
@@ -149,9 +153,17 @@ pub fn open_checkpointer(path: &Path) -> anyhow::Result<Connection> {
 
 /// Open (creating if needed) the read-write connection and ensure the schema exists.
 pub fn open_writer(path: &Path) -> anyhow::Result<Connection> {
+    open_writer_as(path, false)
+}
+
+/// [`open_writer`]; of a `scratch` database nothing is synced to the disk (`OpenOptions::scratch`).
+pub(super) fn open_writer_as(path: &Path, scratch: bool) -> anyhow::Result<Connection> {
     let mut conn = open_retrying(|| {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        if scratch {
+            conn.pragma_update(None, "synchronous", "OFF")?;
+        }
         Ok(conn)
     })
     .with_context(|| format!("opening {}", path.display()))?;
@@ -162,6 +174,9 @@ pub fn open_writer(path: &Path) -> anyhow::Result<Connection> {
     let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
     anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL mode (got {mode})");
     apply_pragmas(&conn)?;
+    if scratch {
+        conn.pragma_update(None, "synchronous", "OFF")?;
+    }
     // Group commit runs each mutation in a savepoint, whose journal (the original of every page the savepoint
     // changes) spills to a temporary file past 64 KiB by default: keep temporary files in memory.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -171,6 +186,22 @@ pub fn open_writer(path: &Path) -> anyhow::Result<Connection> {
     conn.execute_batch(DDL)?;
     upgrade_documents_layout(&mut conn)?;
     conn.set_prepared_statement_cache_capacity(64);
+    Ok(conn)
+}
+
+/// Another connection to the database at `path`. While it is held, closing the others doesn't fold the WAL into the
+/// database file, sync that and delete the WAL, which the last connection to close otherwise does; nor does closing
+/// this one. The WAL is as durable as it was, and whoever opens the database next goes on from it, as after a crash.
+///
+/// For closing many databases at once: on some file systems that work takes the longer the more of it there is (300 orgs,
+/// two databases each, on btrfs: 14 seconds).
+pub(crate) fn keep_wal(path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("opening {}", path.display()))?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // Only a connection that has read holds the WAL.
+    conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
     Ok(conn)
 }
 
@@ -291,6 +322,37 @@ pub fn write_batch_meta(conn: &Connection, ts: u64, time: f64, last_creation_tim
         "INSERT INTO _meta (k, v) VALUES (?1, ?2), (?3, ?4), (?5, ?6) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
     )?
     .execute(params![META_TS, ts as i64, META_TIME, time, META_LAST_CREATION_TIME, last_creation_time])?;
+    Ok(())
+}
+
+/// `_terms`: `(term, the ts of its first commit)`.
+pub(crate) type Terms = Vec<(u64, u64)>;
+
+pub(crate) fn read_terms(conn: &Connection) -> anyhow::Result<Terms> {
+    let mut stmt = conn.prepare("SELECT term, began FROM _terms ORDER BY term")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn write_terms(conn: &Connection, terms: &Terms) -> anyhow::Result<()> {
+    conn.execute("DELETE FROM _terms", [])?;
+    let mut stmt = conn.prepare("INSERT INTO _terms (term, began) VALUES (?1, ?2)")?;
+    for (term, began) in terms {
+        stmt.execute(params![*term as i64, *began as i64])?;
+    }
+    Ok(())
+}
+
+/// The only document of the table `table`, as JSON, if there is one. Without the app's catalog: before it is opened.
+pub(crate) fn read_only_document(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    let sql = "SELECT json FROM documents WHERE table_number = (SELECT table_number FROM _tables WHERE name = ?1)";
+    Ok(conn.query_row(sql, [table], |r| r.get(0)).optional()?)
+}
+
+/// Put `json` in its place, if there is one: for a table without indexes, in a database that isn't open.
+pub(crate) fn replace_only_document(conn: &Connection, table: &str, json: &str) -> anyhow::Result<()> {
+    let sql = "UPDATE documents SET json = ?2 WHERE table_number = (SELECT table_number FROM _tables WHERE name = ?1)";
+    conn.execute(sql, params![table, json])?;
     Ok(())
 }
 

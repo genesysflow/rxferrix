@@ -191,6 +191,125 @@ export const dashboard = {
   mySessions: q<Record<string, never>, AdminSessionSummary[]>("my_sessions"),
 } as const;
 
+/** An org of an app with a database per org (`OrgSummary` in crates/rxferrix/src/orgs.rs). */
+export interface OrgSummary {
+  name: string;
+  _creationTime: number;
+  used: boolean;
+  open: boolean;
+  nextWake: number | null;
+  deleted: boolean;
+  /** The server that has it, and the group of servers it belongs on. */
+  server: string;
+  group: string;
+  /** The server it is being moved to. */
+  movingTo: string | null;
+  /** Why the last attempt to move it failed. */
+  moveError: string | null;
+  /** The server that keeps a copy of it, and whether that has every write. */
+  standby: string | null;
+  inSync: boolean;
+  /** The server that is to keep it instead, and is getting it. */
+  nextStandby: string | null;
+}
+
+/** One of several servers that elect their primary (`Status` in crates/rxferrix/src/ops/cluster/members.rs). */
+export interface ClusterServer {
+  name: string;
+  /** Where the others reach it. */
+  address: string;
+  /** `joining`: it gets its copy and doesn't count yet. `leaving`: it goes once nothing needs it. */
+  part: "joining" | "member" | "leaving";
+  primary: boolean;
+  /** The primary has a connection to it. */
+  connected: boolean;
+  /** By how many commits; null while it doesn't follow. */
+  behind: number | null;
+  /** What there is to wait for before it joins or leaves. */
+  waits: string | null;
+}
+
+/** `GET /api/admin/servers`. */
+export interface ClusterStatus {
+  /** This many have to stay. */
+  fewest: number;
+  servers: ClusterServer[];
+}
+
+/** Which keys a server goes by: ids, never the keys. */
+export interface KeyIds {
+  uses: string;
+  /** As well, while the key is being replaced. */
+  accepts: string | null;
+  stage: "one" | "added" | "used";
+}
+
+/** A server's own key (`Server` in crates/rxferrix/src/ops/key/online.rs). */
+export interface ServerKeyState {
+  name: string;
+  address: string | null;
+  primary: boolean;
+  /** Null: it doesn't answer. `runs`: since it started; `file`: from its next start on. */
+  key: { runs: KeyIds; file: KeyIds; path: string; fixed: string | null; restarts: boolean } | null;
+  waits: string | null;
+}
+
+/** What there is to do next to replace the key. */
+export type NextKeyStep =
+  | { do: "begin" }
+  | { do: "copy"; from: string; to: string[] }
+  | { do: "write"; step: "use" | "finish"; servers: string[] }
+  | { do: "restart"; server: string; itself: boolean }
+  | { do: "wait"; why: string }
+  | { do: "hand"; why: string };
+
+/** `GET /api/admin/key`. */
+export interface KeyStanding {
+  several: boolean;
+  servers: ServerKeyState[];
+  next: NextKeyStep;
+}
+
+/** A server that shares the orgs with others (`ServerSummary` in crates/rxferrix/src/orgs/servers.rs). */
+export interface ServerSummary {
+  name: string;
+  group: string;
+  address: string | null;
+  maxOrgs: number | null;
+  /** Its orgs are moved elsewhere, and it gets no others. */
+  draining: boolean;
+  /** When it was last heard of. */
+  seen: number;
+  /** The part of its processors in use, 0 to 1. */
+  cpu: number;
+  orgs: number;
+  open: number;
+  busiest: { name: string; load: number }[];
+}
+
+/** `GET /api/admin/orgs`. */
+export interface OrgsStatus {
+  open: number;
+  maxOpen: number;
+  /** Databases opened and closed since the server started. */
+  opened: number;
+  closed: number;
+}
+
+export const orgs = {
+  list: makeFunctionReference<"query", { search?: string | null; paginationOpts: PaginationOpts }, PaginationResult<OrgSummary>>(
+    "query",
+    "_system/orgs:list",
+  ),
+};
+
+export const servers = {
+  list: makeFunctionReference<"query", Record<string, never>, ServerSummary[]>("query", "_system/orgs/servers:list_servers"),
+  moveTo: makeFunctionReference<"mutation", { name: string; to: string }, null>("mutation", "_system/orgs/servers:move_to"),
+  drain: makeFunctionReference<"mutation", { name: string; on: boolean }, null>("mutation", "_system/orgs/servers:drain"),
+  remove: makeFunctionReference<"mutation", { name: string }, null>("mutation", "_system/orgs/servers:remove_server"),
+};
+
 /** A stored file (`FileSummary` in crates/rxferrix/src/storage/mod.rs). */
 export interface FileSummary {
   _id: string;
@@ -697,6 +816,8 @@ export const AUDIT_ACTIONS = [
   "impersonate",
   "run_function",
   "logs_clear",
+  "server_remove",
+  "server_keep",
 ] as const;
 
 export interface AuditEntry {
@@ -1180,6 +1301,8 @@ export interface ReplicationStatus {
 export interface RestartInfo {
   available: boolean;
   exitCode: number | null;
+  /** One of several servers (`--servers`): it applies the restore without a restart, and the others get copies. */
+  servers?: boolean;
 }
 
 /** `GET /api/admin/backups`. */

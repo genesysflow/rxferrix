@@ -3,9 +3,28 @@
  *
  * Routes: `/_/` overview, `/_/data[/<table>][?doc=<id>]`, `/_/functions[?fn=<path>]`, `/_/logs[?fn=<path>&minUs=<µs>]`, `/_/users`,
  * `/_/files[?file=<id>]`, `/_/scheduler[?state=<state>]`, `/_/workflows[?state=<state>&id=<id>]`, `/_/migrations`, `/_/backups`, `/_/analytics`, `/_/environment`, `/_/settings`,
- * `/_/audit[?action=…&table=…&target=…&admin=…]`, `/_/account`, `/_/setup#token=…`.
+ * `/_/orgs[?q=<name>]`, `/_/servers`, `/_/audit[?action=…&table=…&target=…&admin=…]`, `/_/account`, `/_/setup#token=…`.
+ *
+ * `/_/orgs/<name>/<route>` is the same dashboard for the database of one org ({@link ORG}).
  */
 export const BASE = "/_/";
+
+/** The org a path is about, or null for the main database. */
+export function orgOf(pathname: string): string | null {
+  return /^\/_\/orgs\/([a-z0-9-]+)(\/|$)/.exec(pathname)?.[1] ?? null;
+}
+
+/** The dashboard's root for an org's database, or for the main one. */
+export function rootOf(org: string | null): string {
+  return org ? `${BASE}orgs/${org}/` : BASE;
+}
+
+/**
+ * The org this page is about, for as long as it is loaded: another one, or the main database, is another connection
+ * to the server, so links there load the page anew.
+ */
+export const ORG = orgOf(location.pathname);
+const ROOT = rootOf(ORG);
 
 export type Page =
   | "overview"
@@ -13,6 +32,8 @@ export type Page =
   | "functions"
   | "logs"
   | "users"
+  | "orgs"
+  | "servers"
   | "files"
   | "scheduler"
   | "workflows"
@@ -42,13 +63,16 @@ function decodeSegment(segment: string): string {
 }
 
 export function parseRoute(pathname: string, search: string): Route {
-  const path = pathname.startsWith(BASE) ? pathname.slice(BASE.length) : pathname.replace(/^\/+/, "");
+  const root = rootOf(orgOf(pathname));
+  const path = pathname.startsWith(root) ? pathname.slice(root.length) : pathname === root.slice(0, -1) ? "" : pathname.replace(/^\/+/, "");
   const [first = "", ...rest] = path.split("/").filter(Boolean).map(decodeSegment);
   const pages: Page[] = [
     "data",
     "functions",
     "logs",
     "users",
+    "orgs",
+    "servers",
     "files",
     "scheduler",
     "workflows",
@@ -70,7 +94,7 @@ export function href(page: Page, rest: string[] = [], params: Record<string, str
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v) p.set(k, v);
   const qs = p.toString();
-  return `${BASE}${path}${qs ? `?${qs}` : ""}`;
+  return `${ROOT}${path}${qs ? `?${qs}` : ""}`;
 }
 
 class Router {
@@ -82,6 +106,8 @@ class Router {
   }
 
   private sync() {
+    // Back or forward to another database's pages.
+    if (orgOf(location.pathname) !== ORG) return location.reload();
     this.url = { pathname: location.pathname, search: location.search };
   }
 

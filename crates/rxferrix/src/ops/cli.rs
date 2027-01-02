@@ -63,8 +63,84 @@ pub struct OpsServeArgs {
     #[arg(long, value_name = "SIZE", default_value = "1GB", value_parser = crate::cli::parse_size)]
     pub replicate_max_pending: u64,
 
+    /// Let other servers follow this one (`--follow`), which then answer queries and live subscriptions from a copy of
+    /// the data: listen for them on this address, e.g. `0.0.0.0:8091`. The connections are encrypted, and only servers
+    /// with the same `auth_secret.key` get anything.
+    #[arg(long, env = "RXFERRIX_FOLLOWERS", value_name = "ADDR")]
+    pub followers: Option<SocketAddr>,
+    /// Follow the server with this --followers address: serve queries and live subscriptions from a copy of its data,
+    /// and pass everything else on to it: mutations and actions, signing in, files. The data directory needs the
+    /// primary's `auth_secret.key`.
+    #[arg(long, env = "RXFERRIX_FOLLOW", value_name = "HOST:PORT", value_parser = host_port)]
+    #[arg(conflicts_with_all = ["followers", "backup_every", "olap"])]
+    pub follow: Option<String>,
+    /// With --follow: /api/health answers 503 while this server's data is more than this far behind the primary's (it
+    /// can't reach the primary, or doesn't keep up with it). `0s`: never.
+    #[arg(long, env = "RXFERRIX_FOLLOW_STALE_AFTER", value_name = "DURATION", default_value = "60s")]
+    #[arg(value_parser = super::parse_duration)]
+    pub follow_stale_after: Duration,
+
+    /// With --followers or --servers: how long the changes are kept for a server that is away. One that comes back later
+    /// gets a new copy of the database, by itself.
+    #[arg(long, env = "RXFERRIX_FOLLOWER_GRACE", value_name = "DURATION", default_value = "1h")]
+    #[arg(value_parser = super::parse_duration)]
+    pub follower_grace: Duration,
+    /// With --followers or --servers: at most how much of changes is kept for them, on the disk of each server.
+    #[arg(long, env = "RXFERRIX_FOLLOWER_MAX_PENDING", value_name = "SIZE", default_value = "1GB")]
+    #[arg(value_parser = crate::cli::parse_size)]
+    pub follower_max_pending: u64,
+
+    /// One of three or more servers that elect a primary among them: `a=10.0.0.1:8091,b=10.0.0.2:8091,c=10.0.0.3:8091`,
+    /// each with its name and the address where the others reach it, the same names on every server. All answer
+    /// everything, like a primary (--followers) and those that follow it; when the primary is gone, another one takes
+    /// its place, with every write that was answered: a write is answered once a majority of the servers has it on disk.
+    /// The first server's database is the one they start with. A server that isn't in the list and says where it is
+    /// (--server-address) joins them, as with --join. All need the same `auth_secret.key`. Without
+    /// --storage, each has all stored files in its data directory.
+    #[arg(long, env = "RXFERRIX_SERVERS", value_name = "NAME=HOST:PORT", value_delimiter = ',', value_parser = server)]
+    #[arg(requires = "server_name", conflicts_with_all = ["followers", "follow"])]
+    pub servers: Vec<(String, String)>,
+    /// Be one more of the servers of --servers, which go on meanwhile: the address of any of them (or several, should one
+    /// be gone). It gets a copy of everything, then counts like the others. Only with the same version of the app and
+    /// the same `auth_secret.key`. Once it has joined, this changes nothing: it can stay. `servers remove` is the way
+    /// back.
+    #[arg(long, env = "RXFERRIX_JOIN", value_name = "HOST:PORT", value_delimiter = ',', value_parser = host_port)]
+    #[arg(requires = "server_name", requires = "server_address")]
+    #[arg(conflicts_with_all = ["servers", "followers", "follow"])]
+    pub join: Vec<String>,
+    /// With --servers: how long the primary may be silent before the others elect another one. Too short a time loses
+    /// nothing, but has them change for no reason.
+    #[arg(long, env = "RXFERRIX_PRIMARY_AFTER", value_name = "DURATION", default_value = "5s")]
+    #[arg(value_parser = super::parse_duration)]
+    pub primary_after: Duration,
+
+    /// With --follow, for an app with a database per org: have orgs on this server too, which are then read and written
+    /// here. Every server serves every org, wherever it is, and orgs move between servers while they are used. A name
+    /// for this server that no other has, and that it keeps. With --servers: which of them this is. With --join: a new
+    /// name.
+    #[arg(long, env = "RXFERRIX_SERVER_NAME", value_name = "NAME")]
+    pub server_name: Option<String>,
+    /// With --server-name: listen for the other servers on this address, e.g. `0.0.0.0:8092`. Encrypted like
+    /// --followers, and only for servers with the same `auth_secret.key`. With --servers, this isn't needed: by default
+    /// the port of this server's address in the list, on every interface.
+    #[arg(long, env = "RXFERRIX_PEERS", value_name = "ADDR", requires = "server_name")]
+    pub peers: Option<SocketAddr>,
+    /// With --server-name: where the other servers reach --peers, if that isn't an address of one interface. With
+    /// --servers, by default the address in the list. When it changes, start this server with the new one: it tells the
+    /// others.
+    #[arg(long, env = "RXFERRIX_SERVER_ADDRESS", value_name = "HOST:PORT", requires = "server_name")]
+    #[arg(value_parser = host_port)]
+    pub server_address: Option<String>,
+    /// With --server-name or --followers: the group of servers this one is in (`ctx.orgs.set_group`), such as `quiet`
+    /// for few orgs that pay for it. Default: `default`, which also has the orgs that aren't in another group.
+    #[arg(long, env = "RXFERRIX_SERVER_GROUP", value_name = "GROUP")]
+    pub server_group: Option<String>,
+    /// With --server-name or --followers: the most orgs this server gets (1: one that has a server to itself).
+    #[arg(long, env = "RXFERRIX_SERVER_MAX_ORGS", value_name = "N")]
+    pub server_max_orgs: Option<u32>,
+
     /// Keep an analytics copy of the data in DuckDB (`<data dir>/olap.duckdb`) for read-only SQL from actions
-    /// (`ctx.olap`). Needs a binary built with the `olap` feature.
+    /// (`ctx.olap`). Needs a binary built with the `olap` feature. With --servers, each server has one of its own.
     #[arg(long, env = "RXFERRIX_OLAP")]
     pub olap: bool,
     /// With --olap: DuckDB's memory limit, e.g. `2GB` (default: a quarter of the memory; of the container's limit
@@ -117,14 +193,31 @@ pub struct OpsServeArgs {
     /// stop trying plain HTTP). For a certificate browsers don't trust, such as a self-signed one in a test setup.
     #[arg(long, env = "RXFERRIX_NO_HSTS")]
     pub no_hsts: bool,
-    /// Let administrators restart the server to apply a restore staged from the dashboard: it shuts down gracefully
-    /// and exits with CODE, for a supervisor to start it again (systemd: `Restart=on-failure` or
-    /// `RestartForceExitStatus=CODE`; Docker: a restart policy). Without it, staged restores wait for a manual restart.
+    /// Let administrators restart the server from the dashboard, to apply a staged restore or a new server key: it shuts
+    /// down gracefully and exits with CODE, for a supervisor to start it again (systemd: `Restart=on-failure` or
+    /// `RestartForceExitStatus=CODE`; Docker: a restart policy). Without it, both wait for a manual restart.
     #[arg(long, env = "RXFERRIX_RESTART_EXIT_CODE", value_name = "CODE", value_parser = clap::value_parser!(i32).range(1..=255))]
     pub restart_exit_code: Option<i32>,
 }
 
+fn server(s: &str) -> Result<(String, String), String> {
+    let (name, address) = s.trim().split_once('=').ok_or("expected NAME=HOST:PORT")?;
+    Ok((name.trim().to_string(), host_port(address)?))
+}
+
+fn host_port(s: &str) -> Result<String, String> {
+    match s.trim().rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0) => Ok(s.trim().to_string()),
+        _ => Err("expected HOST:PORT".into()),
+    }
+}
+
 impl OpsServeArgs {
+    pub(crate) fn feed(&self) -> super::follow::FeedOptions {
+        let (grace, max_pending) = (self.follower_grace, self.follower_max_pending);
+        super::follow::FeedOptions { grace, max_pending, ..Default::default() }
+    }
+
     /// Apply metrics and backup settings to the app's options (scheduled backups become a cron).
     pub fn apply(&self, options: &mut AppOptions) {
         if self.metrics {
@@ -156,6 +249,17 @@ impl OpsServeArgs {
             options.olap.max_lag_bytes = self.olap_max_lag;
             options.olap.max_temp_bytes = self.olap_temp_limit;
         }
+        if self.followers.is_some() {
+            options.role = super::follow::Role::Primary;
+        }
+        if self.follow.is_some() {
+            options.role = super::follow::Role::Follower;
+        }
+        // (A follower's has an id too, which is in its data directory: `crate::cli::serve_follower`.)
+        if self.followers.is_some() && options.orgs.is_some() {
+            use crate::orgs::servers::PRIMARY;
+            options.org_server = Some(self.org_server(PRIMARY, PRIMARY));
+        }
         if let Some(every) = self.backup_every {
             let schedule = ScheduledBackup {
                 to: None,
@@ -165,6 +269,91 @@ impl OpsServeArgs {
             };
             options.scheduler.crons.push(schedule.cron(every));
         }
+    }
+
+    /// One of several servers that elect their primary.
+    pub(crate) fn elects(&self) -> bool {
+        !self.servers.is_empty() || !self.join.is_empty()
+    }
+
+    /// `--servers` or `--join`, `--server-name` and `--primary-after`.
+    pub(crate) fn cluster(&self) -> crate::Result<super::cluster::Options> {
+        let name = self.server_name.clone().unwrap_or_default();
+        let listed = self.servers.iter().find(|(of, _)| *of == name).map(|(_, address)| address);
+        let (mut servers, mut join) = (self.servers.clone(), self.join.clone());
+        // One more than those that begin, with the same command line: it says where it is.
+        if listed.is_none() && self.server_address.is_some() {
+            join.extend(servers.drain(..).map(|(_, address)| address));
+        }
+        let options = super::cluster::Options {
+            address: self.server_address.as_ref().or(listed).cloned().unwrap_or_default(),
+            name,
+            servers,
+            join,
+            after: self.primary_after,
+        };
+        options.check()?;
+        Ok(options)
+    }
+
+    /// With `--servers`: where to listen for the others.
+    pub(crate) fn peers_address(&self, cluster: &super::cluster::Options) -> crate::Result<SocketAddr> {
+        let port = cluster.address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
+        let port: u16 = port.context("--servers: this server's address has no port")?;
+        Ok(self.peers.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port))))
+    }
+
+    /// What this server is among those that have orgs.
+    pub(crate) fn org_server(&self, name: &str, id: &str) -> crate::orgs::servers::ServerOptions {
+        let mut server = crate::orgs::servers::ServerOptions::new(name, id);
+        server.address = self.server_address.clone().or(self.peers.map(|addr| addr.to_string()));
+        if let Some(group) = &self.server_group {
+            server.group = group.clone();
+        }
+        server.max_orgs = self.server_max_orgs;
+        server
+    }
+
+    /// What clap can't check.
+    pub(crate) fn check(&self, orgs: bool) -> crate::Result<()> {
+        use crate::orgs::{servers::PRIMARY, valid_name};
+        anyhow::ensure!(
+            self.follow.is_none() || self.replicate_to.is_none() || self.server_name.is_some(),
+            "--replicate-to with --follow is for the orgs of a server with a --server-name; the main database's \
+             replica is made by the primary"
+        );
+        if self.elects() {
+            self.cluster()?;
+            anyhow::ensure!(
+                self.backup_every.is_none() || self.backup_to.as_ref().is_some_and(|to| !to.trim().is_empty()),
+                "--backup-every with --servers needs --backup-to: a bucket, or a directory that all servers share. The \
+                 primary makes the backups, and which server that is changes"
+            );
+        } else if let Some(name) = &self.server_name {
+            anyhow::ensure!(
+                self.follow.is_some() && self.peers.is_some(),
+                "--server-name is for --servers, or for --follow with --peers"
+            );
+            anyhow::ensure!(orgs, "--server-name is for an app with a database per org (RxFerrix::orgs)");
+            anyhow::ensure!(
+                valid_name(name) && name != PRIMARY,
+                "--server-name: 1 to 63 lowercase letters, digits and dashes, and not `{PRIMARY}` (the primary)"
+            );
+            anyhow::ensure!(
+                self.server_address.is_some() || self.peers.is_some_and(|a| !a.ip().is_unspecified() && a.port() > 0),
+                "--peers listens on every interface: say where the other servers reach it with --server-address"
+            );
+        }
+        if self.server_group.is_some() || self.server_max_orgs.is_some() {
+            anyhow::ensure!(
+                self.server_name.is_some() || self.followers.is_some(),
+                "--server-group and --server-max-orgs are for a server among several (--server-name, --followers)"
+            );
+        }
+        if let Some(group) = &self.server_group {
+            anyhow::ensure!(valid_name(group), "--server-group: 1 to 63 lowercase letters, digits and dashes");
+        }
+        Ok(())
     }
 
     fn redirect(&self, default_on: bool) -> crate::Result<Option<SocketAddr>> {
@@ -244,6 +433,10 @@ pub struct BackupArgs {
     /// Store the archive in a directory, file:///dir or s3://bucket/prefix instead.
     #[arg(long, value_name = "LOCATION")]
     pub to: Option<String>,
+    /// Back up only this org's database (an app with a database per org). Without it, the main database and every org's
+    /// are backed up, each in an archive of its own (`orgs/<directory>/` of the destination).
+    #[arg(long, value_name = "NAME")]
+    pub org: Option<String>,
     /// Include aux.db (the execution log and the job history).
     #[arg(long)]
     pub with_aux: bool,
@@ -258,9 +451,20 @@ pub struct BackupArgs {
     pub storage: Option<String>,
 }
 
+/// The database of the data directory `dir`, or of the org whose directory is `org`.
+fn source_of(dir: &std::path::Path, org: Option<&str>, storage: &StorageConfig) -> SnapshotSource {
+    let Some(org) = org else { return SnapshotSource::new(dir, storage) };
+    let storage_dir = match &storage.backend {
+        crate::storage::StorageBackend::Local(Some(shared)) => Some(crate::orgs::keep::path(shared, org)),
+        backend => backup::local_storage_dir(&crate::orgs::keep::path(dir, org), backend),
+    };
+    SnapshotSource { dir: crate::orgs::keep::path(dir, org), storage_dir }
+}
+
 pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()> {
     let storage = storage_config(args.storage.as_deref(), storage)?;
-    let source = SnapshotSource::new(&args.dir, &storage);
+    let org = args.org.as_deref().map(|name| crate::orgs::keep::find(&args.dir, name)).transpose()?;
+    let source = source_of(&args.dir, org.as_deref(), &storage);
     let spec =
         BackupSpec { include_aux: args.with_aux, include_files: args.with_files, include_secret: args.include_secret };
     if spec.include_secret {
@@ -274,6 +478,9 @@ pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()>
         (Some(out), _) => {
             let manifest = backup::write_archive(&source, &spec, out, now)?;
             println!("Wrote {} (ts {}, {} bytes)", out.display(), manifest.ts, std::fs::metadata(out)?.len());
+            if org.is_none() && crate::orgs::keep::list(&args.dir).is_ok_and(|orgs| !orgs.is_empty()) {
+                eprintln!("note: this is the main database only; without --out, every org's is backed up too");
+            }
         }
         (None, to) => {
             let target = match to {
@@ -282,11 +489,27 @@ pub fn run_backup(args: BackupArgs, storage: StorageConfig) -> crate::Result<()>
             };
             let work = tempfile::Builder::new().prefix(".rxferrix-backup-").tempdir_in(&args.dir)?;
             let local = work.path().join(&name);
-            let manifest = backup::write_archive(&source, &spec, &local, now)?;
-            let bytes = std::fs::metadata(&local)?.len();
-            let name = backup::archive_name_with_ts(now, false, manifest.ts);
-            runtime()?.block_on(target.upload_file(&local, &name))?;
-            println!("Wrote {name} to {} (ts {}, {bytes} bytes)", target.location, manifest.ts);
+            let runtime = runtime()?;
+            let write = |source: &SnapshotSource, target: &BackupTarget| {
+                let _ = std::fs::remove_file(&local);
+                let manifest = backup::write_archive(source, &spec, &local, now)?;
+                let bytes = std::fs::metadata(&local)?.len();
+                let name = backup::archive_name_with_ts(now, false, manifest.ts);
+                runtime.block_on(target.upload_file(&local, &name))?;
+                println!("Wrote {name} to {} (ts {}, {bytes} bytes)", target.location, manifest.ts);
+                Ok::<_, crate::Error>(())
+            };
+            if let Some(dir) = &org {
+                return write(&source, &target.child(&crate::orgs::keep::under(dir)));
+            }
+            write(&source, &target)?;
+            // After the main database: every org it lists has its database by then.
+            for (_, dir) in crate::orgs::keep::list(&args.dir)? {
+                let source = source_of(&args.dir, Some(&dir), &storage);
+                if source.dir.join("data.db").exists() {
+                    write(&source, &target.child(&crate::orgs::keep::under(&dir)))?;
+                }
+            }
         }
     }
     Ok(())
@@ -322,6 +545,10 @@ pub struct RestoreArgs {
     /// Data directory.
     #[arg(long, default_value = "fx_data")]
     pub dir: PathBuf,
+    /// Restore only this org's database (an app with a database per org), from an archive of it, or with --from the
+    /// location the whole server replicates to. The server may go on running if the org isn't open.
+    #[arg(long, value_name = "NAME")]
+    pub org: Option<String>,
     /// Where to put restored file blobs. Default: the local storage directory (<dir>/storage).
     #[arg(long, value_name = "DIR")]
     pub storage_dir: Option<PathBuf>,
@@ -330,8 +557,12 @@ pub struct RestoreArgs {
     pub skip_verify: bool,
 }
 
-pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<()> {
-    let storage_dir = args.storage_dir.clone().or_else(|| backup::local_storage_dir(&args.dir, &storage.backend));
+pub fn run_restore(mut args: RestoreArgs, storage: StorageConfig) -> crate::Result<()> {
+    let org = args.org.as_deref().map(|name| crate::orgs::keep::find(&args.dir, name)).transpose()?;
+    let storage_dir = args.storage_dir.clone().or_else(|| source_of(&args.dir, org.as_deref(), &storage).storage_dir);
+    if let Some(org) = &org {
+        args.dir = crate::orgs::keep::path(&args.dir, org);
+    }
     let options = RestoreOptions { storage_dir, skip_verify: args.skip_verify };
     if args.cancel {
         let _lock = super::DirLock::acquire(&args.dir)
@@ -382,8 +613,20 @@ pub fn run_restore(args: RestoreArgs, storage: StorageConfig) -> crate::Result<(
             println!("Restored {} file blob(s).", report.blobs_restored);
         }
         warn_about_secret(&args.dir, &report.manifest);
-        Ok(())
+        go_on_among_servers(&args)
     })
+}
+
+/// The directory is one of several servers' (`serve --servers`).
+fn go_on_among_servers(args: &RestoreArgs) -> crate::Result<()> {
+    if args.org.is_none() && super::cluster::is_one(&args.dir) {
+        super::cluster::begin_with_restored(&args.dir)?;
+        println!(
+            "This is one of several servers: all go on with the restored database once this one is started. (Stop the \
+             others before that: if they go on, this one gets a copy of theirs instead.)"
+        );
+    }
+    Ok(())
 }
 
 /// After a restore that didn't bring the server secret (an archive made without `--include-secret`, or a replica):
@@ -424,7 +667,12 @@ fn time_str(ms: f64) -> String {
 /// `restore --from <replica> [--to-ts N | --to-time T] [--generation G] [--list]`.
 async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreOptions) -> crate::Result<()> {
     super::backup::create_private_dir_all(&args.dir)?;
-    let target = BackupTarget::parse(from, &args.dir)?;
+    let mut target = BackupTarget::parse(from, &args.dir)?;
+    if args.org.is_some()
+        && let Some(dir) = args.dir.file_name().and_then(|dir| dir.to_str())
+    {
+        target = target.child(&crate::orgs::keep::under(dir));
+    }
     if args.list {
         let generations = super::replicate::list_generations(&target).await?;
         if generations.is_empty() {
@@ -468,7 +716,7 @@ async fn restore_from_replica(args: &RestoreArgs, from: &str, options: &RestoreO
         println!("The previous database files are in {} (delete them once you're happy).", previous.display());
     }
     warn_about_secret(&args.dir, &report.manifest);
-    Ok(())
+    go_on_among_servers(args)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -700,5 +948,104 @@ mod tests {
                 Duration::from_secs(7 * 86400)
             )
         );
+    }
+
+    #[test]
+    fn flags_of_a_server_with_orgs() {
+        let member = |rest: &[&str]| {
+            let name = ["--follow", "main:8091", "--server-name", "quiet-1"];
+            parse(&name.iter().chain(rest).copied().collect::<Vec<_>>())
+        };
+        let refused = |ops: OpsServeArgs, why: &str| {
+            let e = ops.check(true).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+
+        let ops = member(&["--peers", "10.0.0.3:8092", "--server-group", "quiet", "--server-max-orgs", "1"]).unwrap();
+        ops.check(true).unwrap();
+        let server = ops.org_server("quiet-1", "id");
+        assert_eq!((server.name.as_str(), server.id.as_str(), server.group.as_str()), ("quiet-1", "id", "quiet"));
+        assert_eq!((server.address.as_deref(), server.max_orgs), (Some("10.0.0.3:8092"), Some(1)));
+        // Not for an app without orgs.
+        assert!(ops.check(false).is_err());
+
+        // The others have to be told an address that leads here.
+        refused(member(&["--peers", "0.0.0.0:8092"]).unwrap(), "--server-address");
+        let ops = member(&["--peers", "0.0.0.0:8092", "--server-address", "b.internal:8092"]).unwrap();
+        ops.check(true).unwrap();
+        assert_eq!(ops.org_server("quiet-1", "id").address.as_deref(), Some("b.internal:8092"));
+
+        // A name goes with both; `main` is the primary's.
+        refused(member(&[]).unwrap(), "--server-name is for");
+        refused(parse(&["--server-name", "b"]).unwrap(), "--server-name is for");
+        assert!(parse(&["--follow", "main:8091", "--peers", "10.0.0.3:8092"]).is_err());
+        for name in ["main", "Quiet", "a b"] {
+            let args = ["--follow", "main:8091", "--server-name", name, "--peers", "10.0.0.3:8092"];
+            refused(parse(&args).unwrap(), "--server-name: 1 to 63");
+        }
+
+        // The primary has a group and a limit as well; a server alone doesn't, nor does a plain follower.
+        parse(&["--followers", "10.0.0.1:8091", "--server-max-orgs", "5"]).unwrap().check(true).unwrap();
+        refused(parse(&["--server-group", "quiet"]).unwrap(), "among several");
+        refused(parse(&["--follow", "main:8091", "--server-max-orgs", "5"]).unwrap(), "among several");
+        refused(member(&["--peers", "10.0.0.3:8092", "--server-group", "Very quiet"]).unwrap(), "--server-group");
+
+        // Only a server with orgs of its own has something to replicate next to the primary.
+        refused(parse(&["--follow", "main:8091", "--replicate-to", "/r"]).unwrap(), "made by the primary");
+        member(&["--peers", "10.0.0.3:8092", "--replicate-to", "/r"]).unwrap().check(true).unwrap();
+    }
+
+    #[test]
+    fn flags_of_servers_that_elect_their_primary() {
+        let three = "a=10.0.0.1:8091,b=10.0.0.2:8091,c=[::1]:8092";
+        let one = |name, servers| parse(&["--servers", servers, "--server-name", name]);
+        let ops = one("b", three).unwrap();
+        ops.check(false).unwrap();
+        ops.check(true).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.address.as_str(), cluster.after), ("10.0.0.2:8091", Duration::from_secs(5)));
+        assert_eq!(ops.peers_address(&cluster).unwrap().to_string(), "0.0.0.0:8091");
+        let ops = parse(&["--servers", three, "--server-name", "c", "--peers", "10.0.0.3:9000"]).unwrap();
+        assert_eq!(ops.peers_address(&ops.cluster().unwrap()).unwrap().to_string(), "10.0.0.3:9000");
+
+        for (name, servers, why) in [
+            ("d", three, "doesn't have this server"),
+            ("a", "a=x:1,b=y:1", "three or more"),
+            ("a", "a=x:1,b=y:1,a=z:1", "twice"),
+            ("a", "a=x:1,b=y:1,main=z:1", "`main`"),
+        ] {
+            let e = one(name, servers).unwrap().check(false).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        assert!(one("a", "a,b=y:1,c=z:1").is_err());
+        // Backups go to where the next primary finds them.
+        let backups = |to: &[&str]| {
+            let args = ["--servers", three, "--server-name", "a", "--backup-every", "1h"];
+            parse(&[&args, to].concat()).unwrap().check(false)
+        };
+        assert!(backups(&[]).unwrap_err().to_string().contains("needs --backup-to"));
+        backups(&["--backup-to", "s3://bucket/backups"]).unwrap();
+        assert!(parse(&["--servers", three]).is_err());
+        // One that has moved says so.
+        let ops = parse(&["--servers", three, "--server-name", "c", "--server-address", "c.internal:9000"]).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!(cluster.address, "c.internal:9000");
+        assert_eq!(ops.peers_address(&cluster).unwrap().port(), 9000);
+        // One that isn't in the list and says where it is joins them.
+        let ops = parse(&["--servers", three, "--server-name", "d", "--server-address", "d.internal:8091"]).unwrap();
+        ops.check(false).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.servers.len(), cluster.join.len(), cluster.address.as_str()), (0, 3, "d.internal:8091"));
+        // One that joins says who it is, and where.
+        let join = ["--join", "a.internal:8091,b.internal:8091", "--server-name", "d"];
+        assert!(parse(&join).is_err());
+        let ops = parse(&[&join[..], &["--server-address", "d.internal:8091"]].concat()).unwrap();
+        ops.check(false).unwrap();
+        let cluster = ops.cluster().unwrap();
+        assert_eq!((cluster.join.len(), cluster.name.as_str(), cluster.address.as_str()), (2, "d", "d.internal:8091"));
+        assert!(parse(&[&join[..], &["--server-address", "d:1", "--servers", three]].concat()).is_err());
+        for other in [["--followers", "10.0.0.1:8091"], ["--follow", "main:8091"]] {
+            assert!(parse(&[&["--servers", three, "--server-name", "a"], &other[..]].concat()).is_err());
+        }
     }
 }

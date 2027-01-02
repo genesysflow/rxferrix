@@ -25,9 +25,15 @@ use super::tables::{Admin, Session, User};
 use super::tokens::{AccessClaims, Keys, TokenError, ct_eq, random_token};
 use crate::UserError;
 use crate::id::Id;
+use crate::ops::follow::Role;
 use crate::runtime::{Api, App};
 use crate::settings::model::StoredSettings;
 use crate::settings::rate_limits::TokenCaller;
+
+/// On a follower: how long a session that isn't known here is waited for, with a token no older than this many
+/// seconds.
+const SESSION_ARRIVES: Duration = Duration::from_secs(3);
+const NEW_TOKEN_S: u64 = 60;
 
 /// Tokens returned by every successful sign-in and refresh.
 #[derive(Debug, Clone, Serialize)]
@@ -302,9 +308,22 @@ pub(crate) fn now_s() -> u64 {
 }
 
 impl AuthService {
+    /// Which keys this server goes by.
+    pub(crate) fn key_ids(&self) -> &super::keyfile::KeyIds {
+        self.keys.ids()
+    }
+
     /// Load the server secret from `dir` and set up mail, OAuth and limits from `config`.
     pub fn new(dir: &Path, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
-        let keys = Keys::load_or_create(dir)?;
+        Self::with_keys(Keys::load_or_create(dir)?, config, dev)
+    }
+
+    /// [`AuthService::new`] for the org whose directory is `dir`: it has no secret of its own ([`Keys::of_org`]).
+    pub(crate) fn for_org(&self, dir: &str, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
+        Self::with_keys(self.keys.of_org(dir), config, dev)
+    }
+
+    fn with_keys(keys: Keys, config: AuthConfig, dev: bool) -> crate::Result<AuthService> {
         for p in config.oauth.iter().filter(|p| !p.is_configured()) {
             tracing::warn!("auth: OAuth provider `{}` has no client id/secret configured; it is disabled", p.id);
         }
@@ -546,7 +565,7 @@ impl AuthService {
             Ok(table) => table.by_id().id,
             Err(e) => {
                 tracing::error!("auth: session lookup failed: {e:#}");
-                return Err(TokenError::SessionEnded);
+                return Err(TokenError::Unavailable);
             }
         };
         let now = now_ms();
@@ -554,16 +573,33 @@ impl AuthService {
             return Ok((authenticated, watch));
         }
         // Read before the session: the snapshot has every commit up to it (see `session_cache`).
-        let read_from = log.latest();
-        match store::session_active(app, session, principal, now).await {
+        let mut read_from = log.latest();
+        let mut found = store::session_active(app, session, principal, now).await;
+        if app.options().role == Role::Follower && now_s().saturating_sub(claims.iat) < NEW_TOKEN_S {
+            // Another server started it a moment ago, and its commit isn't here yet.
+            let mut commits = log.subscribe();
+            commits.mark_changed();
+            let deadline = tokio::time::Instant::now() + SESSION_ARRIVES;
+            while matches!(found, Ok(None))
+                && let Ok(Ok(())) = tokio::time::timeout_at(deadline, commits.changed()).await
+            {
+                read_from = log.latest();
+                found = store::session_active(app, session, principal, now).await;
+            }
+        }
+        match found {
             Ok(Some(expires_at)) => {
                 self.sessions.insert(log, by_id, *session.as_bytes(), principal, expires_at, read_from);
                 Ok((authenticated, watch))
             }
             Ok(None) => Err(TokenError::SessionEnded),
+            // (Not that it has ended: the client would give up the session.)
             Err(e) => {
-                tracing::error!("auth: session lookup failed: {e:#}");
-                Err(TokenError::SessionEnded)
+                match e.is::<crate::error::Unconfirmed>() {
+                    true => tracing::debug!("auth: session lookup: {e:#}"),
+                    false => tracing::error!("auth: session lookup failed: {e:#}"),
+                }
+                Err(TokenError::Unavailable)
             }
         }
     }
@@ -579,7 +615,11 @@ impl AuthService {
         use super::external_cache::{Verified, token_key};
         let failed = |e: crate::Error| {
             tracing::error!("auth: provisioning the user of an external token failed: {e:#}");
-            TokenError::SessionEnded
+            // Refused, or it just didn't work.
+            match e.downcast_ref::<crate::UserError>() {
+                Some(refused) if refused.code != "primary_unavailable" => TokenError::SessionEnded,
+                _ => TokenError::Unavailable,
+            }
         };
         let (now, log) = (now_s(), app.db().write_log());
         let by_id = |table: &str| app.db().catalog().table(table).map(|t| t.by_id().id);
@@ -594,8 +634,19 @@ impl AuthService {
             _ => {
                 let (claims, generation) = self.jwt.verify_keyed(token, now).await?;
                 // Read before the user: the snapshot has every commit up to it (see `external_cache`).
-                let read_from = log.latest();
-                let (user, account) = store::external_user(app, &claims).await.map_err(failed)?;
+                let mut read_from = log.latest();
+                let mut found = store::find_external_user(app, &claims).await.map_err(failed)?;
+                if found.is_none()
+                    && let Some(primary) = app.primary().get()
+                {
+                    primary.first_sign_in(app, token).await.map_err(failed)?;
+                    read_from = log.latest();
+                    found = store::find_external_user(app, &claims).await.map_err(failed)?;
+                }
+                let (user, account) = match found {
+                    Some(found) => found,
+                    None => store::create_external_user(app, &claims).await.map_err(failed)?,
+                };
                 let expires_at = claims.expires_at;
                 let verified = Verified { claims, generation, user, account: *account.as_bytes() };
                 self.external.insert(log, watched, key, verified, read_from);
@@ -611,7 +662,8 @@ impl AuthService {
         let w = self.revocations.watch(app, user.to_string());
         match store::exists(app, user.to_string()).await {
             Ok(true) => Ok((authenticated, Some(w))),
-            _ => Err(TokenError::SessionEnded),
+            Ok(false) => Err(TokenError::SessionEnded),
+            Err(e) => Err(failed(e)),
         }
     }
 
@@ -786,7 +838,7 @@ impl AuthService {
 
     /// End every session of `user` (from a mutation: `ctx.users.revoke_sessions`). Returns how many there were.
     pub async fn revoke_sessions(&self, app: &App, user: Id<User>) -> crate::Result<u32> {
-        app.write(|db| async move { super::Users::new(db).revoke_sessions(user).await }).await
+        app.write(|db| async move { super::Users::new(db, false).revoke_sessions(user).await }).await
     }
 
     /// Impersonation: a real session of `user` minted by `admin`, marked `impersonated_by`, expiring after `ttl`

@@ -48,6 +48,7 @@ export default defineConfig({
           { text: "Rust and TypeScript types", link: "/guide/types" },
           { text: "Authentication and authorization", link: "/guide/auth" },
           { text: "File storage", link: "/guide/file-storage" },
+          { text: "A database per organization", link: "/guide/organizations" },
           { text: "Scheduler and crons", link: "/guide/scheduler" },
           { text: "Workflows", link: "/guide/workflows" },
           { text: "Search", link: "/guide/search" },
@@ -66,6 +67,10 @@ export default defineConfig({
         items: [
           { text: "Deploy an app", link: "/operations/deploying" },
           { text: "Update a running app", link: "/operations/zero-downtime" },
+          { text: "Scale an app", link: "/operations/scaling" },
+          { text: "Read-only followers", link: "/operations/followers" },
+          { text: "Several servers", link: "/operations/several-servers" },
+          { text: "Replace the server key", link: "/operations/server-key" },
           { text: "Upgrade RxFerrix", link: "/operations/upgrading" },
           { text: "Backups and restores", link: "/operations/backups" },
           { text: "Logs and metrics", link: "/operations/monitoring" },

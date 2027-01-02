@@ -3,7 +3,7 @@
 #
 #   rollouts      the zero-downtime rollout tests with the real binary: takeovers on one host
 #                 (scripts/takeover-e2e.ts), Docker Compose behind Traefik (scripts/docker-rollout-e2e.ts), and k3s
-#                 (scripts/k3s-rollout-e2e.ts), all under write load.
+#                 (scripts/k3s-rollout-e2e.ts, and several servers: k3s-servers-e2e.ts), all under write load.
 #   features      every feature of rxferrix on its own compiles (`cargo hack check --each-feature`), and the Rust
 #                 snippets of the documentation compile (scripts/check-doc-snippets.ts). Also what a large app takes to
 #                 compile (scripts/build-memory.ts).
@@ -73,6 +73,9 @@ jobs:
       - name: k3s rollout (scripts/k3s-rollout-e2e.ts)
         run: bun scripts/k3s-rollout-e2e.ts
 
+      - name: several servers on k3s (scripts/k3s-servers-e2e.ts)
+        run: bun scripts/k3s-servers-e2e.ts
+
       - name: logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -82,6 +85,7 @@ jobs:
             /tmp/docker-rollout-e2e.log
             /tmp/k3s-rollout-e2e.log
             /tmp/k3s-traefik.log
+            /tmp/k3s-servers-e2e.log
           if-no-files-found: ignore
 
   features:

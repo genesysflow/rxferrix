@@ -21,7 +21,7 @@ use super::{
     BATCH_AGE, BATCH_AGE_COMMITS, LINGER_COMMITS, MAX_BATCH, MAX_BATCH_AGE, MAX_LINGER, SLOW_COMMIT, WARN_WRITE,
     batch_guard, checkpoint, dedup, journal, storage,
 };
-use crate::writelog::{CommitEntry, WriteLog};
+use crate::writelog::CommitEntry;
 
 /// The writer connection, and the batch of mutations it has open (group commit).
 pub(crate) struct Writer {
@@ -41,6 +41,8 @@ pub(crate) struct Writer {
     /// What the connection's commit and rollback hooks read ([`batch_guard`]): whether `batch` is open, and whether
     /// its transaction is gone. Dropped after `conn`.
     pub(super) batch_guard: Arc<batch_guard::BatchGuard>,
+    /// Dropped last, when `conn` is closed ([`super::Database::closed`]).
+    pub(super) open: tokio::sync::watch::Sender<()>,
 }
 
 /// What decides whether a batch lingers ([`LINGER_COMMITS`]).
@@ -176,15 +178,34 @@ pub(super) struct Batch {
     lingering: Option<(Instant, usize)>,
 }
 
+/// Why a batch's writes weren't confirmed.
+#[derive(Debug, Clone)]
+pub(super) enum Lost {
+    /// It didn't commit.
+    Failed(String),
+    /// It did, but may be lost with this server ([`super::gate`]).
+    Unconfirmed,
+}
+
+impl From<Lost> for anyhow::Error {
+    fn from(lost: Lost) -> Self {
+        match lost {
+            Lost::Failed(e) => anyhow::anyhow!("{e}"),
+            Lost::Unconfirmed => crate::error::Unconfirmed.into(),
+        }
+    }
+}
+
 /// A mutation waiting for its batch to commit.
 pub(super) struct Member {
     /// Its write-log entry (None if it wrote nothing), appended once the batch commits.
     pub(super) entry: Option<CommitEntry>,
     pub(super) journaled: u64,
     pub(super) on_commit: Vec<Box<dyn FnOnce() + Send>>,
-    pub(super) done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    pub(super) on_published: Vec<Box<dyn FnOnce() + Send>>,
+    pub(super) done: tokio::sync::oneshot::Sender<Result<(), Lost>>,
     /// Set by [`WriterShared::commit_batch`].
-    pub(super) result: Result<(), String>,
+    pub(super) result: Result<(), Lost>,
 }
 
 /// When a slow write was last reported, and how long it held the writer.
@@ -203,59 +224,88 @@ pub(crate) struct WriterShared {
     /// Per label: a moving average of how long its write transactions hold the lock (µs), and when one was last
     /// reported for holding it too long ([`WARN_WRITE`]), for how long.
     pub(super) durations: Mutex<std::collections::HashMap<String, (f64, Option<Reported>)>>,
-    pub(super) write_log: Arc<WriteLog>,
     pub(super) journal: Arc<journal::Journal>,
     /// Set by [`Database::seal`](super::Database::seal): no write transaction may begin any more.
     pub(super) sealed: std::sync::atomic::AtomicBool,
+    /// Only replays may write: the database follows another one ([`Database::set_following`](super::Database)).
+    pub(super) following: std::sync::atomic::AtomicBool,
+    /// Publishes what has committed ([`super::gate`]).
+    pub(super) gate: Arc<super::gate::Gate>,
     pub(super) committer: Committer,
 }
 
-/// The way to the thread that commits batches left open ([`WriterShared::release_finished`]).
-#[derive(Default)]
-pub(super) struct Committer(Mutex<Option<std::sync::mpsc::Sender<Due>>>);
+/// The way to the thread that commits batches left open ([`WriterShared::release_finished`]). It starts with the first
+/// one: most databases of many (one for each organization) never leave any open.
+pub(super) struct Committer {
+    shared: std::sync::Weak<WriterShared>,
+    thread: Mutex<Thread>,
+}
+
+enum Thread {
+    NotYet,
+    Runs(std::sync::mpsc::Sender<Due>, std::thread::JoinHandle<()>),
+    /// The database closes.
+    Over,
+}
 
 /// When to commit, and the runtime of the mutation that left the batch open: `on_commit` hooks spawn tasks on it, as they
 /// do when a mutation commits the batch.
 type Due = (Instant, Option<tokio::runtime::Handle>);
 
 impl Committer {
+    pub(super) fn new(shared: &std::sync::Weak<WriterShared>) -> Committer {
+        Committer { shared: shared.clone(), thread: Mutex::new(Thread::NotYet) }
+    }
+
+    fn thread(&self) -> std::sync::MutexGuard<'_, Thread> {
+        self.thread.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Whether the thread is there to do it.
     fn commit_at(&self, at: Instant) -> bool {
-        let due = (at, tokio::runtime::Handle::try_current().ok());
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|tx| tx.send(due).is_ok())
-    }
-}
-
-/// That thread. Stops when dropped: batches are no longer left open then.
-pub(super) struct CommitThread {
-    shared: Arc<WriterShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl CommitThread {
-    pub(super) fn start(shared: &Arc<WriterShared>) -> anyhow::Result<CommitThread> {
-        let (tx, rx) = std::sync::mpsc::channel::<Due>();
-        let thread = std::thread::Builder::new().name("rxferrix-commit".into()).spawn({
-            let shared = Arc::downgrade(shared);
-            move || {
-                for (at, runtime) in rx {
-                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
-                    let Some(shared) = shared.upgrade() else { return };
-                    let _runtime = runtime.as_ref().map(|r| r.enter());
-                    shared.commit_lingering();
+        let mut thread = self.thread();
+        if let Thread::NotYet = *thread {
+            match self.start() {
+                Ok((tx, handle)) => *thread = Thread::Runs(tx, handle),
+                Err(e) => {
+                    tracing::warn!("no thread to commit batches left open: {e}");
+                    return false;
                 }
             }
+        }
+        let due = (at, tokio::runtime::Handle::try_current().ok());
+        matches!(&*thread, Thread::Runs(tx, _) if tx.send(due).is_ok())
+    }
+
+    fn start(&self) -> std::io::Result<(std::sync::mpsc::Sender<Due>, std::thread::JoinHandle<()>)> {
+        let (tx, rx) = std::sync::mpsc::channel::<Due>();
+        let shared = self.shared.clone();
+        let handle = std::thread::Builder::new().name("rxferrix-commit".into()).spawn(move || {
+            for (at, runtime) in rx {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                let Some(shared) = shared.upgrade() else { return };
+                let _runtime = runtime.as_ref().map(|r| r.enter());
+                shared.commit_lingering();
+            }
         })?;
-        *shared.committer.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        Ok(CommitThread { shared: shared.clone(), thread: Some(thread) })
+        Ok((tx, handle))
+    }
+
+    #[cfg(test)]
+    pub(super) fn runs(&self) -> bool {
+        matches!(*self.thread(), Thread::Runs(..))
     }
 }
+
+/// Stops that thread when dropped: batches are no longer left open then.
+pub(super) struct CommitThread(pub(super) Arc<WriterShared>);
 
 impl Drop for CommitThread {
     fn drop(&mut self) {
-        self.shared.committer.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let was = std::mem::replace(&mut *self.0.committer.thread(), Thread::Over);
+        if let Thread::Runs(tx, handle) = was {
+            drop(tx);
+            let _ = handle.join();
         }
     }
 }
@@ -395,7 +445,7 @@ impl WriterShared {
     }
 
     /// Commit the open batch (if any): `_meta` gets the batch's last ts, then `COMMIT`; the members' write-log entries
-    /// are appended in ts order, still under the lock. The members' recorded responses ([`dedup`]) are written right
+    /// are appended in ts order, still under the lock (or held back, with the members: [`super::gate`]). The members' recorded responses ([`dedup`]) are written right
     /// before the `COMMIT`, as one row. On failure the whole batch rolls back and every member gets the error. Returns
     /// the members, for [`finish_members`] (after releasing the lock).
     pub(super) fn commit_batch(&self, writer: &mut Writer) -> Vec<Member> {
@@ -421,17 +471,19 @@ impl WriterShared {
                 for member in &mut batch.members {
                     self.journal.add_pending_bytes(member.journaled);
                     // Before the entries are published: a subscriber that reruns on them sees the hooks' effects
-                    // (a migrated table strict again). They're cheap and don't take the writer.
+                    // (a migrated table strict again), as do the next writes. They're cheap and don't take the
+                    // writer.
                     if member.result.is_ok() {
                         for hook in member.on_commit.drain(..) {
                             hook();
                         }
                     }
                 }
-                self.write_log.append_all(batch.members.iter_mut().filter_map(|m| m.entry.take()));
+                return self.gate.committed(batch.ts, batch.members);
             }
             Err(e) => {
                 tracing::error!("commit failed: {e:#}");
+                self.gate.commit_failed();
                 writer.committed_meta = None;
                 writer.responses.rolled_back();
                 if !writer.conn.is_autocommit()
@@ -440,7 +492,7 @@ impl WriterShared {
                     tracing::error!("rollback after a failed commit failed: {e}");
                 }
                 for member in &mut batch.members {
-                    member.result = Err(format!("commit failed: {e:#}"));
+                    member.result = Err(Lost::Failed(format!("commit failed: {e:#}")));
                 }
             }
         }
@@ -490,6 +542,10 @@ impl std::ops::Deref for WriterGuard {
 }
 
 impl WriterGuard {
+    pub(super) fn gate(&self) -> &Arc<super::gate::Gate> {
+        &self.shared.gate
+    }
+
     pub(super) fn writer(&self) -> &Writer {
         self.guard.as_ref().expect("held until dropped")
     }
@@ -500,6 +556,9 @@ impl WriterGuard {
 
     /// Undo this transaction's writes (only them: earlier mutations in the batch stay).
     pub(super) fn rollback_savepoint(&mut self) {
+        if self.undo != Undo::Nothing && self.writer().batch_lost() {
+            self.gate().commit_failed();
+        }
         match std::mem::replace(&mut self.undo, Undo::Nothing) {
             Undo::Nothing => {}
             Undo::Transaction => {
@@ -533,7 +592,7 @@ impl WriterGuard {
                     writer.responses.rolled_back();
                     if let Some(batch) = batch {
                         for mut member in batch.members {
-                            member.result = Err(format!("rolled back: {e:#}"));
+                            member.result = Err(Lost::Failed(format!("rolled back: {e:#}")));
                             finish_members(vec![member]);
                         }
                     }
@@ -542,14 +601,14 @@ impl WriterGuard {
         }
     }
 
-    /// Keep this transaction's writes: release the savepoint into the batch, add the member (and the response to
-    /// record for it, [`dedup`]), and release the lock. (One member, but for a replay of several commits:
+    /// Keep this transaction's writes: release the savepoint into the batch, add the member (and the responses to
+    /// record, [`dedup`]), and release the lock. (One member, but for a replay of several commits:
     /// [`Database::replay_batch`](super::Database::replay_batch).)
     pub(super) fn finish(
         mut self,
         members: impl IntoIterator<Item = Member>,
         (ts, time, last_creation_time): (u64, f64, f64),
-        response: Option<dedup::Record>,
+        responses: impl IntoIterator<Item = dedup::Record>,
     ) -> anyhow::Result<()> {
         // This transaction's writes are gone with the batch's (dropping `self` fails the batch).
         anyhow::ensure!(!self.writer().batch_lost(), "{LOST}");
@@ -567,7 +626,7 @@ impl WriterGuard {
             }
             batch.members.push(member);
         }
-        if let Some(response) = response {
+        for response in responses {
             writer.responses.add(response);
         }
         self.shared.record_duration(&self.label, self.began.elapsed());

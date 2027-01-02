@@ -27,6 +27,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, bail, ensure};
@@ -93,26 +94,35 @@ impl Graph {
     /// Link the allocated nodes from `from` on, on up to `threads` threads, then [reconnect](Graph::reconnect) any
     /// node the concurrent inserts left without a way in.
     pub fn link_all(&self, from: usize, threads: usize) {
+        self.link_all_unless(from, threads, &AtomicBool::new(false));
+    }
+
+    /// [`Graph::link_all`], given up as soon as `stop` is set: false, and the graph is of no use then.
+    pub(crate) fn link_all_unless(&self, from: usize, threads: usize, stop: &AtomicBool) -> bool {
+        let stopped = || stop.load(Relaxed);
         let n = self.len();
         if from >= n {
-            return;
+            return !stopped();
         }
         let threads = threads.clamp(1, 64).min(n - from);
         if threads == 1 {
             for i in from..n {
+                if stopped() {
+                    return false;
+                }
                 self.link(i as u32);
             }
-            return;
+            return !stopped();
         }
         // The first node of an empty graph becomes the entry point; the others need one to start from.
         self.link(from as u32);
-        let next = std::sync::atomic::AtomicUsize::new(from + 1);
+        let next = AtomicUsize::new(from + 1);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= n || stopped() {
                             break;
                         }
                         self.link(i as u32);
@@ -120,7 +130,11 @@ impl Graph {
                 });
             }
         });
-        self.reconnect((from as u32..n as u32).collect());
+        if stopped() {
+            return false;
+        }
+        self.reconnect((from as u32..n as u32).collect(), stop);
+        !stopped()
     }
 
     /// Give each of `nodes` that has no incoming link on layer 0 (the entry point aside) one, so searches can reach it.
@@ -133,17 +147,21 @@ impl Graph {
     ///
     /// Only the nodes just linked can be left so (and those a forced link drops, checked again in the next round). The
     /// check is local ([`Graph::linked_back`]): a batch costs in proportion to its size, not to the graph's.
-    fn reconnect(&self, mut nodes: Vec<u32>) {
+    fn reconnect(&self, mut nodes: Vec<u32>, stop: &AtomicBool) {
         let ep = self.entry.lock().unwrap_or_else(|e| e.into_inner()).map(|(ep, _)| ep);
         // Forcing a link into a full list drops another one, which may leave that node without a way in: a few rounds.
         for _ in 0..4 {
-            let orphans: Vec<u32> = nodes.into_iter().filter(|&n| Some(n) != ep && !self.linked_back(n)).collect();
+            let orphans: Vec<u32> =
+                nodes.into_iter().filter(|&n| !stop.load(Relaxed) && Some(n) != ep && !self.linked_back(n)).collect();
             if orphans.is_empty() {
                 return;
             }
             nodes = Vec::new();
             let mut visited = self.take_visited();
             for node in orphans {
+                if stop.load(Relaxed) {
+                    return;
+                }
                 let q = self.vector(node);
                 let mut found = self.nearest(q, self.params.ef_construction, &mut visited, Some(node));
                 if found.is_empty() {
@@ -523,6 +541,11 @@ impl Graph {
 
     /// Read a graph written by [`Graph::write_to`], checking its structure (an error for anything malformed).
     pub fn read_from(r: &mut impl Read) -> anyhow::Result<Graph> {
+        Graph::read_from_unless(r, &AtomicBool::new(false))
+    }
+
+    /// As [`read_from`](Self::read_from); an error soon after `stop` is set.
+    pub(crate) fn read_from_unless(r: &mut impl Read, stop: &AtomicBool) -> anyhow::Result<Graph> {
         let dims = read_u32(r)? as usize;
         let m = read_u32(r)? as usize;
         let ef_construction = read_u32(r)? as usize;
@@ -556,6 +579,7 @@ impl Graph {
         }
         // Links must point at existing nodes that live on that layer.
         for layers in &links {
+            ensure!(!stop.load(Relaxed), "stopped");
             for (layer, list) in layers.iter().enumerate() {
                 for &l in list {
                     ensure!((l as usize) < n && levels[l as usize] as usize >= layer, "dangling link");
@@ -577,13 +601,14 @@ impl Graph {
         let mut vectors = vec![0f32; n * dims];
         let mut buf = vec![0u8; 4 * 4096];
         for chunk in vectors.chunks_mut(4096) {
+            ensure!(!stop.load(Relaxed), "stopped");
             let bytes = &mut buf[..chunk.len() * 4];
             r.read_exact(bytes).context("truncated vectors")?;
             for (f, b) in chunk.iter_mut().zip(bytes.as_chunks::<4>().0) {
                 *f = f32::from_le_bytes(*b);
             }
+            ensure!(chunk.iter().all(|f| f.is_finite()), "non-finite vector");
         }
-        ensure!(vectors.iter().all(|f| f.is_finite()), "non-finite vector");
         g.vectors = vectors;
         g.levels = levels;
         g.links = links.into_iter().map(RwLock::new).collect();
@@ -828,7 +853,7 @@ mod tests {
         let ep = g.entry.lock().unwrap().unwrap().0;
         let expected: Vec<u32> = cut.into_iter().filter(|&n| n != ep).collect();
         assert_eq!(g.orphans(), expected);
-        g.reconnect((0..g.len() as u32).collect());
+        g.reconnect((0..g.len() as u32).collect(), &AtomicBool::new(false));
         assert!(g.orphans().is_empty());
         for n in cut {
             assert_eq!(g.search(&vectors[n as usize], 1, 64, |_| true)[0].1, n);
@@ -860,6 +885,7 @@ mod tests {
         let mut bytes = Vec::new();
         g.write_to(&mut bytes).unwrap();
         let back = Graph::read_from(&mut bytes.as_slice()).unwrap();
+        assert!(Graph::read_from_unless(&mut bytes.as_slice(), &AtomicBool::new(true)).is_err());
         assert_eq!(back.len(), g.len());
         assert_eq!(back.params(), g.params());
         let q = &vectors[3];

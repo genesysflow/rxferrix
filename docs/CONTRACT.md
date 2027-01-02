@@ -1867,7 +1867,8 @@ returned as is (TS `Array<[Id<"x">, number]>`), though a named `#[object]` struc
     snapshot and every difference (changed vector or filter values, missing or extra documents) is applied. A missing,
     stale or corrupt file only costs a rebuild; smaller indexes are rebuilt at every startup. Files of indexes that no
     longer exist (or became exact) are deleted.
-  - The background thread stops, and closes its reader connection, before a dropped `Database` finishes dropping.
+  - The background thread stops, and closes its reader connection, before a dropped `Database` finishes dropping. It
+    gives up a graph that it is building, loading or changing, and finishes only a save.
   - Benchmarks (`search::perf_hnsw`, release, 16 threads): building 200k × 384 takes 9–25 s; saving the 330 MB
     file ~0.2 s, loading it ~0.2 s.
 

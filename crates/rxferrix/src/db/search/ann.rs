@@ -98,7 +98,10 @@ pub struct AnnIndexes {
 
 impl Drop for AnnIndexes {
     fn drop(&mut self) {
+        // Building a graph can take minutes, and this one has no use any more. Only a save is finished.
+        // (In this order: once a build has given up, the thread sees that it is to end, and starts no save.)
         drop(self.stop.take());
+        self.inner.stopping.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
             && thread.join().is_err()
@@ -111,6 +114,8 @@ impl Drop for AnnIndexes {
 struct Inner {
     indexes: HashMap<IndexId, Arc<AnnIndex>>,
     log: Arc<WriteLog>,
+    /// Set when the database goes away ([`AnnIndex::stopping`]).
+    stopping: Arc<AtomicBool>,
 }
 
 impl AnnIndexes {
@@ -118,13 +123,14 @@ impl AnnIndexes {
     /// the write log. Without HNSW indexes, does nothing.
     pub(crate) fn open(dir: &Path, catalog: &Catalog, log: Arc<WriteLog>) -> AnnIndexes {
         let mut indexes = HashMap::new();
+        let stopping = Arc::new(AtomicBool::new(false));
         for table in catalog.tables() {
             for info in table.search_indexes.iter().filter(|i| i.is_hnsw()) {
-                indexes.insert(info.id, Arc::new(AnnIndex::new(dir, &table.name, info)));
+                indexes.insert(info.id, Arc::new(AnnIndex::new(dir, &table.name, info, stopping.clone())));
             }
         }
         remove_stale_files(dir, &indexes);
-        let inner = Arc::new(Inner { indexes, log });
+        let inner = Arc::new(Inner { indexes, log, stopping });
         let (mut stop, mut thread) = (None, None);
         if !inner.indexes.is_empty() {
             let weak = Arc::downgrade(&inner);
@@ -242,7 +248,21 @@ pub struct AnnIndex {
     /// Changes of `state` since the last save, counted while holding its lock.
     unsaved: AtomicUsize,
     rebuilding: AtomicBool,
+    /// Set when the database goes away: whatever builds or changes a graph gives up ([`Stopped`]).
+    stopping: Arc<AtomicBool>,
 }
+
+/// The database goes away: the graph that was being built or changed is of no use.
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database was closed")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 struct State {
     graph: Graph,
@@ -288,7 +308,7 @@ fn threads() -> usize {
 }
 
 impl AnnIndex {
-    fn new(dir: &Path, table: &str, info: &SearchIndexInfo) -> AnnIndex {
+    fn new(dir: &Path, table: &str, info: &SearchIndexInfo, stopping: Arc<AtomicBool>) -> AnnIndex {
         let SpecialIndexKind::Vector { dimensions, filter_fields, hnsw, .. } = &info.kind else {
             unreachable!("only vector indexes are HNSW indexes")
         };
@@ -306,7 +326,12 @@ impl AnnIndex {
             journal: Mutex::new(None),
             unsaved: AtomicUsize::new(0),
             rebuilding: AtomicBool::new(false),
+            stopping,
         }
+    }
+
+    fn go_on(&self) -> Result<(), Stopped> {
+        if self.stopping.load(Ordering::Relaxed) { Err(Stopped) } else { Ok(()) }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -365,6 +390,7 @@ impl AnnIndex {
             match self.load_file() {
                 Ok(state) => Some(state),
                 Err(e) => {
+                    self.go_on()?;
                     tracing::warn!(table = %self.table, index = %self.name, "ignoring the saved HNSW graph: {e:#}");
                     None
                 }
@@ -378,6 +404,7 @@ impl AnnIndex {
             let mut seen: HashSet<DocId> = HashSet::new();
             let mut ops = Vec::new();
             for row in rows {
+                self.go_on()?;
                 seen.insert(row.doc);
                 if !state.has(&row) {
                     ops.push(Op::Upsert(row));
@@ -385,7 +412,7 @@ impl AnnIndex {
             }
             ops.extend(state.by_doc.keys().filter(|d| !seen.contains(d)).map(|d| Op::Delete(*d)));
             let changed = ops.len();
-            state.apply(self, ops);
+            state.apply(self, ops)?;
             tracing::info!(
                 table = %self.table, index = %self.name, live = state.by_doc.len(), changed,
                 elapsed_ms = started.elapsed().as_millis() as u64, "loaded the saved HNSW graph"
@@ -393,7 +420,7 @@ impl AnnIndex {
             self.unsaved.store(changed, Ordering::Relaxed);
             state
         } else {
-            let state = State::build(self, rows);
+            let state = State::build(self, rows)?;
             tracing::info!(
                 table = %self.table, index = %self.name, live = state.by_doc.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64, "built the HNSW graph"
@@ -421,6 +448,7 @@ impl AnnIndex {
         // A snapshot can see a commit a moment before its log entry is appended.
         let deadline = Instant::now() + Duration::from_secs(1);
         while log.latest() < ts && Instant::now() < deadline {
+            self.go_on()?;
             std::thread::sleep(Duration::from_micros(200));
         }
         let ops: Vec<Op> = match log.entries_between(applied, ts) {
@@ -433,6 +461,7 @@ impl AnnIndex {
                     .collect();
                 let mut ops = Vec::with_capacity(docs.len());
                 for doc in docs {
+                    self.go_on()?;
                     let doc = DocId(doc);
                     ops.push(match read_row(conn, self, doc)? {
                         Some(row) => Op::Upsert(row),
@@ -457,13 +486,22 @@ impl AnnIndex {
         {
             journal.extend(ops.iter().cloned());
         }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = state.as_mut() {
-            self.unsaved.fetch_add(ops.len(), Ordering::Relaxed);
-            state.apply(self, ops);
-            state.applied = ts;
-        }
+        self.change(ops, ts);
         Ok(())
+    }
+
+    /// Apply `ops`, after which the graph reflects the commits up to `ts`.
+    fn change(&self, ops: Vec<Op>, ts: u64) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(graph) = state.as_mut() else { return };
+        let changes = ops.len();
+        if graph.apply(self, ops).is_err() {
+            // Not all of it is linked: whoever still searches does without.
+            *state = None;
+            return;
+        }
+        self.unsaved.fetch_add(changes, Ordering::Relaxed);
+        graph.applied = ts;
     }
 
     // ----------------------------------------------------------------------------------------------- search
@@ -499,7 +537,7 @@ impl AnnIndex {
         }
         let started = Instant::now();
         // Copy the live nodes at a consistent point (no catch-up in between) and start journaling.
-        let (rows, applied) = {
+        let rows: Vec<Row> = {
             let _guard = self.catch_up.lock().unwrap_or_else(|e| e.into_inner());
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let Some(state) = state.as_ref() else {
@@ -508,36 +546,45 @@ impl AnnIndex {
             };
             let mut live: Vec<(&DocId, &u32)> = state.by_doc.iter().collect();
             live.sort_by_key(|(_, n)| **n);
-            let rows: Vec<Row> = live
+            let rows: Result<_, Stopped> = live
                 .into_iter()
                 .map(|(doc, &n)| {
+                    self.go_on()?;
                     let meta = &state.nodes[n as usize];
-                    Row {
+                    Ok(Row {
                         doc: *doc,
                         vector: state.graph.vector(n).to_vec(),
                         filters: meta.filters.clone(),
                         hash: meta.hash,
-                    }
+                    })
                 })
                 .collect();
+            let Ok(rows) = rows else {
+                self.rebuilding.store(false, Ordering::SeqCst);
+                return;
+            };
             *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-            (rows, state.applied)
+            rows
         };
-        let mut fresh = State::build(self, rows);
-        fresh.applied = applied;
-        {
+        let fresh = State::build(self, rows);
+        let rebuilt = {
             let _guard = self.catch_up.lock().unwrap_or_else(|e| e.into_inner());
             let ops = self.journal.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = state.as_ref() {
-                fresh.apply(self, ops);
-                fresh.applied = old.applied;
-                *state = Some(fresh);
-            }
+            fresh.and_then(|mut fresh| {
+                if let Some(old) = state.as_ref() {
+                    fresh.apply(self, ops)?;
+                    fresh.applied = old.applied;
+                    *state = Some(fresh);
+                }
+                Ok(())
+            })
+        };
+        if rebuilt.is_ok() {
+            self.unsaved.store(usize::MAX / 2, Ordering::Relaxed);
+            tracing::info!(table = %self.table, index = %self.name, elapsed_ms = started.elapsed().as_millis() as u64, "rebuilt the HNSW graph");
         }
-        self.unsaved.store(usize::MAX / 2, Ordering::Relaxed);
         self.rebuilding.store(false, Ordering::SeqCst);
-        tracing::info!(table = %self.table, index = %self.name, elapsed_ms = started.elapsed().as_millis() as u64, "rebuilt the HNSW graph");
     }
 
     // ----------------------------------------------------------------------------------------------- persistence
@@ -609,7 +656,11 @@ impl AnnIndex {
 
     fn load_file(&self) -> anyhow::Result<State> {
         let file = std::fs::File::open(&self.file)?;
-        let mut r = HashingReader { inner: BufReader::with_capacity(1 << 20, file), hasher: blake3::Hasher::new() };
+        let mut r = HashingReader {
+            inner: BufReader::with_capacity(1 << 20, file),
+            hasher: blake3::Hasher::new(),
+            stopping: &self.stopping,
+        };
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         ensure!(&magic == MAGIC, "unknown format");
@@ -646,7 +697,7 @@ impl AnnIndex {
             ensure!(live[0] <= 1, "bad node flag");
             nodes.push(NodeMeta { doc: DocId(doc), filters, hash, live: live[0] == 1 });
         }
-        let graph = Graph::read_from(&mut r)?;
+        let graph = Graph::read_from_unless(&mut r, &self.stopping)?;
         ensure!(graph.params() == self.build_params(), "saved with other HNSW parameters (m, ef_construction)");
         let digest = r.hasher.finalize();
         let mut stored = [0u8; 32];
@@ -663,6 +714,7 @@ impl AnnIndex {
             tombstones: 0,
         };
         for (i, meta) in nodes.iter().enumerate() {
+            self.go_on()?;
             if meta.live {
                 ensure!(state.by_doc.insert(meta.doc, i as u32).is_none(), "duplicate document");
                 for (col, v) in meta.filters.iter().enumerate() {
@@ -679,7 +731,7 @@ impl AnnIndex {
 
 impl State {
     /// A fresh graph over `rows` (built on all cores).
-    fn build(index: &AnnIndex, rows: Vec<Row>) -> State {
+    fn build(index: &AnnIndex, rows: Vec<Row>) -> Result<State, Stopped> {
         let mut state = State {
             graph: Graph::new(index.dims, index.build_params(), u64::from(index.id) ^ 0x5eed),
             nodes: Vec::new(),
@@ -688,8 +740,8 @@ impl State {
             applied: 0,
             tombstones: 0,
         };
-        state.apply(index, rows.into_iter().map(Op::Upsert).collect());
-        state
+        state.apply(index, rows.into_iter().map(Op::Upsert).collect())?;
+        Ok(state)
     }
 
     /// Is `row` exactly what the graph holds for its document?
@@ -719,10 +771,11 @@ impl State {
     }
 
     /// Apply changes: deletes become tombstones; new or changed rows become new nodes, linked on all cores when there
-    /// are many.
-    fn apply(&mut self, index: &AnnIndex, ops: Vec<Op>) {
+    /// are many. An error: the graph isn't whole.
+    fn apply(&mut self, index: &AnnIndex, ops: Vec<Op>) -> Result<(), Stopped> {
         let first_new = self.graph.len();
         for op in ops {
+            index.go_on()?;
             match op {
                 Op::Delete(doc) => {
                     if let Some(&n) = self.by_doc.get(&doc) {
@@ -749,7 +802,8 @@ impl State {
             }
         }
         let new = self.graph.len() - first_new;
-        self.graph.link_all(first_new, if new < 64 { 1 } else { threads() });
+        let threads = if new < 64 { 1 } else { threads() };
+        if self.graph.link_all_unless(first_new, threads, &index.stopping) { Ok(()) } else { Err(Stopped) }
     }
 
     fn matches(&self, node: u32, branches: &[Vec<(usize, String)>]) -> bool {
@@ -840,6 +894,7 @@ fn scan(conn: &Connection, index: &AnnIndex) -> anyhow::Result<Vec<Row>> {
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
+        index.go_on()?;
         out.push(row_of(r, index, None)?);
     }
     Ok(out)
@@ -864,7 +919,8 @@ fn row_of(r: &rusqlite::Row<'_>, index: &AnnIndex, doc: Option<DocId>) -> anyhow
 }
 
 /// The background thread: load or build every graph, then follow commits, rebuild and save as needed. Exits (closing
-/// its connection) as soon as `stop` disconnects, i.e. when the `AnnIndexes` is dropped, which waits for it.
+/// its connection) as soon as `stop` disconnects, i.e. when the `AnnIndexes` is dropped, which waits for it and has a
+/// build give up ([`Stopped`]).
 fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
     let stopped = || matches!(stop.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     let conn = match storage::open_reader(&db_path) {
@@ -900,6 +956,9 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
                 } else if retry_at.get(&index.id).is_none_or(|t| Instant::now() >= *t)
                     && let Err(e) = index.initialize(&conn, ts)
                 {
+                    if e.is::<Stopped>() {
+                        return Ok(());
+                    }
                     tracing::error!(table = %index.table, index = %index.name, "could not build the HNSW graph: {e:#}");
                     retry_at.insert(index.id, Instant::now() + Duration::from_secs(5));
                 }
@@ -907,7 +966,9 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
             seen = seen.max(to);
             Ok(())
         });
-        if let Err(e) = result {
+        if let Err(e) = result
+            && !e.is::<Stopped>()
+        {
             tracing::warn!("vector index thread: {e:#}");
         }
         for index in &indexes {
@@ -918,6 +979,7 @@ fn background(weak: Weak<Inner>, db_path: PathBuf, stop: mpsc::Receiver<()>) {
                 index.rebuild();
             }
             if index.needs_save()
+                && !stopped()
                 && let Err(e) = index.save()
             {
                 tracing::warn!(table = %index.table, index = %index.name, "could not save the HNSW graph: {e:#}");
@@ -956,13 +1018,17 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-struct HashingReader<R: Read> {
+struct HashingReader<'a, R: Read> {
     inner: R,
     hasher: blake3::Hasher,
+    stopping: &'a AtomicBool,
 }
 
-impl<R: Read> Read for HashingReader<R> {
+impl<R: Read> Read for HashingReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stopping.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(Stopped));
+        }
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
         Ok(n)
@@ -987,10 +1053,8 @@ mod tests {
         assert_eq!(left, ["data.db", "vector_index_x.hnsw"]);
     }
 
-    #[test]
-    fn a_failed_save_keeps_the_count_of_unsaved_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let info = SearchIndexInfo {
+    fn info() -> SearchIndexInfo {
+        SearchIndexInfo {
             id: crate::db::search::SPECIAL_INDEX_BASE + 7,
             name: "by_embedding".into(),
             kind: SpecialIndexKind::Vector {
@@ -1001,10 +1065,62 @@ mod tests {
                 method: VectorIndexKind::Hnsw,
                 hnsw: HnswParams::default(),
             },
+        }
+    }
+
+    fn row(n: u8) -> Row {
+        let angle = f32::from(n) / 10.0;
+        Row { doc: DocId([n; 16]), vector: vec![angle.cos(), angle.sin()], filters: Vec::new(), hash: n.into() }
+    }
+
+    /// (A build can take minutes, and the next server waits for the database to be closed.)
+    #[test]
+    fn a_build_gives_up_when_the_database_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let index = AnnIndex::new(dir.path(), "docs", &info(), stopping.clone());
+        *index.state.write().unwrap() = Some(State::build(&index, (0..100).map(row).collect()).unwrap());
+        index.save().unwrap();
+
+        stopping.store(true, Ordering::Relaxed);
+        assert!(State::build(&index, (0..100).map(row).collect()).is_err());
+        assert!(index.load_file().is_err());
+        // What there is goes on working, and can be rebuilt.
+        let works = |live: usize| {
+            let state = index.state.read().unwrap();
+            let state = state.as_ref().unwrap();
+            assert_eq!((state.by_doc.len(), state.graph.len()), (live, live));
+            for n in 0..live as u8 {
+                assert_eq!(state.search(&row(n).vector, 1, &[vec![]], 64)[0].0, DocId([n; 16]));
+            }
         };
-        let index = AnnIndex::new(dir.path(), "docs", &info);
-        let row = Row { doc: DocId([1; 16]), vector: vec![1.0, 0.0], filters: Vec::new(), hash: 1 };
-        *index.state.write().unwrap() = Some(State::build(&index, vec![row]));
+        index.unsaved.store(1, Ordering::Relaxed);
+        index.rebuild();
+        assert!(index.journal.lock().unwrap().is_none());
+        assert_eq!(index.unsaved.load(Ordering::Relaxed), 1);
+        works(100);
+        stopping.store(false, Ordering::Relaxed);
+        index.rebuild();
+        assert!(index.unsaved.load(Ordering::Relaxed) > 1, "it was rebuilt");
+        let more = || (100..200).map(|n| Op::Upsert(row(n))).collect();
+        index.change(more(), 1);
+        works(200);
+
+        // Changed halfway, it isn't used any more, nor saved.
+        index.rebuild();
+        stopping.store(true, Ordering::Relaxed);
+        index.change((200..=255).map(|n| Op::Upsert(row(n))).collect(), 2);
+        assert!(!index.is_ready());
+        index.save().unwrap();
+        stopping.store(false, Ordering::Relaxed);
+        assert_eq!(index.load_file().unwrap().by_doc.len(), 100);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_count_of_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = AnnIndex::new(dir.path(), "docs", &info(), Arc::default());
+        *index.state.write().unwrap() = Some(State::build(&index, vec![row(1)]).unwrap());
         let unsaved = || index.unsaved.load(Ordering::Relaxed);
 
         // A directory in its place: the file is written, but can't be renamed.

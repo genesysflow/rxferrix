@@ -61,6 +61,7 @@ Notable changes to RxFerrix, newest first. Versions before 0.8.0 are in the git 
 - A slow live query (5 ms or more) that had to run just as a commit landed, with nothing else running, could wait before it started: at most for a hold of new updates, never for good.
 - A client whose access token the server refused stays signed in while fetching another one fails, as it does when the token has expired. It sent the refused token again, and the second refusal signed the user out.
 - A query that formatted `ctx.auth` with `{:?}` could share a result with that text in it with other users.
+- **A server that stops no longer finishes building its vector indexes first** (`kind = "hnsw"`, which are built at every start, or loaded from a file from 10,000 vectors on). The next server waited for it, for minutes with many vectors, and so did a `--takeover`. What was built is dropped, as before, and the next server builds it.
 
 ## 0.28.3 - 2026-12-28
 
